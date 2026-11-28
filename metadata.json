@@ -1,0 +1,6 @@
+{
+  "name": "BODYCAM // Proving Yard",
+  "description": "Realistic first-person bodycam movement and optics simulation built with Babylon.js, featuring custom GLSL fisheye lens distortion, chromatic aberration, CMOS sensor shaders, and tactile chest-rig locomotion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

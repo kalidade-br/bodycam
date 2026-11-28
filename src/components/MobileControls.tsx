@@ -1,0 +1,281 @@
+import {
+  ArrowUp,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsDown,
+  Flashlight,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { useRef, useState } from 'react';
+import type { PlayerControllerHandle } from '../engine/playerController';
+import type { TelemetryState } from '../types/bodycam';
+
+interface MobileControlsProps {
+  controllerRef: React.RefObject<PlayerControllerHandle | null>;
+  telemetry: TelemetryState;
+  onOpenMenu: () => void;
+}
+
+const JOYSTICK_RADIUS = 56;
+const DEADZONE = 0.12;
+
+export function MobileControls({
+  controllerRef,
+  telemetry,
+  onOpenMenu,
+}: MobileControlsProps) {
+  // Left thumbstick state
+  const stickRef = useRef<HTMLDivElement | null>(null);
+  const stickPointerId = useRef<number | null>(null);
+  const [knobOffset, setKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isAutoSprint, setIsAutoSprint] = useState(false);
+
+  // Right look area state
+  const lookPointerId = useRef<number | null>(null);
+  const lastLookPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Local lean toggle state (-1, 0, 1)
+  const [leanToggle, setLeanToggle] = useState<-1 | 0 | 1>(0);
+
+  const updateJoystick = (clientX: number, clientY: number) => {
+    const el = stickRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > JOYSTICK_RADIUS) {
+      dx = (dx / dist) * JOYSTICK_RADIUS;
+      dy = (dy / dist) * JOYSTICK_RADIUS;
+    }
+
+    setKnobOffset({ x: dx, y: dy });
+
+    const normX = dx / JOYSTICK_RADIUS;
+    const normY = -dy / JOYSTICK_RADIUS; // Up on screen = +forward
+    const mag = Math.hypot(normX, normY);
+
+    if (mag < DEADZONE) {
+      setIsAutoSprint(false);
+      controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false });
+      return;
+    }
+
+    const sprintActive = mag > 0.84 && normY > 0.55;
+    setIsAutoSprint(sprintActive);
+    controllerRef.current?.setVirtualInput({
+      moveX: normX,
+      moveY: normY,
+      sprint: sprintActive,
+    });
+  };
+
+  const resetJoystick = () => {
+    stickPointerId.current = null;
+    setKnobOffset({ x: 0, y: 0 });
+    setIsAutoSprint(false);
+    controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false });
+  };
+
+  const handleStickPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (stickPointerId.current !== null) return;
+    stickPointerId.current = e.pointerId;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    updateJoystick(e.clientX, e.clientY);
+  };
+
+  const handleStickPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== stickPointerId.current) return;
+    e.stopPropagation();
+    updateJoystick(e.clientX, e.clientY);
+  };
+
+  const handleStickPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== stickPointerId.current) return;
+    e.stopPropagation();
+    resetJoystick();
+  };
+
+  // Free-look surface handlers
+  const handleLookPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (lookPointerId.current !== null) return;
+    lookPointerId.current = e.pointerId;
+    lastLookPos.current = { x: e.clientX, y: e.clientY };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleLookPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== lookPointerId.current) return;
+    const dx = e.clientX - lastLookPos.current.x;
+    const dy = e.clientY - lastLookPos.current.y;
+    lastLookPos.current = { x: e.clientX, y: e.clientY };
+    controllerRef.current?.addLookDelta(dx, dy);
+  };
+
+  const handleLookPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== lookPointerId.current) return;
+    lookPointerId.current = null;
+  };
+
+  const handleToggleLean = (dir: -1 | 1) => {
+    const next: -1 | 0 | 1 = leanToggle === dir ? 0 : dir;
+    setLeanToggle(next);
+    controllerRef.current?.setVirtualInput({ lean: next });
+  };
+
+  return (
+    <div className="fixed inset-0 z-15 pointer-events-none select-none">
+      {/* Fullscreen Touch Look Layer */}
+      <div
+        onPointerDown={handleLookPointerDown}
+        onPointerMove={handleLookPointerMove}
+        onPointerUp={handleLookPointerUp}
+        onPointerCancel={handleLookPointerUp}
+        className="pointer-events-auto absolute inset-0 touch-none"
+        aria-label="Touch camera look area"
+      />
+
+      {/* Top-Center Optics / Pause Button (since mobile has no Esc key) */}
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={onOpenMenu}
+        aria-label="Open Optics & Settings"
+        className="pointer-events-auto fixed top-3 left-1/2 -translate-x-1/2 z-20 min-w-[44px] min-h-[44px] px-3 flex items-center gap-2 rounded-lg bg-black/55 backdrop-blur-sm border border-white/15 text-xs font-mono text-zinc-100 active:scale-95 transition-transform touch-none cursor-pointer"
+      >
+        <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+        <span className="hidden xs:inline">OPTICS</span>
+      </button>
+
+      {/* Left Thumb: Analog Movement Pad */}
+      <div
+        ref={stickRef}
+        onPointerDown={handleStickPointerDown}
+        onPointerMove={handleStickPointerMove}
+        onPointerUp={handleStickPointerUp}
+        onPointerCancel={handleStickPointerUp}
+        className={`pointer-events-auto fixed bottom-5 left-5 sm:bottom-8 sm:left-8 z-20 w-[124px] h-[124px] rounded-full border backdrop-blur-xs flex items-center justify-center touch-none transition-colors ${
+          isAutoSprint
+            ? 'border-amber-400/70 bg-amber-400/10'
+            : 'border-white/20 bg-black/35'
+        }`}
+        aria-label="Movement Joystick"
+      >
+        {/* Inner Guide Crosshair */}
+        <div className="absolute inset-4 rounded-full border border-white/10 pointer-events-none" />
+        {isAutoSprint && (
+          <span className="absolute top-1.5 text-[9px] font-mono font-semibold tracking-wider text-amber-300 pointer-events-none">
+            SPRINT
+          </span>
+        )}
+        {/* Draggable Thumb Nub */}
+        <div
+          className={`w-12 h-12 rounded-full border shadow-lg pointer-events-none transition-colors ${
+            isAutoSprint
+              ? 'bg-amber-400/45 border-amber-300'
+              : 'bg-white/25 border-white/55'
+          }`}
+          style={{
+            transform: `translate(${knobOffset.x}px, ${knobOffset.y}px)`,
+          }}
+        />
+      </div>
+
+      {/* Right Thumb: Tactical Action Cluster */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="pointer-events-auto fixed bottom-5 right-5 sm:bottom-8 sm:right-8 z-20 flex flex-col items-end gap-2.5 touch-none"
+      >
+        {/* Secondary Tactical Row: Lean L / Light / Lean R */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              handleToggleLean(-1);
+            }}
+            aria-label="Lean Left"
+            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+              leanToggle === -1
+                ? 'bg-amber-400/25 border-amber-400 text-amber-300'
+                : 'bg-black/50 border-white/15 text-zinc-200'
+            }`}
+          >
+            <ChevronLeft className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.toggleFlashlight();
+            }}
+            aria-label="Toggle Flashlight"
+            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+              telemetry.flashlightOn
+                ? 'bg-amber-400/25 border-amber-400 text-amber-300'
+                : 'bg-black/50 border-white/15 text-zinc-200'
+            }`}
+          >
+            <Flashlight className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              handleToggleLean(1);
+            }}
+            aria-label="Lean Right"
+            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+              leanToggle === 1
+                ? 'bg-amber-400/25 border-amber-400 text-amber-300'
+                : 'bg-black/50 border-white/15 text-zinc-200'
+            }`}
+          >
+            <ChevronRight className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Primary Thumb Row: Crouch/Slide + Jump */}
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.triggerCrouchOrSlide();
+            }}
+            aria-label="Crouch or Slide"
+            className={`min-w-[54px] min-h-[54px] px-3 rounded-xl border backdrop-blur-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all cursor-pointer ${
+              telemetry.isCrouching
+                ? 'bg-amber-400/25 border-amber-400 text-amber-300'
+                : 'bg-black/50 border-white/15 text-zinc-100'
+            }`}
+          >
+            <ChevronsDown className="w-4 h-4" />
+            <span className="text-[10px] font-mono font-medium tracking-tight">
+              {telemetry.stance === 'SPRINT' ? 'SLIDE' : 'CROUCH'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.triggerJump();
+            }}
+            aria-label="Jump"
+            className="min-w-[60px] min-h-[60px] rounded-2xl border border-white/25 bg-black/55 backdrop-blur-sm text-white flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-all cursor-pointer"
+          >
+            <ArrowUp className="w-5 h-5" />
+            <span className="text-[10px] font-mono font-semibold tracking-tight">JUMP</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

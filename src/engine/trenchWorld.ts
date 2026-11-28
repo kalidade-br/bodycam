@@ -1,0 +1,1331 @@
+import {
+  Color3,
+  Color4,
+  DirectionalLight,
+  DynamicTexture,
+  HemisphericLight,
+  Mesh,
+  MeshBuilder,
+  ParticleSystem,
+  PBRMaterial,
+  PointLight,
+  Scene,
+  ShadowGenerator,
+  Texture,
+  Vector3,
+  VertexData,
+} from '@babylonjs/core';
+import type { LightingPreset } from '../types/bodycam';
+
+export interface ColliderBox {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface TrenchWorld {
+  colliders: ColliderBox[];
+  getGroundHeight: (x: number, z: number) => number;
+  isOnDuckboard: (x: number, z: number) => boolean;
+  update: (elapsedSec: number) => void;
+  applyLightingPreset: (preset: LightingPreset) => void;
+  dispose: () => void;
+}
+
+interface TrenchSegment {
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  halfWidth: number;
+  depth: number;
+  hasDuckboard?: boolean;
+}
+
+interface CraterDef {
+  x: number;
+  z: number;
+  radius: number;
+  depth: number;
+  hasPuddle?: boolean;
+}
+
+interface RampCut {
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  halfWidth: number;
+  startY: number;
+  endY: number;
+}
+
+const TERRAIN_HALF = 60;
+const CELL_SIZE = 0.5; // 0.5m resolution -> crisp trench walls & smooth craters
+const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 240 x 240
+
+function distToSegment(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number
+): { dist: number; t: number } {
+  const vx = bx - ax;
+  const vz = bz - az;
+  const wx = px - ax;
+  const wz = pz - az;
+  const lenSq = vx * vx + vz * vz;
+  const t = lenSq > 0.0001 ? Math.max(0, Math.min(1, (wx * vx + wz * vz) / lenSq)) : 0;
+  const cx = ax + vx * t;
+  const cz = az + vz * t;
+  return { dist: Math.hypot(px - cx, pz - cz), t };
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function terrainNoise(x: number, z: number): number {
+  const n1 = Math.sin(x * 0.13 + z * 0.10) * Math.cos(z * 0.15 - x * 0.08);
+  const n2 = Math.sin(x * 0.42 - z * 0.36) * 0.32;
+  const n3 = Math.cos(x * 0.82 + z * 0.74) * 0.12;
+  return n1 * 0.20 + n2 * 0.10 + n3 * 0.05;
+}
+
+function createMudTexture(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const size = 512;
+  const albedo = new DynamicTexture('mudAlbedoTex', { width: size, height: size }, scene, true);
+  const ctx = albedo.getContext() as unknown as CanvasRenderingContext2D;
+
+  ctx.fillStyle = '#685c50';
+  ctx.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 480; i++) {
+    const x = Math.random() * size;
+    const y = Math.random() * size;
+    const r = 5 + Math.random() * 22;
+    const dark = Math.random() > 0.42;
+    ctx.fillStyle = dark ? 'rgba(42, 36, 30, 0.25)' : 'rgba(132, 118, 104, 0.18)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  for (let i = 0; i < 8500; i++) {
+    const x = Math.random() * size;
+    const y = Math.random() * size;
+    const v = 48 + Math.floor(Math.random() * 88);
+    ctx.fillStyle = `rgba(${v + 8}, ${v + 2}, ${v - 4}, 0.26)`;
+    ctx.fillRect(x, y, 2, 2);
+  }
+  albedo.update();
+  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
+  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
+  albedo.uScale = 20;
+  albedo.vScale = 20;
+  albedo.anisotropicFilteringLevel = 4;
+
+  const bump = new DynamicTexture('mudBumpTex', { width: size, height: size }, scene, true);
+  const bctx = bump.getContext() as unknown as CanvasRenderingContext2D;
+  bctx.fillStyle = '#808080';
+  bctx.fillRect(0, 0, size, size);
+  for (let i = 0; i < 7500; i++) {
+    const x = Math.random() * size;
+    const y = Math.random() * size;
+    const g = 65 + Math.floor(Math.random() * 125);
+    bctx.fillStyle = `rgb(${g},${g},${g})`;
+    bctx.fillRect(x, y, 2.5, 2.5);
+  }
+  bump.update();
+  bump.wrapU = Texture.WRAP_ADDRESSMODE;
+  bump.wrapV = Texture.WRAP_ADDRESSMODE;
+  bump.uScale = 20;
+  bump.vScale = 20;
+
+  return { albedo, bump };
+}
+
+function createWoodTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('timberWoodTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#4c3e30';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 3) {
+    const tone = 56 + Math.floor(Math.random() * 26);
+    ctx.fillStyle = `rgba(${tone + 12}, ${tone + 2}, ${tone - 10}, 0.42)`;
+    ctx.fillRect(0, y, 256, 2);
+  }
+  for (let i = 0; i < 800; i++) {
+    ctx.fillStyle = 'rgba(18, 15, 12, 0.25)';
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 18, 1.5);
+  }
+  tex.update();
+  return tex;
+}
+
+function createBarkTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('charredBarkTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#38322d';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let x = 0; x < 256; x += 3) {
+    const v = 36 + Math.floor(Math.random() * 34);
+    ctx.fillStyle = `rgba(${v + 6}, ${v + 2}, ${v - 2}, 0.48)`;
+    ctx.fillRect(x, 0, 2, 256);
+  }
+  for (let i = 0; i < 700; i++) {
+    ctx.fillStyle = 'rgba(16, 14, 12, 0.38)';
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 16);
+  }
+  tex.update();
+  return tex;
+}
+
+function createRuinedBrickTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('ruinedBrickTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#524e4a';
+  ctx.fillRect(0, 0, 256, 256);
+
+  const rowH = 16;
+  const colW = 32;
+  for (let row = 0; row < 16; row++) {
+    const offset = (row % 2) * 16;
+    for (let col = -1; col < 9; col++) {
+      const shade = 62 + Math.floor(Math.random() * 28);
+      ctx.fillStyle = `rgb(${shade + 6}, ${shade + 2}, ${shade - 3})`;
+      ctx.fillRect(col * colW + offset + 1, row * rowH + 1, colW - 2, rowH - 2);
+    }
+  }
+  for (let i = 0; i < 280; i++) {
+    ctx.fillStyle = 'rgba(18, 16, 15, 0.26)';
+    ctx.beginPath();
+    ctx.arc(Math.random() * 256, Math.random() * 256, 4 + Math.random() * 14, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  tex.update();
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  tex.uScale = 2;
+  tex.vScale = 2;
+  return tex;
+}
+
+function createCorrugatedIronTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('corrugatedIronTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#3b3733';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let x = 0; x < 256; x += 12) {
+    ctx.fillStyle = 'rgba(0,0,0,0.28)';
+    ctx.fillRect(x, 0, 5, 256);
+    ctx.fillStyle = 'rgba(255,255,255,0.06)';
+    ctx.fillRect(x + 6, 0, 3, 256);
+  }
+  for (let i = 0; i < 320; i++) {
+    ctx.fillStyle = 'rgba(84, 48, 28, 0.25)';
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 8, 8);
+  }
+  tex.update();
+  return tex;
+}
+
+/**
+ * Builds a single unified dead tree mesh with root flares (-0.8m anchor)
+ * and firmly attached broken branches so nothing can ever float.
+ */
+function buildDeadTreeArchetype(
+  name: string,
+  height: number,
+  baseRadius: number,
+  seedOffset: number,
+  mat: PBRMaterial,
+  scene: Scene
+): Mesh {
+  const parts: Mesh[] = [];
+
+  // Main trunk anchored from y = -0.8 up to y = height - 0.8
+  const trunk = MeshBuilder.CreateCylinder(
+    `${name}_trunk`,
+    {
+      diameterTop: baseRadius * 0.26,
+      diameterBottom: baseRadius * 2.0,
+      height,
+      tessellation: 7,
+    },
+    scene
+  );
+  trunk.position.y = height * 0.5 - 0.8;
+  parts.push(trunk);
+
+  // 3 gnarled root buttresses embedded into the ground
+  for (let r = 0; r < 3; r++) {
+    const yaw = (r * Math.PI * 2) / 3 + seedOffset;
+    const root = MeshBuilder.CreateCylinder(
+      `${name}_root_${r}`,
+      { diameterTop: baseRadius * 0.45, diameterBottom: baseRadius * 0.85, height: 1.5, tessellation: 5 },
+      scene
+    );
+    root.position.set(Math.cos(yaw) * baseRadius * 0.85, -0.25, Math.sin(yaw) * baseRadius * 0.85);
+    root.rotation.set(0, -yaw, -0.68);
+    parts.push(root);
+  }
+
+  // 4 broken branch stubs anchored directly inside the trunk center
+  for (let b = 0; b < 4; b++) {
+    const frac = 0.42 + b * 0.14;
+    const by = height * frac - 0.8;
+    const bLen = 1.4 + ((b + seedOffset) % 2) * 0.7;
+    const bYaw = b * 1.9 + seedOffset * 2.1;
+
+    const br = MeshBuilder.CreateCylinder(
+      `${name}_br_${b}`,
+      { diameterTop: 0.025, diameterBottom: 0.085, height: bLen, tessellation: 5 },
+      scene
+    );
+    // Pivot midpoint outward from exact trunk center (0, by, 0)
+    const tilt = 0.88 + (b % 2) * 0.25;
+    const dx = Math.sin(tilt) * (bLen * 0.42);
+    const dy = Math.cos(tilt) * (bLen * 0.42);
+    br.position.set(Math.cos(bYaw) * dx, by + dy, Math.sin(bYaw) * dx);
+    br.rotation.set(0, -bYaw, -tilt);
+    parts.push(br);
+  }
+
+  const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
+  merged.name = name;
+  merged.material = mat;
+  merged.isVisible = false;
+  return merged;
+}
+
+/**
+ * Builds a single unified barbed-wire entanglement unit (2 crossed stakes + 3 twisted steel coils)
+ * extending -0.35m below y=0 so it anchors cleanly into uneven mud.
+ */
+function buildBarbedWireUnit(
+  woodMat: PBRMaterial,
+  steelMat: PBRMaterial,
+  scene: Scene
+): Mesh {
+  const parts: Mesh[] = [];
+  const xOffsets = [-0.62, 0.62];
+
+  xOffsets.forEach((ox, idx) => {
+    const s1 = MeshBuilder.CreateBox(`ws1_${idx}`, { width: 0.08, height: 1.25, depth: 0.08 }, scene);
+    s1.position.set(ox, 0.28, 0);
+    s1.rotation.x = 0.56;
+    parts.push(s1);
+
+    const s2 = MeshBuilder.CreateBox(`ws2_${idx}`, { width: 0.08, height: 1.25, depth: 0.08 }, scene);
+    s2.position.set(ox, 0.28, 0);
+    s2.rotation.x = -0.56;
+    parts.push(s2);
+  });
+
+  // Crossbar pole
+  const bar = MeshBuilder.CreateCylinder(
+    'wireCrossbar',
+    { diameter: 0.07, height: 1.55, tessellation: 5 },
+    scene
+  );
+  bar.rotation.z = Math.PI / 2;
+  bar.position.set(0, 0.36, 0);
+  parts.push(bar);
+
+  // Coiled barbed wire loops
+  const coilOffsets = [-0.46, -0.15, 0.16, 0.48];
+  coilOffsets.forEach((cx, idx) => {
+    const coil = MeshBuilder.CreateTorus(
+      `wireCoil_${idx}`,
+      { diameter: 0.72, thickness: 0.022, tessellation: 12 },
+      scene
+    );
+    coil.position.set(cx, 0.42, (idx % 2 === 0 ? 1 : -1) * 0.04);
+    coil.rotation.set(0.22 * (idx % 2 === 0 ? 1 : -1), Math.PI / 2 + 0.18, 0);
+    parts.push(coil);
+  });
+
+  const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
+  merged.name = 'barbedWireUnitMaster';
+  merged.material = steelMat;
+  merged.isVisible = false;
+  return merged;
+}
+
+export function buildTrenchWorld(scene: Scene): TrenchWorld {
+  const colliders: ColliderBox[] = [];
+  const disposableNodes: Mesh[] = [];
+  const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
+  let baseBunkerIntensity = 5;
+
+  // 1. Lighting Rig
+  const hemiLight = new HemisphericLight('hemiFill', new Vector3(0.05, 1, -0.15), scene);
+  const sunLight = new DirectionalLight('sunKey', new Vector3(-0.52, -0.76, 0.36).normalize(), scene);
+  sunLight.position = new Vector3(34, 58, -26);
+
+  const shadowGen = new ShadowGenerator(1024, sunLight);
+  shadowGen.usePercentageCloserFiltering = true;
+  shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
+  shadowGen.bias = 0.0007;
+  shadowGen.normalBias = 0.016;
+  sunLight.shadowMinZ = 4;
+  sunLight.shadowMaxZ = 135;
+
+  // 2. Frontline Trench Network
+  const trenches: TrenchSegment[] = [
+    // Rear Support Trench (Dugout Bunker at x: -12..-4, z: -18)
+    { ax: -22, az: -18, bx: -12, bz: -18, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -12, az: -18, bx: -2, bz: -18, halfWidth: 1.05, depth: 1.55, hasDuckboard: true },
+    { ax: -2, az: -18, bx: 18, bz: -18, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+
+    // Main Communication Trench (Player spawn at 0, -6 looking North along +Z)
+    { ax: -2, az: -18, bx: -2, bz: -11, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -2, az: -11, bx: 0, bz: -6, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: 0, az: -6, bx: 0, bz: 2, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+
+    // Main Frontline Zig-Zag Trench
+    { ax: -28, az: 1, bx: -18, bz: 4, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -18, az: 4, bx: -9, bz: 0, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -9, az: 0, bx: 0, bz: 2, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: 0, az: 2, bx: 9, bz: -1, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: 9, az: -1, bx: 19, bz: 4, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: 19, az: 4, bx: 29, bz: 1, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+
+    // Forward Center Sap into No Man's Land
+    { ax: 0, az: 2, bx: 1.5, bz: 10, halfWidth: 0.95, depth: 1.46, hasDuckboard: true },
+    { ax: 1.5, az: 10, bx: -2.0, bz: 16.5, halfWidth: 0.95, depth: 1.38, hasDuckboard: true },
+
+    // East Flanking Sap toward Shattered Ruins
+    { ax: 19, az: 4, bx: 21, bz: 13, halfWidth: 0.95, depth: 1.46, hasDuckboard: true },
+    { ax: 21, az: 13, bx: 16.5, bz: 20.5, halfWidth: 0.95, depth: 1.36, hasDuckboard: true },
+
+    // Contested Forward Trench beyond Ruins
+    { ax: -18, az: 40, bx: -6, bz: 37, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
+    { ax: -6, az: 37, bx: 7, bz: 41, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
+    { ax: 7, az: 41, bx: 22, bz: 38, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
+  ];
+
+  // Wide gentle trench exit slopes (so exiting to No Man's Land is 100% smooth)
+  const ramps: RampCut[] = [
+    { ax: -2.0, az: 16.5, bx: -3.0, bz: 22.5, halfWidth: 1.25, startY: -1.38, endY: 0.04 },
+    { ax: 16.5, az: 20.5, bx: 14.5, bz: 25.5, halfWidth: 1.25, startY: -1.36, endY: 0.04 },
+    { ax: -18, az: 4, bx: -22, bz: 10, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
+    { ax: 7, az: 41, bx: 7, bz: 35.0, halfWidth: 1.25, startY: -1.48, endY: 0.04 },
+    { ax: 18, az: -18, bx: 23.5, bz: -18, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
+  ];
+
+  // Shell craters across No Man's Land (selected deep ones have muddy rainwater puddles)
+  const craters: CraterDef[] = [
+    { x: -10, z: 12, radius: 3.6, depth: 0.95, hasPuddle: true },
+    { x: 9, z: 12, radius: 4.2, depth: 1.05, hasPuddle: true },
+    { x: -4.5, z: 26, radius: 4.4, depth: 1.15, hasPuddle: true },
+    { x: -16, z: 22, radius: 3.4, depth: 0.85 },
+    { x: 2, z: 32, radius: 3.2, depth: 0.82 },
+    { x: -12, z: 32, radius: 3.8, depth: 0.98, hasPuddle: true },
+    { x: 24, z: 24, radius: 4.0, depth: 1.0 },
+    { x: -25, z: 16, radius: 3.5, depth: 0.88 },
+    { x: 14, z: -10, radius: 3.0, depth: 0.72 },
+    { x: -14, z: -9, radius: 3.3, depth: 0.78 },
+    { x: 26, z: -9, radius: 4.1, depth: 0.95 },
+    { x: -28, z: -10, radius: 3.8, depth: 0.88 },
+    { x: 0, z: 47, radius: 4.5, depth: 1.1, hasPuddle: true },
+    { x: -15, z: 47, radius: 3.7, depth: 0.88 },
+    { x: 18, z: 47, radius: 4.0, depth: 0.95 },
+  ];
+
+  const computeAnalyticalHeight = (x: number, z: number): number => {
+    let h = terrainNoise(x, z);
+
+    for (const c of craters) {
+      const d = Math.hypot(x - c.x, z - c.z);
+      if (d < c.radius * 1.45) {
+        const bowl = 1 - smoothstep(0.15 * c.radius, c.radius * 0.95, d);
+        const rim =
+          Math.exp(-Math.pow((d - c.radius * 1.02) / (c.radius * 0.24), 2)) * (c.depth * 0.26);
+        h -= bowl * c.depth;
+        h += rim;
+      }
+    }
+
+    let trenchCut = 0;
+    let bermLift = 0;
+    for (const seg of trenches) {
+      const { dist } = distToSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
+      const inner = seg.halfWidth * 0.82;
+      const wallOuter = seg.halfWidth + 0.62;
+      if (dist < wallOuter + 1.5) {
+        const cut = 1 - smoothstep(inner, wallOuter, dist);
+        const targetDepth = seg.depth * cut;
+        if (targetDepth > trenchCut) {
+          trenchCut = targetDepth;
+        }
+        const berm = Math.exp(-Math.pow((dist - (wallOuter + 0.45)) / 0.6, 2)) * 0.34;
+        if (berm > bermLift) {
+          bermLift = berm;
+        }
+      }
+    }
+
+    if (trenchCut > 0.05) {
+      h = h * (1 - Math.min(1, trenchCut / 1.05)) - trenchCut;
+    } else {
+      h += bermLift;
+    }
+
+    for (const r of ramps) {
+      const { dist, t } = distToSegment(x, z, r.ax, r.az, r.bx, r.bz);
+      if (dist < r.halfWidth + 0.7) {
+        const blend = 1 - smoothstep(r.halfWidth * 0.72, r.halfWidth + 0.7, dist);
+        const rampH = r.startY + (r.endY - r.startY) * t;
+        h = h * (1 - blend) + rampH * blend;
+      }
+    }
+
+    return h;
+  };
+
+  // 3. Build 0.5m-Resolution Terrain Mesh + Vertex Colors
+  const stride = GRID_RES + 1;
+  const heights = new Float32Array(stride * stride);
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iz = 0; iz <= GRID_RES; iz++) {
+    const z = -TERRAIN_HALF + iz * CELL_SIZE;
+    for (let ix = 0; ix <= GRID_RES; ix++) {
+      const x = -TERRAIN_HALF + ix * CELL_SIZE;
+      const y = computeAnalyticalHeight(x, z);
+      heights[iz * stride + ix] = y;
+      positions.push(x, y, z);
+      uvs.push(ix / GRID_RES, iz / GRID_RES);
+
+      const mudFactor = smoothstep(-1.35, 0.25, y);
+      const r = 0.54 + mudFactor * 0.42;
+      const g = 0.49 + mudFactor * 0.40;
+      const b = 0.44 + mudFactor * 0.36;
+      colors.push(r, g, b, 1.0);
+    }
+  }
+
+  for (let iz = 0; iz < GRID_RES; iz++) {
+    for (let ix = 0; ix < GRID_RES; ix++) {
+      const a = iz * stride + ix;
+      const b = a + 1;
+      const c = a + stride;
+      const d = c + 1;
+      // Left-handed Babylon front-face winding (+Y upward)
+      indices.push(a, b, c);
+      indices.push(b, d, c);
+    }
+  }
+
+  const normals: number[] = [];
+  VertexData.ComputeNormals(positions, indices, normals);
+
+  const terrainMesh = new Mesh('frontlineTerrain', scene);
+  const vData = new VertexData();
+  vData.positions = positions;
+  vData.indices = indices;
+  vData.normals = normals;
+  vData.uvs = uvs;
+  vData.colors = colors;
+  vData.applyToMesh(terrainMesh);
+
+  const { albedo: mudAlbedo, bump: mudBump } = createMudTexture(scene);
+  const terrainMat = new PBRMaterial('terrainMudMat', scene);
+  terrainMat.albedoTexture = mudAlbedo;
+  terrainMat.bumpTexture = mudBump;
+  terrainMat.bumpTexture.level = 0.78;
+  terrainMat.metallic = 0.03;
+  terrainMat.roughness = 0.91;
+
+  terrainMesh.material = terrainMat;
+  terrainMesh.receiveShadows = true;
+  terrainMesh.freezeWorldMatrix();
+  disposableNodes.push(terrainMesh);
+
+  // Seamless outer horizon ground skirts outside ±60m (separate material without vertex colors)
+  const skirtMat = new PBRMaterial('skirtMudMat', scene);
+  skirtMat.albedoTexture = mudAlbedo;
+  skirtMat.albedoColor = new Color3(0.75, 0.70, 0.64);
+  skirtMat.metallic = 0.02;
+  skirtMat.roughness = 0.93;
+
+  const skirtSpecs: Array<[string, number, number, number, number]> = [
+    ['skirtN', 360, 120, 0, 120],
+    ['skirtS', 360, 120, 0, -120],
+    ['skirtE', 120, 120, 120, 0],
+    ['skirtW', 120, 120, -120, 0],
+  ];
+  skirtSpecs.forEach(([name, w, h, sx, sz]) => {
+    const skirt = MeshBuilder.CreateGround(name, { width: w, height: h, subdivisions: 1 }, scene);
+    skirt.position.set(sx, -0.05, sz);
+    skirt.material = skirtMat;
+    skirt.receiveShadows = false;
+    skirt.freezeWorldMatrix();
+    disposableNodes.push(skirt);
+  });
+
+  const getGroundHeight = (x: number, z: number): number => {
+    const fx = Math.max(0, Math.min(GRID_RES - 0.001, (x + TERRAIN_HALF) / CELL_SIZE));
+    const fz = Math.max(0, Math.min(GRID_RES - 0.001, (z + TERRAIN_HALF) / CELL_SIZE));
+    const ix = Math.floor(fx);
+    const iz = Math.floor(fz);
+    const tx = fx - ix;
+    const tz = fz - iz;
+    const h00 = heights[iz * stride + ix];
+    const h10 = heights[iz * stride + ix + 1];
+    const h01 = heights[(iz + 1) * stride + ix];
+    const h11 = heights[(iz + 1) * stride + ix + 1];
+    const hx0 = h00 + (h10 - h00) * tx;
+    const hx1 = h01 + (h11 - h01) * tx;
+    return hx0 + (hx1 - hx0) * tz;
+  };
+
+  const minGroundInRadius = (x: number, z: number, r: number): number => {
+    return Math.min(
+      getGroundHeight(x, z),
+      getGroundHeight(x + r, z),
+      getGroundHeight(x - r, z),
+      getGroundHeight(x, z + r),
+      getGroundHeight(x, z - r)
+    );
+  };
+
+  // Materials
+  const woodMat = new PBRMaterial('timberWoodMat', scene);
+  woodMat.albedoTexture = createWoodTexture(scene);
+  woodMat.metallic = 0.02;
+  woodMat.roughness = 0.88;
+
+  const barkMat = new PBRMaterial('charredBarkMat', scene);
+  barkMat.albedoTexture = createBarkTexture(scene);
+  barkMat.metallic = 0.0;
+  barkMat.roughness = 0.94;
+
+  const sandbagMat = new PBRMaterial('sandbagMat', scene);
+  sandbagMat.albedoColor = new Color3(0.45, 0.41, 0.33);
+  sandbagMat.bumpTexture = mudBump;
+  sandbagMat.bumpTexture.level = 0.35;
+  sandbagMat.metallic = 0.02;
+  sandbagMat.roughness = 0.92;
+
+  const brickMat = new PBRMaterial('ruinedBrickMat', scene);
+  brickMat.albedoTexture = createRuinedBrickTexture(scene);
+  brickMat.bumpTexture = mudBump;
+  brickMat.bumpTexture.level = 0.55;
+  brickMat.metallic = 0.03;
+  brickMat.roughness = 0.91;
+
+  const corrugatedMat = new PBRMaterial('corrugatedIronMat', scene);
+  corrugatedMat.albedoTexture = createCorrugatedIronTexture(scene);
+  corrugatedMat.metallic = 0.55;
+  corrugatedMat.roughness = 0.68;
+
+  const rustySteelMat = new PBRMaterial('rustySteelMat', scene);
+  rustySteelMat.albedoColor = new Color3(0.22, 0.19, 0.17);
+  rustySteelMat.metallic = 0.65;
+  rustySteelMat.roughness = 0.60;
+
+  const crateMat = new PBRMaterial('crateOliveMat', scene);
+  crateMat.albedoColor = new Color3(0.25, 0.28, 0.21);
+  crateMat.metallic = 0.08;
+  crateMat.roughness = 0.78;
+
+  const puddleMat = new PBRMaterial('mudPuddleMat', scene);
+  puddleMat.albedoColor = new Color3(0.12, 0.11, 0.09);
+  puddleMat.metallic = 0.16;
+  puddleMat.roughness = 0.07;
+
+  const dryGrassMat = new PBRMaterial('dryGrassMat', scene);
+  dryGrassMat.albedoColor = new Color3(0.42, 0.38, 0.26);
+  dryGrassMat.metallic = 0.0;
+  dryGrassMat.roughness = 0.95;
+  dryGrassMat.backFaceCulling = false;
+
+  // Perimeter Boundary Barriers
+  colliders.push({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: 52, maxZ: 58 });
+  colliders.push({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: -46 });
+  colliders.push({ minX: 48, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: 56 });
+  colliders.push({ minX: -54, maxX: -48, minY: -5, maxY: 10, minZ: -52, maxZ: 56 });
+
+  const addSolidBox = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    yCenter: number,
+    z: number,
+    mat: PBRMaterial,
+    castShadow = true
+  ): Mesh => {
+    const box = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
+    box.position.set(x, yCenter, z);
+    box.material = mat;
+    box.receiveShadows = true;
+    box.freezeWorldMatrix();
+    if (castShadow) shadowGen.addShadowCaster(box, false);
+    colliders.push({
+      minX: x - w / 2,
+      maxX: x + w / 2,
+      minY: yCenter - h / 2,
+      maxY: yCenter + h / 2,
+      minZ: z - d / 2,
+      maxZ: z + d / 2,
+    });
+    disposableNodes.push(box);
+    return box;
+  };
+
+  // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters
+  craters.forEach((c, idx) => {
+    if (!c.hasPuddle) return;
+    const centerY = getGroundHeight(c.x, c.z);
+    const puddle = MeshBuilder.CreateDisc(
+      `puddle_${idx}`,
+      { radius: c.radius * 0.42, tessellation: 16 },
+      scene
+    );
+    puddle.rotation.x = Math.PI / 2;
+    puddle.position.set(c.x, centerY + 0.08, c.z);
+    puddle.material = puddleMat;
+    puddle.receiveShadows = true;
+    puddle.freezeWorldMatrix();
+    disposableNodes.push(puddle);
+  });
+
+  // 5. Duckboards, Shoring Posts & Corrugated Revetment Walls (Zero Junction Collisions & Zero Floating)
+  const duckboardMaster = MeshBuilder.CreateBox(
+    'duckboardMaster',
+    { width: 0.96, height: 0.06, depth: 1.38 },
+    scene
+  );
+  duckboardMaster.material = woodMat;
+  duckboardMaster.isVisible = false;
+
+  const postMaster = MeshBuilder.CreateBox(
+    'shoringPostMaster',
+    { width: 0.14, height: 2.05, depth: 0.14 },
+    scene
+  );
+  postMaster.material = woodMat;
+  postMaster.isVisible = false;
+
+  const revetmentMaster = MeshBuilder.CreateBox(
+    'revetmentMaster',
+    { width: 0.06, height: 1.45, depth: 1.45 },
+    scene
+  );
+  revetmentMaster.material = corrugatedMat;
+  revetmentMaster.isVisible = false;
+
+  const isInsideOtherTrench = (px: number, pz: number, selfSeg: TrenchSegment): boolean => {
+    for (const other of trenches) {
+      if (other === selfSeg) continue;
+      if (distToSegment(px, pz, other.ax, other.az, other.bx, other.bz).dist < other.halfWidth + 0.25) {
+        return true;
+      }
+    }
+    for (const r of ramps) {
+      if (distToSegment(px, pz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + 0.35) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let dbIdx = 0;
+  let postIdx = 0;
+  let revIdx = 0;
+
+  for (const seg of trenches) {
+    if (!seg.hasDuckboard) continue;
+    duckboardZones.push({
+      ax: seg.ax,
+      az: seg.az,
+      bx: seg.bx,
+      bz: seg.bz,
+      halfWidth: seg.halfWidth * 0.58,
+    });
+
+    const dx = seg.bx - seg.ax;
+    const dz = seg.bz - seg.az;
+    const len = Math.hypot(dx, dz);
+    const angle = Math.atan2(dx, dz);
+    const dirX = dx / len;
+    const dirZ = dz / len;
+    const nx = -dirZ;
+    const nz = dirX;
+    const count = Math.floor(len / 1.5);
+
+    for (let i = 0; i < count; i++) {
+      const t = (i + 0.5) / count;
+      const px = seg.ax + dx * t;
+      const pz = seg.az + dz * t;
+
+      const hCenter = getGroundHeight(px, pz);
+      const hFront = getGroundHeight(px + dirX * 0.55, pz + dirZ * 0.55);
+      const hBack = getGroundHeight(px - dirX * 0.55, pz - dirZ * 0.55);
+
+      // Anchor plank flush to lowest contact point so edges never hover
+      if (Math.abs(hFront - hBack) < 0.25) {
+        const plank = duckboardMaster.createInstance(`db_${dbIdx++}`);
+        plank.position.set(px, Math.min(hCenter, hFront, hBack) + 0.025, pz);
+        plank.rotation.set(Math.atan2(hBack - hFront, 1.1), angle, 0);
+        plank.receiveShadows = true;
+        plank.freezeWorldMatrix();
+      }
+
+      // Place side posts + corrugated wall revetment ONLY where wall isn't intersecting another trench
+      const offsetW = seg.halfWidth - 0.02;
+      const lx = px + nx * offsetW;
+      const lz = pz + nz * offsetW;
+      if (!isInsideOtherTrench(lx, lz, seg)) {
+        const ly = getGroundHeight(lx, lz);
+        if (i % 2 === 0) {
+          const postL = postMaster.createInstance(`post_${postIdx++}`);
+          postL.position.set(lx, ly + 0.38, lz);
+          postL.rotation.y = angle;
+          postL.receiveShadows = true;
+          postL.freezeWorldMatrix();
+          shadowGen.addShadowCaster(postL, false);
+        }
+        if (i % 3 === 1) {
+          const revL = revetmentMaster.createInstance(`rev_${revIdx++}`);
+          revL.position.set(lx + nx * 0.05, hCenter + 0.62, lz + nz * 0.05);
+          revL.rotation.y = angle;
+          revL.receiveShadows = true;
+          revL.freezeWorldMatrix();
+        }
+      }
+
+      const rx = px - nx * offsetW;
+      const rz = pz - nz * offsetW;
+      if (!isInsideOtherTrench(rx, rz, seg)) {
+        const ry = getGroundHeight(rx, rz);
+        if (i % 2 === 0) {
+          const postR = postMaster.createInstance(`post_${postIdx++}`);
+          postR.position.set(rx, ry + 0.38, rz);
+          postR.rotation.y = angle;
+          postR.receiveShadows = true;
+          postR.freezeWorldMatrix();
+          shadowGen.addShadowCaster(postR, false);
+        }
+        if (i % 3 === 2) {
+          const revR = revetmentMaster.createInstance(`rev_${revIdx++}`);
+          revR.position.set(rx - nx * 0.05, hCenter + 0.62, rz - nz * 0.05);
+          revR.rotation.y = angle;
+          revR.receiveShadows = true;
+          revR.freezeWorldMatrix();
+        }
+      }
+    }
+  }
+
+  // 6. Covered Timber Dugout Bunker (Rear Trench x: -11..-4, z: -18)
+  const bunkerFloorY = getGroundHeight(-7.5, -18);
+  addSolidBox('bunkerRoofTimber', 7.6, 0.38, 3.3, -7.5, bunkerFloorY + 1.62, -18.0, woodMat);
+  addSolidBox('bunkerRoofEarth', 7.0, 0.42, 2.8, -7.5, bunkerFloorY + 1.98, -18.0, sandbagMat);
+
+  const bunkerLampMat = new PBRMaterial('bunkerLampMat', scene);
+  bunkerLampMat.albedoColor = new Color3(1.0, 0.78, 0.42);
+  bunkerLampMat.emissiveColor = new Color3(0.9, 0.5, 0.14);
+  const bunkerLampMesh = MeshBuilder.CreateBox('bunkerLamp', { width: 0.24, height: 0.10, depth: 0.24 }, scene);
+  bunkerLampMesh.position.set(-7.5, bunkerFloorY + 1.38, -18.0);
+  bunkerLampMesh.material = bunkerLampMat;
+  bunkerLampMesh.freezeWorldMatrix();
+  disposableNodes.push(bunkerLampMesh);
+
+  const bunkerLight = new PointLight('bunkerLight', new Vector3(-7.5, bunkerFloorY + 1.2, -18.0), scene);
+  bunkerLight.diffuse = new Color3(1.0, 0.70, 0.34);
+  bunkerLight.range = 14;
+  bunkerLight.intensity = 5;
+
+  // 7. Grounded Sandbag Firing Positions (bottom course embedded -0.10m below min ground height)
+  const sandbagMaster = MeshBuilder.CreateBox('sandbagMaster', { width: 0.72, height: 0.24, depth: 0.38 }, scene);
+  sandbagMaster.material = sandbagMat;
+  sandbagMaster.isVisible = false;
+
+  const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
+    { x: -12, z: 3.3, rotY: 0.2, rows: 3 },
+    { x: -4.8, z: 2.5, rotY: -0.12, rows: 3 },
+    { x: 4.5, z: 1.7, rotY: 0.18, rows: 3 },
+    { x: 13.5, z: 2.6, rotY: -0.22, rows: 3 },
+    { x: 4.5, z: 26.2, rotY: 0.1, rows: 3 },
+    { x: -3.5, z: 36.2, rotY: 0.15, rows: 3 },
+  ];
+
+  let sbIdx = 0;
+  sandbagClusters.forEach((cl) => {
+    const baseY = minGroundInRadius(cl.x, cl.z, 0.9);
+    for (let r = 0; r < cl.rows; r++) {
+      for (let k = -1; k <= 1; k++) {
+        const bag = sandbagMaster.createInstance(`sb_${sbIdx++}`);
+        const off = k * 0.68 + (r % 2) * 0.18;
+        bag.position.set(
+          cl.x + Math.cos(cl.rotY) * off,
+          baseY + 0.04 + r * 0.21,
+          cl.z - Math.sin(cl.rotY) * off
+        );
+        bag.rotation.y = cl.rotY;
+        bag.receiveShadows = true;
+        bag.freezeWorldMatrix();
+        shadowGen.addShadowCaster(bag, false);
+      }
+    }
+    colliders.push({
+      minX: cl.x - 1.1,
+      maxX: cl.x + 1.1,
+      minY: baseY - 0.3,
+      maxY: baseY + cl.rows * 0.21 + 0.1,
+      minZ: cl.z - 0.45,
+      maxZ: cl.z + 0.45,
+    });
+  });
+
+  // 8. Shattered Brick & Concrete Building Ruins (Deep -0.8m foundation + jagged brickwork + rebar + rubble)
+  const ruinsMinY = minGroundInRadius(9.5, 29.5, 4.5);
+  const addRuinedWall = (
+    name: string,
+    w: number,
+    topY: number,
+    d: number,
+    x: number,
+    z: number
+  ) => {
+    const bottomY = ruinsMinY - 0.85;
+    const h = topY - bottomY;
+    addSolidBox(name, w, h, d, x, bottomY + h * 0.5, z, brickMat);
+  };
+
+  // Front masonry wall with open doorway at x: 8.7..11.1
+  addRuinedWall('ruinFrontL', 3.4, ruinsMinY + 3.4, 0.55, 7.0, 26.2);
+  addRuinedWall('ruinFrontLTooth', 1.4, ruinsMinY + 4.1, 0.55, 6.0, 26.2);
+  addRuinedWall('ruinFrontR', 2.8, ruinsMinY + 2.7, 0.55, 12.6, 26.2);
+  addSolidBox('ruinLintel', 2.8, 0.75, 0.55, 9.9, ruinsMinY + 2.85, 26.2, brickMat);
+
+  // Side stepped broken walls
+  addRuinedWall('ruinWestA', 0.55, ruinsMinY + 4.0, 4.4, 5.5, 28.4);
+  addRuinedWall('ruinWestB', 0.55, ruinsMinY + 2.2, 3.2, 5.5, 32.2);
+  addRuinedWall('ruinEastA', 0.55, ruinsMinY + 3.1, 4.8, 13.8, 28.8);
+  addRuinedWall('ruinBack', 4.6, ruinsMinY + 2.3, 0.55, 7.8, 33.6);
+
+  // Protruding bent rusted rebar rods & fallen roof timber inside ruins
+  const rebarCoords: Array<[number, number, number, number]> = [
+    [6.6, ruinsMinY + 4.1, 26.2, 0.35],
+    [7.2, ruinsMinY + 3.5, 26.2, -0.45],
+    [12.4, ruinsMinY + 2.8, 26.2, 0.5],
+    [5.5, ruinsMinY + 4.0, 29.5, -0.35],
+  ];
+  rebarCoords.forEach(([rx, ry, rz, tilt], idx) => {
+    const rod = MeshBuilder.CreateCylinder(`rebar_${idx}`, { diameter: 0.04, height: 1.1, tessellation: 5 }, scene);
+    rod.position.set(rx, ry + 0.35, rz);
+    rod.rotation.set(tilt, 0, tilt * 0.6);
+    rod.material = rustySteelMat;
+    rod.freezeWorldMatrix();
+    disposableNodes.push(rod);
+  });
+
+  // Fallen charred timber beam resting diagonally inside ruins (anchored into floor & wall)
+  const beam = MeshBuilder.CreateBox('ruinCollapsedBeam', { width: 5.4, height: 0.32, depth: 0.36 }, scene);
+  beam.position.set(9.4, ruinsMinY + 0.85, 29.6);
+  beam.rotation.set(0.15, 0.24, -0.38);
+  beam.material = woodMat;
+  beam.receiveShadows = true;
+  beam.freezeWorldMatrix();
+  shadowGen.addShadowCaster(beam, false);
+  disposableNodes.push(beam);
+
+  // 9. Grounded Damaged Steel Lattice Pylon (Concrete Pier Footings + Single Merged Steel Truss!)
+  const pylonX = -21;
+  const pylonZ = 25;
+  const pylonMinY = minGroundInRadius(pylonX, pylonZ, 1.8);
+
+  // 4 concrete pier blocks sunk -0.9m into earth
+  const pierOffsets: Array<[number, number]> = [
+    [-1.05, -1.05],
+    [1.05, -1.05],
+    [-1.05, 1.05],
+    [1.05, 1.05],
+  ];
+  pierOffsets.forEach(([ox, oz], idx) => {
+    const gy = getGroundHeight(pylonX + ox, pylonZ + oz);
+    const pierTop = Math.max(gy + 0.25, pylonMinY + 0.45);
+    const bottomY = pylonMinY - 1.0;
+    addSolidBox(
+      `pylonPier_${idx}`,
+      0.52,
+      pierTop - bottomY,
+      0.52,
+      pylonX + ox,
+      bottomY + (pierTop - bottomY) * 0.5,
+      pylonZ + oz,
+      brickMat
+    );
+  });
+
+  // Build unified tilted lattice tower from individual bars -> single MergeMeshes (ZERO child freeze bugs!)
+  const pylonParts: Mesh[] = [];
+  const legSpecs: Array<[number, number, number, number]> = [
+    [-1.05, -1.05, -0.045, 0.045],
+    [1.05, -1.05, -0.045, -0.045],
+    [-1.05, 1.05, 0.045, 0.045],
+    [1.05, 1.05, 0.045, -0.045],
+  ];
+  legSpecs.forEach(([ox, oz, rx, rz], idx) => {
+    const leg = MeshBuilder.CreateBox(`pLeg_${idx}`, { width: 0.14, height: 19.5, depth: 0.14 }, scene);
+    leg.position.set(ox * 0.72, 9.6, oz * 0.72);
+    leg.rotation.set(rx, 0, rz);
+    pylonParts.push(leg);
+  });
+
+  for (let tier = 0; tier < 7; tier++) {
+    const y = 2.0 + tier * 2.45;
+    const w = (1.15 - tier * 0.095) * 2;
+    const hw = w * 0.5;
+    const bN = MeshBuilder.CreateBox(`pBN_${tier}`, { width: w, height: 0.09, depth: 0.09 }, scene);
+    bN.position.set(0, y, hw);
+    const bS = MeshBuilder.CreateBox(`pBS_${tier}`, { width: w, height: 0.09, depth: 0.09 }, scene);
+    bS.position.set(0, y, -hw);
+    const bE = MeshBuilder.CreateBox(`pBE_${tier}`, { width: 0.09, height: 0.09, depth: w }, scene);
+    bE.position.set(hw, y, 0);
+    const bW = MeshBuilder.CreateBox(`pBW_${tier}`, { width: 0.09, height: 0.09, depth: w }, scene);
+    bW.position.set(-hw, y, 0);
+    pylonParts.push(bN, bS, bE, bW);
+
+    // Diagonal brace on N/S faces
+    const diag = MeshBuilder.CreateBox(`pDiag_${tier}`, { width: w * 1.18, height: 0.07, depth: 0.07 }, scene);
+    diag.position.set(0, y - 1.15, hw);
+    diag.rotation.z = tier % 2 === 0 ? 0.72 : -0.72;
+    pylonParts.push(diag);
+  }
+
+  // Bent top cross-arm
+  const crossArm = MeshBuilder.CreateBox('pCrossArm', { width: 4.8, height: 0.14, depth: 0.14 }, scene);
+  crossArm.position.set(0, 17.8, 0);
+  crossArm.rotation.z = -0.18;
+  pylonParts.push(crossArm);
+
+  const pylonTower = Mesh.MergeMeshes(pylonParts, true, true, undefined, false, false)!;
+  pylonTower.name = 'damagedSteelPylon';
+  pylonTower.position.set(pylonX, pylonMinY + 0.15, pylonZ);
+  pylonTower.rotation.set(0.03, 0.22, -0.07);
+  pylonTower.material = rustySteelMat;
+  pylonTower.receiveShadows = true;
+  pylonTower.computeWorldMatrix(true);
+  pylonTower.freezeWorldMatrix();
+  shadowGen.addShadowCaster(pylonTower, false);
+  disposableNodes.push(pylonTower);
+
+  // 10. Grounded Shattered Dead Pine Forest (Root-Anchored Unified Archetypes)
+  const treeArchA = buildDeadTreeArchetype('deadTreeA', 13.5, 0.22, 0.2, barkMat, scene);
+  const treeArchB = buildDeadTreeArchetype('deadTreeB', 11.0, 0.19, 1.4, barkMat, scene);
+
+  const isNearTrenchOrRuins = (tx: number, tz: number): boolean => {
+    if (tx > 3.5 && tx < 16 && tz > 24 && tz < 36) return true;
+    if (Math.hypot(tx - pylonX, tz - pylonZ) < 3.6) return true;
+    for (const seg of trenches) {
+      if (distToSegment(tx, tz, seg.ax, seg.az, seg.bx, seg.bz).dist < seg.halfWidth + 2.0) {
+        return true;
+      }
+    }
+    for (const r of ramps) {
+      if (distToSegment(tx, tz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + 1.8) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let seed = 2027;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+
+  let placedTrees = 0;
+  let attempts = 0;
+  while (placedTrees < 92 && attempts < 700) {
+    attempts++;
+    const tx = (rand() - 0.5) * 98;
+    const tz = -42 + rand() * 94;
+    if (isNearTrenchOrRuins(tx, tz)) continue;
+
+    // Sample minimum ground across root radius so roots NEVER float even on crater slopes
+    const ty = minGroundInRadius(tx, tz, 0.45);
+    const scaleH = 0.65 + rand() * 0.72;
+    const scaleW = 0.72 + rand() * 0.55;
+
+    const master = placedTrees % 2 === 0 ? treeArchA : treeArchB;
+    const tree = master.createInstance(`tree_${placedTrees}`);
+    tree.position.set(tx, ty + 0.1, tz);
+    tree.scaling.set(scaleW, scaleH, scaleW);
+    tree.rotation.set((rand() - 0.5) * 0.10, rand() * Math.PI * 2, (rand() - 0.5) * 0.10);
+    tree.receiveShadows = true;
+    tree.freezeWorldMatrix();
+    shadowGen.addShadowCaster(tree, false);
+
+    colliders.push({
+      minX: tx - 0.24 * scaleW,
+      maxX: tx + 0.24 * scaleW,
+      minY: ty - 0.5,
+      maxY: ty + 4.0,
+      minZ: tz - 0.24 * scaleW,
+      maxZ: tz + 0.24 * scaleW,
+    });
+    placedTrees++;
+  }
+
+  // 11. Dry Dead Grass / Root Tufts along Trench Lips & Crater Rims (matches Image 2!)
+  const tuftParts: Mesh[] = [];
+  for (let b = 0; b < 5; b++) {
+    const blade = MeshBuilder.CreateBox(
+      `blade_${b}`,
+      { width: 0.035, height: 0.42 + (b % 2) * 0.14, depth: 0.01 },
+      scene
+    );
+    const yaw = (b * Math.PI) / 5 + 0.2;
+    blade.position.set(Math.cos(yaw) * 0.05, 0.10, Math.sin(yaw) * 0.05);
+    blade.rotation.set(0.32 * (b % 2 === 0 ? 1 : -1), yaw, 0.24);
+    tuftParts.push(blade);
+  }
+  const grassMaster = Mesh.MergeMeshes(tuftParts, true, true, undefined, false, false)!;
+  grassMaster.name = 'dryGrassTuftMaster';
+  grassMaster.material = dryGrassMat;
+  grassMaster.isVisible = false;
+
+  let tuftIdx = 0;
+  for (const seg of trenches) {
+    const dx = seg.bx - seg.ax;
+    const dz = seg.bz - seg.az;
+    const len = Math.hypot(dx, dz);
+    const nx = -dz / len;
+    const nz = dx / len;
+    const steps = Math.floor(len / 2.2);
+    for (let s = 0; s < steps; s++) {
+      const t = (s + 0.5) / steps;
+      const side = rand() > 0.5 ? 1 : -1;
+      const gx = seg.ax + dx * t + nx * side * (seg.halfWidth + 0.55 + rand() * 0.45);
+      const gz = seg.az + dz * t + nz * side * (seg.halfWidth + 0.55 + rand() * 0.45);
+      if (isInsideOtherTrench(gx, gz, seg)) continue;
+      const gy = getGroundHeight(gx, gz);
+      const tuft = grassMaster.createInstance(`tuft_${tuftIdx++}`);
+      tuft.position.set(gx, gy - 0.04, gz);
+      tuft.rotation.y = rand() * Math.PI * 2;
+      const sc = 0.75 + rand() * 0.65;
+      tuft.scaling.set(sc, sc, sc);
+      tuft.freezeWorldMatrix();
+    }
+  }
+
+  // 12. Fallen Shattered Logs (Two-Point Endpoint Grounding -> ZERO floating ends!)
+  const logProto = MeshBuilder.CreateCylinder(
+    'fallenLogProto',
+    { diameterTop: 0.24, diameterBottom: 0.34, height: 1.0, tessellation: 7 },
+    scene
+  );
+  logProto.rotation.x = Math.PI / 2; // Align cylinder axis along Z!
+  logProto.bakeCurrentTransformIntoVertices();
+  logProto.material = barkMat;
+  logProto.isVisible = false;
+
+  const fallenLogDefs: Array<{ x1: number; z1: number; x2: number; z2: number }> = [
+    { x1: -2.2, z1: -0.4, x2: 1.8, z2: 1.1 }, // Bridging right across main trench rim!
+    { x1: 3.1, z1: 5.2, x2: 6.8, z2: 8.1 },
+    { x1: -8.5, z1: 8.2, x2: -4.8, z2: 11.4 },
+    { x1: 1.8, z1: 19.8, x2: 5.8, z2: 22.6 },
+    { x1: -13.2, z1: 17.5, x2: -9.4, z2: 20.4 },
+  ];
+
+  fallenLogDefs.forEach((ld, idx) => {
+    const y1 = getGroundHeight(ld.x1, ld.z1);
+    const y2 = getGroundHeight(ld.x2, ld.z2);
+    const dx = ld.x2 - ld.x1;
+    const dz = ld.z2 - ld.z1;
+    const dy = y2 - y1;
+    const horizLen = Math.hypot(dx, dz);
+    const fullLen = Math.hypot(horizLen, dy);
+
+    const log = logProto.createInstance(`fallenLog_${idx}`);
+    log.position.set((ld.x1 + ld.x2) * 0.5, (y1 + y2) * 0.5 + 0.04, (ld.z1 + ld.z2) * 0.5);
+    log.scaling.z = fullLen;
+    log.rotation.y = Math.atan2(dx, dz);
+    log.rotation.x = -Math.atan2(dy, horizLen);
+    log.receiveShadows = true;
+    log.freezeWorldMatrix();
+    shadowGen.addShadowCaster(log, false);
+  });
+
+  // 13. Barbed-Wire Entanglements & Supply Crates (Grounded cleanly)
+  const wireMaster = buildBarbedWireUnit(woodMat, rustySteelMat, scene);
+  wireMaster.material = rustySteelMat;
+
+  const wirePlacements: Array<{ x: number; z: number; yaw: number }> = [
+    { x: -10.5, z: 7.4, yaw: 0.05 },
+    { x: -7.5, z: 7.5, yaw: -0.05 },
+    { x: -4.5, z: 7.6, yaw: 0.08 },
+    { x: 6.2, z: 7.0, yaw: -0.06 },
+    { x: 9.2, z: 7.1, yaw: 0.04 },
+    { x: 12.2, z: 7.0, yaw: -0.08 },
+    { x: -12.0, z: 34.4, yaw: 0.06 },
+    { x: -9.0, z: 34.5, yaw: -0.04 },
+    { x: -6.0, z: 34.6, yaw: 0.05 },
+  ];
+
+  wirePlacements.forEach((wp, idx) => {
+    const wy = minGroundInRadius(wp.x, wp.z, 0.7);
+    const wInst = wireMaster.createInstance(`barbedWire_${idx}`);
+    wInst.position.set(wp.x, wy, wp.z);
+    wInst.rotation.y = wp.yaw;
+    wInst.receiveShadows = true;
+    wInst.freezeWorldMatrix();
+    shadowGen.addShadowCaster(wInst, false);
+
+    colliders.push({
+      minX: wp.x - 0.78,
+      maxX: wp.x + 0.78,
+      minY: wy - 0.3,
+      maxY: wy + 0.88,
+      minZ: wp.z - 0.48,
+      maxZ: wp.z + 0.48,
+    });
+  });
+
+  // Wooden Ammo/Supply Crates inside trenches (sunk -0.05m so never floating)
+  const cratePositions: Array<[number, number]> = [
+    [-1.25, -14.5],
+    [-6.2, -17.5],
+    [7.2, -0.75],
+    [-15.5, 3.55],
+  ];
+  cratePositions.forEach(([cx, cz], idx) => {
+    const cy = minGroundInRadius(cx, cz, 0.3);
+    addSolidBox(`ammoCrate_${idx}`, 0.72, 0.52, 0.52, cx, cy + 0.21, cz, crateMat);
+  });
+
+  // 14. Subtle Drifting Ash & Dust Motes
+  const dustTex = new DynamicTexture('ashSpeckTex', { width: 32, height: 32 }, scene, false);
+  const dctx = dustTex.getContext() as unknown as CanvasRenderingContext2D;
+  const grad = dctx.createRadialGradient(16, 16, 1, 16, 16, 15);
+  grad.addColorStop(0, 'rgba(220, 215, 205, 0.72)');
+  grad.addColorStop(1, 'rgba(220, 215, 205, 0.0)');
+  dctx.fillStyle = grad;
+  dctx.fillRect(0, 0, 32, 32);
+  dustTex.hasAlpha = true;
+  dustTex.update();
+
+  const ashParticles = new ParticleSystem('battlefieldAsh', 140, scene);
+  ashParticles.particleTexture = dustTex;
+  ashParticles.emitter = new Vector3(0, 1.4, 14);
+  ashParticles.minEmitBox = new Vector3(-26, -1.5, -24);
+  ashParticles.maxEmitBox = new Vector3(26, 7.0, 28);
+  ashParticles.minSize = 0.025;
+  ashParticles.maxSize = 0.075;
+  ashParticles.minLifeTime = 4.0;
+  ashParticles.maxLifeTime = 8.0;
+  ashParticles.emitRate = 24;
+  ashParticles.gravity = new Vector3(0.45, -0.06, 0.22);
+  ashParticles.minEmitPower = 0.2;
+  ashParticles.maxEmitPower = 0.65;
+  ashParticles.color1 = new Color4(0.84, 0.83, 0.80, 0.34);
+  ashParticles.color2 = new Color4(0.62, 0.60, 0.56, 0.18);
+  ashParticles.start();
+
+  // Freeze static prop materials once shaders are compiled
+  scene.executeWhenReady(() => {
+    [
+      skirtMat,
+      woodMat,
+      barkMat,
+      sandbagMat,
+      brickMat,
+      corrugatedMat,
+      rustySteelMat,
+      crateMat,
+      puddleMat,
+      dryGrassMat,
+    ].forEach((m) => m.freeze());
+  });
+
+  scene.fogMode = Scene.FOGMODE_EXP2;
+
+  const applyLightingPreset = (preset: LightingPreset) => {
+    if (preset === 'overcast') {
+      // Bleak, hazy, tense frontline overcast daylight with dense distant mist
+      scene.clearColor = new Color4(0.74, 0.77, 0.80, 1.0);
+      scene.fogColor = new Color3(0.71, 0.74, 0.77);
+      scene.fogDensity = 0.0225;
+      hemiLight.intensity = 0.56;
+      hemiLight.diffuse = new Color3(0.85, 0.88, 0.93);
+      hemiLight.groundColor = new Color3(0.18, 0.16, 0.14);
+      sunLight.intensity = 2.05;
+      sunLight.diffuse = new Color3(1.0, 0.95, 0.87);
+      sunLight.direction = new Vector3(-0.55, -0.74, 0.38).normalize();
+      baseBunkerIntensity = 5;
+    } else if (preset === 'dusk') {
+      scene.clearColor = new Color4(0.28, 0.23, 0.22, 1.0);
+      scene.fogColor = new Color3(0.30, 0.24, 0.23);
+      scene.fogDensity = 0.026;
+      hemiLight.intensity = 0.36;
+      hemiLight.diffuse = new Color3(0.68, 0.56, 0.62);
+      hemiLight.groundColor = new Color3(0.10, 0.09, 0.08);
+      sunLight.intensity = 1.55;
+      sunLight.diffuse = new Color3(1.0, 0.54, 0.30);
+      sunLight.direction = new Vector3(-0.78, -0.26, 0.56).normalize();
+      baseBunkerIntensity = 11;
+    } else {
+      scene.clearColor = new Color4(0.025, 0.032, 0.045, 1.0);
+      scene.fogColor = new Color3(0.025, 0.032, 0.045);
+      scene.fogDensity = 0.034;
+      hemiLight.intensity = 0.11;
+      hemiLight.diffuse = new Color3(0.22, 0.28, 0.42);
+      hemiLight.groundColor = new Color3(0.03, 0.03, 0.04);
+      sunLight.intensity = 0.18;
+      sunLight.diffuse = new Color3(0.40, 0.52, 0.76);
+      sunLight.direction = new Vector3(0.35, -0.82, -0.45).normalize();
+      baseBunkerIntensity = 16;
+    }
+  };
+
+  applyLightingPreset('overcast');
+
+  const isOnDuckboard = (x: number, z: number): boolean => {
+    for (const dz of duckboardZones) {
+      if (distToSegment(x, z, dz.ax, dz.az, dz.bx, dz.bz).dist <= dz.halfWidth) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return {
+    colliders,
+    getGroundHeight,
+    isOnDuckboard,
+    update(elapsedSec: number) {
+      // Subtle eerie electrical bulb flicker inside the timber dugout bunker
+      const flicker =
+        1.0 +
+        Math.sin(elapsedSec * 19.0) * 0.04 +
+        Math.sin(elapsedSec * 47.0) * 0.03 +
+        (Math.sin(elapsedSec * 3.1) > 0.96 ? -0.38 : 0.0);
+      bunkerLight.intensity = Math.max(0.5, baseBunkerIntensity * flicker);
+    },
+    applyLightingPreset,
+    dispose() {
+      ashParticles.dispose();
+      shadowGen.dispose();
+      disposableNodes.forEach((m) => m.dispose());
+    },
+  };
+}
