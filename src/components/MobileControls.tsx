@@ -3,16 +3,21 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsDown,
+  Crosshair,
+  Flame,
   Flashlight,
+  RotateCw,
   SlidersHorizontal,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { PlayerControllerHandle } from '../engine/playerController';
-import type { TelemetryState } from '../types/bodycam';
+import type { TelemetryState, WeaponId } from '../types/bodycam';
 
 interface MobileControlsProps {
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
   telemetry: TelemetryState;
+  selectedWeapon: WeaponId;
+  onToggleWeapon: () => void;
   onOpenMenu: () => void;
 }
 
@@ -22,19 +27,17 @@ const DEADZONE = 0.12;
 export function MobileControls({
   controllerRef,
   telemetry,
+  selectedWeapon,
+  onToggleWeapon,
   onOpenMenu,
 }: MobileControlsProps) {
-  // Left thumbstick state
   const stickRef = useRef<HTMLDivElement | null>(null);
   const stickPointerId = useRef<number | null>(null);
   const [knobOffset, setKnobOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isAutoSprint, setIsAutoSprint] = useState(false);
 
-  // Right look area state
   const lookPointerId = useRef<number | null>(null);
   const lastLookPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-
-  // Local lean toggle state (-1, 0, 1)
   const [leanToggle, setLeanToggle] = useState<-1 | 0 | 1>(0);
 
   const updateJoystick = (clientX: number, clientY: number) => {
@@ -55,7 +58,7 @@ export function MobileControls({
     setKnobOffset({ x: dx, y: dy });
 
     const normX = dx / JOYSTICK_RADIUS;
-    const normY = -dy / JOYSTICK_RADIUS; // Up on screen = +forward
+    const normY = -dy / JOYSTICK_RADIUS;
     const mag = Math.hypot(normX, normY);
 
     if (mag < DEADZONE) {
@@ -100,7 +103,6 @@ export function MobileControls({
     resetJoystick();
   };
 
-  // Free-look surface handlers
   const handleLookPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (lookPointerId.current !== null) return;
     lookPointerId.current = e.pointerId;
@@ -139,17 +141,30 @@ export function MobileControls({
         aria-label="Touch camera look area"
       />
 
-      {/* Top-Center Optics / Pause Button (since mobile has no Esc key) */}
-      <button
-        type="button"
+      {/* Top-Center Optics & Quick Weapon Switch Buttons */}
+      <div
         onPointerDown={(e) => e.stopPropagation()}
-        onClick={onOpenMenu}
-        aria-label="Open Optics & Settings"
-        className="pointer-events-auto fixed top-3 left-1/2 -translate-x-1/2 z-20 min-w-[44px] min-h-[44px] px-3 flex items-center gap-2 rounded-lg bg-black/55 backdrop-blur-sm border border-white/15 text-xs font-mono text-zinc-100 active:scale-95 transition-transform touch-none cursor-pointer"
+        className="pointer-events-auto fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 touch-none"
       >
-        <SlidersHorizontal className="w-4 h-4 text-amber-400" />
-        <span className="hidden xs:inline">OPTICS</span>
-      </button>
+        <button
+          type="button"
+          onClick={onOpenMenu}
+          aria-label="Open Optics & Settings"
+          className="min-w-[44px] min-h-[44px] px-3 flex items-center gap-2 rounded-lg bg-black/55 backdrop-blur-sm border border-white/15 text-xs font-mono text-zinc-100 active:scale-95 transition-transform cursor-pointer"
+        >
+          <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+          <span className="hidden xs:inline">OPTICS</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleWeapon}
+          aria-label="Switch Held Weapon"
+          className="min-w-[44px] min-h-[44px] px-3 flex items-center justify-center rounded-lg bg-black/55 backdrop-blur-sm border border-white/15 text-xs font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
+        >
+          {selectedWeapon === 'ak47' ? 'AK-47' : '9MM'}
+        </button>
+      </div>
 
       {/* Left Thumb: Analog Movement Pad */}
       <div
@@ -165,14 +180,12 @@ export function MobileControls({
         }`}
         aria-label="Movement Joystick"
       >
-        {/* Inner Guide Crosshair */}
         <div className="absolute inset-4 rounded-full border border-white/10 pointer-events-none" />
         {isAutoSprint && (
           <span className="absolute top-1.5 text-[9px] font-mono font-semibold tracking-wider text-amber-300 pointer-events-none">
             SPRINT
           </span>
         )}
-        {/* Draggable Thumb Nub */}
         <div
           className={`w-12 h-12 rounded-full border shadow-lg pointer-events-none transition-colors ${
             isAutoSprint
@@ -185,12 +198,53 @@ export function MobileControls({
         />
       </div>
 
-      {/* Right Thumb: Tactical Action Cluster */}
+      {/* Right Thumb: Tactical Combat & Movement Action Cluster */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-auto fixed bottom-5 right-5 sm:bottom-8 sm:right-8 z-20 flex flex-col items-end gap-2.5 touch-none"
+        className="pointer-events-auto fixed bottom-5 right-5 sm:bottom-8 sm:right-8 z-20 flex flex-col items-end gap-2 touch-none"
       >
-        {/* Secondary Tactical Row: Lean L / Light / Lean R */}
+        {/* Top Row: Aim + Fire Trigger */}
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.toggleAim();
+            }}
+            aria-label="Toggle Aim Down Sights"
+            className={`min-w-[54px] min-h-[54px] rounded-2xl border backdrop-blur-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all cursor-pointer ${
+              telemetry.isAiming
+                ? 'bg-amber-400/30 border-amber-400 text-amber-300'
+                : 'bg-black/55 border-white/20 text-zinc-100'
+            }`}
+          >
+            <Crosshair className="w-5 h-5" />
+            <span className="text-[10px] font-mono font-semibold tracking-tight">AIM</span>
+          </button>
+
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture(e.pointerId);
+              controllerRef.current?.setVirtualFire(true);
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.setVirtualFire(false);
+            }}
+            onPointerCancel={() => {
+              controllerRef.current?.setVirtualFire(false);
+            }}
+            aria-label="Fire Weapon"
+            className="min-w-[68px] min-h-[68px] rounded-full border-2 border-red-400/75 bg-red-600/45 backdrop-blur-sm text-white flex flex-col items-center justify-center gap-0.5 active:scale-92 active:bg-red-500/75 transition-all cursor-pointer shadow-lg"
+          >
+            <Flame className="w-5 h-5 text-amber-200" />
+            <span className="text-[10px] font-mono font-bold tracking-wider">FIRE</span>
+          </button>
+        </div>
+
+        {/* Middle Row: Lean L / Light / Lean R */}
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -199,7 +253,7 @@ export function MobileControls({
               handleToggleLean(-1);
             }}
             aria-label="Lean Left"
-            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+            className={`min-w-[44px] min-h-[44px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
               leanToggle === -1
                 ? 'bg-amber-400/25 border-amber-400 text-amber-300'
                 : 'bg-black/50 border-white/15 text-zinc-200'
@@ -215,7 +269,7 @@ export function MobileControls({
               controllerRef.current?.toggleFlashlight();
             }}
             aria-label="Toggle Flashlight"
-            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+            className={`min-w-[44px] min-h-[44px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
               telemetry.flashlightOn
                 ? 'bg-amber-400/25 border-amber-400 text-amber-300'
                 : 'bg-black/50 border-white/15 text-zinc-200'
@@ -231,7 +285,7 @@ export function MobileControls({
               handleToggleLean(1);
             }}
             aria-label="Lean Right"
-            className={`min-w-[46px] min-h-[46px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
+            className={`min-w-[44px] min-h-[44px] rounded-xl border backdrop-blur-sm flex items-center justify-center active:scale-95 transition-all cursor-pointer ${
               leanToggle === 1
                 ? 'bg-amber-400/25 border-amber-400 text-amber-300'
                 : 'bg-black/50 border-white/15 text-zinc-200'
@@ -241,8 +295,21 @@ export function MobileControls({
           </button>
         </div>
 
-        {/* Primary Thumb Row: Crouch/Slide + Jump */}
-        <div className="flex items-center gap-2.5">
+        {/* Bottom Row: Reload + Crouch/Slide + Jump */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              controllerRef.current?.triggerReload();
+            }}
+            aria-label="Reload Weapon"
+            className="min-w-[48px] min-h-[50px] px-2 rounded-xl border border-white/15 bg-black/50 backdrop-blur-sm text-zinc-100 flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-all cursor-pointer"
+          >
+            <RotateCw className="w-4 h-4 text-amber-300" />
+            <span className="text-[9px] font-mono font-medium tracking-tight">RELOAD</span>
+          </button>
+
           <button
             type="button"
             onPointerDown={(e) => {
@@ -250,14 +317,14 @@ export function MobileControls({
               controllerRef.current?.triggerCrouchOrSlide();
             }}
             aria-label="Crouch or Slide"
-            className={`min-w-[54px] min-h-[54px] px-3 rounded-xl border backdrop-blur-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all cursor-pointer ${
+            className={`min-w-[52px] min-h-[50px] px-2.5 rounded-xl border backdrop-blur-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all cursor-pointer ${
               telemetry.isCrouching
                 ? 'bg-amber-400/25 border-amber-400 text-amber-300'
                 : 'bg-black/50 border-white/15 text-zinc-100'
             }`}
           >
             <ChevronsDown className="w-4 h-4" />
-            <span className="text-[10px] font-mono font-medium tracking-tight">
+            <span className="text-[9px] font-mono font-medium tracking-tight">
               {telemetry.stance === 'SPRINT' ? 'SLIDE' : 'CROUCH'}
             </span>
           </button>
@@ -269,10 +336,10 @@ export function MobileControls({
               controllerRef.current?.triggerJump();
             }}
             aria-label="Jump"
-            className="min-w-[60px] min-h-[60px] rounded-2xl border border-white/25 bg-black/55 backdrop-blur-sm text-white flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-all cursor-pointer"
+            className="min-w-[54px] min-h-[54px] rounded-2xl border border-white/25 bg-black/55 backdrop-blur-sm text-white flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-all cursor-pointer"
           >
-            <ArrowUp className="w-5 h-5" />
-            <span className="text-[10px] font-mono font-semibold tracking-tight">JUMP</span>
+            <ArrowUp className="w-4 h-4" />
+            <span className="text-[9px] font-mono font-semibold tracking-tight">JUMP</span>
           </button>
         </div>
       </div>

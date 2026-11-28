@@ -19,11 +19,21 @@ const INITIAL_TELEMETRY: TelemetryState = {
   headingDeg: 0,
   distanceTraveled: 0,
   isCrouching: false,
+  ammo: 30,
+  maxAmmo: 30,
+  isReloading: false,
+  isAiming: false,
+  playerHp: 100,
+  isDead: false,
+  friendlyFireTimer: 0,
+  enemiesRemaining: 3,
+  alliesRemaining: 2,
 };
 
 export default function App() {
   const [optics, setOptics] = useState<OpticsConfig>(DEFAULT_OPTICS_CONFIG);
   const [isLocked, setIsLocked] = useState(false);
+  const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
   const [resetSignal, setResetSignal] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -33,6 +43,10 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape' && isLocked && document.pointerLockElement === null) {
         setIsLocked(false);
+      } else if (isLocked && e.code === 'Digit1') {
+        setOptics((prev) => ({ ...prev, selectedWeapon: 'ak47' }));
+      } else if (isLocked && e.code === 'Digit2') {
+        setOptics((prev) => ({ ...prev, selectedWeapon: 'pistol' }));
       }
     };
     const onPointerLockError = () => {
@@ -52,7 +66,6 @@ export default function App() {
     canvas.focus();
     setIsLocked(true);
 
-    // On touch mode, skip pointer lock so multi-touch controls work freely
     if (optics.touchControls) {
       return;
     }
@@ -80,6 +93,11 @@ export default function App() {
     setResetSignal((n) => n + 1);
   }, []);
 
+  const handleRedeploy = useCallback(() => {
+    setResetSignal((n) => n + 1);
+    handleEnterView();
+  }, [handleEnterView]);
+
   return (
     <main className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none">
       <BodycamViewport
@@ -87,24 +105,38 @@ export default function App() {
         isLocked={isLocked}
         onLockChange={setIsLocked}
         onTelemetry={setTelemetry}
+        onSoldierLoadState={setSoldierLoadState}
         resetSignal={resetSignal}
         canvasRef={canvasRef}
         controllerRef={controllerRef}
       />
 
-      <BodycamHud telemetry={telemetry} optics={optics} isLocked={isLocked} />
+      <BodycamHud
+        telemetry={telemetry}
+        optics={optics}
+        isLocked={isLocked}
+        onRedeploy={handleRedeploy}
+      />
 
-      {isLocked && optics.touchControls && (
+      {isLocked && optics.touchControls && !telemetry.isDead && (
         <MobileControls
           controllerRef={controllerRef}
           telemetry={telemetry}
+          selectedWeapon={optics.selectedWeapon}
+          onToggleWeapon={() =>
+            setOptics((prev) => ({
+              ...prev,
+              selectedWeapon: prev.selectedWeapon === 'ak47' ? 'pistol' : 'ak47',
+            }))
+          }
           onOpenMenu={handleOpenMenu}
         />
       )}
 
-      {!isLocked && (
+      {!isLocked && !telemetry.isDead && (
         <PauseOpticsOverlay
           optics={optics}
+          soldierLoadState={soldierLoadState}
           onChangeOptics={setOptics}
           onEnterView={handleEnterView}
           onResetPosition={handleResetPosition}

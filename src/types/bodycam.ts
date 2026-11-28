@@ -1,5 +1,53 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
+export type SoldierId = 1 | 3;
+
+export type WeaponId = 'ak47' | 'pistol';
+
+export interface SoldierProfile {
+  id: SoldierId;
+  name: string;
+  faction: string;
+  role: string;
+  url: string;
+}
+
+export const SOLDIER_PROFILES: SoldierProfile[] = [
+  {
+    id: 1,
+    name: 'Lado Alfa (01)',
+    faction: 'Aliados 1.glb · Inimigos 3.glb',
+    role: 'Esquadrão da Trincheira',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/1.glb',
+  },
+  {
+    id: 3,
+    name: 'Lado Bravo (03)',
+    faction: 'Aliados 3.glb · Inimigos 1.glb',
+    role: 'Força de Assalto',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/3.glb',
+  },
+];
+
+export interface WeaponProfile {
+  id: WeaponId;
+  name: string;
+  url: string;
+}
+
+export const WEAPON_PROFILES: WeaponProfile[] = [
+  {
+    id: 'ak47',
+    name: 'AK-47',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/ak47.glb',
+  },
+  {
+    id: 'pistol',
+    name: 'Pistola 9mm',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/pistola_9mm.glb',
+  },
+];
+
 export type MovementStance =
   | 'IDLE'
   | 'WALK'
@@ -21,6 +69,15 @@ export interface OpticsConfig {
   audioEnabled: boolean;
   irNightMode: boolean;
   touchControls: boolean;
+  selectedSoldier: SoldierId;
+  selectedWeapon: WeaponId;
+}
+
+export interface FaceBlurBox {
+  u: number;
+  v: number;
+  radius: number;
+  active: number;
 }
 
 export interface TelemetryState {
@@ -36,6 +93,15 @@ export interface TelemetryState {
   headingDeg: number;
   distanceTraveled: number;
   isCrouching: boolean;
+  ammo: number;
+  maxAmmo: number;
+  isReloading: boolean;
+  isAiming: boolean;
+  playerHp: number; // 0 to 100
+  isDead: boolean;
+  friendlyFireTimer: number;
+  enemiesRemaining: number;
+  alliesRemaining: number;
 }
 
 export interface VirtualInputState {
@@ -67,6 +133,8 @@ export function createDefaultOpticsConfig(): OpticsConfig {
     audioEnabled: true,
     irNightMode: false,
     touchControls: detectTouchDevice(),
+    selectedSoldier: 1,
+    selectedWeapon: 'ak47',
   };
 }
 

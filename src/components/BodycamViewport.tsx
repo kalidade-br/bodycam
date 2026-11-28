@@ -3,6 +3,7 @@ import { Engine, Scene, SceneInstrumentation } from '@babylonjs/core';
 import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess } from '../engine/bodycamShader';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
+import { createSoldierSystem, type SoldierSystemHandle } from '../engine/soldierSystem';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
 import type { OpticsConfig, TelemetryState } from '../types/bodycam';
 
@@ -11,6 +12,7 @@ interface BodycamViewportProps {
   isLocked: boolean;
   onLockChange: (locked: boolean) => void;
   onTelemetry: (telemetry: TelemetryState) => void;
+  onSoldierLoadState?: (state: 'loading' | 'ready' | 'error') => void;
   resetSignal: number;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   controllerRef: React.MutableRefObject<PlayerControllerHandle | null>;
@@ -21,18 +23,24 @@ export function BodycamViewport({
   isLocked,
   onLockChange,
   onTelemetry,
+  onSoldierLoadState,
   resetSignal,
   canvasRef,
   controllerRef,
 }: BodycamViewportProps) {
   const [contextError, setContextError] = useState<string | null>(null);
   const opticsRef = useRef<OpticsConfig>(optics);
+  const onSoldierLoadStateRef = useRef(onSoldierLoadState);
   const worldRef = useRef<TrenchWorld | null>(null);
   const playerRef = useRef<PlayerControllerHandle | null>(null);
+  const soldierSystemRef = useRef<SoldierSystemHandle | null>(null);
   const engineRef = useRef<Engine | null>(null);
   const audioRef = useRef<ProceduralAudio | null>(null);
 
-  // Sync active control state (pointer lock or drag-look fallback)
+  useEffect(() => {
+    onSoldierLoadStateRef.current = onSoldierLoadState;
+  }, [onSoldierLoadState]);
+
   useEffect(() => {
     if (playerRef.current) {
       playerRef.current.setPointerLocked(isLocked);
@@ -42,7 +50,6 @@ export function BodycamViewport({
     }
   }, [isLocked]);
 
-  // Keep latest optics in ref for render loop
   useEffect(() => {
     opticsRef.current = optics;
     if (worldRef.current) {
@@ -54,12 +61,15 @@ export function BodycamViewport({
     if (audioRef.current) {
       audioRef.current.setEnabled(optics.audioEnabled);
     }
+    if (soldierSystemRef.current) {
+      soldierSystemRef.current.setSelection(optics.selectedSoldier, optics.selectedWeapon);
+    }
   }, [optics]);
 
-  // Reset player position when triggered
   useEffect(() => {
-    if (resetSignal > 0 && playerRef.current) {
-      playerRef.current.resetPosition();
+    if (resetSignal > 0) {
+      playerRef.current?.resetPosition();
+      soldierSystemRef.current?.resetCombat();
     }
   }, [resetSignal]);
 
@@ -104,11 +114,32 @@ export function BodycamViewport({
     playerRef.current = player;
     controllerRef.current = player;
 
+    onSoldierLoadStateRef.current?.('loading');
+    const soldierSystem = createSoldierSystem(
+      scene,
+      world,
+      audio,
+      opticsRef.current.selectedSoldier,
+      opticsRef.current.selectedWeapon,
+      (state) => onSoldierLoadStateRef.current?.(state),
+      {
+        onPlayerHit: (damage, fromX, fromZ) => player.applyIncomingHit(damage, fromX, fromZ),
+        onPlayerSuppression: (amount) => player.applySuppression(amount),
+        onPlayerRecoil: (pitchKick, yawKick) => player.addWeaponRecoil(pitchKick, yawKick),
+      }
+    );
+    soldierSystemRef.current = soldierSystem;
+    player.setReloadHandler(() => soldierSystem.triggerReload());
+
     const postProcess = createBodycamPostProcess(player.camera, scene, opticsRef.current);
 
-    // Pointer lock synchronization
     const handlePointerLockChange = () => {
       const locked = document.pointerLockElement === canvas;
+      if (player.isDeadState() && !locked) {
+        // Keep active KIA screen visible without re-opening optics overlay until Redeploy
+        player.setPointerLocked(false);
+        return;
+      }
       player.setPointerLocked(locked);
       onLockChange(locked);
       if (locked) {
@@ -134,7 +165,6 @@ export function BodycamViewport({
     };
     window.addEventListener('resize', handleResize);
 
-    // Main render loop (full refresh rate) + throttled HUD telemetry (~15Hz)
     let lastTime = performance.now();
     let elapsedSec = 0;
     let lastHudUpdate = 0;
@@ -145,9 +175,30 @@ export function BodycamViewport({
       lastTime = now;
       elapsedSec += Math.min(dt, 0.05);
 
-      const { telemetry, impactBlur } = player.update(dt, elapsedSec, opticsRef.current);
+      player.setDynamicObstacles(soldierSystem.getDynamicObstacles());
+      player.setCombatStats(soldierSystem.getCombatTelemetry());
+
+      const { telemetry, impactBlur, damageShader, suppressionShader } = player.update(
+        dt,
+        elapsedSec,
+        opticsRef.current
+      );
       world.update(elapsedSec);
-      postProcess.update(elapsedSec, impactBlur, opticsRef.current);
+      const faceBlurs = soldierSystem.update(
+        dt,
+        elapsedSec,
+        player.getBodyState(),
+        player.camera,
+        player.wantsFire()
+      );
+      postProcess.update(
+        elapsedSec,
+        impactBlur,
+        opticsRef.current,
+        faceBlurs,
+        damageShader,
+        suppressionShader
+      );
 
       scene.render();
 
@@ -165,6 +216,7 @@ export function BodycamViewport({
       canvas.removeEventListener('webglcontextrestored', handleContextRestored);
       engine.stopRenderLoop();
       postProcess.dispose();
+      soldierSystem.dispose();
       player.dispose();
       world.dispose();
       audio.dispose();
@@ -172,6 +224,7 @@ export function BodycamViewport({
       scene.dispose();
       engine.dispose();
       engineRef.current = null;
+      soldierSystemRef.current = null;
       worldRef.current = null;
       playerRef.current = null;
       controllerRef.current = null;

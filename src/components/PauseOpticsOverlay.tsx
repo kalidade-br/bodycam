@@ -1,39 +1,47 @@
-import { Flashlight, Gamepad2, RotateCcw, Sliders, Volume2, VolumeX } from 'lucide-react';
+import { Flashlight, Gamepad2, RotateCcw, Shield, Sliders, UserCheck, Volume2, VolumeX } from 'lucide-react';
 import {
   createDefaultOpticsConfig,
+  SOLDIER_PROFILES,
+  WEAPON_PROFILES,
   type LightingPreset,
   type OpticsConfig,
 } from '../types/bodycam';
 
 interface PauseOpticsOverlayProps {
   optics: OpticsConfig;
+  soldierLoadState: 'loading' | 'ready' | 'error';
   onChangeOptics: (next: OpticsConfig) => void;
   onEnterView: () => void;
   onResetPosition: () => void;
 }
 
 const KEY_BINDINGS: Array<{ keys: string; action: string }> = [
+  { keys: 'LMB / RMB', action: 'Fire / Aim Down Sights' },
   { keys: 'W A S D', action: 'Move' },
   { keys: 'Shift', action: 'Sprint' },
   { keys: 'Alt', action: 'Slow Tactical Walk' },
   { keys: 'C / Ctrl', action: 'Crouch (Sprint + C to Slide)' },
   { keys: 'Q / E', action: 'Lean Left / Right' },
+  { keys: '1 / 2 / R', action: 'AK-47 / 9mm / Reload' },
   { keys: 'Space', action: 'Jump' },
   { keys: 'F', action: 'Toggle Flashlight' },
   { keys: 'Esc', action: 'Open Optics & Calibration' },
 ];
 
 const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
+  { keys: 'FIRE / AIM', action: 'Shoot / Toggle Sights' },
   { keys: 'Left Stick', action: 'Walk (Push Up Further to Sprint)' },
   { keys: 'Right Screen', action: 'Drag Anywhere to Look' },
   { keys: 'Crouch', action: 'Toggle Crouch (or Slide on Sprint)' },
   { keys: '< / >', action: 'Toggle Lean Left / Right' },
+  { keys: 'AK / 9MM', action: 'Switch Held Weapon' },
+  { keys: 'Reload', action: 'Reload Weapon' },
   { keys: 'Jump', action: 'Jump / Climb Barriers' },
-  { keys: 'Optics', action: 'Open Calibration Menu' },
 ];
 
 export function PauseOpticsOverlay({
   optics,
+  soldierLoadState,
   onChangeOptics,
   onEnterView,
   onResetPosition,
@@ -77,12 +85,85 @@ export function PauseOpticsOverlay({
           </div>
         </div>
 
-        {/* Two-Column Body: Controls Guide (Left) & Live Optics Shader Calibration (Right) */}
+        {/* Two-Column Body: Side & Weapon Selection + Controls (Left) & Live Optics Calibration (Right) */}
         <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
-          {/* Left Column: Controls & Environment */}
-          <div className="lg:col-span-5 p-4 sm:p-6 flex flex-col justify-between gap-5">
+          {/* Left Column: Side Selector, Weapon Selector, Controls & Environment */}
+          <div className="lg:col-span-5 p-4 sm:p-6 flex flex-col justify-between gap-4">
+            {/* Faction / Soldier Side Selection (1.glb vs 3.glb) */}
             <div>
-              <h2 className="text-sm font-semibold text-zinc-200 mb-3">
+              <div className="flex items-center justify-between gap-2 mb-2.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
+                  <UserCheck className="w-4 h-4 text-amber-400" />
+                  <span>Escolher Seu Lado</span>
+                </div>
+                <span className="font-mono text-[11px] text-zinc-400">
+                  {soldierLoadState === 'loading'
+                    ? 'Carregando 3D...'
+                    : soldierLoadState === 'ready'
+                      ? 'Modelos prontos'
+                      : 'Erro ao carregar'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {SOLDIER_PROFILES.map((profile) => {
+                  const active = optics.selectedSoldier === profile.id;
+                  return (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      onClick={() => updateField('selectedSoldier', profile.id)}
+                      className={`min-h-[64px] px-3 py-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                          : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                      }`}
+                    >
+                      <div className="font-mono text-xs font-semibold tabular-nums">
+                        {profile.name}
+                      </div>
+                      <div
+                        className={`mt-1 text-[11px] leading-snug ${
+                          active ? 'text-zinc-900 font-medium' : 'text-zinc-400'
+                        }`}
+                      >
+                        {profile.faction}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Primary Weapon Selection (AK-47 / Pistola 9mm) */}
+            <div className="pt-3.5 border-t border-white/10">
+              <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200 mb-2">
+                <Shield className="w-4 h-4 text-amber-400" />
+                <span>Arma Principal</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {WEAPON_PROFILES.map((wp) => {
+                  const active = optics.selectedWeapon === wp.id;
+                  return (
+                    <button
+                      key={wp.id}
+                      type="button"
+                      onClick={() => updateField('selectedWeapon', wp.id)}
+                      className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-mono font-semibold transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-white/18 text-white border-amber-400/70'
+                          : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
+                      }`}
+                    >
+                      {wp.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pt-3.5 border-t border-white/10">
+              <h2 className="text-sm font-semibold text-zinc-200 mb-2.5">
                 {optics.touchControls ? 'Touch Controls' : 'Movement Controls'}
               </h2>
               <dl className="space-y-2 text-xs sm:text-sm">

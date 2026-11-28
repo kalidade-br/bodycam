@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
+import { RotateCcw } from 'lucide-react';
 import type { OpticsConfig, TelemetryState } from '../types/bodycam';
 
 interface BodycamHudProps {
   telemetry: TelemetryState;
   optics: OpticsConfig;
   isLocked: boolean;
+  onRedeploy?: () => void;
 }
 
 function formatRecordingClock(totalTenths: number): string {
@@ -30,29 +32,30 @@ function headingCardinal(deg: number): string {
   return dirs[Math.round(deg / 45) % 8];
 }
 
-export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
+export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamHudProps) {
   const [clockText, setClockText] = useState(() => formatTimestamp(new Date()));
   const [recTenths, setRecTenths] = useState(0);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       setClockText(formatTimestamp(new Date()));
-      if (isLocked) {
+      if (isLocked && !telemetry.isDead) {
         setRecTenths((prev) => prev + 1);
       }
     }, 100);
     return () => window.clearInterval(id);
-  }, [isLocked]);
+  }, [isLocked, telemetry.isDead]);
 
-  const reticleSpread = Math.min(18, telemetry.speedMs * 2.1);
+  const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
+  const lowAmmo = telemetry.ammo <= (optics.selectedWeapon === 'ak47' ? 6 : 3);
+  const lowHp = telemetry.playerHp <= 40;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-3 sm:p-6 font-mono text-white/90">
-      {/* Subtle Optical Corner Frame Marks */}
       <div className="pointer-events-none fixed inset-3 sm:inset-6 border border-white/[0.04]" aria-hidden="true" />
 
-      {/* Top Row: Compass/Position (Left) & Authentic Bodycam OSD Stamp (Right) */}
+      {/* Top Row: Compass/Squad (Left) & Authentic Bodycam OSD Stamp (Right) */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
         <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs tracking-wide tabular-nums text-zinc-200">
@@ -70,9 +73,9 @@ export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
           </div>
           {!compactTouchHud ? (
             <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-400 tabular-nums">
-              <span>SECTOR 09 · TRENCHES</span>
+              <span>ALLY {telemetry.alliesRemaining}</span>
               <span aria-hidden="true">·</span>
-              <span>{optics.lightingPreset.toUpperCase()}</span>
+              <span className="text-red-400/90">HOSTILE {telemetry.enemiesRemaining}</span>
               {optics.irNightMode && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -83,13 +86,17 @@ export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
           ) : (
             <div className="mt-1.5 space-y-1">
               <div className="flex items-center justify-between gap-2 text-[10px] tabular-nums">
-                <span className="text-amber-400 font-semibold">{telemetry.stance}</span>
-                <span className="text-zinc-200">{telemetry.speedMs.toFixed(1)} m/s</span>
+                <span className={lowHp ? 'text-red-400 font-semibold' : 'text-emerald-300 font-semibold'}>
+                  HP {telemetry.playerHp}
+                </span>
+                <span className={lowAmmo ? 'text-red-400 font-semibold' : 'text-amber-300 font-semibold'}>
+                  {telemetry.isReloading ? 'RLD' : `${telemetry.ammo}/${telemetry.maxAmmo}`}
+                </span>
               </div>
               <div className="h-1 w-full bg-white/10 rounded-xs overflow-hidden">
                 <div
-                  className="h-full bg-amber-400 transition-[width] duration-75"
-                  style={{ width: `${Math.round(telemetry.stamina)}%` }}
+                  className={`h-full transition-[width] duration-75 ${lowHp ? 'bg-red-500' : 'bg-emerald-400'}`}
+                  style={{ width: `${Math.max(0, Math.min(100, telemetry.playerHp))}%` }}
                 />
               </div>
             </div>
@@ -99,21 +106,30 @@ export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
         {/* Bodycam Date/Time & REC Stamp */}
         <div className="bg-black/50 backdrop-blur-sm border border-white/10 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md text-right max-w-[46%] sm:max-w-none">
           <div className="flex items-center justify-end gap-2 text-[11px] sm:text-xs font-semibold tracking-wider tabular-nums">
-            <span className={isLocked ? 'text-red-500' : 'text-zinc-400'}>
-              {isLocked ? 'REC' : 'STBY'}
+            <span className={telemetry.isDead ? 'text-red-500' : isLocked ? 'text-red-500' : 'text-zinc-400'}>
+              {telemetry.isDead ? 'NO SIG' : isLocked ? 'REC' : 'STBY'}
             </span>
             <span className="text-white/30" aria-hidden="true">·</span>
             <span className="text-zinc-100">{formatRecordingClock(recTenths)}</span>
           </div>
           <div className="mt-0.5 text-[10px] sm:text-xs tabular-nums text-zinc-300">{clockText}</div>
           <div className="mt-0.5 text-[10px] sm:text-[11px] text-zinc-400 tracking-wide">
-            {compactTouchHud ? `${telemetry.fps} FPS · CAM-04` : 'BODYCAM CHEST-04 · 60FPS CMOS'}
+            {compactTouchHud
+              ? `A:${telemetry.alliesRemaining} E:${telemetry.enemiesRemaining} · ${telemetry.fps} FPS`
+              : `BODYCAM OP-0${optics.selectedSoldier} · ${optics.selectedWeapon === 'ak47' ? 'AK-47' : '9MM'} · ${telemetry.fps} FPS`}
           </div>
         </div>
       </div>
 
-      {/* Center Reticle (optional & speed-reactive) */}
-      {optics.showReticle && isLocked && (
+      {/* Friendly Fire Alert Banner */}
+      {telemetry.friendlyFireTimer > 0 && !telemetry.isDead && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-red-950/85 border border-red-500/70 px-4 py-1.5 rounded text-xs font-semibold tracking-widest text-red-200 animate-pulse">
+          FRIENDLY FIRE — CHECK YOUR FIRE
+        </div>
+      )}
+
+      {/* Center Reticle (hidden while aiming down sights or dead) */}
+      {optics.showReticle && isLocked && !telemetry.isAiming && !telemetry.isDead && (
         <div
           className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center"
           aria-hidden="true"
@@ -130,23 +146,51 @@ export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
         </div>
       )}
 
-      {/* Bottom Row (Hidden when touch controls occupy bottom thumb zones) */}
-      {!compactTouchHud && (
+      {/* KIA / Signal Lost Overlay */}
+      {telemetry.isDead && (
+        <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-black/70 backdrop-blur-xs p-6">
+          <div className="max-w-sm w-full bg-zinc-950/95 border border-red-500/40 rounded-xl p-6 text-center shadow-2xl">
+            <div className="text-xs font-semibold tracking-[0.22em] text-red-500">
+              AXON-TAC // SIGNAL LOST
+            </div>
+            <h2 className="mt-2 text-xl font-bold text-white tracking-tight">OPERATOR KIA</h2>
+            <p className="mt-1.5 text-xs text-zinc-400">
+              Bodycam feed interrupted after fatal trauma. Redeploy squad to Sector 09.
+            </p>
+            <button
+              type="button"
+              onClick={onRedeploy}
+              className="mt-5 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold tracking-wider cursor-pointer transition-colors"
+            >
+              <RotateCcw className="w-4 h-4" />
+              REDEPLOY TO TRENCH
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Row (Desktop) */}
+      {!compactTouchHud && !telemetry.isDead && (
         <div className="flex items-end justify-between gap-4">
-          {/* Left: Locomotion & Stance */}
-          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md min-w-[240px]">
+          {/* Left: Health, Locomotion & Stance */}
+          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md min-w-[250px]">
             <div className="flex items-baseline justify-between gap-4">
+              <span className={`text-xs font-semibold tracking-wider ${lowHp ? 'text-red-400' : 'text-emerald-300'}`}>
+                VITALS {telemetry.playerHp}%
+              </span>
               <span className="text-xs font-semibold tracking-wider text-amber-400">
                 {telemetry.stance}
               </span>
-              <span className="text-sm font-semibold tabular-nums text-white">
-                {telemetry.speedMs.toFixed(2)}{' '}
-                <span className="text-[11px] font-normal text-zinc-400">m/s</span>
-              </span>
             </div>
 
-            {/* Stamina Bar */}
-            <div className="mt-2 h-1.5 w-full bg-white/10 rounded-xs overflow-hidden">
+            <div className="mt-1.5 h-1.5 w-full bg-white/10 rounded-xs overflow-hidden">
+              <div
+                className={`h-full transition-[width] duration-75 ${lowHp ? 'bg-red-500' : 'bg-emerald-400'}`}
+                style={{ width: `${Math.max(0, Math.min(100, telemetry.playerHp))}%` }}
+              />
+            </div>
+
+            <div className="mt-1.5 h-1 w-full bg-white/10 rounded-xs overflow-hidden">
               <div
                 className="h-full bg-amber-400 transition-[width] duration-75"
                 style={{ width: `${Math.round(telemetry.stamina)}%` }}
@@ -169,23 +213,27 @@ export function BodycamHud({ telemetry, optics, isLocked }: BodycamHudProps) {
             </div>
           </div>
 
-          {/* Right: Performance & Lens Shader Readout */}
-          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md text-right">
-            <div className="flex items-center justify-end gap-2.5 text-xs tabular-nums text-zinc-200">
-              <span className="font-semibold text-white">{telemetry.fps} FPS</span>
-              <span className="text-white/25" aria-hidden="true">·</span>
-              <span>{telemetry.drawCalls} DRAW</span>
-              <span className="text-white/25" aria-hidden="true">·</span>
-              <span>{telemetry.activeMeshes} MESH</span>
+          {/* Right: Ammunition & Optics Readout */}
+          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md text-right min-w-[230px]">
+            <div className="flex items-baseline justify-end gap-2.5 tabular-nums">
+              <span className="text-[11px] text-zinc-400">
+                {optics.selectedWeapon === 'ak47' ? '7.62×39 AUTO' : '9×19 SEMI'}
+              </span>
+              <span className={`text-lg font-bold ${lowAmmo ? 'text-red-400' : 'text-white'}`}>
+                {telemetry.isReloading ? 'RELOAD' : `${telemetry.ammo}`}
+              </span>
+              {!telemetry.isReloading && (
+                <span className="text-xs text-zinc-400">/ {telemetry.maxAmmo}</span>
+              )}
             </div>
             <div className="mt-1 flex items-center justify-end gap-2 text-[11px] tabular-nums text-zinc-400">
-              <span>FOV {optics.fovDegrees}°</span>
+              <span>{telemetry.isAiming ? 'ADS ACTIVE' : 'HIP READY'}</span>
               <span aria-hidden="true">·</span>
-              <span>LENS K1 {optics.lensDistortion.toFixed(2)}</span>
+              <span>{telemetry.drawCalls} DRAW</span>
               {isLocked && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-zinc-300">ESC FOR OPTICS</span>
+                  <span className="text-zinc-300">ESC OPTICS</span>
                 </>
               )}
             </div>

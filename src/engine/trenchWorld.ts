@@ -1,6 +1,8 @@
 import {
+  AbstractMesh,
   Color3,
   Color4,
+  Constants,
   DirectionalLight,
   DynamicTexture,
   HemisphericLight,
@@ -9,6 +11,7 @@ import {
   ParticleSystem,
   PBRMaterial,
   PointLight,
+  RawCubeTexture,
   Scene,
   ShadowGenerator,
   Texture,
@@ -30,6 +33,8 @@ export interface TrenchWorld {
   colliders: ColliderBox[];
   getGroundHeight: (x: number, z: number) => number;
   isOnDuckboard: (x: number, z: number) => boolean;
+  addShadowCaster: (mesh: AbstractMesh) => void;
+  removeShadowCaster: (mesh: AbstractMesh) => void;
   update: (elapsedSec: number) => void;
   applyLightingPreset: (preset: LightingPreset) => void;
   dispose: () => void;
@@ -365,10 +370,50 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
   let baseBunkerIntensity = 5;
 
-  // 1. Lighting Rig
+  // 1. Lighting Rig + Procedural Overcast IBL Environment for realistic soldier PBR shading
   const hemiLight = new HemisphericLight('hemiFill', new Vector3(0.05, 1, -0.15), scene);
   const sunLight = new DirectionalLight('sunKey', new Vector3(-0.52, -0.76, 0.36).normalize(), scene);
   sunLight.position = new Vector3(34, 58, -26);
+
+  const envSize = 8;
+  const envFaces = Array.from({ length: 6 }, (_, faceIdx) => {
+    const data = new Uint8Array(envSize * envSize * 4);
+    for (let y = 0; y < envSize; y++) {
+      const v = y / (envSize - 1);
+      for (let x = 0; x < envSize; x++) {
+        const idx = (y * envSize + x) * 4;
+        if (faceIdx === 2) {
+          // +Y Overcast sky zenith
+          data[idx] = 205;
+          data[idx + 1] = 212;
+          data[idx + 2] = 220;
+        } else if (faceIdx === 3) {
+          // -Y Muddy ground bounce
+          data[idx] = 52;
+          data[idx + 1] = 46;
+          data[idx + 2] = 40;
+        } else {
+          // Horizon gradient sky -> dark forest/mud
+          const sky = 1 - v;
+          data[idx] = Math.round(58 + sky * 132);
+          data[idx + 1] = Math.round(52 + sky * 142);
+          data[idx + 2] = Math.round(46 + sky * 154);
+        }
+        data[idx + 3] = 255;
+      }
+    }
+    return data;
+  });
+  const envCubeTex = new RawCubeTexture(
+    scene,
+    envFaces,
+    envSize,
+    Constants.TEXTUREFORMAT_RGBA,
+    Constants.TEXTURETYPE_UNSIGNED_BYTE,
+    true
+  );
+  scene.environmentTexture = envCubeTex;
+  scene.environmentIntensity = 0.42;
 
   const shadowGen = new ShadowGenerator(1024, sunLight);
   shadowGen.usePercentageCloserFiltering = true;
@@ -1271,6 +1316,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       sunLight.intensity = 2.05;
       sunLight.diffuse = new Color3(1.0, 0.95, 0.87);
       sunLight.direction = new Vector3(-0.55, -0.74, 0.38).normalize();
+      scene.environmentIntensity = 0.42;
       baseBunkerIntensity = 5;
     } else if (preset === 'dusk') {
       scene.clearColor = new Color4(0.28, 0.23, 0.22, 1.0);
@@ -1282,6 +1328,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       sunLight.intensity = 1.55;
       sunLight.diffuse = new Color3(1.0, 0.54, 0.30);
       sunLight.direction = new Vector3(-0.78, -0.26, 0.56).normalize();
+      scene.environmentIntensity = 0.28;
       baseBunkerIntensity = 11;
     } else {
       scene.clearColor = new Color4(0.025, 0.032, 0.045, 1.0);
@@ -1293,6 +1340,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       sunLight.intensity = 0.18;
       sunLight.diffuse = new Color3(0.40, 0.52, 0.76);
       sunLight.direction = new Vector3(0.35, -0.82, -0.45).normalize();
+      scene.environmentIntensity = 0.08;
       baseBunkerIntensity = 16;
     }
   };
@@ -1312,6 +1360,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     colliders,
     getGroundHeight,
     isOnDuckboard,
+    addShadowCaster(mesh: AbstractMesh) {
+      shadowGen.addShadowCaster(mesh, false);
+    },
+    removeShadowCaster(mesh: AbstractMesh) {
+      shadowGen.removeShadowCaster(mesh, false);
+    },
     update(elapsedSec: number) {
       // Subtle eerie electrical bulb flicker inside the timber dugout bunker
       const flicker =
@@ -1325,6 +1379,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     dispose() {
       ashParticles.dispose();
       shadowGen.dispose();
+      envCubeTex.dispose();
       disposableNodes.forEach((m) => m.dispose());
     },
   };
