@@ -109,16 +109,16 @@ const BODYCAM_FRAGMENT_SHADER = `
     vec3 color = vec3(r, g, b);
 
     // 2. Sample wide neighborhood for CMOS sharpening + sky-highlight halation bleed
-    vec2 step1 = uTexelSize * 1.1;
-    vec2 step2 = uTexelSize * 5.5;
+    vec2 step1 = uTexelSize * 1.05;
+    vec2 step2 = uTexelSize * 5.2;
     vec3 n1 = texture2D(textureSampler, clamp(baseUV + vec2(step1.x, 0.0), 0.001, 0.999)).rgb;
     vec3 n2 = texture2D(textureSampler, clamp(baseUV - vec2(step1.x, 0.0), 0.001, 0.999)).rgb;
     vec3 n3 = texture2D(textureSampler, clamp(baseUV + vec2(0.0, step1.y), 0.001, 0.999)).rgb;
     vec3 n4 = texture2D(textureSampler, clamp(baseUV - vec2(0.0, step1.y), 0.001, 0.999)).rgb;
     vec3 sharpAvg = (n1 + n2 + n3 + n4) * 0.25;
-    color += (color - sharpAvg) * 0.26;
+    color += clamp(color - sharpAvg, vec3(-0.18), vec3(0.18)) * 0.34;
 
-    // Apply tight facial privacy blur on visible soldiers
+    // Apply tight facial privacy blur on visible allies
     color = sampleHeavyBlur(baseUV, uBlur0, color);
     color = sampleHeavyBlur(baseUV, uBlur1, color);
     color = sampleHeavyBlur(baseUV, uBlur2, color);
@@ -132,16 +132,16 @@ const BODYCAM_FRAGMENT_SHADER = `
     vec3 b4 = texture2D(textureSampler, clamp(baseUV + vec2(-step2.x, -step2.y), 0.001, 0.999)).rgb;
     vec3 haloAvg = (b1 + b2 + b3 + b4) * 0.25;
     float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
-    vec3 bloom = max(haloAvg - vec3(0.62), vec3(0.0)) * smoothstep(0.58, 0.92, haloLuma);
-    color += bloom * 0.28;
+    vec3 bloom = max(haloAvg - vec3(0.64), vec3(0.0)) * smoothstep(0.60, 0.93, haloLuma);
+    color += bloom * 0.24;
 
-    // 3. Bleak desaturated tactical bodycam color grade
+    // 3. Bleak desaturated tactical bodycam color grade with realistic shadow depth
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    vec3 desaturated = mix(vec3(luma), color, 0.78);
-    vec3 shadowGrade = mix(vec3(0.92, 0.95, 1.00), vec3(1.02, 1.00, 0.96), smoothstep(0.12, 0.72, luma));
+    vec3 desaturated = mix(vec3(luma), color, 0.76);
+    vec3 shadowGrade = mix(vec3(0.91, 0.94, 0.99), vec3(1.02, 1.00, 0.96), smoothstep(0.10, 0.72, luma));
     color = desaturated * shadowGrade;
-    color = pow(max(color, vec3(0.0)), vec3(1.06));
-    color = acesToneGrade(color * 1.12);
+    color = pow(max(color, vec3(0.0)), vec3(1.07));
+    color = acesToneGrade(color * 1.15);
 
     if (uIrMode > 0.01) {
       float irLuma = dot(color, vec3(0.25, 0.65, 0.10));
@@ -152,11 +152,11 @@ const BODYCAM_FRAGMENT_SHADER = `
 
     // 4. Shadow-weighted CMOS sensor grain
     float noise = hash12(gl_FragCoord.xy + vec2(fract(uTime * 19.37) * 512.0, fract(uTime * 7.13) * 512.0)) - 0.5;
-    float shadowWeight = mix(1.55, 0.42, clamp(luma, 0.0, 1.0));
-    float grainStrength = (0.014 + uGrain * 0.072) * shadowWeight * (1.0 + uIrMode * 0.65);
+    float shadowWeight = mix(1.50, 0.38, clamp(luma, 0.0, 1.0));
+    float grainStrength = (0.013 + uGrain * 0.068) * shadowWeight * (1.0 + uIrMode * 0.65);
     color += noise * grainStrength;
 
-    float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.004 * (0.3 + uGrain * 0.7);
+    float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.003 * (0.3 + uGrain * 0.7);
     color -= scan;
 
     // 5. Optical lens housing vignette + adrenaline/wound blood shock
