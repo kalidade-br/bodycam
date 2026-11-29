@@ -56,11 +56,13 @@ export interface PlayerControllerHandle {
   };
   getBodyState: () => PlayerBodyState;
   wantsFire: () => boolean;
+  hasBufferedShotTap: () => boolean;
+  consumeBufferedShotTap: () => void;
   isAiming: () => boolean;
   isDeadState: () => boolean;
   applyIncomingHit: (damage: number, fromX: number, fromZ: number) => void;
   applySuppression: (amount: number) => void;
-  addWeaponRecoil: (pitchKick: number, yawKick: number) => void;
+  addWeaponRecoil: (pitchKick: number, yawKick: number, rollKick?: number, climbFraction?: number) => void;
   setCombatStats: (stats: CombatStatsSnapshot) => void;
   setDynamicObstacles: (obstacles: DynamicObstacle[]) => void;
   setReloadHandler: (handler: (() => void) | null) => void;
@@ -129,8 +131,11 @@ export function createPlayerController(
   let deathFallRoll = 0;
   let recoilPitch = 0;
   let recoilYaw = 0;
+  let recoilRoll = 0;
   let recoilVelPitch = 0;
   let recoilVelYaw = 0;
+  let recoilVelRoll = 0;
+  let fireTapBufferTimer = 0;
 
   let combatStats: CombatStatsSnapshot = {
     ammo: 30,
@@ -238,6 +243,7 @@ export function createPlayerController(
     if (e.button === 0) {
       isDragging = true;
       mouseFireHeld = true;
+      fireTapBufferTimer = 0.16;
     } else if (e.button === 2) {
       mouseAimHeld = true;
     }
@@ -265,10 +271,15 @@ export function createPlayerController(
     const aimingNow = mouseAimHeld || virtualAimToggled;
     const sensitivity = aimingNow ? 0.0013 : 0.00185;
     targetYaw += e.movementX * sensitivity;
-    targetPitch += e.movementY * sensitivity;
+    targetPitch += dyClamp(e.movementY * sensitivity);
+  };
+
+  const dyClamp = (deltaPitch: number) => {
     const maxPitch = (84 * Math.PI) / 180;
-    if (targetPitch > maxPitch) targetPitch = maxPitch;
-    if (targetPitch < -maxPitch) targetPitch = -maxPitch;
+    const next = targetPitch + deltaPitch;
+    if (next > maxPitch) return maxPitch - targetPitch;
+    if (next < -maxPitch) return -maxPitch - targetPitch;
+    return deltaPitch;
   };
 
   const onBlur = () => {
@@ -277,6 +288,7 @@ export function createPlayerController(
     mouseFireHeld = false;
     mouseAimHeld = false;
     virtualFireHeld = false;
+    fireTapBufferTimer = 0;
   };
 
   window.addEventListener('keydown', onKeyDown);
@@ -429,6 +441,12 @@ export function createPlayerController(
     wantsFire() {
       return !isDead && pointerLocked && (mouseFireHeld || virtualFireHeld);
     },
+    hasBufferedShotTap() {
+      return !isDead && pointerLocked && fireTapBufferTimer > 0;
+    },
+    consumeBufferedShotTap() {
+      fireTapBufferTimer = 0;
+    },
     isAiming() {
       return !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled);
     },
@@ -464,6 +482,7 @@ export function createPlayerController(
         mouseAimHeld = false;
         virtualFireHeld = false;
         virtualAimToggled = false;
+        fireTapBufferTimer = 0;
         deathFallRoll = Math.random() > 0.5 ? 0.54 : -0.54;
         if (document.pointerLockElement) {
           document.exitPointerLock();
@@ -476,14 +495,25 @@ export function createPlayerController(
       recoilVelPitch -= amount * 0.14;
       recoilVelYaw += (Math.random() - 0.5) * amount * 0.18;
     },
-    addWeaponRecoil(pitchKick: number, yawKick: number) {
-      // Negative pitch in Babylon UniversalCamera lifts aim upward
-      recoilPitch -= pitchKick * 0.65;
-      recoilYaw += yawKick * 0.65;
-      recoilVelPitch -= pitchKick * 3.8;
-      recoilVelYaw += yawKick * 3.5;
+    addWeaponRecoil(pitchKick: number, yawKick: number, rollKick = 0, climbFraction = 0.40) {
+      // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
+      const maxPitch = (84 * Math.PI) / 180;
+      targetPitch = Math.max(-maxPitch, Math.min(maxPitch, targetPitch - pitchKick * climbFraction));
+      targetYaw += yawKick * 0.24;
+
+      // Snappy spring kick + rotational bodycam shock
+      recoilPitch -= pitchKick * 0.72;
+      recoilYaw += yawKick * 0.72;
+      recoilRoll += rollKick * 0.55;
+      recoilVelPitch -= pitchKick * 5.4;
+      recoilVelYaw += yawKick * 4.8;
+      recoilVelRoll += rollKick * 6.2;
+      impactBlur = Math.min(1, impactBlur + Math.min(0.24, pitchKick * 3.2));
     },
     setVirtualFire(firing: boolean) {
+      if (firing && !virtualFireHeld) {
+        fireTapBufferTimer = 0.16;
+      }
       virtualFireHeld = firing;
     },
     toggleAim() {
@@ -498,6 +528,7 @@ export function createPlayerController(
         mouseFireHeld = false;
         mouseAimHeld = false;
         virtualFireHeld = false;
+        fireTapBufferTimer = 0;
         virtualInput.moveX = 0;
         virtualInput.moveY = 0;
         virtualInput.sprint = false;
@@ -558,8 +589,11 @@ export function createPlayerController(
       deathFallRoll = 0;
       recoilPitch = 0;
       recoilYaw = 0;
+      recoilRoll = 0;
       recoilVelPitch = 0;
       recoilVelYaw = 0;
+      recoilVelRoll = 0;
+      fireTapBufferTimer = 0;
       mouseFireHeld = false;
       mouseAimHeld = false;
       virtualFireHeld = false;
@@ -818,6 +852,8 @@ export function createPlayerController(
         }
       }
 
+      fireTapBufferTimer = Math.max(0, fireTapBufferTimer - clampedDt);
+
       // Spring-damper for landing & ballistic recoil
       const springK = 140;
       const springDamp = 16;
@@ -825,12 +861,14 @@ export function createPlayerController(
       landingDip += landingDipVel * clampedDt;
       impactBlur = Math.max(0, impactBlur - clampedDt * 2.8);
 
-      const recK = 155;
-      const recDamp = 19;
+      const recK = 165;
+      const recDamp = 17.5;
       recoilVelPitch += (-recK * recoilPitch - recDamp * recoilVelPitch) * clampedDt;
       recoilPitch += recoilVelPitch * clampedDt;
       recoilVelYaw += (-recK * recoilYaw - recDamp * recoilVelYaw) * clampedDt;
       recoilYaw += recoilVelYaw * clampedDt;
+      recoilVelRoll += (-185 * recoilRoll - 19.5 * recoilVelRoll) * clampedDt;
+      recoilRoll += recoilVelRoll * clampedDt;
 
       // 5. Chest-rig rotational inertia & FOV dynamics
       const rotSmooth = 1 - Math.exp(-42 * clampedDt);
@@ -855,7 +893,7 @@ export function createPlayerController(
       camera.rotation.set(
         smoothPitch + recoilPitch + bobPitch + sprintPitchTilt + deadPitchTilt - landingDip * 0.25,
         smoothYaw + recoilYaw,
-        bobRoll + turnRoll + leanRoll + slideRoll + deathFallRoll
+        bobRoll + turnRoll + leanRoll + slideRoll + deathFallRoll + recoilRoll
       );
 
       // Dynamic velocity & ADS scaled FOV

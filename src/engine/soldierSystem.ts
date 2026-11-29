@@ -221,16 +221,27 @@ interface NpcSoldier {
   hitLimbOffR: number;
   hitSlideVx: number;
   hitSlideVz: number;
+  settledDead: boolean;
+  losCheckTimer: number;
+  cachedThreatNpcIdx: number; // -2 none, -1 player, >=0 npcSoldiers index
 }
 
 interface ActiveTracer {
-  mesh: Mesh;
+  mesh: AbstractMesh;
   age: number;
   maxAge: number;
 }
 
+interface ActiveBurstParticle {
+  mesh: AbstractMesh;
+  vel: Vector3;
+  angVel?: Vector3;
+  gravityScale?: number;
+  mode?: 'fade' | 'smoke' | 'shell';
+}
+
 interface ActiveBurst {
-  particles: Array<{ mesh: Mesh; vel: Vector3 }>;
+  particles: ActiveBurstParticle[];
   age: number;
   maxAge: number;
 }
@@ -238,7 +249,12 @@ interface ActiveBurst {
 export interface CombatCallbacks {
   onPlayerHit?: (damage: number, fromX: number, fromZ: number) => void;
   onPlayerSuppression?: (amount: number) => void;
-  onPlayerRecoil?: (pitchKick: number, yawKick: number) => void;
+  onPlayerRecoil?: (
+    pitchKick: number,
+    yawKick: number,
+    rollKick?: number,
+    climbFraction?: number
+  ) => void;
 }
 
 export interface SoldierSystemHandle {
@@ -252,7 +268,9 @@ export interface SoldierSystemHandle {
     elapsedSec: number,
     playerState: PlayerBodyState,
     camera: Camera,
-    wantsFire?: boolean
+    wantsFire?: boolean,
+    hasShotTap?: boolean,
+    onShotTapConsumed?: () => void
   ) => FaceBlurBox[];
   getLoadState: () => 'loading' | 'ready' | 'error';
   dispose: () => void;
@@ -2134,7 +2152,16 @@ export function createSoldierSystem(
   let aimBlend = 0;
   let swayYaw = 0;
   let vmRecoilZ = 0;
+  let vmRecoilZVel = 0;
   let vmRecoilPitch = 0;
+  let vmRecoilPitchVel = 0;
+  let vmRecoilYaw = 0;
+  let vmRecoilYawVel = 0;
+  let vmRecoilRoll = 0;
+  let vmRecoilRollVel = 0;
+  let vmClimbPitch = 0;
+  let vmTriggerTwitch = 0;
+  let recoilHeat = 0;
   let vmSlideKick = 0;
   let reloadTimer = -1;
   let reloadDuration = 2.05;
@@ -2150,7 +2177,7 @@ export function createSoldierSystem(
 
   const muzzleLight = new PointLight('muzzleFlashLight', new Vector3(0, -100, 0), scene);
   muzzleLight.diffuse = new Color3(1.0, 0.72, 0.34);
-  muzzleLight.range = 13;
+  muzzleLight.range = 14;
   muzzleLight.intensity = 0;
   let muzzleLightTimer = 0;
 
@@ -2186,23 +2213,159 @@ export function createSoldierSystem(
   muzzleFlashMat.emissiveColor = new Color3(1.0, 0.82, 0.38);
   muzzleFlashMat.disableLighting = true;
 
+  const brassMat = new PBRMaterial('shellBrassMat', scene);
+  brassMat.albedoColor = new Color3(0.84, 0.66, 0.28);
+  brassMat.metallic = 0.88;
+  brassMat.roughness = 0.24;
+
+  const smokeMat = new StandardMaterial('gunSmokeMat', scene);
+  smokeMat.diffuseColor = new Color3(0.56, 0.55, 0.52);
+  smokeMat.emissiveColor = new Color3(0.14, 0.14, 0.14);
+  smokeMat.alpha = 0.24;
+
+  // Reusable master VFX meshes (instanced at runtime -> zero GPU buffer allocations during firefights)
+  const tracerMaster = MeshBuilder.CreateBox('tracerMaster', { width: 0.015, height: 0.015, depth: 1.0 }, scene);
+  tracerMaster.material = tracerMat;
+  tracerMaster.isPickable = false;
+  tracerMaster.isVisible = false;
+
+  const bloodPuffMaster = MeshBuilder.CreateBox('bloodPuffMaster', { size: 0.048 }, scene);
+  bloodPuffMaster.material = bloodMat;
+  bloodPuffMaster.isPickable = false;
+  bloodPuffMaster.isVisible = false;
+
+  const dustPuffMaster = MeshBuilder.CreateBox('dustPuffMaster', { size: 0.062 }, scene);
+  dustPuffMaster.material = dustMat;
+  dustPuffMaster.isPickable = false;
+  dustPuffMaster.isVisible = false;
+
+  const bloodDropMaster = MeshBuilder.CreateBox('bloodDropMaster', { size: 0.032 }, scene);
+  bloodDropMaster.material = bloodMat;
+  bloodDropMaster.isPickable = false;
+  bloodDropMaster.isVisible = false;
+
+  const flashCoreMaster = MeshBuilder.CreateSphere('flashCoreMaster', { diameter: 0.12, segments: 4 }, scene);
+  flashCoreMaster.material = muzzleFlashMat;
+  flashCoreMaster.isPickable = false;
+  flashCoreMaster.isVisible = false;
+
+  const flashJetMaster = MeshBuilder.CreateBox('flashJetMaster', { width: 0.22, height: 0.022, depth: 0.022 }, scene);
+  flashJetMaster.material = muzzleFlashMat;
+  flashJetMaster.isPickable = false;
+  flashJetMaster.isVisible = false;
+
+  const shellMaster = MeshBuilder.CreateCylinder('shellCasingMaster', { diameter: 0.010, height: 0.028, tessellation: 6 }, scene);
+  shellMaster.material = brassMat;
+  shellMaster.isPickable = false;
+  shellMaster.isVisible = false;
+
+  const smokeMaster = MeshBuilder.CreateSphere('gunSmokeMaster', { diameter: 0.085, segments: 4 }, scene);
+  smokeMaster.material = smokeMat;
+  smokeMaster.isPickable = false;
+  smokeMaster.isVisible = false;
+
+  let vfxSeq = 0;
   const activeTracers: ActiveTracer[] = [];
   const activeBursts: ActiveBurst[] = [];
   const staticGroundBlood: Mesh[] = [];
 
-  const spawnMuzzleFlash = (pos: Vector3, intensity = 22) => {
+  const pushBurst = (burst: ActiveBurst) => {
+    if (activeBursts.length >= 44) {
+      const oldest = activeBursts.shift();
+      if (oldest) {
+        for (const p of oldest.particles) p.mesh.dispose();
+      }
+    }
+    activeBursts.push(burst);
+  };
+
+  const spawnMuzzleFlash = (pos: Vector3, intensity = 22, fwdDir?: Vector3) => {
     muzzleLight.position.copyFrom(pos);
     muzzleLight.intensity = intensity;
-    muzzleLightTimer = 0.048;
+    muzzleLightTimer = 0.044;
 
-    const flash = MeshBuilder.CreateSphere('mFlash', { diameter: 0.14, segments: 4 }, scene);
-    flash.position.copyFrom(pos);
-    flash.material = muzzleFlashMat;
-    flash.isPickable = false;
-    activeBursts.push({
-      particles: [{ mesh: flash, vel: new Vector3(0, 0, 0) }],
+    const core = flashCoreMaster.createInstance(`mfc_${vfxSeq++}`);
+    core.position.copyFrom(pos);
+    core.isPickable = false;
+    const sc = 0.85 + Math.random() * 0.45;
+    core.scaling.setAll(sc);
+
+    const particles: ActiveBurstParticle[] = [
+      { mesh: core, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' },
+    ];
+
+    if (fwdDir) {
+      for (let j = 0; j < 2; j++) {
+        const jet = flashJetMaster.createInstance(`mfj_${vfxSeq++}`);
+        jet.position.copyFrom(pos.add(fwdDir.scale(0.05)));
+        jet.isPickable = false;
+        jet.rotationQuaternion = Quaternion.FromLookDirectionLH(fwdDir, Vector3.Up()).multiply(
+          Quaternion.RotationAxis(Vector3.Forward(), j * (Math.PI * 0.5) + Math.random() * 0.6)
+        );
+        particles.push({ mesh: jet, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' });
+      }
+    }
+
+    pushBurst({
+      particles,
       age: 0,
-      maxAge: 0.042,
+      maxAge: 0.038,
+    });
+  };
+
+  const spawnGunSmokeAndShell = (
+    muzzlePos: Vector3,
+    ejectPos: Vector3,
+    wRight: Vector3,
+    wUp: Vector3,
+    wFwd: Vector3,
+    isAk: boolean
+  ) => {
+    // 1. Ejected spinning brass shell casing
+    const shell = shellMaster.createInstance(`sh_${vfxSeq++}`);
+    shell.isPickable = false;
+    shell.position.copyFrom(ejectPos);
+    shell.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+    const sideSpd = (isAk ? 2.2 : 1.75) + Math.random() * 0.7;
+    const upSpd = (isAk ? 1.65 : 1.45) + Math.random() * 0.6;
+    const backSpd = (isAk ? -0.35 : -0.45) + (Math.random() - 0.5) * 0.35;
+    const shellVel = wRight.scale(sideSpd).add(wUp.scale(upSpd)).add(wFwd.scale(backSpd));
+    pushBurst({
+      particles: [
+        {
+          mesh: shell,
+          vel: shellVel,
+          angVel: new Vector3(16 + Math.random() * 14, 18 + Math.random() * 14, 12),
+          gravityScale: 1.0,
+          mode: 'shell',
+        },
+      ],
+      age: 0,
+      maxAge: 0.48,
+    });
+
+    // 2. Two rising propellant smoke wisps
+    const smokeParticles: ActiveBurstParticle[] = [];
+    for (let s = 0; s < 2; s++) {
+      const puff = smokeMaster.createInstance(`sm_${vfxSeq++}`);
+      puff.isPickable = false;
+      puff.position.copyFrom(muzzlePos.add(wFwd.scale(0.08 + s * 0.09)));
+      puff.scaling.setAll(0.45);
+      const puffVel = wFwd
+        .scale(0.55 + Math.random() * 0.35)
+        .add(wUp.scale(0.32 + Math.random() * 0.25))
+        .add(wRight.scale((Math.random() - 0.5) * 0.24));
+      smokeParticles.push({
+        mesh: puff,
+        vel: puffVel,
+        gravityScale: -0.055,
+        mode: 'smoke',
+      });
+    }
+    pushBurst({
+      particles: smokeParticles,
+      age: 0,
+      maxAge: 0.38,
     });
   };
 
@@ -2211,32 +2374,28 @@ export function createSoldierSystem(
     const dist = delta.length();
     if (dist < 0.2) return;
     const len = Math.min(dist, 55);
-    const tracer = MeshBuilder.CreateBox('tracerStreak', { width: 0.016, height: 0.016, depth: len }, scene);
+    const tracer = tracerMaster.createInstance(`tr_${vfxSeq++}`);
     tracer.isPickable = false;
-    tracer.material = tracerMat;
+    tracer.scaling.set(1, 1, len);
     tracer.position.copyFrom(start.add(delta.scale(0.5)));
     tracer.rotationQuaternion = Quaternion.FromLookDirectionLH(delta.normalize(), Vector3.Up());
-    activeTracers.push({ mesh: tracer, age: 0, maxAge: 0.055 });
+    activeTracers.push({ mesh: tracer, age: 0, maxAge: 0.052 });
   };
 
   const spawnImpactBurst = (pos: Vector3, isBlood: boolean, countMul = 1) => {
-    const count = (isBlood ? 6 : 4) * countMul;
-    const particles: Array<{ mesh: Mesh; vel: Vector3 }> = [];
+    const count = Math.min(10, (isBlood ? 5 : 4) * countMul);
+    const particles: ActiveBurstParticle[] = [];
+    const master = isBlood ? bloodPuffMaster : dustPuffMaster;
     for (let k = 0; k < count; k++) {
-      const m = MeshBuilder.CreateBox(
-        isBlood ? 'bloodPuff' : 'dustPuff',
-        { size: isBlood ? 0.048 : 0.065 },
-        scene
-      );
+      const m = master.createInstance(`imp_${vfxSeq++}`);
       m.isPickable = false;
-      m.material = isBlood ? bloodMat : dustMat;
       m.position.copyFrom(pos);
       const vx = (Math.random() - 0.5) * (isBlood ? 3.4 : 2.6);
       const vy = (isBlood ? 0.5 : 0.8) + Math.random() * 2.4;
       const vz = (Math.random() - 0.5) * (isBlood ? 3.4 : 2.6);
-      particles.push({ mesh: m, vel: new Vector3(vx, vy, vz) });
+      particles.push({ mesh: m, vel: new Vector3(vx, vy, vz), gravityScale: 1.0, mode: 'fade' });
     }
-    activeBursts.push({ particles, age: 0, maxAge: isBlood ? 0.42 : 0.28 });
+    pushBurst({ particles, age: 0, maxAge: isBlood ? 0.40 : 0.28 });
   };
 
   const spawnGroundBloodSmear = (x: number, z: number, radius: number) => {
@@ -2558,6 +2717,9 @@ export function createSoldierSystem(
         hitLimbOffR: 0,
         hitSlideVx: 0,
         hitSlideVz: 0,
+        settledDead: false,
+        losCheckTimer: idx * 0.03,
+        cachedThreatNpcIdx: -2,
       });
     });
   };
@@ -2665,6 +2827,9 @@ export function createSoldierSystem(
       npc.hitSlideVz += bDirZ * 0.36;
     }
 
+    // Wake up corpse springs/settlement whenever a corpse or body takes a bullet
+    npc.settledDead = false;
+
     if (npc.status === 'dead') {
       return;
     }
@@ -2726,7 +2891,11 @@ export function createSoldierSystem(
   const firePlayerBullet = (
     camera: Camera,
     playerState: PlayerBodyState,
-    muzzleWorldPos: Vector3
+    muzzleWorldPos: Vector3,
+    ejectWorldPos: Vector3,
+    wRight: Vector3,
+    wUp: Vector3,
+    wFwd: Vector3
   ) => {
     const isAk = selectedWeapon === 'ak47';
     if (ammoByWeapon[selectedWeapon] <= 0) {
@@ -2736,17 +2905,42 @@ export function createSoldierSystem(
     }
 
     ammoByWeapon[selectedWeapon] -= 1;
-    playerFireCooldown = isAk ? 0.105 : 0.19;
-    vmRecoilZ = isAk ? 0.042 : 0.036;
-    vmRecoilPitch = isAk ? 0.085 : 0.135;
+    // Fast semi-auto click response on Pistol (~11.7 rps max) and crisp 612 RPM AK-47
+    playerFireCooldown = isAk ? 0.098 : 0.085;
+
+    const adsScale = playerState.isAiming ? 0.72 : 1.0;
+    const crouchScale = playerState.isCrouching ? 0.82 : 1.0;
+    recoilHeat = Math.min(1, recoilHeat + (isAk ? 0.16 : 0.22));
+    const heatMul = 1.0 + recoilHeat * 0.44;
+
+    if (isAk) {
+      vmRecoilZ += 0.032 * adsScale;
+      vmRecoilZVel += 0.46 * adsScale;
+      vmRecoilPitch += 0.054 * adsScale;
+      vmRecoilPitchVel += 1.48 * adsScale * heatMul;
+      vmRecoilRollVel += (Math.random() > 0.5 ? 1 : -1) * (1.05 + Math.random() * 0.75) * adsScale;
+      vmRecoilYawVel += (Math.random() - 0.5) * 1.1 * adsScale;
+      vmClimbPitch = Math.min(0.11, vmClimbPitch + 0.013 * adsScale * crouchScale);
+    } else {
+      vmRecoilZ += 0.026 * adsScale;
+      vmRecoilZVel += 0.38 * adsScale;
+      vmRecoilPitch += 0.088 * adsScale;
+      vmRecoilPitchVel += 2.25 * adsScale * heatMul;
+      vmRecoilRollVel += (Math.random() > 0.5 ? 1 : -1) * (1.35 + Math.random() * 0.65) * adsScale;
+      vmRecoilYawVel += (Math.random() - 0.5) * 0.9 * adsScale;
+      vmClimbPitch = Math.min(0.14, vmClimbPitch + 0.017 * adsScale * crouchScale);
+    }
     vmSlideKick = 1.0;
+    vmTriggerTwitch = 1.0;
 
     audio.playGunshot(selectedWeapon, 0);
-    spawnMuzzleFlash(muzzleWorldPos, isAk ? 24 : 18);
+    spawnMuzzleFlash(muzzleWorldPos, isAk ? 26 : 20, wFwd);
+    spawnGunSmokeAndShell(muzzleWorldPos, ejectWorldPos, wRight, wUp, wFwd, isAk);
 
-    const pitchKick = (isAk ? 0.022 : 0.032) * (playerState.isAiming ? 0.72 : 1.0);
-    const yawKick = (Math.random() - 0.5) * (isAk ? 0.016 : 0.011);
-    callbacks?.onPlayerRecoil?.(pitchKick, yawKick);
+    const pitchKick = (isAk ? 0.028 : 0.036) * adsScale * crouchScale * heatMul;
+    const yawKick = (Math.random() - 0.5) * (isAk ? 0.020 : 0.014) * adsScale * heatMul;
+    const rollKick = (Math.random() - 0.5) * (isAk ? 0.024 : 0.020) * adsScale;
+    callbacks?.onPlayerRecoil?.(pitchKick, yawKick, rollKick, playerState.isAiming ? 0.36 : 0.46);
 
     const baseSpread = isAk
       ? playerState.isAiming
@@ -2755,9 +2949,10 @@ export function createSoldierSystem(
       : playerState.isAiming
         ? 0.004
         : 0.019;
+    const heatSpread = recoilHeat * (playerState.isAiming ? (isAk ? 0.008 : 0.006) : (isAk ? 0.024 : 0.018));
     const moveSpread = Math.min(0.035, playerState.speedMs * 0.0045);
     const crouchMul = playerState.isCrouching ? 0.75 : 1.0;
-    const totalSpread = (baseSpread + moveSpread) * crouchMul;
+    const totalSpread = (baseSpread + heatSpread + moveSpread) * crouchMul;
 
     const fwd = camera.getDirection(Vector3.Forward());
     const right = camera.getDirection(Vector3.Right());
@@ -2768,7 +2963,7 @@ export function createSoldierSystem(
 
     const maxRange = 140;
     const ray = new Ray(camera.position, shotDir, maxRange);
-    const worldHit = scene.pickWithRay(ray);
+    const worldHit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
     let closestDist = worldHit && worldHit.hit ? worldHit.distance : maxRange;
     let hitNpc: NpcSoldier | null = null;
     let hitZone: 'head' | 'torso' | 'leg' = 'torso';
@@ -2948,7 +3143,7 @@ export function createSoldierSystem(
 
     const maxRange = 90;
     const ray = new Ray(muzzlePos, shotDir, maxRange);
-    const worldHit = scene.pickWithRay(ray);
+    const worldHit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
     let closestDist = worldHit && worldHit.hit ? worldHit.distance : maxRange;
 
     let hitNpc: NpcSoldier | null = null;
@@ -3027,7 +3222,16 @@ export function createSoldierSystem(
       friendlyFireTimer = 0;
       playerFireCooldown = 0;
       vmRecoilZ = 0;
+      vmRecoilZVel = 0;
       vmRecoilPitch = 0;
+      vmRecoilPitchVel = 0;
+      vmRecoilYaw = 0;
+      vmRecoilYawVel = 0;
+      vmRecoilRoll = 0;
+      vmRecoilRollVel = 0;
+      vmClimbPitch = 0;
+      vmTriggerTwitch = 0;
+      recoilHeat = 0;
       vmSlideKick = 0;
       clearVfx();
       if (loadState === 'ready') {
@@ -3070,7 +3274,9 @@ export function createSoldierSystem(
       elapsedSec: number,
       playerState: PlayerBodyState,
       camera: Camera,
-      wantsFire = false
+      wantsFire = false,
+      hasShotTap = false,
+      onShotTapConsumed?: () => void
     ): FaceBlurBox[] {
       const clampedDt = Math.min(dt, 0.05);
       friendlyFireTimer = Math.max(0, friendlyFireTimer - clampedDt);
@@ -3095,11 +3301,25 @@ export function createSoldierSystem(
           for (const p of b.particles) p.mesh.dispose();
           activeBursts.splice(i, 1);
         } else {
+          const lifeFrac = b.age / b.maxAge;
           for (const p of b.particles) {
-            p.vel.y -= 9.8 * clampedDt;
+            const gScale = p.gravityScale ?? 1.0;
+            p.vel.y -= 9.8 * gScale * clampedDt;
             p.mesh.position.addInPlace(p.vel.scale(clampedDt));
-            const fade = Math.max(0.05, 1 - b.age / b.maxAge);
-            p.mesh.scaling.setAll(fade);
+            if (p.angVel) {
+              p.mesh.rotation.x += p.angVel.x * clampedDt;
+              p.mesh.rotation.y += p.angVel.y * clampedDt;
+              p.mesh.rotation.z += p.angVel.z * clampedDt;
+            }
+            if (p.mode === 'smoke') {
+              const s = lifeFrac < 0.55 ? 0.45 + lifeFrac * 2.5 : Math.max(0.05, (1 - lifeFrac) * 4.0);
+              p.mesh.scaling.setAll(s);
+            } else if (p.mode === 'shell') {
+              p.mesh.scaling.setAll(lifeFrac > 0.8 ? Math.max(0.1, (1 - lifeFrac) * 5) : 1);
+            } else {
+              const fade = Math.max(0.05, 1 - lifeFrac);
+              p.mesh.scaling.setAll(fade);
+            }
           }
         }
       }
@@ -3114,9 +3334,20 @@ export function createSoldierSystem(
       const wantAim = playerState.isAiming && !isSprinting && reloadTimer < 0 && !playerState.isDead;
       aimBlend += ((wantAim ? 1 : 0) - aimBlend) * (1 - Math.exp(-13 * clampedDt));
 
-      vmRecoilZ += (0 - vmRecoilZ) * (1 - Math.exp(-22 * clampedDt));
-      vmRecoilPitch += (0 - vmRecoilPitch) * (1 - Math.exp(-20 * clampedDt));
-      vmSlideKick = Math.max(0, vmSlideKick - clampedDt * 13);
+      // Multi-axis spring-damper for physical weapon recoil & rapid-fire muzzle climb
+      vmRecoilZVel += (-260 * vmRecoilZ - 26 * vmRecoilZVel) * clampedDt;
+      vmRecoilZ = Math.max(-0.012, Math.min(0.085, vmRecoilZ + vmRecoilZVel * clampedDt));
+      vmRecoilPitchVel += (-240 * vmRecoilPitch - 22 * vmRecoilPitchVel) * clampedDt;
+      vmRecoilPitch = Math.max(-0.04, Math.min(0.28, vmRecoilPitch + vmRecoilPitchVel * clampedDt));
+      vmRecoilYawVel += (-220 * vmRecoilYaw - 21 * vmRecoilYawVel) * clampedDt;
+      vmRecoilYaw += vmRecoilYawVel * clampedDt;
+      vmRecoilRollVel += (-230 * vmRecoilRoll - 22 * vmRecoilRollVel) * clampedDt;
+      vmRecoilRoll += vmRecoilRollVel * clampedDt;
+
+      vmClimbPitch *= Math.exp(-7.5 * clampedDt);
+      recoilHeat *= Math.exp(-4.2 * clampedDt);
+      vmTriggerTwitch = Math.max(0, vmTriggerTwitch - clampedDt * 12);
+      vmSlideKick = Math.max(0, vmSlideKick - clampedDt * 15);
 
       // 1. Sync Player First-Person Body cleanly behind chest-cam (never clipping when crouching)
       if (playerBody) {
@@ -3241,7 +3472,7 @@ export function createSoldierSystem(
 
             weaponMount.position.set(
               hipX + (adsX - hipX) * aimBlend,
-              hipY + (adsY - hipY) * aimBlend,
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * 0.14,
               hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ
             );
 
@@ -3252,13 +3483,13 @@ export function createSoldierSystem(
               0.04 + sprintBlend * 0.22 + playerState.leanValue * 0.10 - reloadEnvelope * 0.36;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) - vmRecoilPitch,
-              hipRy * (1 - aimBlend) + swayYaw * 0.35 * aimBlend,
-              hipRz * (1 - aimBlend) + playerState.leanValue * 0.06 * aimBlend
+              hipRx * (1 - aimBlend) - (vmRecoilPitch + vmClimbPitch),
+              hipRy * (1 - aimBlend) + swayYaw * 0.35 * aimBlend + vmRecoilYaw,
+              hipRz * (1 - aimBlend) + playerState.leanValue * 0.06 * aimBlend + vmRecoilRoll
             );
 
             let magDropM = 0;
-            let boltPullM = vmSlideKick * 0.075;
+            let boltPullM = Math.sin(vmSlideKick * Math.PI) * 0.082;
             if (rT >= 0) {
               if (rT < 0.22) {
                 magDropM = 0;
@@ -3297,7 +3528,7 @@ export function createSoldierSystem(
               // Pistol grip X:[-0.026..0.008] Z:[-0.09..-0.02]; Handguard X:[-0.033..0.014] Y:[0.057..0.117] Z:[0.22..0.38]
               const rightPalmLocal = new Vector3(0.018, -0.018, -0.052);
               let leftPalmLocal = new Vector3(-0.009, 0.027, 0.285);
-              let leftFingerCurl = 0.72;
+              let leftFingerCurl = 0.72 + vmTriggerTwitch * 0.12;
 
               if (rT >= 0) {
                 if (rT < 0.22) {
@@ -3324,8 +3555,14 @@ export function createSoldierSystem(
               const rightPalmWorld = Vector3.TransformCoordinates(rightPalmLocal, wm);
               const leftPalmWorld = Vector3.TransformCoordinates(leftPalmLocal, wm);
               const camMat = camera.getWorldMatrix();
-              const rPole = Vector3.TransformCoordinates(new Vector3(0.36, -0.38, -0.02), camMat);
-              const lPole = Vector3.TransformCoordinates(new Vector3(-0.36, -0.40, 0.04), camMat);
+              const rPole = Vector3.TransformCoordinates(
+                new Vector3(0.36, -0.38 + vmRecoilZ * 0.35, -0.02 - vmRecoilZ * 0.4),
+                camMat
+              );
+              const lPole = Vector3.TransformCoordinates(
+                new Vector3(-0.36, -0.40 + vmRecoilZ * 0.3, 0.04 - vmRecoilZ * 0.3),
+                camMat
+              );
 
               const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
               const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
@@ -3339,7 +3576,7 @@ export function createSoldierSystem(
                 wFwd.scale(0.88).add(wUp.scale(-0.46)),
                 wRight.scale(-0.96).add(wUp.scale(0.25)),
                 1.18,
-                0.56,
+                0.56 + vmTriggerTwitch * 0.26,
                 0.58
               );
               solveTwoBoneArmIK(
@@ -3366,7 +3603,7 @@ export function createSoldierSystem(
 
             weaponMount.position.set(
               hipX + (adsX - hipX) * aimBlend,
-              hipY + (adsY - hipY) * aimBlend,
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * 0.16,
               hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ
             );
 
@@ -3377,13 +3614,14 @@ export function createSoldierSystem(
               0.04 + sprintBlend * 0.14 + playerState.leanValue * 0.08 - reloadEnvelope * 0.32;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) - vmRecoilPitch,
-              hipRy * (1 - aimBlend) + swayYaw * 0.35 * aimBlend,
-              hipRz * (1 - aimBlend) + playerState.leanValue * 0.05 * aimBlend
+              hipRx * (1 - aimBlend) - (vmRecoilPitch + vmClimbPitch),
+              hipRy * (1 - aimBlend) + swayYaw * 0.35 * aimBlend + vmRecoilYaw,
+              hipRz * (1 - aimBlend) + playerState.leanValue * 0.05 * aimBlend + vmRecoilRoll
             );
 
             let magDropM = 0;
-            let slideBackM = vmSlideKick * 0.032;
+            const emptySlideLock = ammoByWeapon.pistol === 0 && rT < 0 ? 0.030 : 0;
+            let slideBackM = Math.max(emptySlideLock, Math.sin(vmSlideKick * Math.PI) * 0.038);
             if (rT >= 0) {
               if (rT >= 0.18 && rT < 0.45) {
                 const p = (rT - 0.18) / 0.27;
@@ -3426,7 +3664,7 @@ export function createSoldierSystem(
               // Right hand wraps main grip; Left support hand wraps in front of right knuckles (Z > 0.006)
               const rightPalmLocal = new Vector3(0.024, -0.008, -0.022);
               let leftPalmLocal = new Vector3(-0.028, -0.020, -0.002);
-              let leftCurl = 0.92;
+              let leftCurl = 0.92 + vmTriggerTwitch * 0.12;
 
               if (rT >= 0) {
                 if (rT < 0.20) {
@@ -3452,8 +3690,14 @@ export function createSoldierSystem(
               const rightPalmWorld = Vector3.TransformCoordinates(rightPalmLocal, wm);
               const leftPalmWorld = Vector3.TransformCoordinates(leftPalmLocal, wm);
               const camMat = camera.getWorldMatrix();
-              const rPole = Vector3.TransformCoordinates(new Vector3(0.32, -0.34, 0.04), camMat);
-              const lPole = Vector3.TransformCoordinates(new Vector3(-0.32, -0.36, 0.04), camMat);
+              const rPole = Vector3.TransformCoordinates(
+                new Vector3(0.32, -0.34 + vmRecoilZ * 0.35, 0.04 - vmRecoilZ * 0.35),
+                camMat
+              );
+              const lPole = Vector3.TransformCoordinates(
+                new Vector3(-0.32, -0.36 + vmRecoilZ * 0.35, 0.04 - vmRecoilZ * 0.35),
+                camMat
+              );
 
               const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
               const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
@@ -3467,7 +3711,7 @@ export function createSoldierSystem(
                 wFwd.scale(0.95).add(wUp.scale(-0.28)),
                 wRight.scale(-0.96).add(wUp.scale(0.25)),
                 1.18,
-                0.52,
+                0.52 + vmTriggerTwitch * 0.30,
                 0.58
               );
               solveTwoBoneArmIK(
@@ -3485,18 +3729,22 @@ export function createSoldierSystem(
           }
 
           const canTriggerShot =
-            selectedWeapon === 'ak47' ? wantsFire : wantsFire && !prevWantsFire;
+            selectedWeapon === 'ak47'
+              ? wantsFire || hasShotTap
+              : (wantsFire && !prevWantsFire) || hasShotTap;
           if (canTriggerShot && reloadTimer < 0 && playerFireCooldown <= 0 && !isSprinting) {
+            onShotTapConsumed?.();
             weaponMount.computeWorldMatrix(true);
-            const muzzleLocal =
-              selectedWeapon === 'ak47'
-                ? new Vector3(0, 0.088, 0.56)
-                : new Vector3(0, 0.078, 0.16);
-            const muzzleWorld = Vector3.TransformCoordinates(
-              muzzleLocal,
-              weaponMount.getWorldMatrix()
-            );
-            firePlayerBullet(camera, playerState, muzzleWorld);
+            const wm = weaponMount.getWorldMatrix();
+            const isAk = selectedWeapon === 'ak47';
+            const muzzleLocal = isAk ? new Vector3(0, 0.088, 0.56) : new Vector3(0, 0.078, 0.16);
+            const ejectLocal = isAk ? new Vector3(0.025, 0.082, 0.14) : new Vector3(0.018, 0.078, 0.04);
+            const muzzleWorld = Vector3.TransformCoordinates(muzzleLocal, wm);
+            const ejectWorld = Vector3.TransformCoordinates(ejectLocal, wm);
+            const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
+            const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
+            const wFwd = Vector3.TransformNormal(Vector3.Forward(), wm).normalize();
+            firePlayerBullet(camera, playerState, muzzleWorld, ejectWorld, wRight, wUp, wFwd);
           }
           prevWantsFire = wantsFire;
         }
@@ -3530,11 +3778,10 @@ export function createSoldierSystem(
               w.dripAccum = 0;
               w.mesh.computeWorldMatrix(true);
               const wPos = w.mesh.absolutePosition.clone();
-              const drop = MeshBuilder.CreateBox('bloodDrip', { size: 0.032 }, scene);
+              const drop = bloodDropMaster.createInstance(`bd_${vfxSeq++}`);
               drop.isPickable = false;
-              drop.material = bloodMat;
               drop.position.copyFrom(wPos);
-              activeBursts.push({
+              pushBurst({
                 particles: [
                   {
                     mesh: drop,
@@ -3543,6 +3790,8 @@ export function createSoldierSystem(
                       -0.4 - Math.random() * 0.6,
                       (Math.random() - 0.5) * 0.35
                     ),
+                    gravityScale: 1.0,
+                    mode: 'fade',
                   },
                 ],
                 age: 0,
@@ -3652,51 +3901,77 @@ export function createSoldierSystem(
           while (diff < -Math.PI) diff += Math.PI * 2;
           npc.yaw += diff * (1 - Math.exp(-5 * clampedDt));
         } else {
-          // Active combat & patrol AI
+          // Active combat & patrol AI (Staggered LOS raycasts save ~85% scene.pickWithRay overhead)
           let threatPos: Vector3 | null = null;
-          let closestThreatDist = 44;
           const npcEye = new Vector3(npc.x, npc.y + (npc.crouching ? 1.05 : 1.48), npc.z);
+          npc.losCheckTimer -= clampedDt;
 
-          const hasLineOfSight = (target: Vector3): boolean => {
-            const delta = target.subtract(npcEye);
-            const d = delta.length();
-            if (d < 0.4) return true;
-            const ray = new Ray(npcEye, delta.scale(1 / d), d - 0.35);
-            const hit = scene.pickWithRay(ray);
-            return !(hit && hit.hit && hit.distance < d - 0.45);
-          };
+          if (npc.losCheckTimer <= 0) {
+            npc.losCheckTimer = 0.13 + Math.random() * 0.04;
+            npc.cachedThreatNpcIdx = -2;
+            let closestThreatDist = 44;
 
-          if (npc.team === 'enemy') {
-            if (!playerState.isDead) {
-              const pTgt = new Vector3(
-                playerState.x,
-                playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
-                playerState.z
-              );
-              const d = Vector3.Distance(npcEye, pTgt);
-              if (d < closestThreatDist && hasLineOfSight(pTgt)) {
-                closestThreatDist = d;
-                threatPos = pTgt;
+            const hasLineOfSight = (target: Vector3): boolean => {
+              const delta = target.subtract(npcEye);
+              const d = delta.length();
+              if (d < 0.4) return true;
+              const ray = new Ray(npcEye, delta.scale(1 / d), d - 0.35);
+              const hit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
+              return !(hit && hit.hit && hit.distance < d - 0.45);
+            };
+
+            if (npc.team === 'enemy') {
+              if (!playerState.isDead) {
+                const pTgt = new Vector3(
+                  playerState.x,
+                  playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
+                  playerState.z
+                );
+                const d = Vector3.Distance(npcEye, pTgt);
+                if (d < closestThreatDist && hasLineOfSight(pTgt)) {
+                  closestThreatDist = d;
+                  threatPos = pTgt;
+                  npc.cachedThreatNpcIdx = -1;
+                }
+              }
+              for (let k = 0; k < npcSoldiers.length; k++) {
+                const other = npcSoldiers[k];
+                if (other.status !== 'active' || other.team !== 'ally') continue;
+                const oTgt = new Vector3(other.x, other.y + (other.crouching ? 0.85 : 1.28), other.z);
+                const d = Vector3.Distance(npcEye, oTgt);
+                if (d < closestThreatDist && hasLineOfSight(oTgt)) {
+                  closestThreatDist = d;
+                  threatPos = oTgt;
+                  npc.cachedThreatNpcIdx = k;
+                }
+              }
+            } else {
+              for (let k = 0; k < npcSoldiers.length; k++) {
+                const other = npcSoldiers[k];
+                if (other.status !== 'active' || other.team !== 'enemy') continue;
+                const oTgt = new Vector3(other.x, other.y + (other.crouching ? 0.85 : 1.28), other.z);
+                const d = Vector3.Distance(npcEye, oTgt);
+                if (d < closestThreatDist && hasLineOfSight(oTgt)) {
+                  closestThreatDist = d;
+                  threatPos = oTgt;
+                  npc.cachedThreatNpcIdx = k;
+                }
               }
             }
-            for (const other of npcSoldiers) {
-              if (other.status !== 'active' || other.team !== 'ally') continue;
+          } else if (npc.cachedThreatNpcIdx === -1 && !playerState.isDead) {
+            const pTgt = new Vector3(
+              playerState.x,
+              playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
+              playerState.z
+            );
+            if (Vector3.Distance(npcEye, pTgt) < 46) threatPos = pTgt;
+          } else if (npc.cachedThreatNpcIdx >= 0 && npc.cachedThreatNpcIdx < npcSoldiers.length) {
+            const other = npcSoldiers[npc.cachedThreatNpcIdx];
+            if (other.status === 'active') {
               const oTgt = new Vector3(other.x, other.y + (other.crouching ? 0.85 : 1.28), other.z);
-              const d = Vector3.Distance(npcEye, oTgt);
-              if (d < closestThreatDist && hasLineOfSight(oTgt)) {
-                closestThreatDist = d;
-                threatPos = oTgt;
-              }
-            }
-          } else {
-            for (const other of npcSoldiers) {
-              if (other.status !== 'active' || other.team !== 'enemy') continue;
-              const oTgt = new Vector3(other.x, other.y + (other.crouching ? 0.85 : 1.28), other.z);
-              const d = Vector3.Distance(npcEye, oTgt);
-              if (d < closestThreatDist && hasLineOfSight(oTgt)) {
-                closestThreatDist = d;
-                threatPos = oTgt;
-              }
+              if (Vector3.Distance(npcEye, oTgt) < 46) threatPos = oTgt;
+            } else {
+              npc.cachedThreatNpcIdx = -2;
             }
           }
 
@@ -3837,158 +4112,175 @@ export function createSoldierSystem(
           npc.y = world.getGroundHeight(npc.x, npc.z);
         }
 
-        npc.instance.root.position.set(npc.x, npc.y, npc.z);
-        npc.instance.root.rotation.y = npc.yaw;
+        if (!npc.settledDead) {
+          npc.instance.root.position.set(npc.x, npc.y, npc.z);
+          npc.instance.root.rotation.y = npc.yaw;
 
-        const flinchStrength = npc.flinchTimer > 0 ? npc.flinchTimer / 0.34 : 0;
-        animateSoldierPose(
-          npc.instance,
-          clampedDt,
-          npcSpeed,
-          npc.stridePhase,
-          npc.crawlPhase,
-          npc.crouching,
-          false,
-          false,
-          0,
-          elapsedSec,
-          headScan,
-          npc.aimPitch,
-          flinchStrength,
-          npc.recoilKick,
-          npc.status,
-          npc.deathDir,
-          npc.phaseOffset,
-          npc.injuredSide,
-          {
-            deathProgress: npc.deathProgress,
-            fallPitchDir: npc.fallPitchDir,
-            headOffP: npc.hitHeadOffP,
-            headOffR: npc.hitHeadOffR,
-            torsoOffP: npc.hitTorsoOffP,
-            torsoOffR: npc.hitTorsoOffR,
-            limbOffL: npc.hitLimbOffL,
-            limbOffR: npc.hitLimbOffR,
-          }
-        );
-
-        // Enforce floor & wall collision across live skeleton bones so bodies never clip through ground or walls
-        conformNpcToTerrainAndWalls(npc, world);
-
-        // Wait until fallen body/head actually hits the ground before spawning gore & expanding blood pool directly beneath the fallen wound/head
-        if (npc.instance.downBlend >= 0.78 && (npc.status !== 'dead' || npc.deathProgress >= 0.74)) {
-          if (npc.pendingHeadGore) {
-            npc.pendingHeadGore = false;
-            spawnHeadshotGore(npc);
-          } else if (npc.status === 'dead') {
-            ensureBloodPool(npc, npc.fatalZone === 'head' ? 0.92 : 0.72);
-          } else if (npc.status === 'downed') {
-            ensureBloodPool(npc, 0.56);
-          }
-        }
-
-        // Palm-Anchored Dual-Handed IK Weapon Mount for 3.glb NPCs
-        const held = npc.instance.heldWeapon;
-        if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
-          npc.instance.root.computeWorldMatrix(true);
-          const db = npc.instance.downBlend;
-
-          if (db > 0.05) {
-            // Drop weapon cleanly onto ground beside fallen soldier
-            const fwdX = Math.sin(npc.yaw);
-            const fwdZ = Math.cos(npc.yaw);
-            const rgtX = Math.cos(npc.yaw);
-            const rgtZ = -Math.sin(npc.yaw);
-            const wx = npc.x + rgtX * 0.38 + fwdX * 0.25;
-            const wz = npc.z + rgtZ * 0.38 + fwdZ * 0.25;
-            const wy = world.getGroundHeight(wx, wz) + 0.05;
-            held.root.position.set(wx, wy, wz);
-            held.root.rotationQuaternion = Quaternion.FromEulerAngles(0, npc.yaw + 0.5, Math.PI / 2);
-          } else {
-            const npcFwd = new Vector3(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
-            const npcRight = new Vector3(Math.cos(npc.yaw), 0, -Math.sin(npc.yaw));
-            const crouchH = npc.instance.crouchBlend * 0.38;
-            const recoilZ = npc.recoilKick * 0.045;
-            const gaitBob = npcSpeed > 0.2 ? Math.abs(Math.sin(npc.stridePhase)) * 0.025 : 0;
-
-            const isAk = held.weaponId === 'ak47';
-            const mountPos = new Vector3(npc.x, npc.y + (isAk ? 1.24 : 1.28) - crouchH - gaitBob, npc.z)
-              .add(npcRight.scale(isAk ? 0.11 : 0.08))
-              .add(npcFwd.scale((isAk ? 0.26 : 0.38) - recoilZ));
-
-            const aimDir = new Vector3(
-              Math.sin(npc.yaw - (isAk ? 0.06 : 0.02)),
-              -npc.aimPitch - 0.04 + npc.recoilKick * 0.09,
-              Math.cos(npc.yaw - (isAk ? 0.06 : 0.02))
-            ).normalize();
-
-            held.root.position.copyFrom(mountPos);
-            held.root.rotationQuaternion = Quaternion.FromLookDirectionLH(aimDir, Vector3.Up());
-            held.root.computeWorldMatrix(true);
-
-            const wMat = held.root.getWorldMatrix();
-            const wRight = Vector3.TransformNormal(Vector3.Right(), wMat).normalize();
-            const wUp = Vector3.TransformNormal(Vector3.Up(), wMat).normalize();
-            const wFwd = Vector3.TransformNormal(Vector3.Forward(), wMat).normalize();
-
-            const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
-            const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
-            const rPole = rArmAbs.add(npcRight.scale(0.34)).add(new Vector3(0, -0.34, 0));
-            const lPole = lArmAbs.add(npcRight.scale(-0.34)).add(new Vector3(0, -0.34, 0));
-
-            if (isAk) {
-              const rPalmWorld = Vector3.TransformCoordinates(new Vector3(0.018, -0.018, -0.052), wMat);
-              const lPalmWorld = Vector3.TransformCoordinates(new Vector3(-0.009, 0.027, 0.285), wMat);
-
-              solveTwoBoneArmIK(
-                npc.instance.joints.rightIK,
-                rPalmWorld,
-                0.095,
-                rPole,
-                wFwd.scale(0.88).add(wUp.scale(-0.46)),
-                wRight.scale(-0.96).add(wUp.scale(0.25)),
-                1.18,
-                0.56,
-                0.58
-              );
-              solveTwoBoneArmIK(
-                npc.instance.joints.leftIK,
-                lPalmWorld,
-                0.092,
-                lPole,
-                wRight.scale(0.95).add(wUp.scale(0.26)).add(wFwd.scale(0.15)),
-                wUp.scale(0.92).add(wRight.scale(0.38)),
-                0.72,
-                0.68,
-                0.56
-              );
-            } else {
-              const rPalmWorld = Vector3.TransformCoordinates(new Vector3(0.024, -0.008, -0.022), wMat);
-              const lPalmWorld = Vector3.TransformCoordinates(new Vector3(-0.028, -0.020, -0.002), wMat);
-
-              solveTwoBoneArmIK(
-                npc.instance.joints.rightIK,
-                rPalmWorld,
-                0.095,
-                rPole,
-                wFwd.scale(0.95).add(wUp.scale(-0.28)),
-                wRight.scale(-0.96).add(wUp.scale(0.25)),
-                1.18,
-                0.55,
-                0.58
-              );
-              solveTwoBoneArmIK(
-                npc.instance.joints.leftIK,
-                lPalmWorld,
-                0.092,
-                lPole,
-                wRight.scale(0.80).add(wFwd.scale(0.56)).add(wUp.scale(-0.18)),
-                wRight.scale(0.88).add(wUp.scale(0.45)),
-                0.92,
-                0.92,
-                0.56
-              );
+          const flinchStrength = npc.flinchTimer > 0 ? npc.flinchTimer / 0.34 : 0;
+          animateSoldierPose(
+            npc.instance,
+            clampedDt,
+            npcSpeed,
+            npc.stridePhase,
+            npc.crawlPhase,
+            npc.crouching,
+            false,
+            false,
+            0,
+            elapsedSec,
+            headScan,
+            npc.aimPitch,
+            flinchStrength,
+            npc.recoilKick,
+            npc.status,
+            npc.deathDir,
+            npc.phaseOffset,
+            npc.injuredSide,
+            {
+              deathProgress: npc.deathProgress,
+              fallPitchDir: npc.fallPitchDir,
+              headOffP: npc.hitHeadOffP,
+              headOffR: npc.hitHeadOffR,
+              torsoOffP: npc.hitTorsoOffP,
+              torsoOffR: npc.hitTorsoOffR,
+              limbOffL: npc.hitLimbOffL,
+              limbOffR: npc.hitLimbOffR,
             }
+          );
+
+          // Enforce floor & wall collision across live skeleton bones so bodies never clip through ground or walls
+          conformNpcToTerrainAndWalls(npc, world);
+
+          // Wait until fallen body/head actually hits the ground before spawning gore & expanding blood pool directly beneath the fallen wound/head
+          if (npc.instance.downBlend >= 0.78 && (npc.status !== 'dead' || npc.deathProgress >= 0.74)) {
+            if (npc.pendingHeadGore) {
+              npc.pendingHeadGore = false;
+              spawnHeadshotGore(npc);
+            } else if (npc.status === 'dead') {
+              ensureBloodPool(npc, npc.fatalZone === 'head' ? 0.92 : 0.72);
+            } else if (npc.status === 'downed') {
+              ensureBloodPool(npc, 0.56);
+            }
+          }
+
+          // Palm-Anchored Dual-Handed IK Weapon Mount for 3.glb NPCs
+          const held = npc.instance.heldWeapon;
+          if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
+            npc.instance.root.computeWorldMatrix(true);
+            const db = npc.instance.downBlend;
+
+            if (db > 0.05) {
+              // Drop weapon cleanly onto ground beside fallen soldier
+              const fwdX = Math.sin(npc.yaw);
+              const fwdZ = Math.cos(npc.yaw);
+              const rgtX = Math.cos(npc.yaw);
+              const rgtZ = -Math.sin(npc.yaw);
+              const wx = npc.x + rgtX * 0.38 + fwdX * 0.25;
+              const wz = npc.z + rgtZ * 0.38 + fwdZ * 0.25;
+              const wy = world.getGroundHeight(wx, wz) + 0.05;
+              held.root.position.set(wx, wy, wz);
+              held.root.rotationQuaternion = Quaternion.FromEulerAngles(0, npc.yaw + 0.5, Math.PI / 2);
+            } else {
+              const npcFwd = new Vector3(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
+              const npcRight = new Vector3(Math.cos(npc.yaw), 0, -Math.sin(npc.yaw));
+              const crouchH = npc.instance.crouchBlend * 0.38;
+              const recoilZ = npc.recoilKick * 0.045;
+              const gaitBob = npcSpeed > 0.2 ? Math.abs(Math.sin(npc.stridePhase)) * 0.025 : 0;
+
+              const isAk = held.weaponId === 'ak47';
+              const mountPos = new Vector3(npc.x, npc.y + (isAk ? 1.24 : 1.28) - crouchH - gaitBob, npc.z)
+                .add(npcRight.scale(isAk ? 0.11 : 0.08))
+                .add(npcFwd.scale((isAk ? 0.26 : 0.38) - recoilZ));
+
+              const aimDir = new Vector3(
+                Math.sin(npc.yaw - (isAk ? 0.06 : 0.02)),
+                -npc.aimPitch - 0.04 + npc.recoilKick * 0.09,
+                Math.cos(npc.yaw - (isAk ? 0.06 : 0.02))
+              ).normalize();
+
+              held.root.position.copyFrom(mountPos);
+              held.root.rotationQuaternion = Quaternion.FromLookDirectionLH(aimDir, Vector3.Up());
+              held.root.computeWorldMatrix(true);
+
+              const wMat = held.root.getWorldMatrix();
+              const wRight = Vector3.TransformNormal(Vector3.Right(), wMat).normalize();
+              const wUp = Vector3.TransformNormal(Vector3.Up(), wMat).normalize();
+              const wFwd = Vector3.TransformNormal(Vector3.Forward(), wMat).normalize();
+
+              const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
+              const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
+              const rPole = rArmAbs.add(npcRight.scale(0.34)).add(new Vector3(0, -0.34, 0));
+              const lPole = lArmAbs.add(npcRight.scale(-0.34)).add(new Vector3(0, -0.34, 0));
+
+              if (isAk) {
+                const rPalmWorld = Vector3.TransformCoordinates(new Vector3(0.018, -0.018, -0.052), wMat);
+                const lPalmWorld = Vector3.TransformCoordinates(new Vector3(-0.009, 0.027, 0.285), wMat);
+
+                solveTwoBoneArmIK(
+                  npc.instance.joints.rightIK,
+                  rPalmWorld,
+                  0.095,
+                  rPole,
+                  wFwd.scale(0.88).add(wUp.scale(-0.46)),
+                  wRight.scale(-0.96).add(wUp.scale(0.25)),
+                  1.18,
+                  0.56,
+                  0.58
+                );
+                solveTwoBoneArmIK(
+                  npc.instance.joints.leftIK,
+                  lPalmWorld,
+                  0.092,
+                  lPole,
+                  wRight.scale(0.95).add(wUp.scale(0.26)).add(wFwd.scale(0.15)),
+                  wUp.scale(0.92).add(wRight.scale(0.38)),
+                  0.72,
+                  0.68,
+                  0.56
+                );
+              } else {
+                const rPalmWorld = Vector3.TransformCoordinates(new Vector3(0.024, -0.008, -0.022), wMat);
+                const lPalmWorld = Vector3.TransformCoordinates(new Vector3(-0.028, -0.020, -0.002), wMat);
+
+                solveTwoBoneArmIK(
+                  npc.instance.joints.rightIK,
+                  rPalmWorld,
+                  0.095,
+                  rPole,
+                  wFwd.scale(0.95).add(wUp.scale(-0.28)),
+                  wRight.scale(-0.96).add(wUp.scale(0.25)),
+                  1.18,
+                  0.55,
+                  0.58
+                );
+                solveTwoBoneArmIK(
+                  npc.instance.joints.leftIK,
+                  lPalmWorld,
+                  0.092,
+                  lPole,
+                  wRight.scale(0.80).add(wFwd.scale(0.56)).add(wUp.scale(-0.18)),
+                  wRight.scale(0.88).add(wUp.scale(0.45)),
+                  0.92,
+                  0.92,
+                  0.56
+                );
+              }
+            }
+          }
+
+          // Mark fully settled corpses so subsequent frames skip skeletal animation & terrain bone probing
+          if (
+            npc.status === 'dead' &&
+            npc.deathProgress >= 1 &&
+            npc.instance.downBlend > 0.995 &&
+            !npc.pendingHeadGore &&
+            Math.abs(npc.hitHeadVelP) + Math.abs(npc.hitHeadOffP) +
+              Math.abs(npc.hitTorsoVelP) + Math.abs(npc.hitTorsoOffP) +
+              Math.abs(npc.hitLimbVelL) + Math.abs(npc.hitLimbVelR) +
+              Math.abs(npc.hitSlideVx) + Math.abs(npc.hitSlideVz) <
+              0.002
+          ) {
+            npc.settledDead = true;
           }
         }
 
@@ -4014,7 +4306,7 @@ export function createSoldierSystem(
           if (inFront && camDist < 55) {
             const dir = toHead.scale(1 / camDist);
             const ray = new Ray(camera.position, dir, Math.max(0.1, camDist - 0.32));
-            const hit = scene.pickWithRay(ray);
+            const hit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
             const occluded = Boolean(hit && hit.hit && hit.distance < camDist - 0.38);
 
             if (!occluded) {
@@ -4042,6 +4334,14 @@ export function createSoldierSystem(
       disposed = true;
       clearVfx();
       muzzleLight.dispose();
+      tracerMaster.dispose();
+      bloodPuffMaster.dispose();
+      dustPuffMaster.dispose();
+      bloodDropMaster.dispose();
+      flashCoreMaster.dispose();
+      flashJetMaster.dispose();
+      shellMaster.dispose();
+      smokeMaster.dispose();
       tracerMat.dispose();
       bloodMat.dispose();
       bloodPoolMat.dispose();
@@ -4049,6 +4349,8 @@ export function createSoldierSystem(
       goreChunkMat.dispose();
       dustMat.dispose();
       muzzleFlashMat.dispose();
+      brassMat.dispose();
+      smokeMat.dispose();
       playerBody?.dispose();
       playerBody = null;
       fpArms?.dispose();

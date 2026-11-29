@@ -370,6 +370,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
   let baseBunkerIntensity = 5;
 
+  // Disable automatic pointer-move scene picking (prevents costly raycasts every mouse movement)
+  scene.skipPointerMovePicking = true;
+  scene.constantlyUpdateMeshUnderPointer = false;
+
   // 1. Lighting Rig + Procedural Overcast IBL Environment for realistic soldier PBR shading
   const hemiLight = new HemisphericLight('hemiFill', new Vector3(0.05, 1, -0.15), scene);
   const sunLight = new DirectionalLight('sunKey', new Vector3(-0.52, -0.76, 0.36).normalize(), scene);
@@ -595,6 +599,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   terrainMesh.material = terrainMat;
   terrainMesh.receiveShadows = true;
+  terrainMesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+  terrainMesh.doNotSyncBoundingInfo = true;
   terrainMesh.freezeWorldMatrix();
   disposableNodes.push(terrainMesh);
 
@@ -615,7 +621,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const skirt = MeshBuilder.CreateGround(name, { width: w, height: h, subdivisions: 1 }, scene);
     skirt.position.set(sx, -0.05, sz);
     skirt.material = skirtMat;
+    skirt.isPickable = false;
     skirt.receiveShadows = false;
+    skirt.doNotSyncBoundingInfo = true;
     skirt.freezeWorldMatrix();
     disposableNodes.push(skirt);
   });
@@ -712,14 +720,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     yCenter: number,
     z: number,
     mat: PBRMaterial,
-    castShadow = true
+    castShadow = true,
+    mergeCollector?: Mesh[]
   ): Mesh => {
     const box = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
     box.position.set(x, yCenter, z);
-    box.material = mat;
-    box.receiveShadows = true;
-    box.freezeWorldMatrix();
-    if (castShadow) shadowGen.addShadowCaster(box, false);
     colliders.push({
       minX: x - w / 2,
       maxX: x + w / 2,
@@ -728,11 +733,22 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       minZ: z - d / 2,
       maxZ: z + d / 2,
     });
+    if (mergeCollector) {
+      box.computeWorldMatrix(true);
+      mergeCollector.push(box);
+      return box;
+    }
+    box.material = mat;
+    box.receiveShadows = true;
+    box.doNotSyncBoundingInfo = true;
+    box.freezeWorldMatrix();
+    if (castShadow) shadowGen.addShadowCaster(box, false);
     disposableNodes.push(box);
     return box;
   };
 
-  // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters
+  // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters (Merged single draw call)
+  const puddleParts: Mesh[] = [];
   craters.forEach((c, idx) => {
     if (!c.hasPuddle) return;
     const centerY = getGroundHeight(c.x, c.z);
@@ -743,52 +759,39 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     );
     puddle.rotation.x = Math.PI / 2;
     puddle.position.set(c.x, centerY + 0.08, c.z);
-    puddle.material = puddleMat;
-    puddle.receiveShadows = true;
-    puddle.freezeWorldMatrix();
-    disposableNodes.push(puddle);
+    puddle.computeWorldMatrix(true);
+    puddleParts.push(puddle);
   });
+  if (puddleParts.length > 0) {
+    const puddlesMerged = Mesh.MergeMeshes(puddleParts, true, true, undefined, false, false)!;
+    puddlesMerged.name = 'mudPuddlesMerged';
+    puddlesMerged.material = puddleMat;
+    puddlesMerged.isPickable = false;
+    puddlesMerged.receiveShadows = true;
+    puddlesMerged.doNotSyncBoundingInfo = true;
+    puddlesMerged.freezeWorldMatrix();
+    disposableNodes.push(puddlesMerged);
+  }
 
-  // 5. Duckboards, Shoring Posts & Corrugated Revetment Walls (Zero Junction Collisions & Zero Floating)
-  const duckboardMaster = MeshBuilder.CreateBox(
-    'duckboardMaster',
-    { width: 0.96, height: 0.06, depth: 1.38 },
-    scene
-  );
-  duckboardMaster.material = woodMat;
-  duckboardMaster.isVisible = false;
-
-  const postMaster = MeshBuilder.CreateBox(
-    'shoringPostMaster',
-    { width: 0.14, height: 2.05, depth: 0.14 },
-    scene
-  );
-  postMaster.material = woodMat;
-  postMaster.isVisible = false;
-
-  const revetmentMaster = MeshBuilder.CreateBox(
-    'revetmentMaster',
-    { width: 0.06, height: 1.45, depth: 1.45 },
-    scene
-  );
-  revetmentMaster.material = corrugatedMat;
-  revetmentMaster.isVisible = false;
-
+  // 5. Duckboards, Flush Shoring Posts & Corrugated Revetment Walls (Merged into static draw calls)
   const isInsideOtherTrench = (px: number, pz: number, selfSeg: TrenchSegment): boolean => {
     for (const other of trenches) {
       if (other === selfSeg) continue;
-      if (distToSegment(px, pz, other.ax, other.az, other.bx, other.bz).dist < other.halfWidth + 0.25) {
+      if (distToSegment(px, pz, other.ax, other.az, other.bx, other.bz).dist < other.halfWidth + 0.35) {
         return true;
       }
     }
     for (const r of ramps) {
-      if (distToSegment(px, pz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + 0.35) {
+      if (distToSegment(px, pz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + 0.45) {
         return true;
       }
     }
     return false;
   };
 
+  const duckboardParts: Mesh[] = [];
+  const postParts: Mesh[] = [];
+  const revetmentParts: Mesh[] = [];
   let dbIdx = 0;
   let postIdx = 0;
   let revIdx = 0;
@@ -822,35 +825,46 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const hFront = getGroundHeight(px + dirX * 0.55, pz + dirZ * 0.55);
       const hBack = getGroundHeight(px - dirX * 0.55, pz - dirZ * 0.55);
 
-      // Anchor plank flush to lowest contact point so edges never hover
-      if (Math.abs(hFront - hBack) < 0.25) {
-        const plank = duckboardMaster.createInstance(`db_${dbIdx++}`);
-        plank.position.set(px, Math.min(hCenter, hFront, hBack) + 0.025, pz);
+      // Anchor duckboard plank flush to floor so trench path stays completely flat & unobstructed
+      if (Math.abs(hFront - hBack) < 0.22) {
+        const plank = MeshBuilder.CreateBox(
+          `db_${dbIdx++}`,
+          { width: 0.92, height: 0.05, depth: 1.36 },
+          scene
+        );
+        plank.position.set(px, Math.min(hCenter, hFront, hBack) + 0.018, pz);
         plank.rotation.set(Math.atan2(hBack - hFront, 1.1), angle, 0);
-        plank.receiveShadows = true;
-        plank.freezeWorldMatrix();
+        plank.computeWorldMatrix(true);
+        duckboardParts.push(plank);
       }
 
-      // Place side posts + corrugated wall revetment ONLY where wall isn't intersecting another trench
-      const offsetW = seg.halfWidth - 0.02;
+      // Place wall posts + corrugated revetment flush OUTSIDE walkway width
+      const offsetW = seg.halfWidth + 0.06;
       const lx = px + nx * offsetW;
       const lz = pz + nz * offsetW;
       if (!isInsideOtherTrench(lx, lz, seg)) {
         const ly = getGroundHeight(lx, lz);
         if (i % 2 === 0) {
-          const postL = postMaster.createInstance(`post_${postIdx++}`);
-          postL.position.set(lx, ly + 0.38, lz);
+          const postL = MeshBuilder.CreateBox(
+            `post_${postIdx++}`,
+            { width: 0.13, height: 1.95, depth: 0.13 },
+            scene
+          );
+          postL.position.set(lx, ly + 0.34, lz);
           postL.rotation.y = angle;
-          postL.receiveShadows = true;
-          postL.freezeWorldMatrix();
-          shadowGen.addShadowCaster(postL, false);
+          postL.computeWorldMatrix(true);
+          postParts.push(postL);
         }
         if (i % 3 === 1) {
-          const revL = revetmentMaster.createInstance(`rev_${revIdx++}`);
-          revL.position.set(lx + nx * 0.05, hCenter + 0.62, lz + nz * 0.05);
+          const revL = MeshBuilder.CreateBox(
+            `rev_${revIdx++}`,
+            { width: 0.06, height: 1.45, depth: 1.45 },
+            scene
+          );
+          revL.position.set(lx + nx * 0.04, hCenter + 0.62, lz + nz * 0.04);
           revL.rotation.y = angle;
-          revL.receiveShadows = true;
-          revL.freezeWorldMatrix();
+          revL.computeWorldMatrix(true);
+          revetmentParts.push(revL);
         }
       }
 
@@ -859,22 +873,57 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       if (!isInsideOtherTrench(rx, rz, seg)) {
         const ry = getGroundHeight(rx, rz);
         if (i % 2 === 0) {
-          const postR = postMaster.createInstance(`post_${postIdx++}`);
-          postR.position.set(rx, ry + 0.38, rz);
+          const postR = MeshBuilder.CreateBox(
+            `post_${postIdx++}`,
+            { width: 0.13, height: 1.95, depth: 0.13 },
+            scene
+          );
+          postR.position.set(rx, ry + 0.34, rz);
           postR.rotation.y = angle;
-          postR.receiveShadows = true;
-          postR.freezeWorldMatrix();
-          shadowGen.addShadowCaster(postR, false);
+          postR.computeWorldMatrix(true);
+          postParts.push(postR);
         }
         if (i % 3 === 2) {
-          const revR = revetmentMaster.createInstance(`rev_${revIdx++}`);
-          revR.position.set(rx - nx * 0.05, hCenter + 0.62, rz - nz * 0.05);
+          const revR = MeshBuilder.CreateBox(
+            `rev_${revIdx++}`,
+            { width: 0.06, height: 1.45, depth: 1.45 },
+            scene
+          );
+          revR.position.set(rx - nx * 0.04, hCenter + 0.62, rz - nz * 0.04);
           revR.rotation.y = angle;
-          revR.receiveShadows = true;
-          revR.freezeWorldMatrix();
+          revR.computeWorldMatrix(true);
+          revetmentParts.push(revR);
         }
       }
     }
+  }
+
+  if (duckboardParts.length > 0) {
+    const duckboardsMerged = Mesh.MergeMeshes(duckboardParts, true, true, undefined, false, false)!;
+    duckboardsMerged.name = 'duckboardsMerged';
+    duckboardsMerged.material = woodMat;
+    duckboardsMerged.receiveShadows = true;
+    duckboardsMerged.doNotSyncBoundingInfo = true;
+    duckboardsMerged.freezeWorldMatrix();
+    disposableNodes.push(duckboardsMerged);
+  }
+  if (postParts.length > 0) {
+    const shoringPostsMerged = Mesh.MergeMeshes(postParts, true, true, undefined, false, false)!;
+    shoringPostsMerged.name = 'shoringPostsMerged';
+    shoringPostsMerged.material = woodMat;
+    shoringPostsMerged.receiveShadows = true;
+    shoringPostsMerged.doNotSyncBoundingInfo = true;
+    shoringPostsMerged.freezeWorldMatrix();
+    disposableNodes.push(shoringPostsMerged);
+  }
+  if (revetmentParts.length > 0) {
+    const revetmentsMerged = Mesh.MergeMeshes(revetmentParts, true, true, undefined, false, false)!;
+    revetmentsMerged.name = 'revetmentsMerged';
+    revetmentsMerged.material = corrugatedMat;
+    revetmentsMerged.receiveShadows = true;
+    revetmentsMerged.doNotSyncBoundingInfo = true;
+    revetmentsMerged.freezeWorldMatrix();
+    disposableNodes.push(revetmentsMerged);
   }
 
   // 6. Covered Timber Dugout Bunker (Rear Trench x: -11..-4, z: -18)
@@ -888,6 +937,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const bunkerLampMesh = MeshBuilder.CreateBox('bunkerLamp', { width: 0.24, height: 0.10, depth: 0.24 }, scene);
   bunkerLampMesh.position.set(-7.5, bunkerFloorY + 1.38, -18.0);
   bunkerLampMesh.material = bunkerLampMat;
+  bunkerLampMesh.isPickable = false;
+  bunkerLampMesh.doNotSyncBoundingInfo = true;
   bunkerLampMesh.freezeWorldMatrix();
   disposableNodes.push(bunkerLampMesh);
 
@@ -896,11 +947,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   bunkerLight.range = 14;
   bunkerLight.intensity = 5;
 
-  // 7. Grounded Sandbag Firing Positions (bottom course embedded -0.10m below min ground height)
-  const sandbagMaster = MeshBuilder.CreateBox('sandbagMaster', { width: 0.72, height: 0.24, depth: 0.38 }, scene);
-  sandbagMaster.material = sandbagMat;
-  sandbagMaster.isVisible = false;
-
+  // 7. Grounded Sandbag Firing Positions (Merged into 1 static mesh + colliders)
   const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
     { x: -12, z: 3.3, rotY: 0.2, rows: 3 },
     { x: -4.8, z: 2.5, rotY: -0.12, rows: 3 },
@@ -910,12 +957,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     { x: -3.5, z: 36.2, rotY: 0.15, rows: 3 },
   ];
 
+  const sandbagParts: Mesh[] = [];
   let sbIdx = 0;
   sandbagClusters.forEach((cl) => {
     const baseY = minGroundInRadius(cl.x, cl.z, 0.9);
     for (let r = 0; r < cl.rows; r++) {
       for (let k = -1; k <= 1; k++) {
-        const bag = sandbagMaster.createInstance(`sb_${sbIdx++}`);
+        const bag = MeshBuilder.CreateBox(
+          `sb_${sbIdx++}`,
+          { width: 0.72, height: 0.24, depth: 0.38 },
+          scene
+        );
         const off = k * 0.68 + (r % 2) * 0.18;
         bag.position.set(
           cl.x + Math.cos(cl.rotY) * off,
@@ -923,9 +975,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           cl.z - Math.sin(cl.rotY) * off
         );
         bag.rotation.y = cl.rotY;
-        bag.receiveShadows = true;
-        bag.freezeWorldMatrix();
-        shadowGen.addShadowCaster(bag, false);
+        bag.computeWorldMatrix(true);
+        sandbagParts.push(bag);
       }
     }
     colliders.push({
@@ -937,8 +988,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       maxZ: cl.z + 0.45,
     });
   });
+  if (sandbagParts.length > 0) {
+    const sandbagsMerged = Mesh.MergeMeshes(sandbagParts, true, true, undefined, false, false)!;
+    sandbagsMerged.name = 'sandbagsMerged';
+    sandbagsMerged.material = sandbagMat;
+    sandbagsMerged.receiveShadows = true;
+    sandbagsMerged.doNotSyncBoundingInfo = true;
+    sandbagsMerged.freezeWorldMatrix();
+    shadowGen.addShadowCaster(sandbagsMerged, false);
+    disposableNodes.push(sandbagsMerged);
+  }
 
-  // 8. Shattered Brick & Concrete Building Ruins (Deep -0.8m foundation + jagged brickwork + rebar + rubble)
+  // 8. Shattered Brick & Concrete Building Ruins (Merged into 1 static mesh + individual colliders)
+  const brickParts: Mesh[] = [];
   const ruinsMinY = minGroundInRadius(9.5, 29.5, 4.5);
   const addRuinedWall = (
     name: string,
@@ -950,14 +1012,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ) => {
     const bottomY = ruinsMinY - 0.85;
     const h = topY - bottomY;
-    addSolidBox(name, w, h, d, x, bottomY + h * 0.5, z, brickMat);
+    addSolidBox(name, w, h, d, x, bottomY + h * 0.5, z, brickMat, true, brickParts);
   };
 
   // Front masonry wall with open doorway at x: 8.7..11.1
   addRuinedWall('ruinFrontL', 3.4, ruinsMinY + 3.4, 0.55, 7.0, 26.2);
   addRuinedWall('ruinFrontLTooth', 1.4, ruinsMinY + 4.1, 0.55, 6.0, 26.2);
   addRuinedWall('ruinFrontR', 2.8, ruinsMinY + 2.7, 0.55, 12.6, 26.2);
-  addSolidBox('ruinLintel', 2.8, 0.75, 0.55, 9.9, ruinsMinY + 2.85, 26.2, brickMat);
+  addSolidBox('ruinLintel', 2.8, 0.75, 0.55, 9.9, ruinsMinY + 2.85, 26.2, brickMat, true, brickParts);
 
   // Side stepped broken walls
   addRuinedWall('ruinWestA', 0.55, ruinsMinY + 4.0, 4.4, 5.5, 28.4);
@@ -965,31 +1027,31 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   addRuinedWall('ruinEastA', 0.55, ruinsMinY + 3.1, 4.8, 13.8, 28.8);
   addRuinedWall('ruinBack', 4.6, ruinsMinY + 2.3, 0.55, 7.8, 33.6);
 
-  // Protruding bent rusted rebar rods & fallen roof timber inside ruins
+  // Protruding bent rusted rebar rods (merged)
   const rebarCoords: Array<[number, number, number, number]> = [
     [6.6, ruinsMinY + 4.1, 26.2, 0.35],
     [7.2, ruinsMinY + 3.5, 26.2, -0.45],
     [12.4, ruinsMinY + 2.8, 26.2, 0.5],
     [5.5, ruinsMinY + 4.0, 29.5, -0.35],
   ];
+  const rebarParts: Mesh[] = [];
   rebarCoords.forEach(([rx, ry, rz, tilt], idx) => {
     const rod = MeshBuilder.CreateCylinder(`rebar_${idx}`, { diameter: 0.04, height: 1.1, tessellation: 5 }, scene);
     rod.position.set(rx, ry + 0.35, rz);
     rod.rotation.set(tilt, 0, tilt * 0.6);
-    rod.material = rustySteelMat;
-    rod.freezeWorldMatrix();
-    disposableNodes.push(rod);
+    rod.computeWorldMatrix(true);
+    rebarParts.push(rod);
   });
-
-  // Fallen charred timber beam resting diagonally inside ruins (anchored into floor & wall)
-  const beam = MeshBuilder.CreateBox('ruinCollapsedBeam', { width: 5.4, height: 0.32, depth: 0.36 }, scene);
-  beam.position.set(9.4, ruinsMinY + 0.85, 29.6);
-  beam.rotation.set(0.15, 0.24, -0.38);
-  beam.material = woodMat;
-  beam.receiveShadows = true;
-  beam.freezeWorldMatrix();
-  shadowGen.addShadowCaster(beam, false);
-  disposableNodes.push(beam);
+  if (rebarParts.length > 0) {
+    const rebarsMerged = Mesh.MergeMeshes(rebarParts, true, true, undefined, false, false)!;
+    rebarsMerged.name = 'rebarsMerged';
+    rebarsMerged.material = rustySteelMat;
+    rebarsMerged.isPickable = false;
+    rebarsMerged.receiveShadows = false;
+    rebarsMerged.doNotSyncBoundingInfo = true;
+    rebarsMerged.freezeWorldMatrix();
+    disposableNodes.push(rebarsMerged);
+  }
 
   // 9. Grounded Damaged Steel Lattice Pylon (Concrete Pier Footings + Single Merged Steel Truss!)
   const pylonX = -21;
@@ -1015,9 +1077,22 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       pylonX + ox,
       bottomY + (pierTop - bottomY) * 0.5,
       pylonZ + oz,
-      brickMat
+      brickMat,
+      true,
+      brickParts
     );
   });
+
+  if (brickParts.length > 0) {
+    const brickMerged = Mesh.MergeMeshes(brickParts, true, true, undefined, false, false)!;
+    brickMerged.name = 'ruinsAndPiersMerged';
+    brickMerged.material = brickMat;
+    brickMerged.receiveShadows = true;
+    brickMerged.doNotSyncBoundingInfo = true;
+    brickMerged.freezeWorldMatrix();
+    shadowGen.addShadowCaster(brickMerged, false);
+    disposableNodes.push(brickMerged);
+  }
 
   // Build unified tilted lattice tower from individual bars -> single MergeMeshes (ZERO child freeze bugs!)
   const pylonParts: Mesh[] = [];
@@ -1117,8 +1192,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     tree.scaling.set(scaleW, scaleH, scaleW);
     tree.rotation.set((rand() - 0.5) * 0.10, rand() * Math.PI * 2, (rand() - 0.5) * 0.10);
     tree.receiveShadows = true;
+    tree.doNotSyncBoundingInfo = true;
     tree.freezeWorldMatrix();
-    shadowGen.addShadowCaster(tree, false);
+    if (Math.abs(tx) < 34 && tz > -28 && tz < 46) {
+      shadowGen.addShadowCaster(tree, false);
+    }
 
     colliders.push({
       minX: tx - 0.24 * scaleW,
@@ -1131,24 +1209,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     placedTrees++;
   }
 
-  // 11. Dry Dead Grass / Root Tufts along Trench Lips & Crater Rims (matches Image 2!)
-  const tuftParts: Mesh[] = [];
-  for (let b = 0; b < 5; b++) {
-    const blade = MeshBuilder.CreateBox(
-      `blade_${b}`,
-      { width: 0.035, height: 0.42 + (b % 2) * 0.14, depth: 0.01 },
-      scene
-    );
-    const yaw = (b * Math.PI) / 5 + 0.2;
-    blade.position.set(Math.cos(yaw) * 0.05, 0.10, Math.sin(yaw) * 0.05);
-    blade.rotation.set(0.32 * (b % 2 === 0 ? 1 : -1), yaw, 0.24);
-    tuftParts.push(blade);
-  }
-  const grassMaster = Mesh.MergeMeshes(tuftParts, true, true, undefined, false, false)!;
-  grassMaster.name = 'dryGrassTuftMaster';
-  grassMaster.material = dryGrassMat;
-  grassMaster.isVisible = false;
-
+  // 11. Dry Dead Grass / Root Tufts along Trench Lips & Crater Rims (Merged single mesh, non-pickable)
+  const grassParts: Mesh[] = [];
   let tuftIdx = 0;
   for (const seg of trenches) {
     const dx = seg.bx - seg.ax;
@@ -1164,54 +1226,35 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const gz = seg.az + dz * t + nz * side * (seg.halfWidth + 0.55 + rand() * 0.45);
       if (isInsideOtherTrench(gx, gz, seg)) continue;
       const gy = getGroundHeight(gx, gz);
-      const tuft = grassMaster.createInstance(`tuft_${tuftIdx++}`);
-      tuft.position.set(gx, gy - 0.04, gz);
-      tuft.rotation.y = rand() * Math.PI * 2;
+      const baseYaw = rand() * Math.PI * 2;
       const sc = 0.75 + rand() * 0.65;
-      tuft.scaling.set(sc, sc, sc);
-      tuft.freezeWorldMatrix();
+      for (let b = 0; b < 5; b++) {
+        const blade = MeshBuilder.CreateBox(
+          `blade_${tuftIdx}_${b}`,
+          { width: 0.035 * sc, height: (0.42 + (b % 2) * 0.14) * sc, depth: 0.01 * sc },
+          scene
+        );
+        const yaw = baseYaw + (b * Math.PI) / 5 + 0.2;
+        blade.position.set(gx + Math.cos(yaw) * 0.05 * sc, gy - 0.04 + 0.10 * sc, gz + Math.sin(yaw) * 0.05 * sc);
+        blade.rotation.set(0.32 * (b % 2 === 0 ? 1 : -1), yaw, 0.24);
+        blade.computeWorldMatrix(true);
+        grassParts.push(blade);
+      }
+      tuftIdx++;
     }
   }
+  if (grassParts.length > 0) {
+    const grassMerged = Mesh.MergeMeshes(grassParts, true, true, undefined, false, false)!;
+    grassMerged.name = 'dryGrassTuftsMerged';
+    grassMerged.material = dryGrassMat;
+    grassMerged.isPickable = false;
+    grassMerged.receiveShadows = false;
+    grassMerged.doNotSyncBoundingInfo = true;
+    grassMerged.freezeWorldMatrix();
+    disposableNodes.push(grassMerged);
+  }
 
-  // 12. Fallen Shattered Logs (Two-Point Endpoint Grounding -> ZERO floating ends!)
-  const logProto = MeshBuilder.CreateCylinder(
-    'fallenLogProto',
-    { diameterTop: 0.24, diameterBottom: 0.34, height: 1.0, tessellation: 7 },
-    scene
-  );
-  logProto.rotation.x = Math.PI / 2; // Align cylinder axis along Z!
-  logProto.bakeCurrentTransformIntoVertices();
-  logProto.material = barkMat;
-  logProto.isVisible = false;
-
-  const fallenLogDefs: Array<{ x1: number; z1: number; x2: number; z2: number }> = [
-    { x1: -2.2, z1: -0.4, x2: 1.8, z2: 1.1 }, // Bridging right across main trench rim!
-    { x1: 3.1, z1: 5.2, x2: 6.8, z2: 8.1 },
-    { x1: -8.5, z1: 8.2, x2: -4.8, z2: 11.4 },
-    { x1: 1.8, z1: 19.8, x2: 5.8, z2: 22.6 },
-    { x1: -13.2, z1: 17.5, x2: -9.4, z2: 20.4 },
-  ];
-
-  fallenLogDefs.forEach((ld, idx) => {
-    const y1 = getGroundHeight(ld.x1, ld.z1);
-    const y2 = getGroundHeight(ld.x2, ld.z2);
-    const dx = ld.x2 - ld.x1;
-    const dz = ld.z2 - ld.z1;
-    const dy = y2 - y1;
-    const horizLen = Math.hypot(dx, dz);
-    const fullLen = Math.hypot(horizLen, dy);
-
-    const log = logProto.createInstance(`fallenLog_${idx}`);
-    log.position.set((ld.x1 + ld.x2) * 0.5, (y1 + y2) * 0.5 + 0.04, (ld.z1 + ld.z2) * 0.5);
-    log.scaling.z = fullLen;
-    log.rotation.y = Math.atan2(dx, dz);
-    log.rotation.x = -Math.atan2(dy, horizLen);
-    log.receiveShadows = true;
-    log.freezeWorldMatrix();
-    shadowGen.addShadowCaster(log, false);
-  });
-
-  // 13. Barbed-Wire Entanglements & Supply Crates (Grounded cleanly)
+  // 12. Barbed-Wire Entanglements in No Man's Land (Trench paths & crates cleared for clean movement)
   const wireMaster = buildBarbedWireUnit(woodMat, rustySteelMat, scene);
   wireMaster.material = rustySteelMat;
 
@@ -1233,6 +1276,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     wInst.position.set(wp.x, wy, wp.z);
     wInst.rotation.y = wp.yaw;
     wInst.receiveShadows = true;
+    wInst.doNotSyncBoundingInfo = true;
     wInst.freezeWorldMatrix();
     shadowGen.addShadowCaster(wInst, false);
 
@@ -1246,19 +1290,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     });
   });
 
-  // Wooden Ammo/Supply Crates inside trenches (sunk -0.05m so never floating)
-  const cratePositions: Array<[number, number]> = [
-    [-1.25, -14.5],
-    [-6.2, -17.5],
-    [7.2, -0.75],
-    [-15.5, 3.55],
-  ];
-  cratePositions.forEach(([cx, cz], idx) => {
-    const cy = minGroundInRadius(cx, cz, 0.3);
-    addSolidBox(`ammoCrate_${idx}`, 0.72, 0.52, 0.52, cx, cy + 0.21, cz, crateMat);
-  });
-
-  // 14. Subtle Drifting Ash & Dust Motes
+  // 13. Subtle Drifting Ash & Dust Motes
   const dustTex = new DynamicTexture('ashSpeckTex', { width: 32, height: 32 }, scene, false);
   const dctx = dustTex.getContext() as unknown as CanvasRenderingContext2D;
   const grad = dctx.createRadialGradient(16, 16, 1, 16, 16, 15);
@@ -1269,7 +1301,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   dustTex.hasAlpha = true;
   dustTex.update();
 
-  const ashParticles = new ParticleSystem('battlefieldAsh', 140, scene);
+  const ashParticles = new ParticleSystem('battlefieldAsh', 85, scene);
   ashParticles.particleTexture = dustTex;
   ashParticles.emitter = new Vector3(0, 1.4, 14);
   ashParticles.minEmitBox = new Vector3(-26, -1.5, -24);
@@ -1278,7 +1310,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ashParticles.maxSize = 0.075;
   ashParticles.minLifeTime = 4.0;
   ashParticles.maxLifeTime = 8.0;
-  ashParticles.emitRate = 24;
+  ashParticles.emitRate = 15;
   ashParticles.gravity = new Vector3(0.45, -0.06, 0.22);
   ashParticles.minEmitPower = 0.2;
   ashParticles.maxEmitPower = 0.65;

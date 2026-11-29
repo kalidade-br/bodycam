@@ -125,7 +125,8 @@ export function BodycamViewport({
       {
         onPlayerHit: (damage, fromX, fromZ) => player.applyIncomingHit(damage, fromX, fromZ),
         onPlayerSuppression: (amount) => player.applySuppression(amount),
-        onPlayerRecoil: (pitchKick, yawKick) => player.addWeaponRecoil(pitchKick, yawKick),
+        onPlayerRecoil: (pitchKick, yawKick, rollKick, climbFraction) =>
+          player.addWeaponRecoil(pitchKick, yawKick, rollKick, climbFraction),
       }
     );
     soldierSystemRef.current = soldierSystem;
@@ -189,7 +190,9 @@ export function BodycamViewport({
         elapsedSec,
         player.getBodyState(),
         player.camera,
-        player.wantsFire()
+        player.wantsFire(),
+        player.hasBufferedShotTap(),
+        () => player.consumeBufferedShotTap()
       );
       postProcess.update(
         elapsedSec,
