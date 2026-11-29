@@ -17,12 +17,58 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uIrMode;
   uniform vec2 uTexelSize;
 
-  // Up to 5 real-time soldier face privacy censor blurs: vec4(u, v, radius, active)
-  uniform vec4 uBlur0;
-  uniform vec4 uBlur1;
-  uniform vec4 uBlur2;
-  uniform vec4 uBlur3;
-  uniform vec4 uBlur4;
+  // Up to 24 real-time censorship capsules:
+  // uBlurSegK  = vec4(u1, v1, u2, v2)
+  // uBlurMetaK = vec4(r1, r2, mode, 0.0) where mode: 0 = off, 1 = face privacy, 2 = strong color-preserving graphic blur
+  uniform vec4 uBlurSeg0;
+  uniform vec4 uBlurSeg1;
+  uniform vec4 uBlurSeg2;
+  uniform vec4 uBlurSeg3;
+  uniform vec4 uBlurSeg4;
+  uniform vec4 uBlurSeg5;
+  uniform vec4 uBlurSeg6;
+  uniform vec4 uBlurSeg7;
+  uniform vec4 uBlurSeg8;
+  uniform vec4 uBlurSeg9;
+  uniform vec4 uBlurSeg10;
+  uniform vec4 uBlurSeg11;
+  uniform vec4 uBlurSeg12;
+  uniform vec4 uBlurSeg13;
+  uniform vec4 uBlurSeg14;
+  uniform vec4 uBlurSeg15;
+  uniform vec4 uBlurSeg16;
+  uniform vec4 uBlurSeg17;
+  uniform vec4 uBlurSeg18;
+  uniform vec4 uBlurSeg19;
+  uniform vec4 uBlurSeg20;
+  uniform vec4 uBlurSeg21;
+  uniform vec4 uBlurSeg22;
+  uniform vec4 uBlurSeg23;
+
+  uniform vec4 uBlurMeta0;
+  uniform vec4 uBlurMeta1;
+  uniform vec4 uBlurMeta2;
+  uniform vec4 uBlurMeta3;
+  uniform vec4 uBlurMeta4;
+  uniform vec4 uBlurMeta5;
+  uniform vec4 uBlurMeta6;
+  uniform vec4 uBlurMeta7;
+  uniform vec4 uBlurMeta8;
+  uniform vec4 uBlurMeta9;
+  uniform vec4 uBlurMeta10;
+  uniform vec4 uBlurMeta11;
+  uniform vec4 uBlurMeta12;
+  uniform vec4 uBlurMeta13;
+  uniform vec4 uBlurMeta14;
+  uniform vec4 uBlurMeta15;
+  uniform vec4 uBlurMeta16;
+  uniform vec4 uBlurMeta17;
+  uniform vec4 uBlurMeta18;
+  uniform vec4 uBlurMeta19;
+  uniform vec4 uBlurMeta20;
+  uniform vec4 uBlurMeta21;
+  uniform vec4 uBlurMeta22;
+  uniform vec4 uBlurMeta23;
 
   float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -48,37 +94,101 @@ const BODYCAM_FRAGMENT_SHADER = `
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
   }
 
-  // Strong Bodycam facial privacy blur (coarse mosaic + frosted smear covering full face)
-  vec3 sampleHeavyBlur(vec2 uv, vec4 blurBox, vec3 baseColor) {
-    if (blurBox.w < 0.5) return baseColor;
-    vec2 delta = (uv - blurBox.xy) * vec2(uAspect * 0.96, 0.84);
-    float dist = length(delta);
-    float r = blurBox.z;
-    if (dist > r) return baseColor;
+  void evalBlurCapsule(
+    vec2 uv,
+    vec4 seg,
+    vec4 meta,
+    inout float faceMask,
+    inout float faceR,
+    inout float bodyMask,
+    inout float bodyR
+  ) {
+    if (meta.z < 0.5) return;
+    vec2 p1 = seg.xy;
+    vec2 p2 = seg.zw;
+    vec2 pa = (uv - p1) * vec2(uAspect, 1.0);
+    vec2 ba = (p2 - p1) * vec2(uAspect, 1.0);
+    float baLenSq = dot(ba, ba);
+    float h = baLenSq > 0.000001 ? clamp(dot(pa, ba) / baLenSq, 0.0, 1.0) : 0.0;
+    float dist = length(pa - ba * h);
+    float r = mix(meta.x, meta.y, h);
+    if (dist >= r) return;
 
-    float mask = smoothstep(r, r * 0.28, dist);
+    if (meta.z < 1.5) {
+      float m = smoothstep(r, r * 0.30, dist);
+      if (m > faceMask) {
+        faceMask = m;
+        faceR = max(faceR, r);
+      }
+    } else {
+      float m = smoothstep(r, r * 0.44, dist);
+      if (m > bodyMask) {
+        bodyMask = m;
+        bodyR = max(bodyR, r);
+      }
+    }
+  }
 
-    // Coarse pixelation block grid + wide multi-sample smear for complete anonymity
-    float block = clamp(r * 0.44, 0.0055, 0.022);
+  // Strong face privacy blur (pixel mosaic + frosted anonymity)
+  vec3 applyFacePrivacyBlur(vec2 uv, float r, float mask, vec3 baseColor) {
+    float block = clamp(r * 0.38, 0.0055, 0.020);
     vec2 blockGrid = vec2(block / max(uAspect, 0.5), block);
     vec2 qUV = (floor(uv / blockGrid) + 0.5) * blockGrid;
-    float spread = r * 0.56;
+    float spread = clamp(r * 0.48, 0.006, 0.030);
+    vec2 asp = vec2(1.0 / max(uAspect, 0.5), 1.0);
 
     vec3 acc = vec3(0.0);
-    acc += texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.20;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, 0.0), 0.002, 0.998)).rgb * 0.12;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(spread, 0.0), 0.002, 0.998)).rgb * 0.12;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread), 0.002, 0.998)).rgb * 0.12;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread), 0.002, 0.998)).rgb * 0.12;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.72, spread * 0.72), 0.002, 0.998)).rgb * 0.08;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread * 0.72, spread * 0.72), 0.002, 0.998)).rgb * 0.08;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.72, -spread * 0.72), 0.002, 0.998)).rgb * 0.08;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread * 0.72, -spread * 0.72), 0.002, 0.998)).rgb * 0.08;
+    acc += texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.24;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, 0.0) * asp, 0.002, 0.998)).rgb * 0.13;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(spread, 0.0) * asp, 0.002, 0.998)).rgb * 0.13;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread) * asp, 0.002, 0.998)).rgb * 0.13;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread) * asp, 0.002, 0.998)).rgb * 0.13;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.72, spread * 0.72) * asp, 0.002, 0.998)).rgb * 0.06;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread * 0.72, spread * 0.72) * asp, 0.002, 0.998)).rgb * 0.06;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.72, -spread * 0.72) * asp, 0.002, 0.998)).rgb * 0.06;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread * 0.72, -spread * 0.72) * asp, 0.002, 0.998)).rgb * 0.06;
 
     float blurLuma = dot(acc, vec3(0.299, 0.587, 0.114));
-    vec3 frosted = mix(acc, vec3(blurLuma * 0.94), 0.28);
-
+    vec3 frosted = mix(acc, vec3(blurLuma * 0.94), 0.24);
     return mix(baseColor, frosted, mask);
+  }
+
+  // Heavy color-preserving graphic censorship blur: hides sharp gore/blood/limb details, leaving only vivid color blotches
+  vec3 applyGraphicBodyBlur(vec2 uv, float r, float mask, vec3 baseColor) {
+    float spread = clamp(r * 0.34, 0.012, 0.040);
+    float block = clamp(r * 0.18, 0.0075, 0.024);
+    vec2 asp = vec2(1.0 / max(uAspect, 0.5), 1.0);
+    vec2 blockGrid = vec2(block * asp.x, block);
+    vec2 qUV = mix(uv, (floor(uv / blockGrid) + 0.5) * blockGrid, 0.58);
+
+    vec3 acc = vec3(0.0);
+    acc += texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.14;
+
+    // Inner ring (0.45 * spread)
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.45, 0.0) * asp, 0.002, 0.998)).rgb * 0.095;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(spread * 0.45, 0.0) * asp, 0.002, 0.998)).rgb * 0.095;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread * 0.45) * asp, 0.002, 0.998)).rgb * 0.095;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread * 0.45) * asp, 0.002, 0.998)).rgb * 0.095;
+
+    // Diagonal ring (0.76 * spread)
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, -spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, -spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
+
+    // Outer wide ring (1.08 * spread)
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 1.08, 0.0) * asp, 0.002, 0.998)).rgb * 0.05;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(spread * 1.08, 0.0) * asp, 0.002, 0.998)).rgb * 0.05;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread * 1.08) * asp, 0.002, 0.998)).rgb * 0.05;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread * 1.08) * asp, 0.002, 0.998)).rgb * 0.05;
+
+    // Preserve and softly boost color chroma & red blood tint so only the smeared colors remain visible
+    float lumaB = dot(acc, vec3(0.299, 0.587, 0.114));
+    vec3 vivid = mix(vec3(lumaB), acc, 1.16);
+    float redLead = max(0.0, vivid.r - max(vivid.g, vivid.b));
+    vivid.r = min(1.0, vivid.r + redLead * 0.10);
+
+    return mix(baseColor, clamp(vivid, 0.0, 1.0), mask);
   }
 
   void main(void) {
@@ -118,12 +228,42 @@ const BODYCAM_FRAGMENT_SHADER = `
     vec3 sharpAvg = (n1 + n2 + n3 + n4) * 0.25;
     color += clamp(color - sharpAvg, vec3(-0.18), vec3(0.18)) * 0.34;
 
-    // Apply tight facial privacy blur on visible allies
-    color = sampleHeavyBlur(baseUV, uBlur0, color);
-    color = sampleHeavyBlur(baseUV, uBlur1, color);
-    color = sampleHeavyBlur(baseUV, uBlur2, color);
-    color = sampleHeavyBlur(baseUV, uBlur3, color);
-    color = sampleHeavyBlur(baseUV, uBlur4, color);
+    // 2b. Unified seamless censorship pass (live head privacy + strong full-body/blood/gore blur)
+    float faceMask = 0.0;
+    float faceR = 0.0;
+    float bodyMask = 0.0;
+    float bodyR = 0.0;
+    evalBlurCapsule(baseUV, uBlurSeg0, uBlurMeta0, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg1, uBlurMeta1, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg2, uBlurMeta2, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg3, uBlurMeta3, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg4, uBlurMeta4, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg5, uBlurMeta5, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg6, uBlurMeta6, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg7, uBlurMeta7, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg8, uBlurMeta8, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg9, uBlurMeta9, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg10, uBlurMeta10, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg11, uBlurMeta11, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg12, uBlurMeta12, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg13, uBlurMeta13, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg14, uBlurMeta14, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg15, uBlurMeta15, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg16, uBlurMeta16, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg17, uBlurMeta17, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg18, uBlurMeta18, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg19, uBlurMeta19, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg20, uBlurMeta20, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg21, uBlurMeta21, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg22, uBlurMeta22, faceMask, faceR, bodyMask, bodyR);
+    evalBlurCapsule(baseUV, uBlurSeg23, uBlurMeta23, faceMask, faceR, bodyMask, bodyR);
+
+    if (bodyMask > 0.004) {
+      color = applyGraphicBodyBlur(baseUV, bodyR, bodyMask, color);
+    }
+    if (faceMask > 0.004) {
+      color = applyFacePrivacyBlur(baseUV, faceR, faceMask, color);
+    }
 
     // Subtle overcast highlight bloom/halation around dark tree silhouettes against bright sky
     vec3 b1 = texture2D(textureSampler, clamp(baseUV + vec2(step2.x, step2.y), 0.001, 0.999)).rgb;
@@ -189,23 +329,24 @@ export interface BodycamPostProcessHandle {
   dispose: () => void;
 }
 
-const EMPTY_BLUR: FaceBlurBox = { u: 0, v: 0, radius: 0, active: 0 };
+const EMPTY_BLUR: FaceBlurBox = { u: 0, v: 0, u2: 0, v2: 0, radius: 0, radius2: 0, active: 0 };
+const BLUR_SLOT_COUNT = 24;
+const BLUR_SEG_UNIFORMS = Array.from({ length: BLUR_SLOT_COUNT }, (_, i) => `uBlurSeg${i}`);
+const BLUR_META_UNIFORMS = Array.from({ length: BLUR_SLOT_COUNT }, (_, i) => `uBlurMeta${i}`);
 
 export function createBodycamPostProcess(
   camera: Camera,
   scene: Scene,
   initialConfig: OpticsConfig
 ): BodycamPostProcessHandle {
-  if (!Effect.ShadersStore['bodycamFragmentShader']) {
-    Effect.ShadersStore['bodycamFragmentShader'] = BODYCAM_FRAGMENT_SHADER;
-  }
+  Effect.ShadersStore['bodycamFragmentShader'] = BODYCAM_FRAGMENT_SHADER;
 
   let currentTime = 0;
   let currentImpact = 0;
   let currentDamage = 0;
   let currentSuppression = 0;
   let activeConfig = { ...initialConfig };
-  let activeBlurs: FaceBlurBox[] = [EMPTY_BLUR, EMPTY_BLUR, EMPTY_BLUR];
+  let activeBlurs: FaceBlurBox[] = [];
 
   const postProcess = new PostProcess(
     'bodycamOptics',
@@ -222,11 +363,8 @@ export function createBodycamPostProcess(
       'uSuppression',
       'uIrMode',
       'uTexelSize',
-      'uBlur0',
-      'uBlur1',
-      'uBlur2',
-      'uBlur3',
-      'uBlur4',
+      ...BLUR_SEG_UNIFORMS,
+      ...BLUR_META_UNIFORMS,
     ],
     null,
     1.0,
@@ -251,16 +389,14 @@ export function createBodycamPostProcess(
     effect.setFloat('uIrMode', activeConfig.irNightMode ? 1.0 : 0.0);
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
 
-    const b0 = activeBlurs[0] ?? EMPTY_BLUR;
-    const b1 = activeBlurs[1] ?? EMPTY_BLUR;
-    const b2 = activeBlurs[2] ?? EMPTY_BLUR;
-    const b3 = activeBlurs[3] ?? EMPTY_BLUR;
-    const b4 = activeBlurs[4] ?? EMPTY_BLUR;
-    effect.setFloat4('uBlur0', b0.u, b0.v, b0.radius, b0.active);
-    effect.setFloat4('uBlur1', b1.u, b1.v, b1.radius, b1.active);
-    effect.setFloat4('uBlur2', b2.u, b2.v, b2.radius, b2.active);
-    effect.setFloat4('uBlur3', b3.u, b3.v, b3.radius, b3.active);
-    effect.setFloat4('uBlur4', b4.u, b4.v, b4.radius, b4.active);
+    for (let i = 0; i < BLUR_SLOT_COUNT; i++) {
+      const b = activeBlurs[i] ?? EMPTY_BLUR;
+      const u2 = b.u2 ?? b.u;
+      const v2 = b.v2 ?? b.v;
+      const r2 = b.radius2 ?? b.radius;
+      effect.setFloat4(BLUR_SEG_UNIFORMS[i], b.u, b.v, u2, v2);
+      effect.setFloat4(BLUR_META_UNIFORMS[i], b.radius, r2, b.active, 0);
+    }
   };
 
   return {

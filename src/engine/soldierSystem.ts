@@ -21,7 +21,6 @@ import {
   TransformNode,
   Vector3,
   VertexBuffer,
-  Viewport,
 } from '@babylonjs/core';
 import type { ProceduralAudio } from '../audio/proceduralAudio';
 import {
@@ -62,8 +61,9 @@ interface HandIKNodes {
   thumbBones: FingerBone[];
 }
 
-interface EnemyMaskMaterials {
-  balaclavaMat: PBRMaterial;
+interface TacticalMaskMaterials {
+  enemyBalaclavaMat: PBRMaterial;
+  allyBalaclavaMat: PBRMaterial;
   goggleFrameMat: PBRMaterial;
   goggleLensMat: PBRMaterial;
   darkEyewearMat: PBRMaterial;
@@ -162,12 +162,17 @@ interface SoldierInstance {
   crouchBlend: number;
   slideBlend: number;
   downBlend: number;
+  lastPivotPitch: number;
+  lastPivotYaw: number;
+  lastPivotRoll: number;
+  lastHipDropM: number;
   skeleton?: Skeleton;
   dispose: () => void;
   heldWeapon?: WeaponAttachment;
 }
 
 type NpcCombatStatus = 'active' | 'downed' | 'crawling' | 'dead';
+type HitZone = 'head' | 'torso' | 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg';
 
 interface BulletWound {
   mesh: Mesh;
@@ -196,6 +201,24 @@ interface DroppedWeaponState {
   settled: boolean;
 }
 
+interface PartHealthMap {
+  head: number;
+  torso: number;
+  leftArm: number;
+  rightArm: number;
+  leftLeg: number;
+  rightLeg: number;
+}
+
+interface SeveredPartsMap {
+  head: boolean;
+  torsoRuptured: boolean;
+  leftArm: 'none' | 'forearm' | 'full';
+  rightArm: 'none' | 'forearm' | 'full';
+  leftLeg: 'none' | 'shin' | 'full';
+  rightLeg: 'none' | 'shin' | 'full';
+}
+
 interface NpcSoldier {
   soldierId: SoldierId;
   team: 'ally' | 'enemy';
@@ -214,10 +237,16 @@ interface NpcSoldier {
   crouching: boolean;
   phaseOffset: number;
   hp: number;
+  partHp: PartHealthMap;
+  severedParts: SeveredPartsMap;
   status: NpcCombatStatus;
   deathDir: number;
   deathStyle: DeathStyle;
   deadSeed: number;
+  deathStartPitch: number;
+  deathStartYaw: number;
+  deathStartRoll: number;
+  deathStartHipDropM: number;
   wallNormalX: number;
   wallNormalZ: number;
   wallTargetX: number;
@@ -233,11 +262,12 @@ interface NpcSoldier {
   lastThreatX: number;
   lastThreatZ: number;
   wounds: BulletWound[];
+  goreStumps: Mesh[];
   bloodPool: BloodPoolDecal | null;
   crawlBloodAccum: number;
   headGoreMeshes: Mesh[];
   injuredSide: 'left' | 'right';
-  fatalZone: 'head' | 'torso' | 'leg' | null;
+  fatalZone: HitZone | null;
   pendingHeadGore: boolean;
   deathProgress: number;
   fallPitchDir: number;
@@ -279,6 +309,7 @@ interface ActiveBurst {
   particles: ActiveBurstParticle[];
   age: number;
   maxAge: number;
+  isBloodBurst?: boolean;
 }
 
 export interface CombatCallbacks {
@@ -922,31 +953,44 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   return { fabricBump, grimeBump };
 }
 
-function createEnemyMaskMaterials(
+function createTacticalMaskMaterials(
   scene: Scene,
   fabricBump: DynamicTexture
-): EnemyMaskMaterials {
-  const balaclavaMat = new PBRMaterial('enemyBalaclavaMat', scene);
-  balaclavaMat.albedoColor = new Color3(0.055, 0.060, 0.058);
-  balaclavaMat.roughness = 0.92;
-  balaclavaMat.metallic = 0.0;
-  balaclavaMat.bumpTexture = fabricBump;
-  balaclavaMat.bumpTexture.level = 0.48;
-  balaclavaMat.sheen.isEnabled = true;
-  balaclavaMat.sheen.intensity = 0.24;
-  balaclavaMat.sheen.color = new Color3(0.24, 0.26, 0.25);
-  balaclavaMat.backFaceCulling = false;
-  balaclavaMat.environmentIntensity = 0.72;
-  balaclavaMat.directIntensity = 1.08;
+): TacticalMaskMaterials {
+  const enemyBalaclavaMat = new PBRMaterial('enemyBalaclavaMat', scene);
+  enemyBalaclavaMat.albedoColor = new Color3(0.052, 0.056, 0.054);
+  enemyBalaclavaMat.roughness = 0.92;
+  enemyBalaclavaMat.metallic = 0.0;
+  enemyBalaclavaMat.bumpTexture = fabricBump;
+  enemyBalaclavaMat.bumpTexture.level = 0.48;
+  enemyBalaclavaMat.sheen.isEnabled = true;
+  enemyBalaclavaMat.sheen.intensity = 0.24;
+  enemyBalaclavaMat.sheen.color = new Color3(0.24, 0.26, 0.25);
+  enemyBalaclavaMat.backFaceCulling = false;
+  enemyBalaclavaMat.environmentIntensity = 0.72;
+  enemyBalaclavaMat.directIntensity = 1.08;
 
-  const goggleFrameMat = new PBRMaterial('enemyGoggleFrameMat', scene);
+  const allyBalaclavaMat = new PBRMaterial('allyBalaclavaMat', scene);
+  allyBalaclavaMat.albedoColor = new Color3(0.115, 0.145, 0.105);
+  allyBalaclavaMat.roughness = 0.90;
+  allyBalaclavaMat.metallic = 0.0;
+  allyBalaclavaMat.bumpTexture = fabricBump;
+  allyBalaclavaMat.bumpTexture.level = 0.48;
+  allyBalaclavaMat.sheen.isEnabled = true;
+  allyBalaclavaMat.sheen.intensity = 0.24;
+  allyBalaclavaMat.sheen.color = new Color3(0.30, 0.34, 0.26);
+  allyBalaclavaMat.backFaceCulling = false;
+  allyBalaclavaMat.environmentIntensity = 0.76;
+  allyBalaclavaMat.directIntensity = 1.10;
+
+  const goggleFrameMat = new PBRMaterial('tacticalGoggleFrameMat', scene);
   goggleFrameMat.albedoColor = new Color3(0.032, 0.034, 0.036);
   goggleFrameMat.roughness = 0.56;
   goggleFrameMat.metallic = 0.14;
   goggleFrameMat.backFaceCulling = false;
   goggleFrameMat.environmentIntensity = 0.85;
 
-  const goggleLensMat = new PBRMaterial('enemyGoggleLensMat', scene);
+  const goggleLensMat = new PBRMaterial('tacticalGoggleLensMat', scene);
   goggleLensMat.albedoColor = new Color3(0.015, 0.018, 0.022);
   goggleLensMat.roughness = 0.10;
   goggleLensMat.metallic = 0.48;
@@ -954,7 +998,7 @@ function createEnemyMaskMaterials(
   goggleLensMat.environmentIntensity = 1.35;
   goggleLensMat.directIntensity = 1.15;
 
-  const darkEyewearMat = new PBRMaterial('enemyDarkEyewearMat', scene);
+  const darkEyewearMat = new PBRMaterial('tacticalDarkEyewearMat', scene);
   darkEyewearMat.albedoColor = new Color3(0.018, 0.020, 0.024);
   darkEyewearMat.roughness = 0.11;
   darkEyewearMat.metallic = 0.44;
@@ -965,12 +1009,14 @@ function createEnemyMaskMaterials(
   darkEyewearMat.environmentIntensity = 1.32;
 
   return {
-    balaclavaMat,
+    enemyBalaclavaMat,
+    allyBalaclavaMat,
     goggleFrameMat,
     goggleLensMat,
     darkEyewearMat,
     dispose() {
-      balaclavaMat.dispose();
+      enemyBalaclavaMat.dispose();
+      allyBalaclavaMat.dispose();
       goggleFrameMat.dispose();
       goggleLensMat.dispose();
       darkEyewearMat.dispose();
@@ -1353,15 +1399,17 @@ function createFirstPersonArmsRig(container: AssetContainer, scene: Scene): Firs
   };
 }
 
-function attachEnemyTacticalFaceMask(
+function attachTacticalFaceMask(
   id: SoldierId,
   tag: string,
   head: TransformNode,
   activeMeshes: AbstractMesh[],
-  maskMats: EnemyMaskMaterials,
+  maskMats: TacticalMaskMaterials,
+  isEnemy: boolean,
   scene: Scene
 ): Mesh[] {
   const attached: Mesh[] = [];
+  const balaclavaMat = isEnemy ? maskMats.enemyBalaclavaMat : maskMats.allyBalaclavaMat;
   head.computeWorldMatrix(true);
   const invHeadWM = Matrix.Invert(head.getWorldMatrix());
   const headPos = head.absolutePosition.clone();
@@ -1390,7 +1438,7 @@ function attachEnemyTacticalFaceMask(
   };
 
   if (id === 3) {
-    // Conceal eyes & eyelashes and make ballistic eyewear opaque dark smoked polycarbonate
+    // Conceal eyes & eyelashes and make ballistic eyewear opaque dark smoked polycarbonate (even when dead)
     activeMeshes.forEach((m) => {
       const mName = m.name;
       const matName = m.material?.name ?? '';
@@ -1401,74 +1449,74 @@ function attachEnemyTacticalFaceMask(
       }
     });
 
-    // Lower tactical balaclava mask covering chin, lips, cheeks, jaw & nose bridge
+    // Full tactical balaclava mask enveloping jaw, chin, cheeks, ears, temples, nose & brow
     const maskHood = MeshBuilder.CreateSphere(`mask_${tag}_hood`, { diameter: 1, segments: 12 }, scene);
-    maskHood.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(maskHood, new Vector3(0, 0.022, 0.028), new Vector3(0.194, 0.206, 0.212));
+    maskHood.material = balaclavaMat;
+    placeAtHeadWorld(maskHood, new Vector3(0, 0.030, 0.022), new Vector3(0.214, 0.228, 0.228));
 
     // Snug nose/mouth tactical half-mask ridge
     const noseWrap = MeshBuilder.CreateSphere(`mask_${tag}_nose`, { diameter: 1, segments: 10 }, scene);
-    noseWrap.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(noseWrap, new Vector3(0, 0.014, 0.088), new Vector3(0.132, 0.118, 0.118));
+    noseWrap.material = balaclavaMat;
+    placeAtHeadWorld(noseWrap, new Vector3(0, 0.016, 0.094), new Vector3(0.146, 0.128, 0.126));
 
     // Ribbed tactical neck gaiter bridging smoothly into collar
     const neckGaiter = MeshBuilder.CreateCylinder(
       `mask_${tag}_neck`,
-      { diameterTop: 0.162, diameterBottom: 0.184, height: 0.145, tessellation: 14 },
+      { diameterTop: 0.174, diameterBottom: 0.194, height: 0.155, tessellation: 14 },
       scene
     );
-    neckGaiter.material = maskMats.balaclavaMat;
+    neckGaiter.material = balaclavaMat;
     placeAtHeadWorld(neckGaiter, new Vector3(0, -0.072, -0.004), new Vector3(1, 1, 1));
 
-    // Brow & goggle strap band eliminating exposed forehead skin under cap/helmet
+    // Brow & temple cover eliminating exposed skin around eyewear from every dead/alive angle
     const browBand = MeshBuilder.CreateCylinder(
       `mask_${tag}_brow`,
-      { diameter: 0.194, height: 0.056, tessellation: 14 },
+      { diameter: 0.208, height: 0.072, tessellation: 14 },
       scene
     );
-    browBand.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(browBand, new Vector3(0, 0.068, 0.015), new Vector3(1, 1, 1.04));
+    browBand.material = balaclavaMat;
+    placeAtHeadWorld(browBand, new Vector3(0, 0.072, 0.012), new Vector3(1, 1, 1.06));
   } else {
-    // 1.glb enemies: wrap lower face, jaw, nose, neck & eyes in tactical balaclava + smoked ballistic goggles
+    // 1.glb soldiers: full balaclava hood + neck gaiter + wraparound dark smoked ballistic goggles
     const maskHood = MeshBuilder.CreateSphere(`mask_${tag}_hood`, { diameter: 1, segments: 12 }, scene);
-    maskHood.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(maskHood, new Vector3(0, 0.048, 0.046), new Vector3(0.212, 0.185, 0.218));
+    maskHood.material = balaclavaMat;
+    placeAtHeadWorld(maskHood, new Vector3(0, 0.068, 0.036), new Vector3(0.232, 0.244, 0.240));
 
     const noseWrap = MeshBuilder.CreateSphere(`mask_${tag}_nose`, { diameter: 1, segments: 10 }, scene);
-    noseWrap.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(noseWrap, new Vector3(0, 0.046, 0.098), new Vector3(0.142, 0.118, 0.122));
+    noseWrap.material = balaclavaMat;
+    placeAtHeadWorld(noseWrap, new Vector3(0, 0.052, 0.104), new Vector3(0.156, 0.128, 0.132));
 
     const neckGaiter = MeshBuilder.CreateCylinder(
       `mask_${tag}_neck`,
-      { diameterTop: 0.182, diameterBottom: 0.205, height: 0.14, tessellation: 14 },
+      { diameterTop: 0.192, diameterBottom: 0.214, height: 0.15, tessellation: 14 },
       scene
     );
-    neckGaiter.material = maskMats.balaclavaMat;
-    placeAtHeadWorld(neckGaiter, new Vector3(0, -0.038, 0.016), new Vector3(1, 1, 1));
+    neckGaiter.material = balaclavaMat;
+    placeAtHeadWorld(neckGaiter, new Vector3(0, -0.036, 0.014), new Vector3(1, 1, 1));
 
     const goggleFrame = MeshBuilder.CreateBox(
       `mask_${tag}_gframe`,
-      { width: 0.186, height: 0.060, depth: 0.088 },
+      { width: 0.198, height: 0.068, depth: 0.098 },
       scene
     );
     goggleFrame.material = maskMats.goggleFrameMat;
-    placeAtHeadWorld(goggleFrame, new Vector3(0, 0.110, 0.086), new Vector3(1, 1, 1));
+    placeAtHeadWorld(goggleFrame, new Vector3(0, 0.110, 0.088), new Vector3(1, 1, 1));
 
     const goggleLens = MeshBuilder.CreateBox(
       `mask_${tag}_glens`,
-      { width: 0.168, height: 0.044, depth: 0.022 },
+      { width: 0.180, height: 0.052, depth: 0.026 },
       scene
     );
     goggleLens.material = maskMats.goggleLensMat;
-    placeAtHeadWorld(goggleLens, new Vector3(0, 0.110, 0.125), new Vector3(1, 1, 1));
+    placeAtHeadWorld(goggleLens, new Vector3(0, 0.110, 0.129), new Vector3(1, 1, 1));
 
     const goggleStrap = MeshBuilder.CreateCylinder(
       `mask_${tag}_strap`,
-      { diameter: 0.216, height: 0.036, tessellation: 14 },
+      { diameter: 0.228, height: 0.042, tessellation: 14 },
       scene
     );
     goggleStrap.material = maskMats.goggleFrameMat;
-    placeAtHeadWorld(goggleStrap, new Vector3(0, 0.110, 0.022), new Vector3(1, 1, 1.06));
+    placeAtHeadWorld(goggleStrap, new Vector3(0, 0.110, 0.020), new Vector3(1, 1, 1.06));
   }
 
   return attached;
@@ -1484,7 +1532,7 @@ function createSoldierInstance(
   world: TrenchWorld,
   scene: Scene,
   isEnemy = false,
-  maskMats?: EnemyMaskMaterials
+  maskMats?: TacticalMaskMaterials
 ): SoldierInstance {
   const inst = container.instantiateModelsToScene((name) => `soldier_${tag}_${name}`, false);
 
@@ -1758,8 +1806,8 @@ function createSoldierInstance(
   }
 
   const attachedMaskMeshes: Mesh[] =
-    isEnemy && !isFirstPerson && head && maskMats
-      ? attachEnemyTacticalFaceMask(id, tag, head, activeMeshes, maskMats, scene)
+    !isFirstPerson && head && maskMats
+      ? attachTacticalFaceMask(id, tag, head, activeMeshes, maskMats, isEnemy, scene)
       : [];
 
   let heldWeapon: WeaponAttachment | undefined;
@@ -1793,6 +1841,10 @@ function createSoldierInstance(
     crouchBlend: 0,
     slideBlend: 0,
     downBlend: 0,
+    lastPivotPitch: 0,
+    lastPivotYaw: 0,
+    lastPivotRoll: 0,
+    lastHipDropM: 0,
     skeleton: proceduralSkeleton,
     heldWeapon,
     dispose() {
@@ -1812,6 +1864,11 @@ interface PoseHitImpulse {
   fallPitchDir?: number;
   deathStyle?: DeathStyle;
   deadSeed?: number;
+  deathStartPitch?: number;
+  deathStartYaw?: number;
+  deathStartRoll?: number;
+  deathStartHipDropM?: number;
+  severedParts?: SeveredPartsMap;
   headOffP?: number;
   headOffR?: number;
   torsoOffP?: number;
@@ -1869,6 +1926,11 @@ function animateSoldierPose(
   const fallSign = impulse?.fallPitchDir ?? 1;
   const deathStyle = impulse?.deathStyle ?? 'supine_sprawl';
   const deadSeed = impulse?.deadSeed ?? 0.35;
+  const startPitch = impulse?.deathStartPitch ?? 0;
+  const startYaw = impulse?.deathStartYaw ?? 0;
+  const startRoll = impulse?.deathStartRoll ?? 0;
+  const startHipDrop = impulse?.deathStartHipDropM ?? 0;
+  const severed = impulse?.severedParts;
   const headImpP = impulse?.headOffP ?? 0;
   const headImpR = impulse?.headOffR ?? 0;
   const torsoImpP = impulse?.torsoOffP ?? 0;
@@ -1882,7 +1944,10 @@ function animateSoldierPose(
   const dropNorm = Math.max(0, Math.min(1, (dp - 0.10) / 0.66));
   const gravityDrop = Math.pow(dropNorm, 1.85);
   const thudNorm = dp > 0.76 ? (dp - 0.76) / 0.24 : 0;
-  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.055 * (1 - thudNorm) : 0;
+  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.045 * (1 - thudNorm) : 0;
+  const wasAlreadyGrounded = Math.abs(startPitch) > 0.35;
+  const contBlend = wasAlreadyGrounded ? Math.min(1, dp / 0.45) : 1;
+  const contSmooth = contBlend * contBlend * (3 - 2 * contBlend);
 
   // Heavy agonized breathing on downed/crawling soldiers; motionless when dead unless hit
   const heavyPant =
@@ -1892,17 +1957,19 @@ function animateSoldierPose(
         ? Math.sin(elapsedSec * 5.2 + phaseOffset) * 0.055
         : 0;
 
+  let curPivotPitch = 0;
+  let curPivotYaw = 0;
+  let curPivotRoll = 0;
+
   if (db > 0.005) {
     if (status === 'crawling') {
       // Seated backward-drag pose: reclined back ~45 deg facing the threat while scooting back
       const targetPitch = -0.78;
       const sideBias = injuredSide === 'left' ? -0.13 : 0.13;
       const targetRoll = sideBias + Math.sin(crawlPhase) * 0.07 + torsoImpR * 0.35;
-      const qRot = Quaternion.FromEulerAngles(
-        (targetPitch + torsoImpP * 0.32) * db,
-        0,
-        targetRoll * db
-      );
+      curPivotPitch = (targetPitch + torsoImpP * 0.32) * db;
+      curPivotRoll = targetRoll * db;
+      const qRot = Quaternion.FromEulerAngles(curPivotPitch, 0, curPivotRoll);
       inst.pivot.rotationQuaternion = inst.basePivotRot.multiply(qRot);
       inst.pivot.position.set(
         inst.basePivotPos.x,
@@ -1911,16 +1978,42 @@ function animateSoldierPose(
       );
     } else if (status === 'dead') {
       if (deathStyle === 'wall_slump') {
-        // Seated sideways slumped heavy against wall/embankment (never lever pivot by bullet impulse)
+        // Seated sideways slumped heavy against wall/embankment (seamless blend from live/crawl pose, zero teleport!)
         const slumpCurve = dp * dp * (3 - 2 * dp);
-        const reclinePitch = -(0.34 + deadSeed * 0.16) * slumpCurve;
-        const sideRoll = deathDir * (0.28 + deadSeed * 0.20) * slumpCurve;
-        const sideYaw = deathDir * (0.14 + deadSeed * 0.16) * slumpCurve;
-        const qRot = Quaternion.FromEulerAngles(reclinePitch, sideYaw, sideRoll);
+        const endPitch = -(0.38 + deadSeed * 0.16);
+        const endRoll = deathDir * (0.28 + deadSeed * 0.20);
+        const endYaw = deathDir * (0.12 + deadSeed * 0.14);
+        curPivotPitch = startPitch + (endPitch - startPitch) * slumpCurve;
+        curPivotYaw = startYaw + (endYaw - startYaw) * slumpCurve;
+        curPivotRoll = startRoll + (endRoll - startRoll) * slumpCurve;
+        const qRot = Quaternion.FromEulerAngles(curPivotPitch, curPivotYaw, curPivotRoll);
         inst.pivot.rotationQuaternion = inst.basePivotRot.multiply(qRot);
         inst.pivot.position.set(
           inst.basePivotPos.x,
           inst.basePivotPos.y + 0.02 * slumpCurve,
+          inst.basePivotPos.z
+        );
+      } else if (wasAlreadyGrounded) {
+        // Finishing shot on downed or crawling soldier: seamless in-place collapse (ZERO flip/teleport!)
+        const endPitch =
+          deathStyle === 'prone_sprawl'
+            ? 1.52
+            : deathStyle === 'supine_sprawl'
+              ? -1.51
+              : Math.sign(startPitch || fallSign) * 1.44;
+        const endRoll =
+          deathStyle === 'side_crumple'
+            ? deathDir * (0.66 + deadSeed * 0.22)
+            : deathDir * (0.14 + deadSeed * 0.14);
+        const endYaw = deathDir * (0.06 + deadSeed * 0.10);
+        curPivotPitch = startPitch + (endPitch - startPitch) * contSmooth;
+        curPivotYaw = startYaw + (endYaw - startYaw) * contSmooth;
+        curPivotRoll = startRoll + (endRoll - startRoll) * contSmooth;
+        const qRot = Quaternion.FromEulerAngles(curPivotPitch, curPivotYaw, curPivotRoll);
+        inst.pivot.rotationQuaternion = inst.basePivotRot.multiply(qRot);
+        inst.pivot.position.set(
+          inst.basePivotPos.x,
+          inst.basePivotPos.y + 0.04 * contSmooth,
           inst.basePivotPos.z
         );
       } else {
@@ -1931,20 +2024,18 @@ function animateSoldierPose(
             : deathStyle === 'supine_sprawl'
               ? -1.51
               : fallSign * 1.40;
-        const stagePitch =
+        curPivotPitch =
+          startPitch * (1 - gravityDrop) +
           fallSign * (buckleSmooth * 0.12 * (1 - gravityDrop)) +
           fullPitch * gravityDrop -
           Math.sign(fullPitch) * thudBounce;
-        const targetRoll =
-          deathStyle === 'side_crumple'
+        curPivotRoll =
+          startRoll * (1 - gravityDrop) +
+          (deathStyle === 'side_crumple'
             ? deathDir * (0.68 + deadSeed * 0.24) * gravityDrop
-            : deathDir * (0.12 + deadSeed * 0.14) * gravityDrop;
-        const targetYaw = deathDir * (0.08 + deadSeed * 0.14) * gravityDrop;
-        const qRot = Quaternion.FromEulerAngles(
-          stagePitch,
-          targetYaw,
-          targetRoll
-        );
+            : deathDir * (0.12 + deadSeed * 0.14) * gravityDrop);
+        curPivotYaw = startYaw * (1 - gravityDrop) + deathDir * (0.08 + deadSeed * 0.14) * gravityDrop;
+        const qRot = Quaternion.FromEulerAngles(curPivotPitch, curPivotYaw, curPivotRoll);
         inst.pivot.rotationQuaternion = inst.basePivotRot.multiply(qRot);
         inst.pivot.position.set(
           inst.basePivotPos.x,
@@ -1956,11 +2047,9 @@ function animateSoldierPose(
       // Downed collapse onto trench floor (slumped onto side/back breathing heavily)
       const targetPitch = 1.44;
       const targetRoll = deathDir * 0.36 + torsoImpR * 0.25;
-      const qRot = Quaternion.FromEulerAngles(
-        targetPitch * gravityDrop + torsoImpP * 0.2,
-        0,
-        targetRoll * db
-      );
+      curPivotPitch = targetPitch * gravityDrop + torsoImpP * 0.2;
+      curPivotRoll = targetRoll * db;
+      const qRot = Quaternion.FromEulerAngles(curPivotPitch, 0, curPivotRoll);
       inst.pivot.rotationQuaternion = inst.basePivotRot.multiply(qRot);
       inst.pivot.position.set(
         inst.basePivotPos.x,
@@ -1972,6 +2061,9 @@ function animateSoldierPose(
     inst.pivot.rotationQuaternion = inst.basePivotRot.clone();
     inst.pivot.position.copyFrom(inst.basePivotPos);
   }
+  inst.lastPivotPitch = curPivotPitch;
+  inst.lastPivotYaw = curPivotYaw;
+  inst.lastPivotRoll = curPivotRoll;
 
   if (!inst.isRigged) {
     const amp = Math.min(1.1, speedMs / 4.2);
@@ -1980,6 +2072,7 @@ function animateSoldierPose(
     const dipY = -cb * 0.22 - sb * 0.30;
     inst.pivot.position.y = inst.basePivotPos.y * crouchScale + bobY + dipY;
     inst.pivot.scaling.y = inst.baseScale * crouchScale;
+    inst.lastHipDropM = 0;
     return;
   }
 
@@ -1993,12 +2086,20 @@ function animateSoldierPose(
     !isAirborne && !isSliding && speedMs > 0.25
       ? Math.abs(Math.sin(stridePhase)) * 0.042 * moveFactor
       : 0;
-  // Positive downward drop along spine/leg axis (relaxed back near 0.02m once flat so corpses stretch out full-length!)
+  // Positive downward drop along spine/leg axis (continuous from crawling/downed hips so corpse NEVER shoots across floor!)
   const crouchDropM = 0.46 * cb * (1 - sb) + 0.56 * sb;
-  const deadHipDropM =
+  const deadHipDropTarget =
     deathStyle === 'wall_slump'
-      ? 0.78 * dp
-      : (0.28 * buckleSmooth * (1 - gravityDrop) + 0.025 * gravityDrop) * db;
+      ? 0.78
+      : startHipDrop > 0.50 && deathStyle === 'supine_sprawl'
+        ? 0.46
+        : 0.025;
+  const deadHipDropM =
+    wasAlreadyGrounded
+      ? startHipDrop + (deadHipDropTarget - startHipDrop) * contSmooth
+      : deathStyle === 'wall_slump'
+        ? startHipDrop + (0.78 - startHipDrop) * dp
+        : (Math.max(startHipDrop, 0.28) * buckleSmooth * (1 - gravityDrop) + 0.025 * gravityDrop) * db;
   const downDropM =
     status === 'crawling'
       ? 0.78 * db
@@ -2006,6 +2107,7 @@ function animateSoldierPose(
         ? deadHipDropM
         : (0.26 * (1 - gravityDrop) + 0.03 * gravityDrop) * db;
   const totalHipDropM = hipBobDropM + crouchDropM * (1 - db) + downDropM;
+  inst.lastHipDropM = totalHipDropM;
 
   if (j.hips && j.hipsRestPos) {
     if (j.hipsDownLocal) {
@@ -2223,101 +2325,123 @@ function animateSoldierPose(
 
   // Arms/wrists/hands for crawling AND for 1.glb active aiming & relaxed death collapse (3.glb uses dual-hand IK)
   if (j.leftArm && j.rightArm && !inst.isFirstPerson) {
+    const lArmSevered = severed && severed.leftArm !== 'none';
+    const rArmSevered = severed && severed.rightArm !== 'none';
     if (status === 'crawling') {
       const pushArmFwd = -0.72 - pushCycle * 0.34;
       const pushForeBend = 0.34 + Math.max(0, pushCycle) * 0.28;
       if (hurtLeft) {
-        applyJointRotation(
-          j.rightArm,
-          j.rightArmRest,
-          { cal: j.rightArmDown, angle: j.rightRestDrop * 0.35 },
-          { cal: j.rightArmFwd, angle: pushArmFwd + limbImpR * 0.4 },
-          { cal: j.rightArmIn, angle: -0.26 }
-        );
-        applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
-          cal: j.rightForeArmBend,
-          angle: pushForeBend,
-        });
+        if (!rArmSevered) {
+          applyJointRotation(
+            j.rightArm,
+            j.rightArmRest,
+            { cal: j.rightArmDown, angle: j.rightRestDrop * 0.35 },
+            { cal: j.rightArmFwd, angle: pushArmFwd + limbImpR * 0.4 },
+            { cal: j.rightArmIn, angle: -0.26 }
+          );
+          applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
+            cal: j.rightForeArmBend,
+            angle: pushForeBend,
+          });
+        }
 
-        applyJointRotation(
-          j.leftArm,
-          j.leftArmRest,
-          { cal: j.leftArmDown, angle: j.leftRestDrop * 0.85 },
-          { cal: j.leftArmFwd, angle: 0.62 + limbImpL * 0.4 },
-          { cal: j.leftArmIn, angle: 0.56 }
-        );
-        applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
-          cal: j.leftForeArmBend,
-          angle: 1.38,
-        });
+        if (!lArmSevered) {
+          applyJointRotation(
+            j.leftArm,
+            j.leftArmRest,
+            { cal: j.leftArmDown, angle: j.leftRestDrop * 0.85 },
+            { cal: j.leftArmFwd, angle: 0.62 + limbImpL * 0.4 },
+            { cal: j.leftArmIn, angle: 0.56 }
+          );
+          applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
+            cal: j.leftForeArmBend,
+            angle: 1.38,
+          });
+        }
       } else {
-        applyJointRotation(
-          j.leftArm,
-          j.leftArmRest,
-          { cal: j.leftArmDown, angle: j.leftRestDrop * 0.35 },
-          { cal: j.leftArmFwd, angle: pushArmFwd + limbImpL * 0.4 },
-          { cal: j.leftArmIn, angle: -0.26 }
-        );
-        applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
-          cal: j.leftForeArmBend,
-          angle: pushForeBend,
-        });
+        if (!lArmSevered) {
+          applyJointRotation(
+            j.leftArm,
+            j.leftArmRest,
+            { cal: j.leftArmDown, angle: j.leftRestDrop * 0.35 },
+            { cal: j.leftArmFwd, angle: pushArmFwd + limbImpL * 0.4 },
+            { cal: j.leftArmIn, angle: -0.26 }
+          );
+          applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
+            cal: j.leftForeArmBend,
+            angle: pushForeBend,
+          });
+        }
 
-        applyJointRotation(
-          j.rightArm,
-          j.rightArmRest,
-          { cal: j.rightArmDown, angle: j.rightRestDrop * 0.85 },
-          { cal: j.rightArmFwd, angle: 0.62 + limbImpR * 0.4 },
-          { cal: j.rightArmIn, angle: 0.56 }
-        );
-        applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
-          cal: j.rightForeArmBend,
-          angle: 1.38,
-        });
+        if (!rArmSevered) {
+          applyJointRotation(
+            j.rightArm,
+            j.rightArmRest,
+            { cal: j.rightArmDown, angle: j.rightRestDrop * 0.85 },
+            { cal: j.rightArmFwd, angle: 0.62 + limbImpR * 0.4 },
+            { cal: j.rightArmIn, angle: 0.56 }
+          );
+          applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
+            cal: j.rightForeArmBend,
+            angle: 1.38,
+          });
+        }
       }
-      resetHandAndFingersRelaxed(j.leftIK, 0.26);
-      resetHandAndFingersRelaxed(j.rightIK, 0.26);
-    } else if ((status === 'dead' || status === 'downed') && (!j.leftIK || !j.rightIK) && db > 0.05) {
-      // Relaxed limp arm & forearm drop for 1.glb corpses using calibrated rest drop
+      if (!lArmSevered) resetHandAndFingersRelaxed(j.leftIK, 0.26);
+      if (!rArmSevered) resetHandAndFingersRelaxed(j.rightIK, 0.26);
+    } else if ((status === 'dead' || status === 'downed') && (!j.leftIK || !j.rightIK || lArmSevered || rArmSevered) && db > 0.05) {
+      // Relaxed limp arm & forearm drop for 1.glb corpses (and severed upper-arm stumps)
       const dropCurve = status === 'dead' ? (deathStyle === 'wall_slump' ? dp : gravityDrop) : db;
       const sideSplay = status === 'dead' && deathStyle === 'wall_slump' ? 0.10 : -0.18;
-      applyJointRotation(
-        j.leftArm,
-        j.leftArmRest,
-        { cal: j.leftArmDown, angle: j.leftRestDrop * 0.92 * dropCurve + limbImpL * 0.25 },
-        { cal: j.leftArmFwd, angle: -0.12 * dropCurve },
-        { cal: j.leftArmIn, angle: sideSplay * dropCurve }
-      );
-      applyJointRotation(
-        j.leftForeArm,
-        j.leftForeArmRest,
-        { cal: j.leftForeArmBend, angle: -0.24 * dropCurve + limbImpL * 0.20 }
-      );
-      applyJointRotation(
-        j.rightArm,
-        j.rightArmRest,
-        { cal: j.rightArmDown, angle: j.rightRestDrop * 0.92 * dropCurve + limbImpR * 0.25 },
-        { cal: j.rightArmFwd, angle: -0.12 * dropCurve },
-        { cal: j.rightArmIn, angle: sideSplay * dropCurve }
-      );
-      applyJointRotation(
-        j.rightForeArm,
-        j.rightForeArmRest,
-        { cal: j.rightForeArmBend, angle: -0.24 * dropCurve + limbImpR * 0.20 }
-      );
+      if (!j.leftIK || severed?.leftArm === 'forearm') {
+        applyJointRotation(
+          j.leftArm,
+          j.leftArmRest,
+          { cal: j.leftArmDown, angle: j.leftRestDrop * 0.92 * dropCurve + limbImpL * 0.25 },
+          { cal: j.leftArmFwd, angle: -0.12 * dropCurve },
+          { cal: j.leftArmIn, angle: sideSplay * dropCurve }
+        );
+        if (!j.leftIK) {
+          applyJointRotation(
+            j.leftForeArm,
+            j.leftForeArmRest,
+            { cal: j.leftForeArmBend, angle: -0.24 * dropCurve + limbImpL * 0.20 }
+          );
+        }
+      }
+      if (!j.rightIK || severed?.rightArm === 'forearm') {
+        applyJointRotation(
+          j.rightArm,
+          j.rightArmRest,
+          { cal: j.rightArmDown, angle: j.rightRestDrop * 0.92 * dropCurve + limbImpR * 0.25 },
+          { cal: j.rightArmFwd, angle: -0.12 * dropCurve },
+          { cal: j.rightArmIn, angle: sideSplay * dropCurve }
+        );
+        if (!j.rightIK) {
+          applyJointRotation(
+            j.rightForeArm,
+            j.rightForeArmRest,
+            { cal: j.rightForeArmBend, angle: -0.24 * dropCurve + limbImpR * 0.20 }
+          );
+        }
+      }
     } else if (!j.leftIK || !j.rightIK) {
       // Active 1.glb recoil kick & flinch (aimPitch already drives parent Spine cleanly without separating hands from rifle)
       const armAim = (recoilKick * 0.12 - flinchAmount * 0.18) * (1 - db);
-      applyJointRotation(
-        j.leftArm,
-        j.leftArmRest,
-        { cal: j.leftArmFwd, angle: armAim }
-      );
-      applyJointRotation(
-        j.rightArm,
-        j.rightArmRest,
-        { cal: j.rightArmFwd, angle: armAim }
-      );
+      if (!lArmSevered) {
+        applyJointRotation(
+          j.leftArm,
+          j.leftArmRest,
+          { cal: j.leftArmFwd, angle: armAim }
+        );
+      }
+      if (!rArmSevered) {
+        applyJointRotation(
+          j.rightArm,
+          j.rightArmRest,
+          { cal: j.rightArmFwd, angle: armAim }
+        );
+      }
     }
   }
 }
@@ -2326,6 +2450,9 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
   const inst = npc.instance;
   const j = inst.joints;
   if (!j.leftIK || !j.rightIK || inst.downBlend <= 0.05) return;
+  const solveLeft = npc.severedParts.leftArm === 'none';
+  const solveRight = npc.severedParts.rightArm === 'none';
+  if (!solveLeft && !solveRight) return;
 
   inst.root.computeWorldMatrix(true);
   const lIK = j.leftIK;
@@ -2482,8 +2609,8 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
     solveTwoBoneArmIK(ik, targetPos, 0.072, elbowPole, fDir, pDir, 0.34, 0.24, 0.22);
   };
 
-  solveSide(lIK, lShoulder, -1, npc.hitLimbOffL);
-  solveSide(rIK, rShoulder, 1, npc.hitLimbOffR);
+  if (solveLeft) solveSide(lIK, lShoulder, -1, npc.hitLimbOffL);
+  if (solveRight) solveSide(rIK, rShoulder, 1, npc.hitLimbOffR);
 }
 
 function resolveNpcWorldCollision(
@@ -2544,10 +2671,11 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   const j = inst.joints;
   const isWallSlump = npc.status === 'dead' && npc.deathStyle === 'wall_slump';
 
-  // 1. Keep fallen/dying/crawling body clear of walls & push horizontally OFF steep embankments (never climb walls!)
-  if (db > 0.08) {
+  // 1. Keep fallen/dying/crawling body gently clear of walls & steep embankments (capped micro-steps: NEVER teleport!)
+  if (db > 0.35) {
+    const prevX = npc.x;
+    const prevZ = npc.z;
     if (isWallSlump) {
-      // Keep hip anchor outside collider; gently pull forward if head/spine clips wall
       const probeRad = 0.17;
       for (const box of world.colliders) {
         if (npc.y + 0.08 >= box.maxY || npc.y + 1.25 <= box.minY) continue;
@@ -2562,21 +2690,21 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
           const pushB = npc.z + probeRad - box.minZ;
           const pushF = box.maxZ - (npc.z - probeRad);
           const minPush = Math.min(pushL, pushR, pushB, pushF);
-          if (minPush === pushL) npc.x -= pushL + 0.003;
-          else if (minPush === pushR) npc.x += pushR + 0.003;
-          else if (minPush === pushB) npc.z -= pushB + 0.003;
-          else npc.z += pushF + 0.003;
+          if (minPush === pushL) npc.x -= Math.min(0.02, pushL + 0.002);
+          else if (minPush === pushR) npc.x += Math.min(0.02, pushR + 0.002);
+          else if (minPush === pushB) npc.z -= Math.min(0.02, pushB + 0.002);
+          else npc.z += Math.min(0.02, pushF + 0.002);
         }
       }
       inst.root.computeWorldMatrix(true);
-      for (const backBone of [j.head, j.spine]) {
+      for (const backBone of [j.spine, !npc.severedParts.head ? j.head : undefined]) {
         if (!backBone) continue;
         backBone.computeWorldMatrix(true);
         const bp = backBone.absolutePosition;
         const gBone = world.getGroundHeight(bp.x, bp.z);
-        if (gBone - npc.y > 0.42) {
-          const nx = npc.x + npc.wallNormalX * 0.06;
-          const nz = npc.z + npc.wallNormalZ * 0.06;
+        if (gBone - npc.y > 0.48) {
+          const nx = npc.x + npc.wallNormalX * 0.015;
+          const nz = npc.z + npc.wallNormalZ * 0.015;
           if (world.getGroundHeight(nx, nz) <= npc.y + 0.05) {
             npc.x = nx;
             npc.z = nz;
@@ -2584,9 +2712,9 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
         }
         for (const box of world.colliders) {
           if (bp.y >= box.maxY || bp.y + 0.18 <= box.minY) continue;
-          if (bp.x > box.minX - 0.10 && bp.x < box.maxX + 0.10 && bp.z > box.minZ - 0.10 && bp.z < box.maxZ + 0.10) {
-            const nx = npc.x + npc.wallNormalX * 0.04;
-            const nz = npc.z + npc.wallNormalZ * 0.04;
+          if (bp.x > box.minX - 0.06 && bp.x < box.maxX + 0.06 && bp.z > box.minZ - 0.06 && bp.z < box.maxZ + 0.06) {
+            const nx = npc.x + npc.wallNormalX * 0.014;
+            const nz = npc.z + npc.wallNormalZ * 0.014;
             if (world.getGroundHeight(nx, nz) <= npc.y + 0.05) {
               npc.x = nx;
               npc.z = nz;
@@ -2595,73 +2723,62 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
         }
       }
     } else {
-      let dirX = Math.sin(npc.yaw) * npc.fallPitchDir;
-      let dirZ = Math.cos(npc.yaw) * npc.fallPitchDir;
-      if (j.head && j.hips) {
-        inst.root.computeWorldMatrix(true);
-        const dx = j.head.absolutePosition.x - j.hips.absolutePosition.x;
-        const dz = j.head.absolutePosition.z - j.hips.absolutePosition.z;
-        const len = Math.hypot(dx, dz);
-        if (len > 0.15) {
-          dirX = dx / len;
-          dirZ = dz / len;
-        }
-      }
-
-      const probeOffsets = [-0.55, 0.22, 0.58, 0.96];
-      const probeRad = 0.24;
-      for (const dist of probeOffsets) {
-        const px = npc.x + dirX * dist;
-        const pz = npc.z + dirZ * dist;
+      // Gently clear core torso/hips/head from solid walls without yanking the entire body by an outstretched limb
+      inst.root.computeWorldMatrix(true);
+      const coreBones = [j.hips, j.spine, !npc.severedParts.head ? j.head : undefined];
+      for (const bone of coreBones) {
+        if (!bone) continue;
+        bone.computeWorldMatrix(true);
+        const wp = bone.absolutePosition;
+        const probeRad = 0.16;
         for (const box of world.colliders) {
-          if (npc.y + 0.06 >= box.maxY || npc.y + 0.72 <= box.minY) continue;
+          if (wp.y + 0.04 >= box.maxY || wp.y + 0.24 <= box.minY) continue;
           if (
-            px + probeRad > box.minX &&
-            px - probeRad < box.maxX &&
-            pz + probeRad > box.minZ &&
-            pz - probeRad < box.maxZ
+            wp.x + probeRad > box.minX &&
+            wp.x - probeRad < box.maxX &&
+            wp.z + probeRad > box.minZ &&
+            wp.z - probeRad < box.maxZ
           ) {
-            const pushL = px + probeRad - box.minX;
-            const pushR = box.maxX - (px - probeRad);
-            const pushB = pz + probeRad - box.minZ;
-            const pushF = box.maxZ - (pz - probeRad);
+            const pushL = wp.x + probeRad - box.minX;
+            const pushR = box.maxX - (wp.x - probeRad);
+            const pushB = wp.z + probeRad - box.minZ;
+            const pushF = box.maxZ - (wp.z - probeRad);
             const minPush = Math.min(pushL, pushR, pushB, pushF);
             let nextX = npc.x;
             let nextZ = npc.z;
-            if (minPush === pushL) nextX -= pushL + 0.004;
-            else if (minPush === pushR) nextX += pushR + 0.004;
-            else if (minPush === pushB) nextZ -= pushB + 0.004;
-            else nextZ += pushF + 0.004;
-            if (world.getGroundHeight(nextX, nextZ) <= npc.y + 0.10) {
+            if (minPush === pushL) nextX -= Math.min(0.018, pushL + 0.002);
+            else if (minPush === pushR) nextX += Math.min(0.018, pushR + 0.002);
+            else if (minPush === pushB) nextZ -= Math.min(0.018, pushB + 0.002);
+            else nextZ += Math.min(0.018, pushF + 0.002);
+            if (world.getGroundHeight(nextX, nextZ) <= npc.y + 0.08) {
               npc.x = nextX;
               npc.z = nextZ;
             }
           }
         }
-      }
-
-      // Check live skeleton limbs against steep trench banks and slide OFF onto lower floor (never climb up!)
-      inst.root.computeWorldMatrix(true);
-      const bankBones = [j.head, j.spine, j.leftFoot, j.rightFoot, j.leftLeg, j.rightLeg];
-      for (const bone of bankBones) {
-        if (!bone) continue;
-        bone.computeWorldMatrix(true);
-        const wp = bone.absolutePosition;
         const gBone = world.getGroundHeight(wp.x, wp.z);
-        if (gBone - npc.y > 0.24) {
+        if (gBone - npc.y > 0.30) {
           const ax = npc.x - wp.x;
           const az = npc.z - wp.z;
           const al = Math.hypot(ax, az);
           if (al > 0.08) {
-            const nx = npc.x + (ax / al) * 0.09;
-            const nz = npc.z + (az / al) * 0.09;
-            if (world.getGroundHeight(nx, nz) <= npc.y + 0.06) {
+            const nx = npc.x + (ax / al) * 0.015;
+            const nz = npc.z + (az / al) * 0.015;
+            if (world.getGroundHeight(nx, nz) <= npc.y + 0.05) {
               npc.x = nx;
               npc.z = nz;
             }
           }
         }
       }
+    }
+    // Hard per-frame displacement cap (max 2cm/frame) guarantees zero teleporting
+    const dxStep = npc.x - prevX;
+    const dzStep = npc.z - prevZ;
+    const stepLen = Math.hypot(dxStep, dzStep);
+    if (stepLen > 0.02) {
+      npc.x = prevX + (dxStep / stepLen) * 0.02;
+      npc.z = prevZ + (dzStep / stepLen) * 0.02;
     }
     npc.y = world.getGroundHeight(npc.x, npc.z);
     inst.root.position.set(npc.x, npc.y, npc.z);
@@ -2670,8 +2787,8 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   // 2. Live per-bone floor & gentle terrain-slope clamping (core torso/pelvis anchored so edges/walls NEVER float the body!)
   inst.root.computeWorldMatrix(true);
 
-  if (db > 0.12 && !isWallSlump && j.hips && (j.head || j.spine)) {
-    const endBone = j.head ?? j.spine!;
+  if (db > 0.12 && !isWallSlump && j.hips && (!npc.severedParts.head && j.head ? j.head : j.spine)) {
+    const endBone = !npc.severedParts.head && j.head ? j.head : j.spine!;
     const hp = j.hips.absolutePosition;
     const ep = endBone.absolutePosition;
     const span = Math.hypot(ep.x - hp.x, ep.z - hp.z);
@@ -2699,7 +2816,7 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
     const gHipsFloor = j.hips ? world.getGroundHeight(j.hips.absolutePosition.x, j.hips.absolutePosition.z) : npc.y;
     samples.push({ node: j.hips, clearance: 0.11 });
     samples.push({ node: j.spine, clearance: 0.12 });
-    if (j.head) {
+    if (j.head && !npc.severedParts.head) {
       const gHeadFloor = world.getGroundHeight(j.head.absolutePosition.x, j.head.absolutePosition.z);
       if (gHeadFloor <= gHipsFloor + 0.22) {
         samples.push({ node: j.head, clearance: 0.11 });
@@ -2856,6 +2973,29 @@ export function createSoldierSystem(
   goreChunkMat.roughness = 0.22;
   goreChunkMat.metallic = 0.02;
 
+  const goreBoneMat = new PBRMaterial('goreBoneMat', scene);
+  goreBoneMat.albedoColor = new Color3(0.76, 0.71, 0.62);
+  goreBoneMat.roughness = 0.50;
+  goreBoneMat.metallic = 0.02;
+
+  const goreBrainMat = new PBRMaterial('goreBrainMat', scene);
+  goreBrainMat.albedoColor = new Color3(0.46, 0.12, 0.13);
+  goreBrainMat.roughness = 0.18;
+  goreBrainMat.metallic = 0.03;
+
+  const goreSleeveMat = new PBRMaterial('goreSleeveMat', scene);
+  goreSleeveMat.albedoColor = new Color3(0.15, 0.16, 0.13);
+  goreSleeveMat.roughness = 0.88;
+  goreSleeveMat.metallic = 0.04;
+
+  const goreGloveMat = new PBRMaterial('goreGloveMat', scene);
+  goreGloveMat.albedoColor = new Color3(0.05, 0.05, 0.05);
+  goreGloveMat.roughness = 0.68;
+
+  const goreBootMat = new PBRMaterial('goreBootMat', scene);
+  goreBootMat.albedoColor = new Color3(0.08, 0.06, 0.05);
+  goreBootMat.roughness = 0.72;
+
   const dustMat = new StandardMaterial('dustImpactMat', scene);
   dustMat.emissiveColor = new Color3(0.42, 0.36, 0.28);
   dustMat.diffuseColor = new Color3(0.35, 0.29, 0.22);
@@ -2919,6 +3059,53 @@ export function createSoldierSystem(
   const activeTracers: ActiveTracer[] = [];
   const activeBursts: ActiveBurst[] = [];
   const staticGroundBlood: Mesh[] = [];
+
+  interface ActiveGorePiece {
+    node: TransformNode | Mesh;
+    vel: Vector3;
+    angVel: Vector3;
+    halfH: number;
+    blurRadius: number;
+    smearOnLand: boolean;
+    hasLanded: boolean;
+    settled: boolean;
+  }
+  const activeGoreChunks: ActiveGorePiece[] = [];
+  const settledGoreNodes: Array<TransformNode | Mesh> = [];
+  const severedLimbNodes: Array<{ node: TransformNode; radius: number }> = [];
+  const goreGroundSpots: Array<{ pos: Vector3; radius: number }> = [];
+
+  const recordGoreGroundSpot = (pos: Vector3, radius: number) => {
+    for (const spot of goreGroundSpots) {
+      if (Vector3.DistanceSquared(spot.pos, pos) < 0.45 * 0.45) {
+        spot.pos.set(
+          (spot.pos.x + pos.x) * 0.5,
+          Math.max(spot.pos.y, pos.y),
+          (spot.pos.z + pos.z) * 0.5
+        );
+        spot.radius = Math.min(0.55, Math.max(spot.radius, radius) + 0.04);
+        return;
+      }
+    }
+    if (goreGroundSpots.length >= 14) {
+      goreGroundSpots.shift();
+    }
+    goreGroundSpots.push({ pos: pos.clone(), radius });
+  };
+
+  const registerGoreNode = (node: TransformNode | Mesh) => {
+    if (settledGoreNodes.length >= 110) {
+      const oldest = settledGoreNodes.shift();
+      if (oldest) {
+        const idx = activeGoreChunks.findIndex((g) => g.node === oldest);
+        if (idx >= 0) activeGoreChunks.splice(idx, 1);
+        const lIdx = severedLimbNodes.findIndex((s) => s.node === oldest);
+        if (lIdx >= 0) severedLimbNodes.splice(lIdx, 1);
+        oldest.dispose();
+      }
+    }
+    settledGoreNodes.push(node);
+  };
 
   const pushBurst = (burst: ActiveBurst) => {
     if (activeBursts.length >= 44) {
@@ -3046,7 +3233,7 @@ export function createSoldierSystem(
       const vz = (Math.random() - 0.5) * (isBlood ? 3.4 : 2.6);
       particles.push({ mesh: m, vel: new Vector3(vx, vy, vz), gravityScale: 1.0, mode: 'fade' });
     }
-    pushBurst({ particles, age: 0, maxAge: isBlood ? 0.40 : 0.28 });
+    pushBurst({ particles, age: 0, maxAge: isBlood ? 0.40 : 0.28, isBloodBurst: isBlood });
   };
 
   const placeDecalOnTerrain = (
@@ -3166,7 +3353,293 @@ export function createSoldierSystem(
     }
   };
 
+  const spawnGoreChunks = (
+    origin: Vector3,
+    dir: Vector3,
+    count: number,
+    spread: number,
+    speedMin: number,
+    speedMax: number,
+    style: 'head' | 'flesh' | 'torso'
+  ) => {
+    for (let k = 0; k < count; k++) {
+      const roll = Math.random();
+      const mat =
+        style === 'head'
+          ? roll < 0.28
+            ? goreBoneMat
+            : roll < 0.62
+              ? goreBrainMat
+              : goreChunkMat
+          : style === 'torso'
+            ? roll < 0.24
+              ? goreBoneMat
+              : roll < 0.56
+                ? goreBrainMat
+                : goreChunkMat
+            : roll < 0.16
+              ? goreBoneMat
+              : goreChunkMat;
+
+      const sizeBase = style === 'head' ? 0.036 + Math.random() * 0.054 : 0.028 + Math.random() * 0.042;
+      const chunk = MeshBuilder.CreateBox(
+        `goreChunk_${vfxSeq++}`,
+        {
+          width: sizeBase * (0.75 + Math.random() * 0.7),
+          height: sizeBase * (0.45 + Math.random() * 0.6),
+          depth: sizeBase * (0.75 + Math.random() * 0.7),
+        },
+        scene
+      );
+      chunk.isPickable = false;
+      chunk.material = mat;
+      chunk.position.set(
+        origin.x + (Math.random() - 0.5) * 0.07,
+        origin.y + (Math.random() - 0.5) * 0.07,
+        origin.z + (Math.random() - 0.5) * 0.07
+      );
+      chunk.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+
+      const spd = speedMin + Math.random() * (speedMax - speedMin);
+      const vx = dir.x * spd * 0.65 + (Math.random() - 0.5) * spread;
+      const vz = dir.z * spd * 0.65 + (Math.random() - 0.5) * spread;
+      const vy = (style === 'head' ? 1.5 : 0.85) + Math.random() * (style === 'head' ? 2.6 : 1.7);
+
+      registerGoreNode(chunk);
+      activeGoreChunks.push({
+        node: chunk,
+        vel: new Vector3(vx, vy, vz),
+        angVel: new Vector3(
+          (Math.random() - 0.5) * 18,
+          (Math.random() - 0.5) * 18,
+          (Math.random() - 0.5) * 18
+        ),
+        halfH: sizeBase * 0.42,
+        blurRadius: style === 'head' ? 0.26 : style === 'torso' ? 0.23 : 0.20,
+        smearOnLand: k % 2 === 0,
+        hasLanded: false,
+        settled: false,
+      });
+    }
+  };
+
+  const spawnSeveredLimbProp = (
+    part: 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg',
+    level: 'forearm' | 'shin' | 'full',
+    upperOnly: boolean,
+    origin: Vector3,
+    dir: Vector3
+  ) => {
+    const prop = new TransformNode(`severedLimb_${vfxSeq++}`, scene);
+    prop.position.copyFrom(origin);
+    prop.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+
+    const isArm = part === 'leftArm' || part === 'rightArm';
+    const segLen = isArm ? (upperOnly ? 0.24 : 0.25) : upperOnly ? 0.34 : 0.34;
+    const rad = isArm ? (upperOnly ? 0.056 : 0.046) : upperOnly ? 0.078 : 0.058;
+
+    const sleeve = MeshBuilder.CreateCylinder(
+      'severedSleeve',
+      { diameter: rad * 2, height: segLen, tessellation: 8 },
+      scene
+    );
+    sleeve.isPickable = false;
+    sleeve.material = goreSleeveMat;
+    sleeve.parent = prop;
+
+    // Bloody meat cap + broken bone tip at proximal cut
+    const meatCap = MeshBuilder.CreateSphere(
+      'severedMeat',
+      { diameter: rad * 2.02, segments: 5 },
+      scene
+    );
+    meatCap.isPickable = false;
+    meatCap.material = goreChunkMat;
+    meatCap.parent = prop;
+    meatCap.position.set(0, segLen * 0.5, 0);
+    meatCap.scaling.set(1.0, 0.42, 1.0);
+
+    const boneTip = MeshBuilder.CreateCylinder(
+      'severedBone',
+      { diameter: rad * 0.62, height: 0.065, tessellation: 6 },
+      scene
+    );
+    boneTip.isPickable = false;
+    boneTip.material = goreBoneMat;
+    boneTip.parent = prop;
+    boneTip.position.set(0, segLen * 0.5 + 0.025, 0);
+
+    if (upperOnly) {
+      const distMeat = MeshBuilder.CreateSphere(
+        'severedMeatDist',
+        { diameter: rad * 1.9, segments: 5 },
+        scene
+      );
+      distMeat.isPickable = false;
+      distMeat.material = goreChunkMat;
+      distMeat.parent = prop;
+      distMeat.position.set(0, -segLen * 0.5, 0);
+      distMeat.scaling.set(1.0, 0.42, 1.0);
+    } else if (isArm) {
+      const hand = MeshBuilder.CreateBox(
+        'severedHand',
+        { width: 0.078, height: 0.13, depth: 0.036 },
+        scene
+      );
+      hand.isPickable = false;
+      hand.material = goreGloveMat;
+      hand.parent = prop;
+      hand.position.set(0, -segLen * 0.5 - 0.05, 0);
+      if (level === 'full') {
+        const upperArm = MeshBuilder.CreateCylinder(
+          'severedUpperArm',
+          { diameter: 0.108, height: 0.24, tessellation: 8 },
+          scene
+        );
+        upperArm.isPickable = false;
+        upperArm.material = goreSleeveMat;
+        upperArm.parent = prop;
+        upperArm.position.set(0, segLen * 0.5 + 0.09, 0.08);
+        upperArm.rotation.x = 0.72;
+        meatCap.position.set(0, segLen * 0.5 + 0.19, 0.16);
+        boneTip.position.set(0, segLen * 0.5 + 0.21, 0.17);
+      }
+    } else {
+      const boot = MeshBuilder.CreateBox(
+        'severedBoot',
+        { width: 0.098, height: 0.10, depth: 0.24 },
+        scene
+      );
+      boot.isPickable = false;
+      boot.material = goreBootMat;
+      boot.parent = prop;
+      boot.position.set(0, -segLen * 0.5 - 0.04, 0.055);
+      if (level === 'full') {
+        const thigh = MeshBuilder.CreateCylinder(
+          'severedThigh',
+          { diameter: 0.148, height: 0.34, tessellation: 8 },
+          scene
+        );
+        thigh.isPickable = false;
+        thigh.material = goreSleeveMat;
+        thigh.parent = prop;
+        thigh.position.set(0, segLen * 0.5 + 0.15, -0.05);
+        thigh.rotation.x = -0.35;
+        meatCap.position.set(0, segLen * 0.5 + 0.30, -0.10);
+        boneTip.position.set(0, segLen * 0.5 + 0.32, -0.11);
+      }
+    }
+
+    const limbBlurR = level === 'full' ? 0.36 : 0.28;
+    registerGoreNode(prop);
+    severedLimbNodes.push({ node: prop, radius: limbBlurR });
+    activeGoreChunks.push({
+      node: prop,
+      vel: new Vector3(
+        dir.x * 2.2 + (Math.random() - 0.5) * 2.4,
+        1.45 + Math.random() * 1.4,
+        dir.z * 2.2 + (Math.random() - 0.5) * 2.4
+      ),
+      angVel: new Vector3(
+        (Math.random() - 0.5) * 14,
+        (Math.random() - 0.5) * 14,
+        (Math.random() - 0.5) * 14
+      ),
+      halfH: 0.055,
+      blurRadius: limbBlurR,
+      smearOnLand: true,
+      hasLanded: false,
+      settled: false,
+    });
+  };
+
+  const attachBloodyStump = (
+    npc: NpcSoldier,
+    parentBone: TransformNode,
+    childBone: TransformNode,
+    radiusM: number
+  ) => {
+    npc.instance.root.computeWorldMatrix(true);
+    parentBone.computeWorldMatrix(true);
+    childBone.computeWorldMatrix(true);
+    const invParentWM = Matrix.Invert(parentBone.getWorldMatrix());
+    const localChild = Vector3.TransformCoordinates(childBone.absolutePosition, invParentWM);
+    const unitScale = Vector3.TransformNormal(Vector3.Up(), invParentWM).length();
+
+    const dirLocal = localChild.lengthSquared() > 1e-6 ? localChild.normalize() : Vector3.Up();
+    const qRot = new Quaternion();
+    Quaternion.FromUnitVectorsToRef(Vector3.Up(), dirLocal, qRot);
+
+    const cap = MeshBuilder.CreateSphere(
+      `stumpCap_${vfxSeq++}`,
+      { diameter: radiusM * 2.1 * unitScale, segments: 6 },
+      scene
+    );
+    cap.isPickable = false;
+    cap.material = goreChunkMat;
+    cap.parent = parentBone;
+    cap.position.copyFrom(localChild);
+    cap.rotationQuaternion = qRot.clone();
+    cap.scaling.set(1.0, 0.52, 1.0);
+    npc.goreStumps.push(cap);
+
+    const bone = MeshBuilder.CreateCylinder(
+      `stumpBone_${vfxSeq++}`,
+      { diameter: radiusM * 0.65 * unitScale, height: 0.065 * unitScale, tessellation: 6 },
+      scene
+    );
+    bone.isPickable = false;
+    bone.material = goreBoneMat;
+    bone.parent = parentBone;
+    bone.position.copyFrom(localChild.add(dirLocal.scale(0.025 * unitScale)));
+    bone.rotationQuaternion = qRot;
+    npc.goreStumps.push(bone);
+  };
+
+  const attachTorsoRupture = (npc: NpcSoldier, impactPoint: Vector3) => {
+    const j = npc.instance.joints;
+    const bone = j.spine ?? j.hips ?? npc.instance.pivot;
+    bone.computeWorldMatrix(true);
+    const invBoneWM = Matrix.Invert(bone.getWorldMatrix());
+    const localHit = Vector3.TransformCoordinates(impactPoint, invBoneWM);
+    const unitScale = Vector3.TransformNormal(Vector3.Up(), invBoneWM).length();
+
+    const cavity = MeshBuilder.CreateSphere(
+      `torsoCavity_${vfxSeq++}`,
+      { diameter: 0.17 * unitScale, segments: 6 },
+      scene
+    );
+    cavity.isPickable = false;
+    cavity.material = woundHoleMat;
+    cavity.parent = bone;
+    cavity.position.copyFrom(localHit);
+    cavity.scaling.set(1.15, 0.95, 0.58);
+    npc.goreStumps.push(cavity);
+
+    for (let r = 0; r < 3; r++) {
+      const rib = MeshBuilder.CreateBox(
+        `ribShard_${vfxSeq++}`,
+        { width: 0.095 * unitScale, height: 0.016 * unitScale, depth: 0.018 * unitScale },
+        scene
+      );
+      rib.isPickable = false;
+      rib.material = goreBoneMat;
+      rib.parent = bone;
+      rib.position.set(
+        localHit.x + (r - 1) * 0.022 * unitScale,
+        localHit.y + (r - 1) * 0.032 * unitScale,
+        localHit.z + 0.012 * unitScale
+      );
+      rib.rotation.set(0.25, (r - 1) * 0.35, (r - 1) * 0.28);
+      npc.goreStumps.push(rib);
+    }
+  };
+
   const spawnHeadshotGore = (npc: NpcSoldier) => {
+    if (npc.severedParts.head) {
+      ensureBloodPool(npc, 1.05);
+      return;
+    }
     npc.instance.root.computeWorldMatrix(true);
     ensureBloodPool(npc, 0.92);
     let gx = npc.x;
@@ -3194,7 +3667,7 @@ export function createSoldierSystem(
         scene
       );
       chunk.isPickable = false;
-      chunk.material = goreChunkMat;
+      chunk.material = k % 3 === 0 ? goreBrainMat : goreChunkMat;
       const ang = Math.random() * Math.PI * 2;
       const dist = Math.random() * 0.32;
       const cx = gx + Math.cos(ang) * dist;
@@ -3213,9 +3686,8 @@ export function createSoldierSystem(
 
   const attachWoundHole = (
     npc: NpcSoldier,
-    hitZone: 'head' | 'torso' | 'leg',
-    impactPoint: Vector3,
-    isLeftLeg: boolean
+    hitZone: HitZone,
+    impactPoint: Vector3
   ) => {
     if (npc.wounds.length >= 6) {
       const old = npc.wounds.shift();
@@ -3224,15 +3696,20 @@ export function createSoldierSystem(
     const j = npc.instance.joints;
     const targetBone =
       hitZone === 'head'
-        ? j.head ?? j.spine ?? npc.instance.pivot
-        : hitZone === 'leg'
-          ? (isLeftLeg ? j.leftUpLeg : j.rightUpLeg) ?? j.hips ?? npc.instance.pivot
-          : j.spine ?? j.hips ?? npc.instance.pivot;
+        ? (npc.severedParts.head ? j.neck ?? j.spine : j.head ?? j.spine) ?? npc.instance.pivot
+        : hitZone === 'leftArm'
+          ? (npc.severedParts.leftArm !== 'none' ? j.spine : j.leftForeArm ?? j.leftArm) ?? j.spine ?? npc.instance.pivot
+          : hitZone === 'rightArm'
+            ? (npc.severedParts.rightArm !== 'none' ? j.spine : j.rightForeArm ?? j.rightArm) ?? j.spine ?? npc.instance.pivot
+            : hitZone === 'leftLeg'
+              ? (npc.severedParts.leftLeg !== 'none' ? j.hips : j.leftUpLeg) ?? j.hips ?? npc.instance.pivot
+              : hitZone === 'rightLeg'
+                ? (npc.severedParts.rightLeg !== 'none' ? j.hips : j.rightUpLeg) ?? j.hips ?? npc.instance.pivot
+                : j.spine ?? j.hips ?? npc.instance.pivot;
 
     targetBone.computeWorldMatrix(true);
     const invBoneWM = Matrix.Invert(targetBone.getWorldMatrix());
     const localHit = Vector3.TransformCoordinates(impactPoint, invBoneWM);
-    // Keep wound slightly proud of local bone surface so it's clearly visible & oozing
     const unitScale = Vector3.TransformNormal(Vector3.Up(), invBoneWM).length();
 
     const hole = MeshBuilder.CreateSphere('woundHole', { diameter: 0.055 * unitScale, segments: 5 }, scene);
@@ -3258,6 +3735,11 @@ export function createSoldierSystem(
     activeBursts.length = 0;
     for (const d of staticGroundBlood) d.dispose();
     staticGroundBlood.length = 0;
+    for (const g of settledGoreNodes) g.dispose();
+    settledGoreNodes.length = 0;
+    severedLimbNodes.length = 0;
+    goreGroundSpots.length = 0;
+    activeGoreChunks.length = 0;
     muzzleLight.intensity = 0;
     muzzleLightTimer = 0;
   };
@@ -3265,6 +3747,8 @@ export function createSoldierSystem(
   const disposeNpcVisuals = (npc: NpcSoldier) => {
     npc.wounds.forEach((w) => w.mesh.dispose());
     npc.wounds = [];
+    npc.goreStumps.forEach((m) => m.dispose());
+    npc.goreStumps = [];
     npc.bloodPool?.mesh.dispose();
     npc.bloodPool = null;
     npc.headGoreMeshes.forEach((m) => m.dispose());
@@ -3309,7 +3793,7 @@ export function createSoldierSystem(
   };
 
   const microTex = createTacticalMicroTextures(scene);
-  const enemyMaskMats = createEnemyMaskMaterials(scene, microTex.fabricBump);
+  const tacticalMaskMats = createTacticalMaskMaterials(scene, microTex.fabricBump);
 
   const rebuildActors = () => {
     if (disposed || loadState !== 'ready') return;
@@ -3374,7 +3858,7 @@ export function createSoldierSystem(
         world,
         scene,
         spec.team === 'enemy',
-        enemyMaskMats
+        tacticalMaskMats
       );
       inst.root.position.set(sx, sy, sz);
 
@@ -3396,10 +3880,30 @@ export function createSoldierSystem(
         crouching: false,
         phaseOffset: idx * 2.1,
         hp: 100,
+        partHp: {
+          head: 80,
+          torso: 135,
+          leftArm: 52,
+          rightArm: 52,
+          leftLeg: 56,
+          rightLeg: 56,
+        },
+        severedParts: {
+          head: false,
+          torsoRuptured: false,
+          leftArm: 'none',
+          rightArm: 'none',
+          leftLeg: 'none',
+          rightLeg: 'none',
+        },
         status: 'active',
         deathDir: idx % 2 === 0 ? 1 : -1,
         deathStyle: 'supine_sprawl',
         deadSeed: ((idx * 0.37 + 0.19) % 1),
+        deathStartPitch: 0,
+        deathStartYaw: 0,
+        deathStartRoll: 0,
+        deathStartHipDropM: 0,
         wallNormalX: 0,
         wallNormalZ: 0,
         wallTargetX: sx,
@@ -3415,6 +3919,7 @@ export function createSoldierSystem(
         lastThreatX: sx,
         lastThreatZ: sz,
         wounds: [],
+        goreStumps: [],
         bloodPool: null,
         crawlBloodAccum: 0,
         headGoreMeshes: [],
@@ -3491,7 +3996,7 @@ export function createSoldierSystem(
 
   const applyBulletDamageToNpc = (
     npc: NpcSoldier,
-    hitZone: 'head' | 'torso' | 'leg',
+    hitZone: HitZone,
     damage: number,
     impactPoint: Vector3,
     attackerX: number,
@@ -3503,7 +4008,12 @@ export function createSoldierSystem(
     const npcRightX = Math.cos(npc.yaw);
     const npcRightZ = -Math.sin(npc.yaw);
     const relX = (impactPoint.x - npc.x) * npcRightX + (impactPoint.z - npc.z) * npcRightZ;
-    const isLeftSide = relX < 0;
+    const isLeftSide =
+      hitZone === 'leftArm' || hitZone === 'leftLeg'
+        ? true
+        : hitZone === 'rightArm' || hitZone === 'rightLeg'
+          ? false
+          : relX < 0;
 
     // Horizontal bullet travel vector (from shooter -> impact)
     const bdx = impactPoint.x - attackerX;
@@ -3511,74 +4021,266 @@ export function createSoldierSystem(
     const bLen = Math.max(0.05, Math.hypot(bdx, bdz));
     const bDirX = bdx / bLen;
     const bDirZ = bdz / bLen;
-    // Positive bLocalFwd => bullet traveling in soldier's facing dir (shot from behind => falls forward)
+    const bDir = new Vector3(bDirX, 0.18, bDirZ).normalize();
     const bLocalFwd = bDirX * npcFwdX + bDirZ * npcFwdZ;
     const bLocalRight = bDirX * npcRightX + bDirZ * npcRightZ;
 
-    attachWoundHole(npc, hitZone, impactPoint, isLeftSide);
+    attachWoundHole(npc, hitZone, impactPoint);
     spawnImpactBurst(impactPoint, true, hitZone === 'head' ? 2 : 1);
+
+    // Every bullet rips physical flesh/bone chunks flying off & falling onto the trench mud!
+    const isLimb = hitZone === 'leftArm' || hitZone === 'rightArm' || hitZone === 'leftLeg' || hitZone === 'rightLeg';
+    spawnGoreChunks(
+      impactPoint,
+      bDir,
+      hitZone === 'head' ? 5 : 3,
+      hitZone === 'head' ? 2.4 : 1.7,
+      1.3,
+      3.4,
+      hitZone === 'head' ? 'head' : hitZone === 'torso' ? 'torso' : 'flesh'
+    );
 
     if (isPlayerShot && npc.team === 'ally') {
       friendlyFireTimer = 3.2;
     }
 
+    // Progressive part damage & watermelon-style dismemberment (works on BOTH live AND dead bodies!)
+    const prevPartHp = npc.partHp[hitZone];
+    const partDamage = hitZone === 'head' ? Math.max(46, damage) : Math.max(26, damage);
+    npc.partHp[hitZone] = prevPartHp - partDamage;
+    const j = npc.instance.joints;
+    let dismemberedNow = false;
+
+    if (hitZone === 'head' && !npc.severedParts.head) {
+      if (npc.partHp.head <= 0) {
+        // Watermelon head explosion: obliterate head into neck stump + shower of skull/brain chunks!
+        npc.severedParts.head = true;
+        dismemberedNow = true;
+        if (j.head) {
+          j.head.getChildMeshes().forEach((m) => {
+            m.isVisible = false;
+          });
+          j.head.scaling.setAll(0.0001);
+          const stumpBase = j.neck ?? j.spine;
+          if (stumpBase) {
+            attachBloodyStump(npc, stumpBase, j.head, 0.068);
+          }
+        }
+        spawnGoreChunks(impactPoint, bDir, 15, 3.6, 1.8, 5.2, 'head');
+        spawnGroundBloodSmear(npc.x, npc.z, 0.52);
+        npc.pendingHeadGore = false;
+        ensureBloodPool(npc, 1.08);
+        audio.playLanding(7.4);
+      } else if (j.head) {
+        // Progressive chunking on shot 1 while keeping the face covered with balaclava/goggles
+        j.head.scaling.set(1.06, 0.78, 1.06);
+      }
+    } else if ((hitZone === 'leftArm' || hitZone === 'rightArm') && npc.severedParts[hitZone] !== 'full') {
+      const isLeft = hitZone === 'leftArm';
+      const upper = isLeft ? j.leftArm : j.rightArm;
+      const fore = isLeft ? j.leftForeArm : j.rightForeArm;
+      if (npc.partHp[hitZone] <= 0) {
+        if (npc.severedParts[hitZone] === 'none' && upper && fore) {
+          npc.severedParts[hitZone] = 'forearm';
+          npc.partHp[hitZone] = 44; // Next shot takes off upper arm cleanly
+          dismemberedNow = true;
+          fore.scaling.setAll(0.0001);
+          attachBloodyStump(npc, upper, fore, 0.048);
+          spawnSeveredLimbProp(hitZone, 'forearm', false, impactPoint, bDir);
+          spawnGoreChunks(impactPoint, bDir, 5, 2.2, 1.5, 3.6, 'flesh');
+          if (!isLeft && npc.instance.hasBuiltInWeapon) {
+            npc.instance.meshes.slice(1).forEach((m) => {
+              m.isVisible = false;
+            });
+          }
+        } else if (upper && j.spine) {
+          const hadForearm = npc.severedParts[hitZone] === 'forearm';
+          npc.severedParts[hitZone] = 'full';
+          dismemberedNow = true;
+          upper.scaling.setAll(0.0001);
+          attachBloodyStump(npc, j.spine, upper, 0.064);
+          spawnSeveredLimbProp(hitZone, 'full', hadForearm, impactPoint, bDir);
+          spawnGoreChunks(impactPoint, bDir, 6, 2.3, 1.5, 3.8, 'flesh');
+          if (!isLeft && npc.instance.hasBuiltInWeapon) {
+            npc.instance.meshes.slice(1).forEach((m) => {
+              m.isVisible = false;
+            });
+          }
+        }
+      }
+    } else if ((hitZone === 'leftLeg' || hitZone === 'rightLeg') && npc.severedParts[hitZone] !== 'full') {
+      const isLeft = hitZone === 'leftLeg';
+      const upLeg = isLeft ? j.leftUpLeg : j.rightUpLeg;
+      const leg = isLeft ? j.leftLeg : j.rightLeg;
+      if (npc.partHp[hitZone] <= 0) {
+        if (npc.severedParts[hitZone] === 'none' && upLeg && leg) {
+          npc.severedParts[hitZone] = 'shin';
+          npc.partHp[hitZone] = 48; // Next shot severs full thigh
+          dismemberedNow = true;
+          leg.scaling.setAll(0.0001);
+          attachBloodyStump(npc, upLeg, leg, 0.060);
+          spawnSeveredLimbProp(hitZone, 'shin', false, impactPoint, bDir);
+          spawnGoreChunks(impactPoint, bDir, 5, 2.2, 1.4, 3.5, 'flesh');
+        } else if (upLeg && j.hips) {
+          const hadShin = npc.severedParts[hitZone] === 'shin';
+          npc.severedParts[hitZone] = 'full';
+          dismemberedNow = true;
+          upLeg.scaling.setAll(0.0001);
+          attachBloodyStump(npc, j.hips, upLeg, 0.082);
+          spawnSeveredLimbProp(hitZone, 'full', hadShin, impactPoint, bDir);
+          spawnGoreChunks(impactPoint, bDir, 6, 2.4, 1.5, 3.8, 'flesh');
+        }
+      }
+    } else if (hitZone === 'torso' && !npc.severedParts.torsoRuptured && npc.partHp.torso <= 0) {
+      npc.severedParts.torsoRuptured = true;
+      dismemberedNow = true;
+      attachTorsoRupture(npc, impactPoint);
+      spawnGoreChunks(impactPoint, bDir, 8, 2.6, 1.6, 4.0, 'torso');
+    }
+
+    // Force weapon drop if either arm was severed on 3.glb NPCs
+    if (
+      (npc.severedParts.leftArm !== 'none' || npc.severedParts.rightArm !== 'none') &&
+      npc.instance.heldWeapon &&
+      !npc.weaponDropState
+    ) {
+      const startPos = npc.instance.heldWeapon.root.position.clone();
+      const rgtX = Math.cos(npc.yaw);
+      const rgtZ = -Math.sin(npc.yaw);
+      npc.weaponDropState = {
+        x: startPos.x,
+        y: Math.max(world.getGroundHeight(startPos.x, startPos.z) + 0.1, startPos.y),
+        z: startPos.z,
+        vx: rgtX * 0.55 + bDirX * 0.4,
+        vy: 0.45,
+        vz: rgtZ * 0.55 + bDirZ * 0.4,
+        yaw: npc.yaw + 0.45,
+        pitch: 0.15,
+        roll: 0.25,
+        settled: false,
+      };
+    }
+
     // Pure conservation-of-momentum & friction physics: an 80kg dead body on mud barely twitches & NEVER slides up walls!
     if (npc.status === 'dead') {
+      const mul = dismemberedNow ? 1.55 : 1.0;
       if (hitZone === 'head') {
-        npc.hitHeadVelP += bLocalFwd * 2.0 + (Math.random() - 0.5) * 0.7;
-        npc.hitHeadVelR += bLocalRight * 2.3 + (isLeftSide ? -0.5 : 0.5);
-      } else if (hitZone === 'leg') {
-        const kick = (1.35 + Math.random() * 0.55) * (bLocalFwd >= 0 ? -1 : 1);
+        npc.hitHeadVelP += (bLocalFwd * 2.0 + (Math.random() - 0.5) * 0.7) * mul;
+        npc.hitHeadVelR += (bLocalRight * 2.3 + (isLeftSide ? -0.5 : 0.5)) * mul;
+      } else if (hitZone === 'leftLeg' || hitZone === 'rightLeg') {
+        const kick = (1.35 + Math.random() * 0.55) * mul * (bLocalFwd >= 0 ? -1 : 1);
+        if (isLeftSide) npc.hitLimbVelL += kick;
+        else npc.hitLimbVelR += kick;
+      } else if (hitZone === 'leftArm' || hitZone === 'rightArm') {
+        const kick = (1.65 + Math.random() * 0.65) * mul * (bLocalFwd >= 0 ? -1 : 1);
         if (isLeftSide) npc.hitLimbVelL += kick;
         else npc.hitLimbVelR += kick;
       } else {
-        npc.hitTorsoVelP += bLocalFwd * 0.72 + (Math.random() - 0.5) * 0.3;
-        npc.hitTorsoVelR += bLocalRight * 0.85 + (isLeftSide ? -0.35 : 0.35);
+        npc.hitTorsoVelP += (bLocalFwd * 0.72 + (Math.random() - 0.5) * 0.3) * mul;
+        npc.hitTorsoVelR += (bLocalRight * 0.85 + (isLeftSide ? -0.35 : 0.35)) * mul;
         npc.hitHeadVelP += -bLocalFwd * 0.55;
       }
       npc.settledDead = false;
       return;
     }
 
-    const liveScale = 0.85;
+    const liveScale = dismemberedNow ? 1.15 : 0.85;
     if (hitZone === 'head') {
       npc.hitHeadVelP += (bLocalFwd * 8.0 + (Math.random() - 0.5) * 2.4) * liveScale;
       npc.hitHeadVelR += (bLocalRight * 8.5 + (isLeftSide ? -1.8 : 1.8)) * liveScale;
       npc.hitTorsoVelP += bLocalFwd * 2.6 * liveScale;
       npc.hitTorsoVelR += bLocalRight * 2.8 * liveScale;
-      npc.hitSlideVx += bDirX * 0.16;
-      npc.hitSlideVz += bDirZ * 0.16;
-    } else if (hitZone === 'leg') {
+      npc.hitSlideVx += bDirX * 0.14;
+      npc.hitSlideVz += bDirZ * 0.14;
+    } else if (isLimb) {
       const kick = (4.2 + Math.random() * 1.8) * liveScale * (bLocalFwd >= 0 ? -1 : 1);
       if (isLeftSide) npc.hitLimbVelL += kick;
       else npc.hitLimbVelR += kick;
       npc.hitTorsoVelR += (isLeftSide ? -2.2 : 2.2) * liveScale;
-      npc.hitSlideVx += bDirX * 0.14;
-      npc.hitSlideVz += bDirZ * 0.14;
+      npc.hitSlideVx += bDirX * 0.12;
+      npc.hitSlideVz += bDirZ * 0.12;
     } else {
       npc.hitTorsoVelP += (bLocalFwd * 5.6 + (Math.random() - 0.5) * 1.6) * liveScale;
       npc.hitTorsoVelR += (bLocalRight * 6.0 + (isLeftSide ? -2.4 : 2.4)) * liveScale;
       npc.hitHeadVelP += -bLocalFwd * 2.6 * liveScale;
       npc.hitLimbVelL += (isLeftSide ? 2.8 : 1.1) * liveScale;
       npc.hitLimbVelR += (isLeftSide ? 1.1 : 2.8) * liveScale;
-      npc.hitSlideVx += bDirX * 0.24;
-      npc.hitSlideVz += bDirZ * 0.24;
+      npc.hitSlideVx += bDirX * 0.20;
+      npc.hitSlideVz += bDirZ * 0.20;
     }
 
     npc.settledDead = false;
-
     npc.deathDir = Math.abs(bLocalRight) > 0.18 ? (bLocalRight > 0 ? 1 : -1) : isLeftSide ? -1 : 1;
     npc.flinchTimer = 0.34;
     npc.alertTimer = 8.0;
     npc.lastThreatX = attackerX;
     npc.lastThreatZ = attackerZ;
 
-    const setupFatalPhysics = (bDirX: number, bDirZ: number, bLocalFwd: number, zone: 'head' | 'torso' | 'leg') => {
+    // Zero-teleport death transition: capture exact live bone/pivot orientation so dying or finishing NEVER teleports or flips!
+    const enterDeadState = (prevStatus: NpcCombatStatus, zone: HitZone) => {
       npc.deadSeed = Math.random();
-      let bestScore = -Infinity;
-      let bestWall: { nx: number; nz: number; tx: number; tz: number } | null = null;
+      npc.crouching = false;
+      npc.status = 'dead';
+      npc.deathProgress = 0;
+      npc.deathStartPitch = npc.instance.lastPivotPitch;
+      npc.deathStartYaw = npc.instance.lastPivotYaw;
+      npc.deathStartRoll = npc.instance.lastPivotRoll;
+      npc.deathStartHipDropM = npc.instance.lastHipDropM;
+      npc.hitSlideVx = 0;
+      npc.hitSlideVz = 0;
+      npc.wallTargetX = npc.x;
+      npc.wallTargetZ = npc.z;
+      if (npc.fatalZone !== 'head') {
+        npc.fatalZone = zone;
+      }
 
-      // 1. Check nearby wall/sandbag/ruin colliders
+      if (prevStatus === 'downed') {
+        // Already lying face-down/downed -> relax straight into place without rolling over or moving!
+        npc.deathStyle = 'prone_sprawl';
+        npc.fallPitchDir = 1;
+        npc.fallVelX = 0;
+        npc.fallVelZ = 0;
+        return;
+      }
+
+      if (prevStatus === 'crawling') {
+        // Already seated on ground facing threat -> slump straight back onto dirt OR rest against immediate rear wall!
+        const backX = -Math.sin(npc.yaw);
+        const backZ = -Math.cos(npc.yaw);
+        let rearWall: { nx: number; nz: number } | null = null;
+        for (const box of world.colliders) {
+          if (npc.y + 0.15 >= box.maxY || npc.y + 0.95 <= box.minY) continue;
+          const cx = Math.max(box.minX, Math.min(npc.x, box.maxX));
+          const cz = Math.max(box.minZ, Math.min(npc.z, box.maxZ));
+          const dx = npc.x - cx;
+          const dz = npc.z - cz;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 0.01 && dist < 0.62) {
+            const nx = dx / dist;
+            const nz = dz / dist;
+            if (nx * backX + nz * backZ < -0.25) {
+              rearWall = { nx, nz };
+              break;
+            }
+          }
+        }
+        if (rearWall) {
+          npc.deathStyle = 'wall_slump';
+          npc.wallNormalX = rearWall.nx;
+          npc.wallNormalZ = rearWall.nz;
+        } else {
+          npc.deathStyle = 'supine_sprawl';
+          npc.fallPitchDir = -1;
+        }
+        npc.fallVelX = 0;
+        npc.fallVelZ = 0;
+        return;
+      }
+
+      // Standing/crouching soldier killed -> check if an obstacle sits right behind their fall trajectory
+      let bestScore = -Infinity;
+      let bestWall: { nx: number; nz: number } | null = null;
+
       for (const box of world.colliders) {
         if (npc.y + 0.24 >= box.maxY || npc.y + 1.35 <= box.minY) continue;
         const cx = Math.max(box.minX, Math.min(npc.x, box.maxX));
@@ -3586,44 +4288,38 @@ export function createSoldierSystem(
         const dx = npc.x - cx;
         const dz = npc.z - cz;
         const dist = Math.hypot(dx, dz);
-        if (dist > 0.01 && dist < 0.92) {
+        if (dist > 0.01 && dist < 0.68) {
           const nx = dx / dist;
           const nz = dz / dist;
-          const tx = cx + nx * 0.24;
-          const tz = cz + nz * 0.24;
-          if (world.getGroundHeight(tx, tz) <= npc.y + 0.14) {
-            const align = -(nx * bDirX + nz * bDirZ);
-            const score = (0.95 - dist) + align * 0.55;
+          const align = nx * bDirX + nz * bDirZ;
+          if (align < -0.15) {
+            const score = (0.72 - dist) - align * 0.5;
             if (score > bestScore) {
               bestScore = score;
-              bestWall = { nx, nz, tx, tz };
+              bestWall = { nx, nz };
             }
           }
         }
       }
 
-      // 2. Check steep dirt trench embankments (seat pelvis firmly on flat floor beside wall)
-      for (let k = 0; k < 8; k++) {
-        const ang = (k / 8) * Math.PI * 2;
-        const ux = Math.sin(ang);
-        const uz = Math.cos(ang);
-        for (const d of [0.42, 0.68, 0.92]) {
-          const px = npc.x + ux * d;
-          const pz = npc.z + uz * d;
+      if (!bestWall) {
+        for (let k = 0; k < 8; k++) {
+          const ang = (k / 8) * Math.PI * 2;
+          const ux = Math.sin(ang);
+          const uz = Math.cos(ang);
+          const px = npc.x + ux * 0.52;
+          const pz = npc.z + uz * 0.52;
           if (world.getGroundHeight(px, pz) - npc.y > 0.56) {
             const nx = -ux;
             const nz = -uz;
-            const tx = npc.x + ux * Math.max(0, d - 0.44);
-            const tz = npc.z + uz * Math.max(0, d - 0.44);
-            if (world.getGroundHeight(tx, tz) <= npc.y + 0.14) {
-              const align = -(nx * bDirX + nz * bDirZ);
-              const score = (0.95 - d) + align * 0.45;
+            const align = nx * bDirX + nz * bDirZ;
+            if (align < -0.15) {
+              const score = 0.25 - align * 0.45;
               if (score > bestScore) {
                 bestScore = score;
-                bestWall = { nx, nz, tx, tz };
+                bestWall = { nx, nz };
               }
             }
-            break;
           }
         }
       }
@@ -3632,12 +4328,10 @@ export function createSoldierSystem(
         npc.deathStyle = 'wall_slump';
         npc.wallNormalX = bestWall.nx;
         npc.wallNormalZ = bestWall.nz;
-        npc.wallTargetX = bestWall.tx;
-        npc.wallTargetZ = bestWall.tz;
         npc.fallVelX = 0;
         npc.fallVelZ = 0;
       } else {
-        const knockSpeed = zone === 'head' ? 0.95 : zone === 'torso' ? 0.85 : 0.55;
+        const knockSpeed = zone === 'head' ? 0.36 : zone === 'torso' ? 0.32 : 0.22;
         npc.fallVelX = bDirX * knockSpeed;
         npc.fallVelZ = bDirZ * knockSpeed;
         if (zone === 'head' && npc.deadSeed > 0.65) {
@@ -3659,16 +4353,13 @@ export function createSoldierSystem(
     };
 
     if (hitZone === 'head') {
+      const prevStatus = npc.status;
       npc.hp = 0;
-      npc.status = 'dead';
       npc.fatalZone = 'head';
-      npc.crouching = false;
-      setupFatalPhysics(bDirX, bDirZ, bLocalFwd, 'head');
-      npc.deathProgress = Math.max(npc.deathProgress, 0.08);
-      if (npc.instance.joints.head) {
-        npc.instance.joints.head.scaling.set(1.08, 0.74, 1.08);
+      enterDeadState(prevStatus, 'head');
+      if (!npc.severedParts.head) {
+        npc.pendingHeadGore = true;
       }
-      npc.pendingHeadGore = true;
       audio.playLanding(6.8);
       return;
     }
@@ -3676,34 +4367,33 @@ export function createSoldierSystem(
     npc.hp = Math.max(0, npc.hp - damage);
 
     if (npc.status === 'active') {
-      if (hitZone === 'leg') {
+      if (hitZone === 'leftLeg' || hitZone === 'rightLeg') {
         npc.status = 'crawling';
-        npc.fatalZone = 'leg';
-        npc.injuredSide = isLeftSide ? 'left' : 'right';
-        npc.hp = Math.max(24, Math.min(npc.hp, 45));
+        npc.fatalZone = hitZone;
+        npc.injuredSide = hitZone === 'leftLeg' ? 'left' : 'right';
+        npc.hp = npc.severedParts[hitZone] !== 'none' ? Math.min(npc.hp, 24) : Math.max(24, Math.min(npc.hp, 45));
         npc.crouching = false;
         audio.playLanding(5.0);
+      } else if (hitZone === 'rightArm' && npc.severedParts.rightArm !== 'none') {
+        npc.status = 'downed';
+        npc.fatalZone = 'rightArm';
+        npc.fallPitchDir = bLocalFwd >= 0 ? 1 : -1;
+        npc.hp = Math.max(18, Math.min(npc.hp, 28));
+        npc.crouching = false;
+        audio.playLanding(5.4);
       } else if (npc.hp <= 30) {
         npc.status = 'downed';
-        npc.fatalZone = 'torso';
+        npc.fatalZone = hitZone;
         npc.fallPitchDir = bLocalFwd >= 0 ? 1 : -1;
         npc.hp = Math.max(20, npc.hp);
         npc.crouching = false;
         audio.playLanding(5.4);
       }
     } else {
-      // Finishing shot on downed or crawling soldier
+      // Finishing shot on downed or crawling soldier -> die cleanly in exact spot with zero teleport!
       if (npc.hp <= 0) {
-        const wasDowned = npc.status === 'downed';
-        npc.status = 'dead';
-        setupFatalPhysics(bDirX, bDirZ, bLocalFwd, hitZone);
-        if (wasDowned && npc.deathStyle === 'wall_slump') {
-          npc.deathStyle = 'supine_sprawl';
-        }
-        npc.deathProgress = wasDowned ? Math.max(npc.deathProgress, 0.65) : 0.35;
-        if (npc.fatalZone !== 'head') {
-          npc.fatalZone = hitZone;
-        }
+        const prevStatus = npc.status;
+        enterDeadState(prevStatus, hitZone);
         audio.playLanding(4.5);
       }
     }
@@ -3787,19 +4477,19 @@ export function createSoldierSystem(
     const worldHit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
     let closestDist = worldHit && worldHit.hit ? worldHit.distance : maxRange;
     let hitNpc: NpcSoldier | null = null;
-    let hitZone: 'head' | 'torso' | 'leg' = 'torso';
+    let hitZone: HitZone = 'torso';
     let damage = isAk ? 38 : 28;
 
-    // Test every soldier using LIVE skeleton bone world positions so hits match exact 3D mesh in all poses
+    // Test every soldier using LIVE skeleton bone world positions across all 6 granular HitZones
     for (const npc of npcSoldiers) {
       npc.instance.root.computeWorldMatrix(true);
       const j = npc.instance.joints;
       const fallbackUp = npc.status === 'active';
 
-      let headCenter: Vector3;
+      let headCenter: Vector3 | null = null;
       let upperChestCenter: Vector3;
       let waistCenter: Vector3;
-      const legSpheres: Array<{ center: Vector3; radius: number }> = [];
+      const limbSpheres: Array<{ center: Vector3; radius: number; zone: HitZone; dmg: number }> = [];
 
       if (j.head && j.spine && j.hips) {
         j.head.computeWorldMatrix(true);
@@ -3812,88 +4502,121 @@ export function createSoldierSystem(
         const headUpDir =
           spineToHead.lengthSquared() > 1e-4 ? spineToHead.normalize() : Vector3.Up();
 
-        // Head bone sits at the neck/jaw base -> skull/helmet center is +0.11m along head axis
-        headCenter = hPos.add(headUpDir.scale(0.11));
+        if (!npc.severedParts.head) {
+          headCenter = hPos.add(headUpDir.scale(0.11));
+        }
         upperChestCenter = Vector3.Lerp(sPos, hPos, 0.56);
         waistCenter = Vector3.Lerp(pPos, sPos, 0.48);
 
-        if (j.leftUpLeg && j.leftLeg) {
+        if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
           j.leftUpLeg.computeWorldMatrix(true);
           j.leftLeg.computeWorldMatrix(true);
           const lUp = j.leftUpLeg.absolutePosition;
           const lKn = j.leftLeg.absolutePosition;
           const lDir = lKn.subtract(lUp);
           const lNorm = lDir.lengthSquared() > 1e-4 ? lDir.normalize() : Vector3.Down();
-          legSpheres.push({ center: Vector3.Lerp(lUp, lKn, 0.48), radius: 0.14 });
-          legSpheres.push({ center: lKn.add(lNorm.scale(0.20)), radius: 0.12 });
+          limbSpheres.push({ center: Vector3.Lerp(lUp, lKn, 0.48), radius: 0.14, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
+          if (npc.severedParts.leftLeg === 'none') {
+            limbSpheres.push({ center: lKn.add(lNorm.scale(0.20)), radius: 0.12, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
+          }
         }
-        if (j.rightUpLeg && j.rightLeg) {
+        if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
           j.rightUpLeg.computeWorldMatrix(true);
           j.rightLeg.computeWorldMatrix(true);
           const rUp = j.rightUpLeg.absolutePosition;
           const rKn = j.rightLeg.absolutePosition;
           const rDir = rKn.subtract(rUp);
           const rNorm = rDir.lengthSquared() > 1e-4 ? rDir.normalize() : Vector3.Down();
-          legSpheres.push({ center: Vector3.Lerp(rUp, rKn, 0.48), radius: 0.14 });
-          legSpheres.push({ center: rKn.add(rNorm.scale(0.20)), radius: 0.12 });
+          limbSpheres.push({ center: Vector3.Lerp(rUp, rKn, 0.48), radius: 0.14, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
+          if (npc.severedParts.rightLeg === 'none') {
+            limbSpheres.push({ center: rKn.add(rNorm.scale(0.20)), radius: 0.12, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
+          }
         }
-        if (j.leftForeArm && j.leftHand) {
+        if (npc.severedParts.leftArm !== 'full' && j.leftArm && j.leftForeArm) {
+          j.leftArm.computeWorldMatrix(true);
           j.leftForeArm.computeWorldMatrix(true);
-          j.leftHand.computeWorldMatrix(true);
-          legSpheres.push({
-            center: Vector3.Lerp(j.leftForeArm.absolutePosition, j.leftHand.absolutePosition, 0.5),
+          limbSpheres.push({
+            center: Vector3.Lerp(j.leftArm.absolutePosition, j.leftForeArm.absolutePosition, 0.5),
             radius: 0.11,
+            zone: 'leftArm',
+            dmg: isAk ? 30 : 24,
           });
+          if (npc.severedParts.leftArm === 'none' && j.leftHand) {
+            j.leftHand.computeWorldMatrix(true);
+            limbSpheres.push({
+              center: Vector3.Lerp(j.leftForeArm.absolutePosition, j.leftHand.absolutePosition, 0.5),
+              radius: 0.11,
+              zone: 'leftArm',
+              dmg: isAk ? 30 : 24,
+            });
+          }
         }
-        if (j.rightForeArm && j.rightHand) {
+        if (npc.severedParts.rightArm !== 'full' && j.rightArm && j.rightForeArm) {
+          j.rightArm.computeWorldMatrix(true);
           j.rightForeArm.computeWorldMatrix(true);
-          j.rightHand.computeWorldMatrix(true);
-          legSpheres.push({
-            center: Vector3.Lerp(j.rightForeArm.absolutePosition, j.rightHand.absolutePosition, 0.5),
+          limbSpheres.push({
+            center: Vector3.Lerp(j.rightArm.absolutePosition, j.rightForeArm.absolutePosition, 0.5),
             radius: 0.11,
+            zone: 'rightArm',
+            dmg: isAk ? 30 : 24,
           });
+          if (npc.severedParts.rightArm === 'none' && j.rightHand) {
+            j.rightHand.computeWorldMatrix(true);
+            limbSpheres.push({
+              center: Vector3.Lerp(j.rightForeArm.absolutePosition, j.rightHand.absolutePosition, 0.5),
+              radius: 0.11,
+              zone: 'rightArm',
+              dmg: isAk ? 30 : 24,
+            });
+          }
         }
       } else {
-        headCenter = fallbackUp
-          ? new Vector3(npc.x, npc.y + 1.58 - (npc.crouching ? 0.45 : 0), npc.z)
-          : new Vector3(npc.x, npc.y + 0.30, npc.z);
+        if (!npc.severedParts.head) {
+          headCenter = fallbackUp
+            ? new Vector3(npc.x, npc.y + 1.58 - (npc.crouching ? 0.45 : 0), npc.z)
+            : new Vector3(npc.x, npc.y + 0.30, npc.z);
+        }
         upperChestCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 1.18 : 0.26), npc.z);
         waistCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 0.85 : 0.20), npc.z);
-        legSpheres.push({
+        limbSpheres.push({
           center: new Vector3(npc.x, npc.y + (fallbackUp ? 0.42 : 0.16), npc.z),
           radius: 0.20,
+          zone: 'leftLeg',
+          dmg: isAk ? 28 : 22,
         });
       }
 
       let bestNpcT: number | null = null;
-      let bestZone: 'head' | 'torso' | 'leg' = 'torso';
+      let bestZone: HitZone = 'torso';
       let bestDmg = isAk ? 38 : 28;
 
-      const hT = rayIntersectSegmentSphere(camera.position, shotDir, headCenter, 0.18, closestDist);
+      const hT = headCenter
+        ? rayIntersectSegmentSphere(camera.position, shotDir, headCenter, 0.18, closestDist)
+        : null;
       const cT = rayIntersectSegmentSphere(camera.position, shotDir, upperChestCenter, 0.23, closestDist);
       const wT = rayIntersectSegmentSphere(camera.position, shotDir, waistCenter, 0.22, closestDist);
 
       if (hT !== null) {
         bestNpcT = hT;
         bestZone = 'head';
-        bestDmg = 120;
+        bestDmg = isAk ? 54 : 46;
       }
       if (cT !== null && (bestNpcT === null || (cT < bestNpcT - 0.06 && bestZone !== 'head') || cT < bestNpcT - 0.10)) {
         bestNpcT = cT;
         bestZone = 'torso';
-        bestDmg = isAk ? 40 : 30;
+        bestDmg = isAk ? 42 : 32;
       }
       if (wT !== null && (bestNpcT === null || (wT < bestNpcT - 0.06 && bestZone !== 'head') || wT < bestNpcT - 0.10)) {
         bestNpcT = wT;
         bestZone = 'torso';
-        bestDmg = isAk ? 34 : 26;
+        bestDmg = isAk ? 36 : 28;
       }
-      for (const ls of legSpheres) {
+      for (const ls of limbSpheres) {
         const lT = rayIntersectSegmentSphere(camera.position, shotDir, ls.center, ls.radius, closestDist);
         if (lT !== null && (bestNpcT === null || lT < bestNpcT)) {
           bestNpcT = lT;
-          bestZone = 'leg';
-          bestDmg = isAk ? 24 : 18;
+          bestZone = ls.zone;
+          bestDmg = ls.dmg;
         }
       }
 
@@ -4141,6 +4864,51 @@ export function createSoldierSystem(
               const fade = Math.max(0.05, 1 - lifeFrac);
               p.mesh.scaling.setAll(fade);
             }
+          }
+        }
+      }
+
+      // Physical gravity + wall/ground bounce for flying gore chunks & severed limbs
+      for (let i = activeGoreChunks.length - 1; i >= 0; i--) {
+        const g = activeGoreChunks[i];
+        if (g.settled) {
+          activeGoreChunks.splice(i, 1);
+          continue;
+        }
+        g.vel.y -= 9.8 * clampedDt;
+        const pos = g.node.position;
+        const nextX = pos.x + g.vel.x * clampedDt;
+        const nextZ = pos.z + g.vel.z * clampedDt;
+        const resolved = resolveNpcWorldCollision(world, pos.x, pos.z, nextX, nextZ, pos.y, 0.06, 0.14, 0.08);
+        if (Math.abs(resolved.x - nextX) > 0.002) g.vel.x *= -0.35;
+        if (Math.abs(resolved.z - nextZ) > 0.002) g.vel.z *= -0.35;
+        pos.x = resolved.x;
+        pos.z = resolved.z;
+        pos.y += g.vel.y * clampedDt;
+
+        g.node.rotation.x += g.angVel.x * clampedDt;
+        g.node.rotation.y += g.angVel.y * clampedDt;
+        g.node.rotation.z += g.angVel.z * clampedDt;
+
+        const floorY = world.getGroundHeight(pos.x, pos.z) + g.halfH;
+        if (pos.y <= floorY) {
+          pos.y = floorY;
+          if (!g.hasLanded) {
+            g.hasLanded = true;
+            if (g.smearOnLand) {
+              spawnGroundBloodSmear(pos.x, pos.z, 0.14 + Math.random() * 0.10);
+            }
+          }
+          if (g.vel.y < -0.65) {
+            g.vel.y = -g.vel.y * 0.24;
+            g.vel.x *= 0.45;
+            g.vel.z *= 0.45;
+            g.angVel.scaleInPlace(0.45);
+          } else {
+            g.vel.set(0, 0, 0);
+            g.angVel.set(0, 0, 0);
+            g.settled = true;
+            recordGoreGroundSpot(pos, Math.max(0.24, g.blurRadius));
           }
         }
       }
@@ -4571,17 +5339,7 @@ export function createSoldierSystem(
         }
       }
 
-      // 3. Update Allied & Enemy NPC AI, Bleeding Wounds, Ground Blood Pools, Dual-Hand IK & Face Blurs
-      const engine = scene.getEngine();
-      const renderW = Math.max(1, engine.getRenderWidth());
-      const renderH = Math.max(1, engine.getRenderHeight());
-      const viewport = new Viewport(0, 0, renderW, renderH);
-      const transformMat = scene.getTransformMatrix();
-      const camForward = camera.getDirection(Vector3.Forward());
-      const tanHalfFov = Math.tan((camera.fov || 1.88) * 0.5);
-
-      const candidateBlurs: Array<{ dist: number; box: FaceBlurBox }> = [];
-
+      // 3. Update Allied & Enemy NPC AI, Bleeding Wounds, Ground Blood Pools & Dual-Hand IK
       for (let i = 0; i < npcSoldiers.length; i++) {
         const npc = npcSoldiers[i];
         npc.flinchTimer = Math.max(0, npc.flinchTimer - clampedDt);
@@ -4617,6 +5375,7 @@ export function createSoldierSystem(
                 ],
                 age: 0,
                 maxAge: 0.32,
+                isBloodBurst: true,
               });
             }
           }
@@ -4688,28 +5447,16 @@ export function createSoldierSystem(
         if (npc.status === 'dead') {
           npc.aimPitch = 0;
           const prevDp = npc.deathProgress;
-          const fallSpeed = npc.fatalZone === 'head' ? 1.52 : 1.24;
+          // Realistic heavy body collapse duration (no rushed snapping)
+          const wasGroundedKill =
+            npc.deathStartHipDropM > 0.45 || Math.abs(npc.deathStartPitch) > 0.55;
+          const fallSpeed = wasGroundedKill ? 1.45 : npc.fatalZone === 'head' ? 0.92 : 0.72;
           npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * fallSpeed);
           if (prevDp < 0.78 && npc.deathProgress >= 0.78) {
             audio.playLanding(3.8);
           }
 
-          if (npc.deathStyle === 'wall_slump') {
-            const targetYaw =
-              Math.atan2(npc.wallNormalX, npc.wallNormalZ) +
-              npc.deathDir * (0.28 + npc.deadSeed * 0.42);
-            let diff = targetYaw - npc.yaw;
-            while (diff > Math.PI) diff -= Math.PI * 2;
-            while (diff < -Math.PI) diff += Math.PI * 2;
-            npc.yaw += diff * (1 - Math.exp(-8.5 * clampedDt));
-            const nextX = npc.x + (npc.wallTargetX - npc.x) * (1 - Math.exp(-6.5 * clampedDt));
-            const nextZ = npc.z + (npc.wallTargetZ - npc.z) * (1 - Math.exp(-6.5 * clampedDt));
-            if (world.getGroundHeight(nextX, nextZ) <= npc.y + 0.14) {
-              npc.x = nextX;
-              npc.z = nextZ;
-            }
-            npc.y = world.getGroundHeight(npc.x, npc.z);
-          } else if (Math.abs(npc.fallVelX) > 0.01 || Math.abs(npc.fallVelZ) > 0.01) {
+          if (npc.deathStyle !== 'wall_slump' && (Math.abs(npc.fallVelX) > 0.01 || Math.abs(npc.fallVelZ) > 0.01)) {
             const resolved = resolveNpcWorldCollision(
               world,
               npc.x,
@@ -4724,12 +5471,12 @@ export function createSoldierSystem(
             npc.x = resolved.x;
             npc.z = resolved.z;
             npc.y = world.getGroundHeight(npc.x, npc.z);
-            const fallDamp = Math.exp(-6.2 * clampedDt);
+            const fallDamp = Math.exp(-7.5 * clampedDt);
             npc.fallVelX *= fallDamp;
             npc.fallVelZ *= fallDamp;
-            if (npc.deathProgress >= 0.85) {
-              npc.fallVelX *= Math.exp(-14 * clampedDt);
-              npc.fallVelZ *= Math.exp(-14 * clampedDt);
+            if (npc.deathProgress >= 0.80) {
+              npc.fallVelX *= Math.exp(-16 * clampedDt);
+              npc.fallVelZ *= Math.exp(-16 * clampedDt);
             }
           }
         } else if (npc.status === 'downed') {
@@ -4868,7 +5615,13 @@ export function createSoldierSystem(
               npc.coverTimer = npc.crouching ? 1.15 + Math.random() * 0.9 : 1.55 + Math.random() * 1.1;
             }
 
-            if (Math.abs(diff) < 0.35 && npc.fireCooldown <= 0) {
+            if (
+              Math.abs(diff) < 0.35 &&
+              npc.fireCooldown <= 0 &&
+              !npc.weaponDropState &&
+              npc.severedParts.leftArm === 'none' &&
+              npc.severedParts.rightArm === 'none'
+            ) {
               if (npc.burstRemaining <= 0) {
                 npc.burstRemaining = npc.weaponId === 'ak47' ? 2 + Math.floor(Math.random() * 3) : 2;
               }
@@ -5014,6 +5767,11 @@ export function createSoldierSystem(
               fallPitchDir: npc.fallPitchDir,
               deathStyle: npc.deathStyle,
               deadSeed: npc.deadSeed,
+              deathStartPitch: npc.deathStartPitch,
+              deathStartYaw: npc.deathStartYaw,
+              deathStartRoll: npc.deathStartRoll,
+              deathStartHipDropM: npc.deathStartHipDropM,
+              severedParts: npc.severedParts,
               headOffP: npc.hitHeadOffP,
               headOffR: npc.hitHeadOffR,
               torsoOffP: npc.hitTorsoOffP,
@@ -5037,7 +5795,7 @@ export function createSoldierSystem(
               npc.pendingHeadGore = false;
               spawnHeadshotGore(npc);
             } else if (npc.status === 'dead') {
-              ensureBloodPool(npc, npc.fatalZone === 'head' ? 0.92 : 0.72);
+              ensureBloodPool(npc, npc.fatalZone === 'head' ? 0.98 : 0.74);
             } else if (npc.status === 'downed') {
               ensureBloodPool(npc, 0.56);
             }
@@ -5048,8 +5806,10 @@ export function createSoldierSystem(
           if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
             npc.instance.root.computeWorldMatrix(true);
             const db = npc.instance.downBlend;
+            const armDisabled =
+              npc.severedParts.leftArm !== 'none' || npc.severedParts.rightArm !== 'none';
 
-            if (db > 0.05) {
+            if (db > 0.05 || armDisabled) {
               if (!npc.weaponDropState) {
                 const startPos = held.root.position.clone();
                 const rgtX = Math.cos(npc.yaw);
@@ -5203,51 +5963,330 @@ export function createSoldierSystem(
           }
         }
 
-        // Face Privacy Blur ONLY for unmasked upright allies (enemies wear physical balaclavas & dark goggles)
-        if (npc.status === 'active' && npc.team === 'ally') {
-          const fwdX = Math.sin(npc.yaw);
-          const fwdZ = Math.cos(npc.yaw);
-          let headWorldPos: Vector3;
-          if (npc.instance.joints.head) {
-            npc.instance.joints.head.computeWorldMatrix(true);
-            headWorldPos = npc.instance.joints.head.absolutePosition.add(
-              new Vector3(fwdX * 0.05, 0.09, fwdZ * 0.05)
-            );
-          } else {
-            const headH = npc.crouching ? 1.18 : 1.59;
-            headWorldPos = new Vector3(npc.x + fwdX * 0.05, npc.y + headH, npc.z + fwdZ * 0.05);
+      }
+
+      // 4. Compute Unbypassable Censorship Blurs for BOTH Teams (Live Face Privacy + Soft Full-Body Dead/Graphic Blur)
+      const engine = scene.getEngine();
+      const renderW = Math.max(1, engine.getRenderWidth());
+      const renderH = Math.max(1, engine.getRenderHeight());
+      const aspect = renderW / renderH;
+      camera.computeWorldMatrix();
+      const viewMat = camera.getViewMatrix(true);
+      const projMat = camera.getProjectionMatrix(true);
+      const projScaleY = Math.abs(projMat.m[5]) * 0.5;
+
+      const projectBlurCapsule = (
+        worldA: Vector3,
+        worldB: Vector3,
+        worldR1: number,
+        worldR2: number,
+        mode: number
+      ): FaceBlurBox | null => {
+        const zNear = 0.06;
+        let vA = Vector3.TransformCoordinates(worldA, viewMat);
+        let vB = Vector3.TransformCoordinates(worldB, viewMat);
+        if (vA.z < zNear && vB.z < zNear) return null;
+        if (vA.z < zNear) {
+          const t = (zNear - vA.z) / Math.max(1e-5, vB.z - vA.z);
+          vA = Vector3.Lerp(vA, vB, t);
+        } else if (vB.z < zNear) {
+          const t = (zNear - vB.z) / Math.max(1e-5, vA.z - vB.z);
+          vB = Vector3.Lerp(vB, vA, t);
+        }
+        const ndcA = Vector3.TransformCoordinates(vA, projMat);
+        const ndcB = Vector3.TransformCoordinates(vB, projMat);
+        const u1 = ndcA.x * 0.5 + 0.5;
+        const v1 = ndcA.y * 0.5 + 0.5;
+        const u2 = ndcB.x * 0.5 + 0.5;
+        const v2 = ndcB.y * 0.5 + 0.5;
+        const r1 = Math.max(0.018, Math.min(0.75, (worldR1 * projScaleY) / Math.max(0.16, vA.z)));
+        const r2 = Math.max(0.018, Math.min(0.75, (worldR2 * projScaleY) / Math.max(0.16, vB.z)));
+        const rMaxV = Math.max(r1, r2) + 0.16;
+        const rMaxU = rMaxV / Math.max(0.5, aspect);
+
+        if (
+          Math.max(u1, u2) < -rMaxU ||
+          Math.min(u1, u2) > 1 + rMaxU ||
+          Math.max(v1, v2) < -rMaxV ||
+          Math.min(v1, v2) > 1 + rMaxV
+        ) {
+          return null;
+        }
+        return { u: u1, v: v1, u2, v2, radius: r1, radius2: r2, active: mode };
+      };
+
+      const isAnyPointVisible = (pts: Vector3[]): boolean => {
+        for (const pt of pts) {
+          const toPt = pt.subtract(camera.position);
+          const dist = toPt.length();
+          if (dist > 54) continue;
+          if (dist < 0.42) return true;
+          const dir = toPt.scale(1 / dist);
+          const ray = new Ray(camera.position, dir, Math.max(0.08, dist - 0.34));
+          const hit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
+          if (!hit || !hit.hit || hit.distance >= dist - 0.40) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const sortedNpcs = npcSoldiers
+        .map((n) => ({
+          npc: n,
+          distSq:
+            (n.x - camera.position.x) * (n.x - camera.position.x) +
+            (n.z - camera.position.z) * (n.z - camera.position.z),
+        }))
+        .sort((a, b) => a.distSq - b.distSq);
+
+      const MAX_BLUR_SLOTS = 24;
+      const blurBoxes: FaceBlurBox[] = [];
+      interface GoreBlurTarget {
+        a: Vector3;
+        b: Vector3;
+        r: number;
+        distSq: number;
+        priority: number;
+      }
+      const extraGoreTargets: GoreBlurTarget[] = [];
+
+      for (const { npc } of sortedNpcs) {
+        if (blurBoxes.length >= 18) break;
+        const j = npc.instance.joints;
+        const hipsPos = j.hips ? j.hips.absolutePosition : new Vector3(npc.x, npc.y + 0.18, npc.z);
+        const spinePos = j.spine
+          ? j.spine.absolutePosition
+          : hipsPos.add(new Vector3(0, npc.status === 'active' ? 0.35 : 0.24, 0));
+
+        const isGraphicBody = npc.status === 'dead' || npc.status === 'downed';
+        const isDismembered =
+          npc.severedParts.head ||
+          npc.severedParts.torsoRuptured ||
+          npc.severedParts.leftArm !== 'none' ||
+          npc.severedParts.rightArm !== 'none' ||
+          npc.severedParts.leftLeg !== 'none' ||
+          npc.severedParts.rightLeg !== 'none';
+
+        if (isGraphicBody || (npc.status === 'crawling' && isDismembered)) {
+          const spineDir = spinePos.subtract(hipsPos);
+          const upApprox = spineDir.lengthSquared() > 1e-4 ? spineDir.normalize() : Vector3.Up();
+          const headAnchor =
+            !npc.severedParts.head && j.head
+              ? j.head.absolutePosition.add(
+                  (j.head.absolutePosition.subtract(spinePos).lengthSquared() > 1e-4
+                    ? j.head.absolutePosition.subtract(spinePos).normalize()
+                    : upApprox
+                  ).scale(0.16)
+                )
+              : spinePos.add(upApprox.scale(0.28));
+
+          const leftFootTip =
+            npc.severedParts.leftLeg === 'full'
+              ? hipsPos
+              : npc.severedParts.leftLeg === 'shin'
+                ? (j.leftLeg ?? j.leftUpLeg)?.absolutePosition ?? hipsPos
+                : (j.leftFoot ?? j.leftLeg ?? j.leftUpLeg)?.absolutePosition ?? hipsPos;
+          const rightFootTip =
+            npc.severedParts.rightLeg === 'full'
+              ? hipsPos
+              : npc.severedParts.rightLeg === 'shin'
+                ? (j.rightLeg ?? j.rightUpLeg)?.absolutePosition ?? hipsPos
+                : (j.rightFoot ?? j.rightLeg ?? j.rightUpLeg)?.absolutePosition ?? hipsPos;
+          const feetMid = Vector3.Lerp(leftFootTip, rightFootTip, 0.5);
+
+          const samplePts = [
+            headAnchor.add(new Vector3(0, 0.09, 0)),
+            spinePos.add(new Vector3(0, 0.09, 0)),
+            hipsPos.add(new Vector3(0, 0.09, 0)),
+            leftFootTip.add(new Vector3(0, 0.09, 0)),
+            rightFootTip.add(new Vector3(0, 0.09, 0)),
+          ];
+          if (!isAnyPointVisible(samplePts)) continue;
+
+          // Capsule 1: Head / neck stump through torso & hips
+          const upperCap = projectBlurCapsule(headAnchor, hipsPos, 0.27, 0.31, 2);
+          if (upperCap && blurBoxes.length < 18) blurBoxes.push(upperCap);
+
+          // Capsule 2: Hips through thighs, knees, shins & boots
+          const legSpread = Vector3.Distance(leftFootTip, rightFootTip);
+          const legEndR = Math.min(0.48, Math.max(0.26, legSpread * 0.52 + 0.15));
+          const lowerCap = projectBlurCapsule(hipsPos, feetMid, 0.30, legEndR, 2);
+          if (lowerCap && blurBoxes.length < 18) blurBoxes.push(lowerCap);
+
+          // Capsule 3: Splayed arms & hands
+          const leftArmTip =
+            npc.severedParts.leftArm === 'full'
+              ? spinePos
+              : npc.severedParts.leftArm === 'forearm'
+                ? (j.leftForeArm ?? j.leftArm)?.absolutePosition ?? spinePos
+                : (j.leftHand ?? j.leftForeArm ?? j.leftArm)?.absolutePosition ?? spinePos;
+          const rightArmTip =
+            npc.severedParts.rightArm === 'full'
+              ? spinePos
+              : npc.severedParts.rightArm === 'forearm'
+                ? (j.rightForeArm ?? j.rightArm)?.absolutePosition ?? spinePos
+                : (j.rightHand ?? j.rightForeArm ?? j.rightArm)?.absolutePosition ?? spinePos;
+          if (Vector3.Distance(leftArmTip, rightArmTip) > 0.22) {
+            const armCap = projectBlurCapsule(leftArmTip, rightArmTip, 0.195, 0.195, 2);
+            if (armCap && blurBoxes.length < 18) blurBoxes.push(armCap);
           }
 
-          const toHead = headWorldPos.subtract(camera.position);
-          const camDist = toHead.length();
-          const inFront = camDist > 0.32 && Vector3.Dot(toHead, camForward) > 0.12;
-
-          if (inFront && camDist < 55) {
-            const dir = toHead.scale(1 / camDist);
-            const ray = new Ray(camera.position, dir, Math.max(0.1, camDist - 0.32));
-            const hit = scene.pickWithRay(ray, (m) => m.isPickable && m.isVisible);
-            const occluded = Boolean(hit && hit.hit && hit.distance < camDist - 0.38);
-
-            if (!occluded) {
-              const proj = Vector3.Project(headWorldPos, Matrix.Identity(), transformMat, viewport);
-              const u = proj.x / renderW;
-              const v = 1.0 - proj.y / renderH;
-              if (proj.z >= 0 && proj.z <= 1 && u >= -0.05 && u <= 1.05 && v >= -0.05 && v <= 1.05) {
-                const halfSpan = Math.max(0.25, camDist * tanHalfFov);
-                const projectedRadius = (0.5 * 0.21) / halfSpan;
-                const radius = Math.max(0.015, Math.min(0.115, projectedRadius));
-                candidateBlurs.push({
-                  dist: camDist,
-                  box: { u, v, radius, active: 1.0 },
-                });
-              }
-            }
+          // Queue corpse blood pool & headshot splatter disc for complete censorship
+          if (npc.bloodPool) {
+            const bp = npc.bloodPool.mesh.position;
+            const br = Math.max(0.44, npc.bloodPool.currentScale * 1.12);
+            extraGoreTargets.push({
+              a: bp,
+              b: bp,
+              r: br,
+              distSq: Vector3.DistanceSquared(bp, camera.position),
+              priority: 1,
+            });
           }
+          if (npc.headGoreMeshes.length > 0) {
+            const splash = npc.headGoreMeshes[npc.headGoreMeshes.length - 1];
+            const sp = splash.position;
+            extraGoreTargets.push({
+              a: sp,
+              b: sp,
+              r: 0.48,
+              distSq: Vector3.DistanceSquared(sp, camera.position),
+              priority: 1,
+            });
+          }
+        } else if (!npc.severedParts.head) {
+          // Alive/crawling tactical face privacy blur for BOTH allies and enemies
+          const headBase = j.head
+            ? j.head.absolutePosition
+            : new Vector3(npc.x, npc.y + (npc.crouching ? 1.05 : 1.46), npc.z);
+          const headDirRaw = j.head ? headBase.subtract(spinePos) : Vector3.Up();
+          const headUp = headDirRaw.lengthSquared() > 1e-4 ? headDirRaw.normalize() : Vector3.Up();
+          const headBot = headBase.add(headUp.scale(0.02));
+          const headTop = headBase.add(headUp.scale(0.20));
+          const sideVec = new Vector3(Math.cos(npc.yaw) * 0.11, 0, -Math.sin(npc.yaw) * 0.11);
+
+          const headSamples = [
+            headBase.add(headUp.scale(0.11)),
+            headTop,
+            headBase.add(headUp.scale(0.10)).add(sideVec),
+            headBase.add(headUp.scale(0.10)).subtract(sideVec),
+          ];
+          if (!isAnyPointVisible(headSamples)) continue;
+
+          const headCap = projectBlurCapsule(headBot, headTop, 0.165, 0.165, 1);
+          if (headCap && blurBoxes.length < 18) blurBoxes.push(headCap);
         }
       }
 
-      candidateBlurs.sort((a, b) => a.dist - b.dist);
-      return candidateBlurs.slice(0, 5).map((item) => item.box);
+      // 4b. Flying blood bursts & wound drips (priority 0)
+      for (let i = activeBursts.length - 1; i >= 0; i--) {
+        const b = activeBursts[i];
+        if (!b.isBloodBurst || b.particles.length === 0) continue;
+        const center = new Vector3(0, 0, 0);
+        for (const p of b.particles) center.addInPlace(p.mesh.position);
+        center.scaleInPlace(1 / b.particles.length);
+        let maxSpread = 0;
+        for (const p of b.particles) {
+          const d = Vector3.Distance(center, p.mesh.position);
+          if (d > maxSpread) maxSpread = d;
+        }
+        const r = Math.min(0.58, Math.max(0.24, maxSpread * 0.85 + 0.18));
+        extraGoreTargets.push({
+          a: center,
+          b: center,
+          r,
+          distSq: Vector3.DistanceSquared(center, camera.position),
+          priority: 0,
+        });
+      }
+
+      // 4c. Flying gore chunks & flying severed limbs (priority 0, clustered for efficiency)
+      const flyingClusters: Array<{ a: Vector3; b: Vector3; r: number }> = [];
+      for (const g of activeGoreChunks) {
+        if (g.settled) continue;
+        const p = g.node.position;
+        if (g.blurRadius >= 0.27) {
+          // Severed limb in mid-air gets its own motion-streaked capsule
+          const lead = p.add(g.vel.scale(0.05));
+          extraGoreTargets.push({
+            a: p,
+            b: lead,
+            r: g.blurRadius,
+            distSq: Vector3.DistanceSquared(p, camera.position),
+            priority: 0,
+          });
+          continue;
+        }
+        let merged = false;
+        for (const c of flyingClusters) {
+          if (Vector3.DistanceSquared(c.a, p) < 0.55 * 0.55 || Vector3.DistanceSquared(c.b, p) < 0.55 * 0.55) {
+            c.b = p.clone();
+            c.r = Math.min(0.45, Math.max(c.r, g.blurRadius + 0.08));
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          flyingClusters.push({ a: p.clone(), b: p.clone(), r: g.blurRadius + 0.06 });
+        }
+      }
+      for (const c of flyingClusters) {
+        const mid = Vector3.Lerp(c.a, c.b, 0.5);
+        extraGoreTargets.push({
+          a: c.a,
+          b: c.b,
+          r: c.r,
+          distSq: Vector3.DistanceSquared(mid, camera.position),
+          priority: 0,
+        });
+      }
+
+      // 4d. Settled severed limbs (priority 1)
+      for (const limb of severedLimbNodes) {
+        const lp = limb.node.position;
+        extraGoreTargets.push({
+          a: lp,
+          b: lp,
+          r: limb.radius,
+          distSq: Vector3.DistanceSquared(lp, camera.position),
+          priority: 1,
+        });
+      }
+
+      // 4e. Settled gore ground spots & recent blood smears (priority 2)
+      for (const spot of goreGroundSpots) {
+        extraGoreTargets.push({
+          a: spot.pos,
+          b: spot.pos,
+          r: spot.radius,
+          distSq: Vector3.DistanceSquared(spot.pos, camera.position),
+          priority: 2,
+        });
+      }
+      const smearStart = Math.max(0, staticGroundBlood.length - 10);
+      for (let i = smearStart; i < staticGroundBlood.length; i++) {
+        const sp = staticGroundBlood[i].position;
+        extraGoreTargets.push({
+          a: sp,
+          b: sp,
+          r: 0.34,
+          distSq: Vector3.DistanceSquared(sp, camera.position),
+          priority: 2,
+        });
+      }
+
+      extraGoreTargets.sort((x, y) => x.priority - y.priority || x.distSq - y.distSq);
+      for (const t of extraGoreTargets) {
+        if (blurBoxes.length >= MAX_BLUR_SLOTS) break;
+        if (t.distSq > 48 * 48) continue;
+        const mid = Vector3.Lerp(t.a, t.b, 0.5);
+        if (!isAnyPointVisible([mid.add(new Vector3(0, 0.12, 0))])) continue;
+        const cap = projectBlurCapsule(t.a, t.b, t.r, t.r, 2);
+        if (cap) blurBoxes.push(cap);
+      }
+
+      return blurBoxes;
     },
     dispose() {
       disposed = true;
@@ -5266,11 +6305,16 @@ export function createSoldierSystem(
       bloodPoolMat.dispose();
       woundHoleMat.dispose();
       goreChunkMat.dispose();
+      goreBoneMat.dispose();
+      goreBrainMat.dispose();
+      goreSleeveMat.dispose();
+      goreGloveMat.dispose();
+      goreBootMat.dispose();
       dustMat.dispose();
       muzzleFlashMat.dispose();
       brassMat.dispose();
       smokeMat.dispose();
-      enemyMaskMats.dispose();
+      tacticalMaskMats.dispose();
       microTex.fabricBump.dispose();
       microTex.grimeBump.dispose();
       playerBody?.dispose();

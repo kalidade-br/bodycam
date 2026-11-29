@@ -76,8 +76,11 @@ export interface OpticsConfig {
 export interface FaceBlurBox {
   u: number;
   v: number;
+  u2?: number;
+  v2?: number;
   radius: number;
-  active: number;
+  radius2?: number;
+  active: number; // 0 = off, 1 = face privacy blur, 2 = full-body soft graphic blur
 }
 
 export interface TelemetryState {
