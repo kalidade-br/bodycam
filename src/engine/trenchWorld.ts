@@ -12,6 +12,7 @@ import {
   PBRMaterial,
   PointLight,
   RawCubeTexture,
+  RenderTargetTexture,
   Scene,
   ShadowGenerator,
   Texture,
@@ -32,6 +33,7 @@ export interface ColliderBox {
 export interface TrenchWorld {
   colliders: ColliderBox[];
   getGroundHeight: (x: number, z: number) => number;
+  raycast: (origin: Vector3, dir: Vector3, maxDist: number) => number | null;
   isOnDuckboard: (x: number, z: number) => boolean;
   addShadowCaster: (mesh: AbstractMesh) => void;
   removeShadowCaster: (mesh: AbstractMesh) => void;
@@ -424,6 +426,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
   shadowGen.bias = 0.0007;
   shadowGen.normalBias = 0.016;
+  const shadowMap = shadowGen.getShadowMap();
+  if (shadowMap) {
+    shadowMap.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYTWOFRAMES;
+  }
   sunLight.shadowMinZ = 4;
   sunLight.shadowMaxZ = 135;
 
@@ -540,54 +546,50 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return h;
   };
 
-  // 3. Build 0.5m-Resolution Terrain Mesh + Vertex Colors
+  // 3. Build 0.5m-Resolution Terrain Mesh split into 4x4 (16) Frustum-Culled Tiles + Seamless Normals
   const stride = GRID_RES + 1;
   const heights = new Float32Array(stride * stride);
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const uvs: number[] = [];
-  const indices: number[] = [];
+  const fullNormals = new Float32Array(stride * stride * 3);
+  const fullColors = new Float32Array(stride * stride * 4);
 
   for (let iz = 0; iz <= GRID_RES; iz++) {
     const z = -TERRAIN_HALF + iz * CELL_SIZE;
     for (let ix = 0; ix <= GRID_RES; ix++) {
       const x = -TERRAIN_HALF + ix * CELL_SIZE;
       const y = computeAnalyticalHeight(x, z);
-      heights[iz * stride + ix] = y;
-      positions.push(x, y, z);
-      uvs.push(ix / GRID_RES, iz / GRID_RES);
+      const idx = iz * stride + ix;
+      heights[idx] = y;
 
       const mudFactor = smoothstep(-1.35, 0.25, y);
-      const r = 0.54 + mudFactor * 0.42;
-      const g = 0.49 + mudFactor * 0.40;
-      const b = 0.44 + mudFactor * 0.36;
-      colors.push(r, g, b, 1.0);
+      fullColors[idx * 4] = 0.54 + mudFactor * 0.42;
+      fullColors[idx * 4 + 1] = 0.49 + mudFactor * 0.40;
+      fullColors[idx * 4 + 2] = 0.44 + mudFactor * 0.36;
+      fullColors[idx * 4 + 3] = 1.0;
     }
   }
 
-  for (let iz = 0; iz < GRID_RES; iz++) {
-    for (let ix = 0; ix < GRID_RES; ix++) {
-      const a = iz * stride + ix;
-      const b = a + 1;
-      const c = a + stride;
-      const d = c + 1;
-      // Left-handed Babylon front-face winding (+Y upward)
-      indices.push(a, b, c);
-      indices.push(b, d, c);
+  for (let iz = 0; iz <= GRID_RES; iz++) {
+    const izPrev = Math.max(0, iz - 1);
+    const izNext = Math.min(GRID_RES, iz + 1);
+    const dzSpan = (izNext - izPrev) * CELL_SIZE;
+    for (let ix = 0; ix <= GRID_RES; ix++) {
+      const ixPrev = Math.max(0, ix - 1);
+      const ixNext = Math.min(GRID_RES, ix + 1);
+      const dxSpan = (ixNext - ixPrev) * CELL_SIZE;
+      const hL = heights[iz * stride + ixPrev];
+      const hR = heights[iz * stride + ixNext];
+      const hB = heights[izPrev * stride + ix];
+      const hF = heights[izNext * stride + ix];
+      const nx = (hL - hR) / dxSpan;
+      const ny = 1.0;
+      const nz = (hB - hF) / dzSpan;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      const nIdx = (iz * stride + ix) * 3;
+      fullNormals[nIdx] = nx * invLen;
+      fullNormals[nIdx + 1] = ny * invLen;
+      fullNormals[nIdx + 2] = nz * invLen;
     }
   }
-
-  const normals: number[] = [];
-  VertexData.ComputeNormals(positions, indices, normals);
-
-  const terrainMesh = new Mesh('frontlineTerrain', scene);
-  const vData = new VertexData();
-  vData.positions = positions;
-  vData.indices = indices;
-  vData.normals = normals;
-  vData.uvs = uvs;
-  vData.colors = colors;
-  vData.applyToMesh(terrainMesh);
 
   const { albedo: mudAlbedo, bump: mudBump } = createMudTexture(scene);
   const terrainMat = new PBRMaterial('terrainMudMat', scene);
@@ -597,12 +599,67 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   terrainMat.metallic = 0.03;
   terrainMat.roughness = 0.91;
 
-  terrainMesh.material = terrainMat;
-  terrainMesh.receiveShadows = true;
-  terrainMesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
-  terrainMesh.doNotSyncBoundingInfo = true;
-  terrainMesh.freezeWorldMatrix();
-  disposableNodes.push(terrainMesh);
+  const TILE_DIVS = 4;
+  const TILE_CELLS = GRID_RES / TILE_DIVS; // 60 x 60 cells per tile
+  const tileStride = TILE_CELLS + 1;
+  for (let tzIdx = 0; tzIdx < TILE_DIVS; tzIdx++) {
+    const zStart = tzIdx * TILE_CELLS;
+    for (let txIdx = 0; txIdx < TILE_DIVS; txIdx++) {
+      const xStart = txIdx * TILE_CELLS;
+      const posArr: number[] = [];
+      const normArr: number[] = [];
+      const uvArr: number[] = [];
+      const colArr: number[] = [];
+      const idxArr: number[] = [];
+
+      for (let lz = 0; lz <= TILE_CELLS; lz++) {
+        const iz = zStart + lz;
+        const z = -TERRAIN_HALF + iz * CELL_SIZE;
+        for (let lx = 0; lx <= TILE_CELLS; lx++) {
+          const ix = xStart + lx;
+          const x = -TERRAIN_HALF + ix * CELL_SIZE;
+          const gIdx = iz * stride + ix;
+          posArr.push(x, heights[gIdx], z);
+          normArr.push(fullNormals[gIdx * 3], fullNormals[gIdx * 3 + 1], fullNormals[gIdx * 3 + 2]);
+          uvArr.push(ix / GRID_RES, iz / GRID_RES);
+          colArr.push(
+            fullColors[gIdx * 4],
+            fullColors[gIdx * 4 + 1],
+            fullColors[gIdx * 4 + 2],
+            fullColors[gIdx * 4 + 3]
+          );
+        }
+      }
+
+      for (let lz = 0; lz < TILE_CELLS; lz++) {
+        for (let lx = 0; lx < TILE_CELLS; lx++) {
+          const a = lz * tileStride + lx;
+          const b = a + 1;
+          const c = a + tileStride;
+          const d = c + 1;
+          idxArr.push(a, b, c);
+          idxArr.push(b, d, c);
+        }
+      }
+
+      const tileMesh = new Mesh(`frontlineTerrain_${txIdx}_${tzIdx}`, scene);
+      const vData = new VertexData();
+      vData.positions = posArr;
+      vData.indices = idxArr;
+      vData.normals = normArr;
+      vData.uvs = uvArr;
+      vData.colors = colArr;
+      vData.applyToMesh(tileMesh);
+
+      tileMesh.material = terrainMat;
+      tileMesh.isPickable = false;
+      tileMesh.receiveShadows = true;
+      tileMesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
+      tileMesh.doNotSyncBoundingInfo = true;
+      tileMesh.freezeWorldMatrix();
+      disposableNodes.push(tileMesh);
+    }
+  }
 
   // Seamless outer horizon ground skirts outside ±60m (separate material without vertex colors)
   const skirtMat = new PBRMaterial('skirtMudMat', scene);
@@ -739,6 +796,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       return box;
     }
     box.material = mat;
+    box.isPickable = false;
     box.receiveShadows = true;
     box.doNotSyncBoundingInfo = true;
     box.freezeWorldMatrix();
@@ -992,6 +1050,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const sandbagsMerged = Mesh.MergeMeshes(sandbagParts, true, true, undefined, false, false)!;
     sandbagsMerged.name = 'sandbagsMerged';
     sandbagsMerged.material = sandbagMat;
+    sandbagsMerged.isPickable = false;
     sandbagsMerged.receiveShadows = true;
     sandbagsMerged.doNotSyncBoundingInfo = true;
     sandbagsMerged.freezeWorldMatrix();
@@ -1191,6 +1250,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     tree.position.set(tx, ty + 0.1, tz);
     tree.scaling.set(scaleW, scaleH, scaleW);
     tree.rotation.set((rand() - 0.5) * 0.10, rand() * Math.PI * 2, (rand() - 0.5) * 0.10);
+    tree.isPickable = false;
     tree.receiveShadows = true;
     tree.doNotSyncBoundingInfo = true;
     tree.freezeWorldMatrix();
@@ -1318,9 +1378,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ashParticles.color2 = new Color4(0.62, 0.60, 0.56, 0.18);
   ashParticles.start();
 
-  // Freeze static prop materials once shaders are compiled
+  // Freeze static prop & terrain materials once shaders are compiled
   scene.executeWhenReady(() => {
     [
+      terrainMat,
       skirtMat,
       woodMat,
       barkMat,
@@ -1388,9 +1449,92 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return false;
   };
 
+  const raycast = (origin: Vector3, dir: Vector3, maxDist: number): number | null => {
+    let bestT = maxDist;
+    let hitFound = false;
+    const ox = origin.x;
+    const oy = origin.y;
+    const oz = origin.z;
+    const dx = dir.x;
+    const dy = dir.y;
+    const dz = dir.z;
+    const invX = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
+    const invY = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
+    const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
+
+    // 1. Fast slab AABB check against all static colliders (bunker, ruins, sandbags, trees, wire)
+    for (let i = 0; i < colliders.length; i++) {
+      const b = colliders[i];
+      const tx1 = (b.minX - ox) * invX;
+      const tx2 = (b.maxX - ox) * invX;
+      const ty1 = (b.minY - oy) * invY;
+      const ty2 = (b.maxY - oy) * invY;
+      const tz1 = (b.minZ - oz) * invZ;
+      const tz2 = (b.maxZ - oz) * invZ;
+
+      const tmin = Math.max(Math.min(tx1, tx2), Math.min(ty1, ty2), Math.min(tz1, tz2));
+      const tmax = Math.min(Math.max(tx1, tx2), Math.max(ty1, ty2), Math.max(tz1, tz2));
+      if (tmax >= Math.max(0.02, tmin) && tmin > 0.02 && tmin < bestT) {
+        bestT = tmin;
+        hitFound = true;
+      }
+    }
+
+    // 2. Adaptive heightfield raymarch + 5-step binary refinement
+    let t = 0.08;
+    let prevT = 0.08;
+    while (t < bestT) {
+      const px = ox + dx * t;
+      const py = oy + dy * t;
+      const pz = oz + dz * t;
+      if (py > 1.7 && dy >= 0) break;
+
+      if (Math.abs(px) > TERRAIN_HALF || Math.abs(pz) > TERRAIN_HALF) {
+        if (dy < -1e-4) {
+          const tSkirt = (-0.05 - oy) / dy;
+          if (tSkirt >= prevT && tSkirt < bestT) {
+            bestT = tSkirt;
+            hitFound = true;
+            break;
+          }
+        }
+        prevT = t;
+        t += 1.0;
+        continue;
+      }
+
+      const gy = getGroundHeight(px, pz);
+      const diff = py - gy;
+      if (diff <= 0) {
+        let lo = prevT;
+        let hi = t;
+        for (let iter = 0; iter < 5; iter++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = ox + dx * mid;
+          const mz = oz + dz * mid;
+          if (oy + dy * mid <= getGroundHeight(mx, mz)) {
+            hi = mid;
+          } else {
+            lo = mid;
+          }
+        }
+        if (hi < bestT) {
+          bestT = hi;
+          hitFound = true;
+        }
+        break;
+      }
+      prevT = t;
+      t += Math.max(0.28, Math.min(1.15, diff * 0.65));
+    }
+
+    return hitFound ? bestT : null;
+  };
+
   return {
     colliders,
     getGroundHeight,
+    raycast,
     isOnDuckboard,
     addShadowCaster(mesh: AbstractMesh) {
       shadowGen.addShadowCaster(mesh, false);

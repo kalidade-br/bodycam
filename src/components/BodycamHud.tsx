@@ -32,19 +32,35 @@ function headingCardinal(deg: number): string {
   return dirs[Math.round(deg / 45) % 8];
 }
 
-export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamHudProps) {
+function RecordingStamp({ isRecording, isDead, isLocked }: { isRecording: boolean; isDead: boolean; isLocked: boolean }) {
   const [clockText, setClockText] = useState(() => formatTimestamp(new Date()));
   const [recTenths, setRecTenths] = useState(0);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       setClockText(formatTimestamp(new Date()));
-      if (isLocked && !telemetry.isDead) {
+      if (isRecording) {
         setRecTenths((prev) => prev + 1);
       }
     }, 100);
     return () => window.clearInterval(id);
-  }, [isLocked, telemetry.isDead]);
+  }, [isRecording]);
+
+  return (
+    <>
+      <div className="flex items-center justify-end gap-2 text-[11px] sm:text-xs font-semibold tracking-wider tabular-nums">
+        <span className={isDead ? 'text-red-500' : isLocked ? 'text-red-500' : 'text-zinc-400'}>
+          {isDead ? 'NO SIG' : isLocked ? 'REC' : 'STBY'}
+        </span>
+        <span className="text-white/30" aria-hidden="true">·</span>
+        <span className="text-zinc-100">{formatRecordingClock(recTenths)}</span>
+      </div>
+      <div className="mt-0.5 text-[10px] sm:text-xs tabular-nums text-zinc-300">{clockText}</div>
+    </>
+  );
+}
+
+export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamHudProps) {
 
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
@@ -57,7 +73,7 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
 
       {/* Top Row: Compass/Squad (Left) & Authentic Bodycam OSD Stamp (Right) */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
-        <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none">
+        <div className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs tracking-wide tabular-nums text-zinc-200">
             <span className="text-amber-400 font-semibold">
               {String(Math.round(telemetry.headingDeg)).padStart(3, '0')}° {headingCardinal(telemetry.headingDeg)}
@@ -104,15 +120,8 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
         </div>
 
         {/* Bodycam Date/Time & REC Stamp */}
-        <div className="bg-black/50 backdrop-blur-sm border border-white/10 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md text-right max-w-[46%] sm:max-w-none">
-          <div className="flex items-center justify-end gap-2 text-[11px] sm:text-xs font-semibold tracking-wider tabular-nums">
-            <span className={telemetry.isDead ? 'text-red-500' : isLocked ? 'text-red-500' : 'text-zinc-400'}>
-              {telemetry.isDead ? 'NO SIG' : isLocked ? 'REC' : 'STBY'}
-            </span>
-            <span className="text-white/30" aria-hidden="true">·</span>
-            <span className="text-zinc-100">{formatRecordingClock(recTenths)}</span>
-          </div>
-          <div className="mt-0.5 text-[10px] sm:text-xs tabular-nums text-zinc-300">{clockText}</div>
+        <div className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md text-right max-w-[46%] sm:max-w-none">
+          <RecordingStamp isRecording={isLocked && !telemetry.isDead} isDead={telemetry.isDead} isLocked={isLocked} />
           <div className="mt-0.5 text-[10px] sm:text-[11px] text-zinc-400 tracking-wide">
             {compactTouchHud
               ? `A:${telemetry.alliesRemaining} E:${telemetry.enemiesRemaining} · ${telemetry.fps} FPS`
@@ -173,7 +182,7 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
       {!compactTouchHud && !telemetry.isDead && (
         <div className="flex items-end justify-between gap-4">
           {/* Left: Health, Locomotion & Stance */}
-          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md min-w-[250px]">
+          <div className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md min-w-[250px]">
             <div className="flex items-baseline justify-between gap-4">
               <span className={`text-xs font-semibold tracking-wider ${lowHp ? 'text-red-400' : 'text-emerald-300'}`}>
                 VITALS {telemetry.playerHp}%
@@ -214,7 +223,7 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
           </div>
 
           {/* Right: Ammunition & Optics Readout */}
-          <div className="bg-black/45 backdrop-blur-sm border border-white/10 px-3.5 py-2.5 rounded-md text-right min-w-[230px]">
+          <div className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md text-right min-w-[230px]">
             <div className="flex items-baseline justify-end gap-2.5 tabular-nums">
               <span className="text-[11px] text-zinc-400">
                 {optics.selectedWeapon === 'ak47' ? '7.62×39 AUTO' : '9×19 SEMI'}

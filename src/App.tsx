@@ -98,6 +98,13 @@ export default function App() {
     handleEnterView();
   }, [handleEnterView]);
 
+  const handleToggleWeapon = useCallback(() => {
+    setOptics((prev) => ({
+      ...prev,
+      selectedWeapon: prev.selectedWeapon === 'ak47' ? 'pistol' : 'ak47',
+    }));
+  }, []);
+
   return (
     <main className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none">
       <BodycamViewport
@@ -121,14 +128,12 @@ export default function App() {
       {isLocked && optics.touchControls && !telemetry.isDead && (
         <MobileControls
           controllerRef={controllerRef}
-          telemetry={telemetry}
+          isAiming={telemetry.isAiming}
+          flashlightOn={telemetry.flashlightOn}
+          isCrouching={telemetry.isCrouching}
+          isSprinting={telemetry.stance === 'SPRINT'}
           selectedWeapon={optics.selectedWeapon}
-          onToggleWeapon={() =>
-            setOptics((prev) => ({
-              ...prev,
-              selectedWeapon: prev.selectedWeapon === 'ak47' ? 'pistol' : 'ak47',
-            }))
-          }
+          onToggleWeapon={handleToggleWeapon}
           onOpenMenu={handleOpenMenu}
         />
       )}

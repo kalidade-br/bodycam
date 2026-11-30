@@ -162,25 +162,19 @@ const BODYCAM_FRAGMENT_SHADER = `
     vec2 qUV = mix(uv, (floor(uv / blockGrid) + 0.5) * blockGrid, 0.58);
 
     vec3 acc = vec3(0.0);
-    acc += texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.14;
+    acc += texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.16;
 
-    // Inner ring (0.45 * spread)
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.45, 0.0) * asp, 0.002, 0.998)).rgb * 0.095;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(spread * 0.45, 0.0) * asp, 0.002, 0.998)).rgb * 0.095;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread * 0.45) * asp, 0.002, 0.998)).rgb * 0.095;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread * 0.45) * asp, 0.002, 0.998)).rgb * 0.095;
+    // Orthogonal ring (0.58 * spread)
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.58, 0.0) * asp, 0.002, 0.998)).rgb * 0.125;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(spread * 0.58, 0.0) * asp, 0.002, 0.998)).rgb * 0.125;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread * 0.58) * asp, 0.002, 0.998)).rgb * 0.125;
+    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread * 0.58) * asp, 0.002, 0.998)).rgb * 0.125;
 
-    // Diagonal ring (0.76 * spread)
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, -spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, -spread) * 0.54 * asp, 0.002, 0.998)).rgb * 0.07;
-
-    // Outer wide ring (1.08 * spread)
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 1.08, 0.0) * asp, 0.002, 0.998)).rgb * 0.05;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(spread * 1.08, 0.0) * asp, 0.002, 0.998)).rgb * 0.05;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(0.0, spread * 1.08) * asp, 0.002, 0.998)).rgb * 0.05;
-    acc += texture2D(textureSampler, clamp(qUV - vec2(0.0, spread * 1.08) * asp, 0.002, 0.998)).rgb * 0.05;
+    // Outer diagonal ring (0.78 * spread -> +/- 0.55 * spread per axis)
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, spread) * 0.55 * asp, 0.002, 0.998)).rgb * 0.085;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, spread) * 0.55 * asp, 0.002, 0.998)).rgb * 0.085;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, -spread) * 0.55 * asp, 0.002, 0.998)).rgb * 0.085;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, -spread) * 0.55 * asp, 0.002, 0.998)).rgb * 0.085;
 
     // Preserve and softly boost color chroma & red blood tint so only the smeared colors remain visible
     float lumaB = dot(acc, vec3(0.299, 0.587, 0.114));
@@ -266,14 +260,16 @@ const BODYCAM_FRAGMENT_SHADER = `
     }
 
     // Subtle overcast highlight bloom/halation around dark tree silhouettes against bright sky
-    vec3 b1 = texture2D(textureSampler, clamp(baseUV + vec2(step2.x, step2.y), 0.001, 0.999)).rgb;
-    vec3 b2 = texture2D(textureSampler, clamp(baseUV + vec2(-step2.x, step2.y), 0.001, 0.999)).rgb;
-    vec3 b3 = texture2D(textureSampler, clamp(baseUV + vec2(step2.x, -step2.y), 0.001, 0.999)).rgb;
-    vec3 b4 = texture2D(textureSampler, clamp(baseUV + vec2(-step2.x, -step2.y), 0.001, 0.999)).rgb;
-    vec3 haloAvg = (b1 + b2 + b3 + b4) * 0.25;
-    float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
-    vec3 bloom = max(haloAvg - vec3(0.64), vec3(0.0)) * smoothstep(0.60, 0.93, haloLuma);
-    color += bloom * 0.24;
+    if (max(color.r, max(color.g, color.b)) > 0.50) {
+      vec3 b1 = texture2D(textureSampler, clamp(baseUV + vec2(step2.x, step2.y), 0.001, 0.999)).rgb;
+      vec3 b2 = texture2D(textureSampler, clamp(baseUV + vec2(-step2.x, step2.y), 0.001, 0.999)).rgb;
+      vec3 b3 = texture2D(textureSampler, clamp(baseUV + vec2(step2.x, -step2.y), 0.001, 0.999)).rgb;
+      vec3 b4 = texture2D(textureSampler, clamp(baseUV + vec2(-step2.x, -step2.y), 0.001, 0.999)).rgb;
+      vec3 haloAvg = (b1 + b2 + b3 + b4) * 0.25;
+      float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
+      vec3 bloom = max(haloAvg - vec3(0.64), vec3(0.0)) * smoothstep(0.60, 0.93, haloLuma);
+      color += bloom * 0.24;
+    }
 
     // 3. Bleak desaturated tactical bodycam color grade with realistic shadow depth
     float luma = dot(color, vec3(0.299, 0.587, 0.114));

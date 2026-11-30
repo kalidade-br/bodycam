@@ -79,10 +79,10 @@ export function BodycamViewport({
 
     let engine: Engine;
     try {
-      engine = new Engine(canvas, true, {
+      engine = new Engine(canvas, false, {
         preserveDrawingBuffer: false,
         stencil: false,
-        antialias: true,
+        antialias: false,
         powerPreference: 'high-performance',
         doNotHandleContextLost: false,
       });
@@ -97,6 +97,15 @@ export function BodycamViewport({
     const scene = new Scene(engine);
     scene.autoClear = true;
     scene.blockMaterialDirtyMechanism = false;
+    scene.pointerMovePredicate = () => false;
+    scene.pointerDownPredicate = () => false;
+    scene.pointerUpPredicate = () => false;
+    scene.spritesEnabled = false;
+    scene.probesEnabled = false;
+    scene.lensFlaresEnabled = false;
+    scene.proceduralTexturesEnabled = false;
+    scene.physicsEnabled = false;
+    scene.audioEnabled = false;
 
     const instrumentation = new SceneInstrumentation(scene);
     instrumentation.captureActiveMeshesEvaluationTime = false;
@@ -169,6 +178,7 @@ export function BodycamViewport({
     let lastTime = performance.now();
     let elapsedSec = 0;
     let lastHudUpdate = 0;
+    let prevDead = false;
 
     engine.runRenderLoop(() => {
       const now = performance.now();
@@ -205,8 +215,9 @@ export function BodycamViewport({
 
       scene.render();
 
-      if (now - lastHudUpdate >= 66) {
+      if (now - lastHudUpdate >= 100 || telemetry.isDead !== prevDead) {
         lastHudUpdate = now;
+        prevDead = telemetry.isDead;
         telemetry.drawCalls = instrumentation.drawCallsCounter.current;
         onTelemetry(telemetry);
       }
