@@ -1,9 +1,13 @@
-import { Camera, Effect, PostProcess, Scene } from '@babylonjs/core';
-import type { FaceBlurBox, OpticsConfig } from '../types/bodycam';
+import { Camera, Effect, PostProcess, Scene, Texture } from '@babylonjs/core';
+import '@babylonjs/core/Rendering/depthRendererSceneComponent';
+import { detectTouchDevice, type FaceBlurBox, type OpticsConfig } from '../types/bodycam';
 
 const BODYCAM_FRAGMENT_SHADER = `
   varying vec2 vUV;
   uniform sampler2D textureSampler;
+  #ifdef HAS_DEPTH
+    uniform sampler2D uDepthSampler;
+  #endif
 
   uniform float uTime;
   uniform float uAspect;
@@ -16,11 +20,12 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uSuppression;
   uniform float uIrMode;
   uniform float uBlurCount;
+  uniform float uCamMaxZ;
   uniform vec2 uTexelSize;
 
-  // Up to 32 real-time censorship capsules:
-  // uBlurSegK  = vec4(u1, v1, u2, v2)
-  // uBlurMetaK = vec4(r1, r2, mode, 0.0) where mode: 0 = off, 1 = face privacy, 2 = translucent optical graphic blur
+  // Up to 8 oriented rectangular eye-censor bars:
+  // uBlurSegK  = vec4(u1, v1, u2, v2) endpoints across enemy eye line
+  // uBlurMetaK = vec4(halfH, halfH, active, strength)
   uniform vec4 uBlurSeg0;
   uniform vec4 uBlurSeg1;
   uniform vec4 uBlurSeg2;
@@ -29,30 +34,6 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform vec4 uBlurSeg5;
   uniform vec4 uBlurSeg6;
   uniform vec4 uBlurSeg7;
-  uniform vec4 uBlurSeg8;
-  uniform vec4 uBlurSeg9;
-  uniform vec4 uBlurSeg10;
-  uniform vec4 uBlurSeg11;
-  uniform vec4 uBlurSeg12;
-  uniform vec4 uBlurSeg13;
-  uniform vec4 uBlurSeg14;
-  uniform vec4 uBlurSeg15;
-  uniform vec4 uBlurSeg16;
-  uniform vec4 uBlurSeg17;
-  uniform vec4 uBlurSeg18;
-  uniform vec4 uBlurSeg19;
-  uniform vec4 uBlurSeg20;
-  uniform vec4 uBlurSeg21;
-  uniform vec4 uBlurSeg22;
-  uniform vec4 uBlurSeg23;
-  uniform vec4 uBlurSeg24;
-  uniform vec4 uBlurSeg25;
-  uniform vec4 uBlurSeg26;
-  uniform vec4 uBlurSeg27;
-  uniform vec4 uBlurSeg28;
-  uniform vec4 uBlurSeg29;
-  uniform vec4 uBlurSeg30;
-  uniform vec4 uBlurSeg31;
 
   uniform vec4 uBlurMeta0;
   uniform vec4 uBlurMeta1;
@@ -62,30 +43,6 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform vec4 uBlurMeta5;
   uniform vec4 uBlurMeta6;
   uniform vec4 uBlurMeta7;
-  uniform vec4 uBlurMeta8;
-  uniform vec4 uBlurMeta9;
-  uniform vec4 uBlurMeta10;
-  uniform vec4 uBlurMeta11;
-  uniform vec4 uBlurMeta12;
-  uniform vec4 uBlurMeta13;
-  uniform vec4 uBlurMeta14;
-  uniform vec4 uBlurMeta15;
-  uniform vec4 uBlurMeta16;
-  uniform vec4 uBlurMeta17;
-  uniform vec4 uBlurMeta18;
-  uniform vec4 uBlurMeta19;
-  uniform vec4 uBlurMeta20;
-  uniform vec4 uBlurMeta21;
-  uniform vec4 uBlurMeta22;
-  uniform vec4 uBlurMeta23;
-  uniform vec4 uBlurMeta24;
-  uniform vec4 uBlurMeta25;
-  uniform vec4 uBlurMeta26;
-  uniform vec4 uBlurMeta27;
-  uniform vec4 uBlurMeta28;
-  uniform vec4 uBlurMeta29;
-  uniform vec4 uBlurMeta30;
-  uniform vec4 uBlurMeta31;
 
   float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -111,85 +68,88 @@ const BODYCAM_FRAGMENT_SHADER = `
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
   }
 
-  void evalBlurCapsule(
+  void evalEyeCensorRect(
     vec2 uv,
     vec4 seg,
     vec4 meta,
-    inout float faceMask,
-    inout float faceR,
-    inout float faceStrength,
-    inout float bodyMask,
-    inout float bodyR,
-    inout float bodyStrength
+    inout float eyeMask,
+    inout vec2 eyeP1,
+    inout vec2 eyeDir,
+    inout float eyeLen,
+    inout float eyeHalfH,
+    inout float eyeStrength
   ) {
     float str = clamp(meta.w, 0.0, 1.0);
     if (meta.z < 0.5 || str <= 0.01) return;
-    vec2 p1 = seg.xy;
-    vec2 p2 = seg.zw;
-    vec2 pa = (uv - p1) * vec2(uAspect, 1.0);
-    vec2 ba = (p2 - p1) * vec2(uAspect, 1.0);
-    float baLenSq = dot(ba, ba);
-    float h = baLenSq > 0.000001 ? clamp(dot(pa, ba) / baLenSq, 0.0, 1.0) : 0.0;
-    float dist = length(pa - ba * h);
-    float r = mix(meta.x, meta.y, h);
-    if (dist >= r) return;
 
-    if (meta.z < 1.5) {
-      float m = smoothstep(r, r * 0.35, dist) * str;
-      if (m > faceMask) {
-        faceMask = m;
-        faceR = max(faceR, r);
-        faceStrength = max(faceStrength, str);
-      }
-    } else {
-      // Hold full coverage out to ~62% of expanded radius so blood/limb rims never leak unblurred
-      float m = smoothstep(r, r * 0.62, dist) * str;
-      if (m > bodyMask) {
-        bodyMask = m;
-        bodyR = max(bodyR, r);
-        bodyStrength = max(bodyStrength, str);
-      }
+    vec2 aspScale = vec2(uAspect, 1.0);
+    vec2 p1 = seg.xy * aspScale;
+    vec2 p2 = seg.zw * aspScale;
+    vec2 ba = p2 - p1;
+    float baLen = length(ba);
+    if (baLen < 0.0001) return;
+
+    vec2 dir = ba / baLen;
+    vec2 perpDir = vec2(-dir.y, dir.x);
+    vec2 pa = uv * aspScale - p1;
+
+    float along = dot(pa, dir);
+    float perp = abs(dot(pa, perpDir));
+    float halfH = max(meta.x, 0.0005);
+
+    float dAlong = max(-along, along - baLen);
+    float dPerp = perp - halfH;
+    float rectDist = max(dAlong, dPerp);
+    float aa = max(uTexelSize.y * 1.15, 0.0004);
+    float m = (1.0 - smoothstep(-aa, aa, rectDist)) * str;
+
+    if (m > eyeMask) {
+      eyeMask = m;
+      eyeP1 = p1;
+      eyeDir = dir;
+      eyeLen = baLen;
+      eyeHalfH = halfH;
+      eyeStrength = str;
     }
   }
 
-  // Live face privacy mosaic (5-tap frosted anonymity, attenuated by distance)
-  vec3 applyFacePrivacyBlur(vec2 uv, float r, float mask, float strength, vec3 baseColor) {
-    float scaleStr = mix(0.22, 1.0, strength);
-    float block = clamp(r * 0.28, 0.0022, 0.015) * scaleStr;
-    vec2 asp = vec2(1.0 / max(uAspect, 0.5), 1.0);
-    vec2 blockGrid = vec2(block * asp.x, block);
-    vec2 qUV = (floor(uv / blockGrid) + 0.5) * blockGrid;
-    float spread = clamp(r * 0.38, 0.0025, 0.022) * scaleStr;
+  // Strong oriented rectangular mosaic censor across enemy eye strip
+  vec3 applyStrongEyeCensor(
+    vec2 uv,
+    vec2 p1,
+    vec2 dir,
+    float baLen,
+    float halfH,
+    float mask,
+    float strength,
+    vec3 baseColor
+  ) {
+    vec2 aspScale = vec2(uAspect, 1.0);
+    vec2 perpDir = vec2(-dir.y, dir.x);
+    vec2 pa = uv * aspScale - p1;
+    float along = dot(pa, dir);
+    float perp = dot(pa, perpDir);
 
-    vec3 acc = texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.28;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread, spread * 0.65) * asp, 0.002, 0.998)).rgb * 0.18;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread, spread * 0.65) * asp, 0.002, 0.998)).rgb * 0.18;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(spread * 0.65, -spread) * asp, 0.002, 0.998)).rgb * 0.18;
-    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread * 0.65, -spread) * asp, 0.002, 0.998)).rgb * 0.18;
+    float cellH = max(halfH * 0.62, 0.0014);
+    float cellW = cellH * 1.12;
+    float qAlong = (floor(along / cellW) + 0.5) * cellW;
+    float qPerp = (floor(perp / cellH) + 0.5) * cellH;
+    qAlong = clamp(qAlong, cellW * 0.35, max(cellW * 0.35, baLen - cellW * 0.35));
+    qPerp = clamp(qPerp, -halfH * 0.70, halfH * 0.70);
 
-    float blurLuma = dot(acc, vec3(0.299, 0.587, 0.114));
-    vec3 frosted = mix(acc, vec3(blurLuma * 0.94), 0.18);
-    return mix(baseColor, frosted, mask * 0.92);
-  }
+    vec2 qUV = (p1 + dir * qAlong + perpDir * qPerp) / aspScale;
+    vec2 spread = vec2(cellW * 0.40 / max(uAspect, 0.5), cellH * 0.40);
 
-  // Translucent optical frosted-glass censorship blur (attenuates with distance so far enemies stay visible)
-  vec3 applyGraphicBodyBlur(vec2 uv, float r, float mask, float strength, vec3 baseColor) {
-    float spread = clamp(r * 0.19, 0.0025, 0.017) * mix(0.22, 1.0, strength);
-    vec2 asp = vec2(1.0 / max(uAspect, 0.5), 1.0);
-    float jitter = (hash12(gl_FragCoord.xy) - 0.5) * 0.22;
-    vec2 jOff = vec2(jitter, -jitter) * spread * asp;
-    vec2 sUV = clamp(uv + jOff, 0.002, 0.998);
+    vec3 acc = texture2D(textureSampler, clamp(qUV, 0.002, 0.998)).rgb * 0.32;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread.x, spread.y), 0.002, 0.998)).rgb * 0.17;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread.x, spread.y), 0.002, 0.998)).rgb * 0.17;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(spread.x, -spread.y), 0.002, 0.998)).rgb * 0.17;
+    acc += texture2D(textureSampler, clamp(qUV + vec2(-spread.x, -spread.y), 0.002, 0.998)).rgb * 0.17;
 
-    vec3 acc = texture2D(textureSampler, sUV).rgb * 0.24;
-    acc += texture2D(textureSampler, clamp(sUV + vec2(spread * 0.78, spread * 0.54) * asp, 0.002, 0.998)).rgb * 0.19;
-    acc += texture2D(textureSampler, clamp(sUV + vec2(-spread * 0.78, spread * 0.54) * asp, 0.002, 0.998)).rgb * 0.19;
-    acc += texture2D(textureSampler, clamp(sUV + vec2(spread * 0.54, -spread * 0.78) * asp, 0.002, 0.998)).rgb * 0.19;
-    acc += texture2D(textureSampler, clamp(sUV + vec2(-spread * 0.54, -spread * 0.78) * asp, 0.002, 0.998)).rgb * 0.19;
-
-    // Gentle frosted diffusion: keep silhouette, uniform folds, mud contrast & realistic dark arterial blood tone visible
-    float lumaB = dot(acc, vec3(0.299, 0.587, 0.114));
-    vec3 naturalBlur = mix(vec3(lumaB), acc, 1.04);
-    return mix(baseColor, clamp(naturalBlur, 0.0, 1.0), mask * 0.72);
+    float tileLuma = dot(acc, vec3(0.299, 0.587, 0.114));
+    float cellNoise = hash12(floor(vec2(along / cellW, perp / cellH)) + vec2(4.3, 11.7));
+    vec3 darkBlock = mix(acc * 0.46, vec3(tileLuma * 0.36), 0.62) * (0.82 + 0.32 * cellNoise);
+    return mix(baseColor, clamp(darkBlock, 0.0, 1.0), clamp(mask, 0.0, 1.0));
   }
 
   void main(void) {
@@ -205,9 +165,20 @@ const BODYCAM_FRAGMENT_SHADER = `
     float distSq = dot(aspectCentered, aspectCentered);
     float dist = sqrt(distSq);
 
-    // 1. Radial Chromatic Aberration + sprint/impact/suppression peripheral micro-smear
+    // Sample linear scene depth so close-up enemies render crisp/clean and fade into gritty bodycam look with distance
+    float farT = 1.0;
+    float farSoftT = 0.0;
+    #ifdef HAS_DEPTH
+      float depthNorm = clamp(texture2D(uDepthSampler, baseUV).r, 0.0, 1.0);
+      float depthM = depthNorm * uCamMaxZ;
+      farT = smoothstep(3.5, 22.0, depthM);
+      farSoftT = smoothstep(9.0, 34.0, depthM);
+    #endif
+
+    // 1. Radial Chromatic Aberration (tamed up close for sharp detail, full at distance)
+    float caDepthScale = mix(0.26, 1.0, farT);
     float caOffset =
-      (0.0014 + 0.0095 * uChromatic) * distSq +
+      (0.0014 + 0.0095 * uChromatic) * distSq * caDepthScale +
       (uImpact * 0.0045 + uSuppression * 0.0075 + uDamage * 0.006) * dist;
     vec2 dir = normalize(centered + vec2(0.00001));
 
@@ -219,94 +190,35 @@ const BODYCAM_FRAGMENT_SHADER = `
     float b = texture2D(textureSampler, uvB).b;
     vec3 color = vec3(r, g, b);
 
-    // 2. 2-tap diagonal CMOS sharpening (half texture bandwidth of 4-tap cross)
-    vec2 step1 = uTexelSize * 1.1;
+    // 2. Close-up high-frequency clarity sharpening vs distant CMOS softness
+    vec2 step1 = uTexelSize * 1.05;
     vec2 step2 = uTexelSize * 5.2;
     vec3 n1 = texture2D(textureSampler, clamp(baseUV + step1, 0.001, 0.999)).rgb;
     vec3 n2 = texture2D(textureSampler, clamp(baseUV - step1, 0.001, 0.999)).rgb;
     vec3 sharpAvg = (n1 + n2) * 0.5;
-    color += clamp(color - sharpAvg, vec3(-0.18), vec3(0.18)) * 0.34;
-
-    // 2b. Unified seamless censorship pass with dynamic uBlurCount early-out
-    float faceMask = 0.0;
-    float faceR = 0.0;
-    float faceStrength = 0.0;
-    float bodyMask = 0.0;
-    float bodyR = 0.0;
-    float bodyStrength = 0.0;
-    if (uBlurCount > 0.5) {
-      evalBlurCapsule(baseUV, uBlurSeg0, uBlurMeta0, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-      evalBlurCapsule(baseUV, uBlurSeg1, uBlurMeta1, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-      evalBlurCapsule(baseUV, uBlurSeg2, uBlurMeta2, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-      evalBlurCapsule(baseUV, uBlurSeg3, uBlurMeta3, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-      if (uBlurCount > 4.5) {
-        evalBlurCapsule(baseUV, uBlurSeg4, uBlurMeta4, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-        evalBlurCapsule(baseUV, uBlurSeg5, uBlurMeta5, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-        evalBlurCapsule(baseUV, uBlurSeg6, uBlurMeta6, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-        evalBlurCapsule(baseUV, uBlurSeg7, uBlurMeta7, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-        if (uBlurCount > 8.5) {
-          evalBlurCapsule(baseUV, uBlurSeg8, uBlurMeta8, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-          evalBlurCapsule(baseUV, uBlurSeg9, uBlurMeta9, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-          evalBlurCapsule(baseUV, uBlurSeg10, uBlurMeta10, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-          evalBlurCapsule(baseUV, uBlurSeg11, uBlurMeta11, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-          if (uBlurCount > 12.5) {
-            evalBlurCapsule(baseUV, uBlurSeg12, uBlurMeta12, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-            evalBlurCapsule(baseUV, uBlurSeg13, uBlurMeta13, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-            evalBlurCapsule(baseUV, uBlurSeg14, uBlurMeta14, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-            evalBlurCapsule(baseUV, uBlurSeg15, uBlurMeta15, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-            if (uBlurCount > 16.5) {
-              evalBlurCapsule(baseUV, uBlurSeg16, uBlurMeta16, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-              evalBlurCapsule(baseUV, uBlurSeg17, uBlurMeta17, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-              evalBlurCapsule(baseUV, uBlurSeg18, uBlurMeta18, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-              evalBlurCapsule(baseUV, uBlurSeg19, uBlurMeta19, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-              if (uBlurCount > 20.5) {
-                evalBlurCapsule(baseUV, uBlurSeg20, uBlurMeta20, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                evalBlurCapsule(baseUV, uBlurSeg21, uBlurMeta21, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                evalBlurCapsule(baseUV, uBlurSeg22, uBlurMeta22, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                evalBlurCapsule(baseUV, uBlurSeg23, uBlurMeta23, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                if (uBlurCount > 24.5) {
-                  evalBlurCapsule(baseUV, uBlurSeg24, uBlurMeta24, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                  evalBlurCapsule(baseUV, uBlurSeg25, uBlurMeta25, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                  evalBlurCapsule(baseUV, uBlurSeg26, uBlurMeta26, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                  evalBlurCapsule(baseUV, uBlurSeg27, uBlurMeta27, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                  if (uBlurCount > 28.5) {
-                    evalBlurCapsule(baseUV, uBlurSeg28, uBlurMeta28, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                    evalBlurCapsule(baseUV, uBlurSeg29, uBlurMeta29, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                    evalBlurCapsule(baseUV, uBlurSeg30, uBlurMeta30, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                    evalBlurCapsule(baseUV, uBlurSeg31, uBlurMeta31, faceMask, faceR, faceStrength, bodyMask, bodyR, bodyStrength);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (bodyMask > 0.004) {
-        color = applyGraphicBodyBlur(baseUV, bodyR, bodyMask, bodyStrength, color);
-      }
-      if (faceMask > 0.004) {
-        color = applyFacePrivacyBlur(baseUV, faceR, faceMask, faceStrength, color);
-      }
+    float sharpAmt = mix(0.50, 0.28, farT);
+    color += clamp(color - sharpAvg, vec3(-0.18), vec3(0.18)) * sharpAmt;
+    if (farSoftT > 0.01) {
+      color = mix(color, sharpAvg, farSoftT * 0.26);
     }
 
-    // Subtle overcast highlight bloom/halation (2 diagonal taps)
+    // Subtle overcast highlight bloom/halation (mostly on bright distant/sky areas)
     if (max(color.r, max(color.g, color.b)) > 0.50) {
       vec3 b1 = texture2D(textureSampler, clamp(baseUV + step2, 0.001, 0.999)).rgb;
       vec3 b2 = texture2D(textureSampler, clamp(baseUV - step2, 0.001, 0.999)).rgb;
       vec3 haloAvg = (b1 + b2) * 0.5;
       float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
       vec3 bloom = max(haloAvg - vec3(0.64), vec3(0.0)) * smoothstep(0.60, 0.93, haloLuma);
-      color += bloom * 0.24;
+      color += bloom * (0.14 + 0.10 * farT);
     }
 
-    // 3. Bleak desaturated tactical bodycam color grade with realistic shadow depth
+    // 3. Rich crisp tones up close -> bleak desaturated tactical bodycam color grade at distance
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    vec3 desaturated = mix(vec3(luma), color, 0.76);
+    vec3 desaturated = mix(vec3(luma), color, mix(0.92, 0.76, farT));
     vec3 shadowGrade = mix(vec3(0.91, 0.94, 0.99), vec3(1.02, 1.00, 0.96), smoothstep(0.10, 0.72, luma));
-    color = desaturated * shadowGrade;
-    color = pow(max(color, vec3(0.0)), vec3(1.07));
-    color = acesToneGrade(color * 1.15);
+    color = desaturated * mix(vec3(1.0), shadowGrade, mix(0.45, 1.0, farT));
+    color = pow(max(color, vec3(0.0)), vec3(mix(1.02, 1.07, farT)));
+    color = acesToneGrade(color * mix(1.12, 1.15, farT));
 
     if (uIrMode > 0.01) {
       float irLuma = dot(color, vec3(0.25, 0.65, 0.10));
@@ -315,14 +227,40 @@ const BODYCAM_FRAGMENT_SHADER = `
       color = mix(color, irColor, uIrMode);
     }
 
-    // 4. Shadow-weighted CMOS sensor grain
+    // 4. Shadow-weighted CMOS sensor grain & scanlines (clean up close, full at distance)
     float noise = hash12(gl_FragCoord.xy + vec2(fract(uTime * 19.37) * 512.0, fract(uTime * 7.13) * 512.0)) - 0.5;
     float shadowWeight = mix(1.50, 0.38, clamp(luma, 0.0, 1.0));
-    float grainStrength = (0.013 + uGrain * 0.068) * shadowWeight * (1.0 + uIrMode * 0.65);
+    float grainDepthScale = mix(0.22, 1.0, farT);
+    float grainStrength = (0.013 + uGrain * 0.068) * shadowWeight * (1.0 + uIrMode * 0.65) * grainDepthScale;
     color += noise * grainStrength;
 
-    float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.003 * (0.3 + uGrain * 0.7);
+    float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.003 * (0.3 + uGrain * 0.7) * grainDepthScale;
     color -= scan;
+
+    // 4b. Strong rectangular eye censor bar across enemy eyes (zero blur elsewhere)
+    if (uBlurCount > 0.5) {
+      float eyeMask = 0.0;
+      vec2 eyeP1 = vec2(0.0);
+      vec2 eyeDir = vec2(1.0, 0.0);
+      float eyeLen = 0.0;
+      float eyeHalfH = 0.01;
+      float eyeStrength = 0.0;
+
+      evalEyeCensorRect(baseUV, uBlurSeg0, uBlurMeta0, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+      evalEyeCensorRect(baseUV, uBlurSeg1, uBlurMeta1, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+      evalEyeCensorRect(baseUV, uBlurSeg2, uBlurMeta2, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+      evalEyeCensorRect(baseUV, uBlurSeg3, uBlurMeta3, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+      if (uBlurCount > 4.5) {
+        evalEyeCensorRect(baseUV, uBlurSeg4, uBlurMeta4, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+        evalEyeCensorRect(baseUV, uBlurSeg5, uBlurMeta5, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+        evalEyeCensorRect(baseUV, uBlurSeg6, uBlurMeta6, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+        evalEyeCensorRect(baseUV, uBlurSeg7, uBlurMeta7, eyeMask, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeStrength);
+      }
+
+      if (eyeMask > 0.004) {
+        color = applyStrongEyeCensor(baseUV, eyeP1, eyeDir, eyeLen, eyeHalfH, eyeMask, eyeStrength, color);
+      }
+    }
 
     // 5. Optical lens housing vignette + adrenaline/wound blood shock
     float vigRadius = length(aspectCentered * vec2(0.84, 1.0));
@@ -355,7 +293,7 @@ export interface BodycamPostProcessHandle {
 }
 
 const EMPTY_BLUR: FaceBlurBox = { u: 0, v: 0, u2: 0, v2: 0, radius: 0, radius2: 0, active: 0, strength: 0 };
-const BLUR_SLOT_COUNT = 32;
+const BLUR_SLOT_COUNT = 8;
 const BLUR_SEG_UNIFORMS = Array.from({ length: BLUR_SLOT_COUNT }, (_, i) => `uBlurSeg${i}`);
 const BLUR_META_UNIFORMS = Array.from({ length: BLUR_SLOT_COUNT }, (_, i) => `uBlurMeta${i}`);
 
@@ -373,6 +311,18 @@ export function createBodycamPostProcess(
   let activeConfig = initialConfig;
   let activeBlurs: FaceBlurBox[] = [];
 
+  const isMobile = detectTouchDevice();
+  const engine = scene.getEngine();
+  const caps = engine.getCaps();
+  const supportsFloatDepth = !isMobile && Boolean(caps.textureHalfFloatRender || caps.textureFloatRender);
+  const depthRenderer = supportsFloatDepth
+    ? scene.enableDepthRenderer(camera, false, false, Texture.NEAREST_SAMPLINGMODE, false)
+    : null;
+  if (depthRenderer) {
+    depthRenderer.useOnlyInActiveCamera = true;
+    depthRenderer.getDepthMap().refreshRate = 1;
+  }
+
   const postProcess = new PostProcess(
     'bodycamOptics',
     'bodycam',
@@ -388,24 +338,31 @@ export function createBodycamPostProcess(
       'uSuppression',
       'uIrMode',
       'uBlurCount',
+      'uCamMaxZ',
       'uTexelSize',
       ...BLUR_SEG_UNIFORMS,
       ...BLUR_META_UNIFORMS,
     ],
-    null,
+    depthRenderer ? ['uDepthSampler'] : null,
     1.0,
     camera,
     undefined,
-    scene.getEngine()
+    engine,
+    false,
+    depthRenderer ? '#define HAS_DEPTH 1' : null
   );
 
+  postProcess.samples = isMobile ? 1 : Math.min(4, caps.maxSamples || 1);
+
   postProcess.onApply = (effect) => {
-    const engine = scene.getEngine();
     const w = Math.max(1, engine.getRenderWidth());
     const h = Math.max(1, engine.getRenderHeight());
     const blurCount = Math.min(BLUR_SLOT_COUNT, activeBlurs.length);
     const uploadLimit = blurCount === 0 ? 0 : Math.min(BLUR_SLOT_COUNT, Math.ceil(blurCount / 4) * 4);
 
+    if (depthRenderer) {
+      effect.setTexture('uDepthSampler', depthRenderer.getDepthMap());
+    }
     effect.setFloat('uTime', currentTime);
     effect.setFloat('uAspect', w / h);
     effect.setFloat('uDistortion', activeConfig.lensDistortion * 1.45);
@@ -417,6 +374,7 @@ export function createBodycamPostProcess(
     effect.setFloat('uSuppression', currentSuppression);
     effect.setFloat('uIrMode', activeConfig.irNightMode ? 1.0 : 0.0);
     effect.setFloat('uBlurCount', blurCount);
+    effect.setFloat('uCamMaxZ', Math.max(10, camera.maxZ || 320));
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
 
     for (let i = 0; i < uploadLimit; i++) {
@@ -450,7 +408,11 @@ export function createBodycamPostProcess(
       }
     },
     dispose() {
+      if (depthRenderer) {
+        scene.disableDepthRenderer(camera);
+      }
       postProcess.dispose(camera);
     },
   };
 }
+

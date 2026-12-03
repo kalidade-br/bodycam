@@ -577,11 +577,19 @@ const _blurSpineFallback = new Vector3();
 const _blurSpineDir = new Vector3();
 const _blurHeadDir = new Vector3();
 const _blurTmp = new Vector3();
-const _blurHeadAnchor = new Vector3();
-const _blurFeetMid = new Vector3();
 const _blurHeadFallback = new Vector3();
-const _blurHeadBot = new Vector3();
-const _blurHeadTop = new Vector3();
+const _eyeCenter = new Vector3();
+const _eyeRightDir = new Vector3();
+const _eyeUpDir = new Vector3();
+const _eyeFwdDir = new Vector3();
+const _eyeToCam = new Vector3();
+const _eyeProjR = new Vector3();
+const _eyeProjU = new Vector3();
+const _eyeFallbackR = new Vector3();
+const _eyeBarDir = new Vector3();
+const _eyeCamRight = new Vector3();
+const _eyeLeftWorld = new Vector3();
+const _eyeRightWorld = new Vector3();
 
 const _visPt0 = new Vector3();
 const _visPt1 = new Vector3();
@@ -715,6 +723,9 @@ function orientBoneToWorldDir(
  * Solves two-bone arm IK anchored at the PALM CENTER (automatically subtracting wrist-to-palm offset)
  * so fingers curl cleanly around grips and handguards without piercing the weapon mesh.
  */
+const _ikArmInward = new Vector3();
+const _ikForeTwist = new Vector3();
+
 function solveTwoBoneArmIK(
   ik: HandIKNodes,
   targetPalmWorldPos: Vector3,
@@ -724,7 +735,8 @@ function solveTwoBoneArmIK(
   desiredPalmDir: Vector3,
   fingerCurl: number,
   indexCurl: number,
-  thumbCurl: number
+  thumbCurl: number,
+  lockUpperArmToElbowPlane = false
 ): void {
   _ikFDir.copyFrom(desiredFingerDir).normalize();
   _ikFDir.scaleToRef(palmOffsetMeters, _ikScaled);
@@ -776,16 +788,32 @@ function solveTwoBoneArmIK(
   }
   _ikElbowDirNorm.scaleToRef(Vector3.Dot(desiredPalmDir, _ikElbowDirNorm), _ikScaled);
   desiredPalmDir.subtractToRef(_ikScaled, _ikPalmPerp);
-  const armTwistTarget = _ikPalmPerp.lengthSquared() > 1e-4 ? desiredPalmDir : _ikBendDir;
 
-  // Match upper-arm and forearm twist references toward desiredPalmDir so neither the elbow nor wrist pinches
+  let armTwistTarget: Vector3;
+  let foreTwistTarget: Vector3;
+  if (lockUpperArmToElbowPlane) {
+    _ikBendDir.scaleToRef(-1, _ikArmInward);
+    armTwistTarget = _ikArmInward;
+    _ikArmInward.addToRef(desiredPalmDir, _ikForeTwist);
+    if (_ikForeTwist.lengthSquared() > 1e-4) {
+      _ikForeTwist.normalize();
+      foreTwistTarget = _ikForeTwist;
+    } else {
+      foreTwistTarget = desiredPalmDir;
+    }
+  } else {
+    armTwistTarget = _ikPalmPerp.lengthSquared() > 1e-4 ? desiredPalmDir : _ikBendDir;
+    foreTwistTarget = desiredPalmDir;
+  }
+
+  // Match upper-arm and forearm twist references cleanly so neither the shoulder nor wrist pinches
   orientBoneToWorldDir(ik.arm, ik.foreArm, _ikElbowDir, armTwistTarget, ik.armPalmRefLocal);
   _ikTargetWrist.subtractToRef(ik.foreArm.absolutePosition, _ikForeTarget);
   orientBoneToWorldDir(
     ik.foreArm,
     ik.hand,
     _ikForeTarget,
-    desiredPalmDir,
+    foreTwistTarget,
     ik.foreArmPalmRefLocal
   );
   orientBoneToWorldDir(ik.hand, ik.fingerTip, _ikFDir, desiredPalmDir, ik.handPalmRefLocal);
@@ -1130,55 +1158,62 @@ function autoRigSoldier1(
   return { skeleton: skel, nodes };
 }
 
+function applyMaxAnisotropy(tex: Texture | null | undefined, scene: Scene): void {
+  if (!tex) return;
+  const maxCaps = scene.getEngine().getCaps().maxAnisotropy || 4;
+  tex.anisotropicFilteringLevel = IS_MOBILE ? Math.min(4, maxCaps) : Math.min(16, maxCaps);
+  tex.updateSamplingMode(Texture.TRILINEAR_SAMPLINGMODE);
+}
+
 function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture; grimeBump: DynamicTexture } {
-  const size = 256;
+  const size = IS_MOBILE ? 256 : 512;
   const fabricBump = new DynamicTexture('tacticalFabricBump', { width: size, height: size }, scene, true);
   const fctx = fabricBump.getContext() as unknown as CanvasRenderingContext2D;
   const fImg = fctx.createImageData(size, size);
   const fData = fImg.data;
-  for (let y = 0; y < size; y += 2) {
-    const yGrid = y % 16 === 0;
-    for (let x = 0; x < size; x += 2) {
-      const grid = x % 16 === 0 || yGrid ? 28 : 0;
-      const weave = ((x + y) % 4 === 0 ? 12 : -10) + grid;
-      const jitter = Math.floor((Math.random() - 0.5) * 26);
-      const v = Math.max(20, Math.min(235, 128 + weave + jitter));
-      for (let dy = 0; dy < 2; dy++) {
-        const row = (y + dy) * size;
-        for (let dx = 0; dx < 2; dx++) {
-          const p = (row + x + dx) * 4;
-          fData[p] = v;
-          fData[p + 1] = v;
-          fData[p + 2] = v;
-          fData[p + 3] = 255;
-        }
-      }
+  for (let y = 0; y < size; y++) {
+    const yRip = y % 12 === 0;
+    for (let x = 0; x < size; x++) {
+      const xRip = x % 12 === 0;
+      const ripstop = xRip || yRip ? 24 : 0;
+      const twill = ((x + y) % 4 < 2 ? 10 : -10) + ((x - y + size) % 6 === 0 ? 6 : 0);
+      const jitter = Math.floor((Math.random() - 0.5) * 18);
+      const v = Math.max(20, Math.min(235, 128 + twill + ripstop + jitter));
+      const p = (y * size + x) * 4;
+      fData[p] = v;
+      fData[p + 1] = v;
+      fData[p + 2] = v;
+      fData[p + 3] = 255;
     }
   }
   fctx.putImageData(fImg, 0, 0);
   fabricBump.update();
   fabricBump.wrapU = Texture.WRAP_ADDRESSMODE;
   fabricBump.wrapV = Texture.WRAP_ADDRESSMODE;
-  fabricBump.uScale = 14;
-  fabricBump.vScale = 14;
+  fabricBump.uScale = 18;
+  fabricBump.vScale = 18;
+  applyMaxAnisotropy(fabricBump, scene);
 
   const grimeBump = new DynamicTexture('tacticalGrimeBump', { width: size, height: size }, scene, true);
   const gctx = grimeBump.getContext() as unknown as CanvasRenderingContext2D;
   const gImg = gctx.createImageData(size, size);
   const gData = gImg.data;
   for (let i = 0; i < gData.length; i += 4) {
-    gData[i] = 128;
-    gData[i + 1] = 128;
-    gData[i + 2] = 128;
+    const grain = 122 + Math.floor(Math.random() * 13);
+    gData[i] = grain;
+    gData[i + 1] = grain;
+    gData[i + 2] = grain;
     gData[i + 3] = 255;
   }
-  for (let i = 0; i < 4200; i++) {
+  const speckCount = IS_MOBILE ? 4200 : 14000;
+  for (let i = 0; i < speckCount; i++) {
     const px = Math.floor(Math.random() * (size - 2));
     const py = Math.floor(Math.random() * (size - 2));
-    const v = 72 + Math.floor(Math.random() * 110);
-    for (let dy = 0; dy < 2; dy++) {
+    const v = 78 + Math.floor(Math.random() * 98);
+    const sz = Math.random() > 0.72 ? 2 : 1;
+    for (let dy = 0; dy < sz; dy++) {
       const row = (py + dy) * size;
-      for (let dx = 0; dx < 2; dx++) {
+      for (let dx = 0; dx < sz; dx++) {
         const p = (row + px + dx) * 4;
         gData[p] = v;
         gData[p + 1] = v;
@@ -1190,8 +1225,9 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   grimeBump.update();
   grimeBump.wrapU = Texture.WRAP_ADDRESSMODE;
   grimeBump.wrapV = Texture.WRAP_ADDRESSMODE;
-  grimeBump.uScale = 8;
-  grimeBump.vScale = 8;
+  grimeBump.uScale = 10;
+  grimeBump.vScale = 10;
+  applyMaxAnisotropy(grimeBump, scene);
 
   return { fabricBump, grimeBump };
 }
@@ -1203,7 +1239,8 @@ function decimateSoldier1Container(_container: AssetContainer, _scene: Scene): v
 
 function tuneSoldierMaterials(
   container: AssetContainer,
-  microTex: { fabricBump: DynamicTexture; grimeBump: DynamicTexture }
+  microTex: { fabricBump: DynamicTexture; grimeBump: DynamicTexture },
+  scene: Scene
 ): void {
   container.materials.forEach((mat) => {
     if (!(mat instanceof PBRMaterial)) return;
@@ -1211,30 +1248,67 @@ function tuneSoldierMaterials(
     mat.useAlphaFromAlbedoTexture = false;
     mat.backFaceCulling = false;
     mat.forceDepthWrite = true;
-    mat.roughness = 0.84;
-    mat.metallic = 0.04;
+
+    [
+      mat.albedoTexture,
+      mat.bumpTexture,
+      mat.metallicTexture,
+      mat.ambientTexture,
+      mat.emissiveTexture,
+    ].forEach((t) => {
+      if (t instanceof Texture) {
+        applyMaxAnisotropy(t, scene);
+      }
+    });
+
+    if (mat.metallicTexture) {
+      // Preserve authentic glTF metallic/roughness contrast (boots, buckles, gear, skin)
+      if (typeof mat.roughness === 'number') {
+        mat.roughness = Math.max(0.28, mat.roughness);
+      }
+    } else {
+      const isEyeOrGloss = /eye|cornea|boot|leather|metal|belt|buckle|glass/i.test(mat.name);
+      mat.roughness = isEyeOrGloss ? 0.52 : 0.76;
+      mat.metallic = /metal|buckle/i.test(mat.name) ? 0.35 : 0.05;
+    }
+
     if (!mat.bumpTexture) {
       mat.bumpTexture = microTex.fabricBump;
-      mat.bumpTexture.level = 0.32;
+      mat.bumpTexture.level = 0.44;
+    } else {
+      mat.bumpTexture.level = Math.max(mat.bumpTexture.level, 0.90);
     }
-    if (!IS_MOBILE) {
+
+    if (!IS_MOBILE && !mat.metallicTexture) {
       mat.sheen.isEnabled = true;
-      mat.sheen.intensity = 0.18;
-      mat.sheen.color = new Color3(0.32, 0.34, 0.30);
+      mat.sheen.intensity = 0.22;
+      mat.sheen.roughness = 0.65;
+      mat.sheen.color = new Color3(0.36, 0.38, 0.34);
     }
-    mat.environmentIntensity = 0.78;
-    mat.directIntensity = 1.14;
+    mat.environmentIntensity = 0.86;
+    mat.directIntensity = 1.18;
   });
 }
 
-function tuneWeaponMaterials(container: AssetContainer): void {
+function tuneWeaponMaterials(container: AssetContainer, scene: Scene): void {
   container.materials.forEach((mat) => {
     if (!(mat instanceof PBRMaterial)) return;
     mat.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
     mat.useAlphaFromAlbedoTexture = false;
     mat.forceDepthWrite = true;
-    mat.environmentIntensity = 0.92;
-    mat.directIntensity = 1.18;
+    [
+      mat.albedoTexture,
+      mat.bumpTexture,
+      mat.metallicTexture,
+      mat.ambientTexture,
+      mat.emissiveTexture,
+    ].forEach((t) => {
+      if (t instanceof Texture) {
+        applyMaxAnisotropy(t, scene);
+      }
+    });
+    mat.environmentIntensity = 0.96;
+    mat.directIntensity = 1.22;
   });
 }
 
@@ -1469,9 +1543,10 @@ function createFirstPersonWeaponRig(
 
 function buildWarHelmetMesh(
   tag: string,
+  grimeBump: DynamicTexture | undefined,
   scene: Scene
 ): { mesh: Mesh; mat: PBRMaterial; tex: DynamicTexture } {
-  const texSize = 256;
+  const texSize = 512;
   const tex = new DynamicTexture(
     `helmetTex_${tag}`,
     { width: texSize, height: texSize },
@@ -1481,34 +1556,42 @@ function buildWarHelmetMesh(
     undefined,
     false
   );
+  tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.fillStyle = '#3b4331';
   ctx.fillRect(0, 0, texSize, texSize);
 
   // Subtle matte olive-drab steel/kevlar stipple & battle edge scuffs (NO chin strap)
-  for (let i = 0; i < 1600; i++) {
+  for (let i = 0; i < 3600; i++) {
     const px = Math.random() * texSize;
     const py = Math.random() * texSize;
-    const shade = Math.random() > 0.5 ? 'rgba(82, 92, 68, 0.22)' : 'rgba(28, 32, 24, 0.24)';
+    const shade = Math.random() > 0.5 ? 'rgba(84, 94, 70, 0.20)' : 'rgba(26, 30, 22, 0.22)';
     ctx.fillStyle = shade;
-    ctx.fillRect(px, py, 2 + Math.random() * 4, 2 + Math.random() * 3);
+    ctx.fillRect(px, py, 2 + Math.random() * 4.5, 2 + Math.random() * 4);
   }
   // Faint metallic wear along lower rim region (v near 0.72..0.84) & dark inner liner (v > 0.84)
-  for (let i = 0; i < 42; i++) {
-    ctx.fillStyle = 'rgba(138, 144, 134, 0.34)';
-    ctx.fillRect(Math.random() * texSize, texSize * (0.68 + Math.random() * 0.14), 3 + Math.random() * 11, 1.6);
+  for (let i = 0; i < 84; i++) {
+    ctx.fillStyle = 'rgba(144, 150, 140, 0.36)';
+    ctx.fillRect(Math.random() * texSize, texSize * (0.68 + Math.random() * 0.14), 4 + Math.random() * 14, 2);
   }
   ctx.fillStyle = '#191b18';
   ctx.fillRect(0, texSize * 0.83, texSize, texSize * 0.17);
   tex.update(false);
+  applyMaxAnisotropy(tex, scene);
 
   const mat = new PBRMaterial(`helmetMat_${tag}`, scene);
   mat.albedoTexture = tex;
-  mat.roughness = 0.50;
-  mat.metallic = 0.36;
+  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHATEST;
+  mat.alphaCutOff = 0.45;
+  mat.roughness = 0.48;
+  mat.metallic = 0.38;
   mat.backFaceCulling = false;
-  mat.environmentIntensity = 0.82;
-  mat.directIntensity = 1.15;
+  if (grimeBump) {
+    mat.bumpTexture = grimeBump;
+    mat.bumpTexture.level = 0.24;
+  }
+  mat.environmentIntensity = 0.86;
+  mat.directIntensity = 1.18;
 
   // Classic combat steel/kevlar war helmet shell (outer dome + flared neck skirt + thick lip + inner liner)
   const radSegs = 28;
@@ -1708,7 +1791,7 @@ function buildBalaclavaFromHeadMesh(
     keptIndices.push(ia, ib, ic);
   }
 
-  const texSize = 256;
+  const texSize = IS_MOBILE ? 256 : 512;
   const tex = new DynamicTexture(
     `balaclavaTex_${tag}`,
     { width: texSize, height: texSize },
@@ -1719,31 +1802,40 @@ function buildBalaclavaFromHeadMesh(
     false
   );
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#18191c';
+  ctx.fillStyle = '#17181b';
   ctx.fillRect(0, 0, texSize, texSize);
-  // Subtle ribbed wool knit vertical ribbing & tactical seam grain
-  for (let x = 0; x < texSize; x += 3) {
-    ctx.fillStyle = x % 6 === 0 ? 'rgba(42, 44, 48, 0.42)' : 'rgba(10, 11, 13, 0.45)';
+  // Crisp ribbed wool knit vertical ribbing & tactical seam grain
+  const stepX = texSize === 512 ? 4 : 3;
+  const stepY = texSize === 512 ? 5 : 4;
+  for (let x = 0; x < texSize; x += stepX) {
+    ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
     ctx.fillRect(x, 0, 1.5, texSize);
   }
-  for (let y = 0; y < texSize; y += 4) {
-    ctx.fillStyle = 'rgba(28, 30, 34, 0.25)';
+  for (let y = 0; y < texSize; y += stepY) {
+    ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
     ctx.fillRect(0, y, texSize, 1.5);
   }
   tex.update(false);
+  applyMaxAnisotropy(tex, scene);
 
   const mat = new PBRMaterial(`balaclavaMat_${tag}`, scene);
   mat.albedoTexture = tex;
-  mat.roughness = 0.92;
+  mat.roughness = 0.90;
   mat.metallic = 0.02;
   mat.backFaceCulling = false;
   mat.forceDepthWrite = true;
   if (fabricBump) {
     mat.bumpTexture = fabricBump;
-    mat.bumpTexture.level = 0.52;
+    mat.bumpTexture.level = 0.58;
   }
-  mat.environmentIntensity = 0.72;
-  mat.directIntensity = 1.12;
+  if (!IS_MOBILE) {
+    mat.sheen.isEnabled = true;
+    mat.sheen.intensity = 0.22;
+    mat.sheen.roughness = 0.78;
+    mat.sheen.color = new Color3(0.28, 0.29, 0.31);
+  }
+  mat.environmentIntensity = 0.78;
+  mat.directIntensity = 1.16;
 
   const mesh = new Mesh(`balaclava_${tag}`, scene);
   mesh.setVerticesData(VertexBuffer.PositionKind, newPos, false);
@@ -1771,7 +1863,8 @@ function createSoldierInstance(
   weaponContainers: Map<WeaponId, AssetContainer>,
   world: TrenchWorld,
   scene: Scene,
-  fabricBump?: DynamicTexture
+  fabricBump?: DynamicTexture,
+  grimeBump?: DynamicTexture
 ): SoldierInstance {
   const inst = container.instantiateModelsToScene((name) => `soldier_${tag}_${name}`, false);
 
@@ -2117,7 +2210,7 @@ function createSoldierInstance(
       (headDet < 0 ? -1 : 1) * Math.max(1e-4, Math.abs(uScale.z))
     );
 
-    const builtHelmet = buildWarHelmetMesh(tag, scene);
+    const builtHelmet = buildWarHelmetMesh(tag, grimeBump, scene);
     helmetRoot = new TransformNode(`helmetRoot_${tag}`, scene);
     helmetRoot.parent = headAttach;
     helmetMesh = builtHelmet.mesh;
@@ -2232,7 +2325,16 @@ function resetHandAndFingersRelaxed(ik: HandIKNodes | undefined, curl = 0.30): v
 }
 
 const _poseQuat = new Quaternion();
+const _poseQuatRoll = new Quaternion();
 const _poseVec = new Vector3();
+
+function composeLyingPivotQuat(pitch: number, yaw: number, spineRoll: number, out: Quaternion): void {
+  Quaternion.RotationYawPitchRollToRef(yaw, pitch, 0, out);
+  if (Math.abs(spineRoll) > 1e-4) {
+    Quaternion.RotationAxisToRef(_UNIT_UP, spineRoll, _poseQuatRoll);
+    out.multiplyInPlace(_poseQuatRoll);
+  }
+}
 
 function animateSoldierPose(
   inst: SoldierInstance,
@@ -2297,10 +2399,10 @@ function animateSoldierPose(
   const headGravity = Math.pow(headDropNorm, 1.45);
   const thudNorm = dp > 0.74 ? (dp - 0.74) / 0.26 : 0;
   // Soft damped secondary flesh/gear settle bounce (no rigid robotic snap)
-  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.048 * (1 - thudNorm * 0.65) : 0;
+  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.038 * (1 - thudNorm * 0.65) : 0;
   const headThudNorm = dp > 0.80 ? (dp - 0.80) / 0.20 : 0;
   const headFlopBounce =
-    headThudNorm > 0 ? Math.sin(headThudNorm * Math.PI * 1.35) * 0.16 * (1 - headThudNorm) : 0;
+    headThudNorm > 0 ? Math.sin(headThudNorm * Math.PI * 1.35) * 0.12 * (1 - headThudNorm) : 0;
   const wasAlreadyGrounded = Math.abs(startPitch) > 0.20 || startHipDrop > 0.52;
   const contBlend = wasAlreadyGrounded ? Math.min(1, dp / 0.45) : 1;
   const contSmooth = contBlend * contBlend * (3 - 2 * contBlend);
@@ -2340,7 +2442,7 @@ function animateSoldierPose(
         // Seated sideways slumped heavy against wall/embankment (seamless blend from live/crawl pose, zero teleport!)
         const slumpCurve = dp * dp * (3 - 2 * dp);
         const endPitch = -(0.40 + deadSeed * 0.18);
-        const endRoll = deathDir * (0.30 + deadSeed * 0.22);
+        const endRoll = deathDir * (0.28 + deadSeed * 0.18);
         const endYaw = deathDir * (0.14 + deadSeed * 0.15);
         curPivotPitch = startPitch + (endPitch - startPitch) * slumpCurve;
         curPivotYaw = startYaw + (endYaw - startYaw) * slumpCurve;
@@ -2362,14 +2464,14 @@ function animateSoldierPose(
               : Math.sign(startPitch || fallSign) * 1.54;
         const endRoll =
           deathStyle === 'side_crumple'
-            ? deathDir * (0.94 + deadSeed * 0.26)
+            ? deathDir * (0.95 + deadSeed * 0.20)
             : deathStyle === 'spin_collapse'
-              ? deathDir * (0.52 + deadSeed * 0.34)
-              : deathDir * (0.14 + deadSeed * 0.16);
+              ? deathDir * (0.45 + deadSeed * 0.25)
+              : deathDir * (0.10 + deadSeed * 0.12);
         curPivotPitch = startPitch + (endPitch - startPitch) * contSmooth;
         curPivotYaw = startYaw + (deathEndYaw * 0.5 - startYaw) * contSmooth;
         curPivotRoll = startRoll + (endRoll - startRoll) * contSmooth;
-        Quaternion.FromEulerAnglesToRef(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
+        composeLyingPivotQuat(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
@@ -2377,13 +2479,13 @@ function animateSoldierPose(
           inst.basePivotPos.z
         );
       } else if (deathStyle === 'knee_drop_forward') {
-        // Two-stage realistic collapse: drops onto both knees first, then tips face-down onto mud
-        const kneelPitch = 0.26 * kneeStage;
+        // Two-stage realistic collapse: softens knees slightly then tips smoothly face-down onto mud
+        const kneelPitch = 0.28 * kneeStage;
         const finalPitch = 1.56;
         curPivotPitch = kneelPitch * (1 - tipStage) + finalPitch * tipStage - thudBounce;
-        curPivotRoll = deathDir * (0.16 + deadSeed * 0.18) * tipStage;
+        curPivotRoll = deathDir * (0.12 + deadSeed * 0.14) * tipStage;
         curPivotYaw = deathEndYaw * (0.25 * kneeStage + 0.75 * tipStage);
-        Quaternion.FromEulerAnglesToRef(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
+        composeLyingPivotQuat(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
@@ -2398,14 +2500,14 @@ function animateSoldierPose(
             : deathStyle === 'supine_sprawl' || deathStyle === 'blown_back'
               ? -1.56
               : deathStyle === 'spin_collapse'
-                ? (fallSign >= 0 ? 1.50 : -1.52)
-                : fallSign * 1.52;
+                ? (fallSign >= 0 ? 1.52 : -1.54)
+                : fallSign * 1.54;
         const targetRoll =
           deathStyle === 'side_crumple'
-            ? deathDir * (0.98 + deadSeed * 0.26)
+            ? deathDir * (0.98 + deadSeed * 0.22)
             : deathStyle === 'spin_collapse'
-              ? deathDir * (0.58 + deadSeed * 0.36)
-              : deathDir * (0.12 + deadSeed * 0.18);
+              ? deathDir * (0.50 + deadSeed * 0.28)
+              : deathDir * (0.10 + deadSeed * 0.12);
         curPivotPitch =
           startPitch * (1 - gravityDrop) +
           fallSign * (buckleSmooth * 0.14 * (1 - gravityDrop)) +
@@ -2413,7 +2515,7 @@ function animateSoldierPose(
           Math.sign(fullPitch) * thudBounce;
         curPivotRoll = startRoll * (1 - gravityDrop) + targetRoll * gravityDrop;
         curPivotYaw = startYaw * (1 - gravityDrop) + deathEndYaw * gravityDrop;
-        Quaternion.FromEulerAnglesToRef(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
+        composeLyingPivotQuat(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
@@ -2427,7 +2529,7 @@ function animateSoldierPose(
       const targetRoll = deathDir * 0.34 + torsoImpR * 0.25;
       curPivotPitch = targetPitch * gravityDrop + torsoImpP * 0.2;
       curPivotRoll = targetRoll * db;
-      Quaternion.FromEulerAnglesToRef(curPivotPitch, 0, curPivotRoll, _poseQuat);
+      composeLyingPivotQuat(curPivotPitch, 0, curPivotRoll, _poseQuat);
       inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
       inst.pivot.position.set(
         inst.basePivotPos.x,
@@ -2599,11 +2701,11 @@ function animateSoldierPose(
       status === 'dead'
         ? deathStyle === 'wall_slump'
           ? (0.44 + deadSeed * 0.16) * dp
-          : deathStyle === 'prone_sprawl'
-            ? -0.22 * headGravity
-            : (0.14 + deadSeed * 0.12) * headGravity -
-              fallSign * 0.18 * buckleSmooth * (1 - gravityDrop) +
-              headFlopBounce * 0.65
+          : deathStyle === 'prone_sprawl' || deathStyle === 'knee_drop_forward'
+            ? -0.18 * headGravity
+            : -0.06 * headGravity -
+              fallSign * 0.14 * buckleSmooth * (1 - gravityDrop) +
+              headFlopBounce * 0.45
         : status === 'crawling'
           ? 0.16 * db
           : status === 'downed'
@@ -2654,99 +2756,101 @@ function animateSoldierPose(
   const crawlKneeR = hurtLeft ? Math.max(0.48, 1.38 - pushCycle * 0.50) : 0.18 + Math.sin(crawlPhase * 2) * 0.04;
 
   let settledDeadThighL = 0.08;
-  let settledDeadThighR = 0.18;
-  let settledDeadKneeL = 0.16;
-  let settledDeadKneeR = 0.34;
-  let deadThighOutL = 0.16 + deadSeed * 0.10;
-  let deadThighOutR = 0.18 + (1 - deadSeed) * 0.12;
-  let deadThighTwistL = 0.28 + deadSeed * 0.16;
-  let deadThighTwistR = 0.32 + (1 - deadSeed) * 0.18;
-  let deadFootDropL = 0.52 + deadSeed * 0.18;
-  let deadFootDropR = 0.58 + (1 - deadSeed) * 0.16;
+  let settledDeadThighR = 0.14;
+  let settledDeadKneeL = 0.10;
+  let settledDeadKneeR = 0.18;
+  let deadThighOutL = 0.14 + deadSeed * 0.08;
+  let deadThighOutR = 0.16 + (1 - deadSeed) * 0.10;
+  let deadThighTwistL = 0.22 + deadSeed * 0.12;
+  let deadThighTwistR = 0.26 + (1 - deadSeed) * 0.12;
+  let deadFootDropL = 0.44 + deadSeed * 0.14;
+  let deadFootDropR = 0.48 + (1 - deadSeed) * 0.14;
 
   if (deathStyle === 'wall_slump') {
-    settledDeadThighL = 1.10 + deadSeed * 0.18;
-    settledDeadThighR = 0.94 + (1 - deadSeed) * 0.18;
-    settledDeadKneeL = 0.45 + deadSeed * 0.42;
-    settledDeadKneeR = 0.94 + (1 - deadSeed) * 0.38;
-    deadThighOutL = 0.22 + deadSeed * 0.10;
-    deadThighOutR = 0.24 + (1 - deadSeed) * 0.10;
-    deadThighTwistL = 0.24;
-    deadThighTwistR = 0.28;
-    deadFootDropL = 0.35;
-    deadFootDropR = 0.40;
-  } else if (deathStyle === 'knee_drop_forward') {
-    const kneelLeftBend = deadSeed > 0.45;
-    settledDeadThighL = kneelLeftBend ? 0.14 : 0.04;
-    settledDeadThighR = kneelLeftBend ? 0.04 : 0.16;
-    settledDeadKneeL = kneelLeftBend ? 0.56 + deadSeed * 0.22 : 0.14;
-    settledDeadKneeR = kneelLeftBend ? 0.14 : 0.58 + (1 - deadSeed) * 0.22;
-    deadThighOutL = 0.14 + deadSeed * 0.10;
-    deadThighOutR = 0.16 + (1 - deadSeed) * 0.10;
-    deadThighTwistL = 0.18;
+    settledDeadThighL = 1.24 + deadSeed * 0.12;
+    settledDeadThighR = 1.18 + (1 - deadSeed) * 0.12;
+    settledDeadKneeL = 0.72 + deadSeed * 0.28;
+    settledDeadKneeR = 0.90 + (1 - deadSeed) * 0.24;
+    deadThighOutL = 0.20 + deadSeed * 0.08;
+    deadThighOutR = 0.22 + (1 - deadSeed) * 0.08;
+    deadThighTwistL = 0.20;
     deadThighTwistR = 0.22;
-    deadFootDropL = 0.18;
-    deadFootDropR = 0.22;
+    deadFootDropL = 0.28;
+    deadFootDropR = 0.32;
+  } else if (deathStyle === 'knee_drop_forward') {
+    // Settle flat face-down with relaxed legs on mud (never stick shins up into the sky or drive knees underground)
+    const bendLeft = deadSeed > 0.45;
+    settledDeadThighL = 0.01;
+    settledDeadThighR = 0.02;
+    settledDeadKneeL = bendLeft ? 0.16 + deadSeed * 0.08 : 0.06;
+    settledDeadKneeR = bendLeft ? 0.06 : 0.16 + (1 - deadSeed) * 0.08;
+    deadThighOutL = 0.12 + deadSeed * 0.08;
+    deadThighOutR = 0.14 + (1 - deadSeed) * 0.08;
+    deadThighTwistL = 0.14;
+    deadThighTwistR = 0.18;
+    deadFootDropL = 0.14;
+    deadFootDropR = 0.18;
   } else if (deathStyle === 'prone_sprawl') {
-    settledDeadThighL = 0.02 + deadSeed * 0.05;
-    settledDeadThighR = 0.06 + (1 - deadSeed) * 0.08;
-    settledDeadKneeL = 0.06 + deadSeed * 0.10;
-    settledDeadKneeR = 0.22 + (1 - deadSeed) * 0.18;
-    deadThighOutL = 0.14 + deadSeed * 0.14;
-    deadThighOutR = 0.20 + (1 - deadSeed) * 0.14;
-    deadThighTwistL = 0.26 + deadSeed * 0.18;
-    deadThighTwistR = 0.30 + (1 - deadSeed) * 0.16;
-    deadFootDropL = 0.10 + deadSeed * 0.08;
-    deadFootDropR = 0.14 + (1 - deadSeed) * 0.08;
+    settledDeadThighL = 0.01;
+    settledDeadThighR = 0.02;
+    settledDeadKneeL = 0.06 + deadSeed * 0.06;
+    settledDeadKneeR = 0.12 + (1 - deadSeed) * 0.08;
+    deadThighOutL = 0.12 + deadSeed * 0.10;
+    deadThighOutR = 0.16 + (1 - deadSeed) * 0.10;
+    deadThighTwistL = 0.18 + deadSeed * 0.12;
+    deadThighTwistR = 0.22 + (1 - deadSeed) * 0.12;
+    deadFootDropL = 0.08 + deadSeed * 0.06;
+    deadFootDropR = 0.12 + (1 - deadSeed) * 0.06;
   } else if (deathStyle === 'side_crumple') {
     const leftTop = deathDir < 0;
-    settledDeadThighL = leftTop ? 0.62 + deadSeed * 0.24 : 0.12;
-    settledDeadThighR = leftTop ? 0.12 : 0.62 + deadSeed * 0.24;
-    settledDeadKneeL = leftTop ? 0.96 + deadSeed * 0.28 : 0.18 + deadSeed * 0.10;
-    settledDeadKneeR = leftTop ? 0.18 + deadSeed * 0.10 : 0.96 + deadSeed * 0.28;
-    deadThighOutL = leftTop ? 0.08 : 0.14;
-    deadThighOutR = leftTop ? 0.14 : 0.08;
-    deadThighTwistL = leftTop ? -0.18 : 0.22;
-    deadThighTwistR = leftTop ? 0.22 : -0.18;
-    deadFootDropL = 0.28;
-    deadFootDropR = 0.28;
+    settledDeadThighL = leftTop ? 0.42 + deadSeed * 0.14 : 0.10;
+    settledDeadThighR = leftTop ? 0.10 : 0.42 + deadSeed * 0.14;
+    settledDeadKneeL = leftTop ? 0.64 + deadSeed * 0.18 : 0.16 + deadSeed * 0.08;
+    settledDeadKneeR = leftTop ? 0.16 + deadSeed * 0.08 : 0.64 + deadSeed * 0.18;
+    deadThighOutL = leftTop ? 0.06 : 0.10;
+    deadThighOutR = leftTop ? 0.10 : 0.06;
+    deadThighTwistL = leftTop ? -0.10 : 0.14;
+    deadThighTwistR = leftTop ? 0.14 : -0.10;
+    deadFootDropL = 0.24;
+    deadFootDropR = 0.24;
   } else if (deathStyle === 'spin_collapse') {
     const leftCross = deathDir > 0;
-    settledDeadThighL = leftCross ? 0.34 + deadSeed * 0.16 : 0.06;
-    settledDeadThighR = leftCross ? 0.06 : 0.34 + deadSeed * 0.16;
-    settledDeadKneeL = leftCross ? 0.64 + deadSeed * 0.22 : 0.12;
-    settledDeadKneeR = leftCross ? 0.12 : 0.64 + deadSeed * 0.22;
-    deadThighOutL = leftCross ? 0.05 : 0.24;
-    deadThighOutR = leftCross ? 0.24 : 0.05;
-    deadThighTwistL = leftCross ? -0.22 : 0.34;
-    deadThighTwistR = leftCross ? 0.34 : -0.22;
-    deadFootDropL = 0.36;
-    deadFootDropR = 0.44;
+    settledDeadThighL = leftCross ? 0.20 + deadSeed * 0.10 : 0.04;
+    settledDeadThighR = leftCross ? 0.04 : 0.20 + deadSeed * 0.10;
+    settledDeadKneeL = leftCross ? 0.26 + deadSeed * 0.12 : 0.08;
+    settledDeadKneeR = leftCross ? 0.08 : 0.26 + deadSeed * 0.12;
+    deadThighOutL = leftCross ? 0.06 : 0.20;
+    deadThighOutR = leftCross ? 0.20 : 0.06;
+    deadThighTwistL = leftCross ? -0.12 : 0.24;
+    deadThighTwistR = leftCross ? 0.24 : -0.12;
+    deadFootDropL = 0.30;
+    deadFootDropR = 0.36;
   } else if (deathStyle === 'blown_back') {
+    // Supine knees never bend > ~1.35 * thigh so heels never plunge below hip ground plane
     const kickLeft = deadSeed < 0.52;
-    settledDeadThighL = kickLeft ? 0.24 + deadSeed * 0.12 : 0.04;
-    settledDeadThighR = kickLeft ? 0.04 : 0.24 + (1 - deadSeed) * 0.12;
-    settledDeadKneeL = kickLeft ? 0.44 + deadSeed * 0.16 : 0.08;
-    settledDeadKneeR = kickLeft ? 0.08 : 0.44 + (1 - deadSeed) * 0.16;
-    deadThighOutL = 0.22 + deadSeed * 0.14;
-    deadThighOutR = 0.24 + (1 - deadSeed) * 0.14;
-    deadThighTwistL = 0.38 + deadSeed * 0.18;
-    deadThighTwistR = 0.40 + (1 - deadSeed) * 0.18;
-    deadFootDropL = 0.48;
-    deadFootDropR = 0.50;
+    settledDeadThighL = kickLeft ? 0.22 + deadSeed * 0.10 : 0.04;
+    settledDeadThighR = kickLeft ? 0.04 : 0.22 + (1 - deadSeed) * 0.10;
+    settledDeadKneeL = kickLeft ? 0.28 + deadSeed * 0.12 : 0.06;
+    settledDeadKneeR = kickLeft ? 0.06 : 0.28 + (1 - deadSeed) * 0.12;
+    deadThighOutL = 0.18 + deadSeed * 0.10;
+    deadThighOutR = 0.20 + (1 - deadSeed) * 0.10;
+    deadThighTwistL = 0.28 + deadSeed * 0.12;
+    deadThighTwistR = 0.30 + (1 - deadSeed) * 0.12;
+    deadFootDropL = 0.42;
+    deadFootDropR = 0.44;
   } else {
-    // supine_sprawl: legs splayed outward & relaxed flat so heels/knees never lever the torso upward
+    // supine_sprawl: legs splayed outward & relaxed flat so heels/knees never plunge underground
     const bendRight = deadSeed > 0.48;
-    settledDeadThighL = bendRight ? 0.06 : 0.16 + deadSeed * 0.08;
-    settledDeadThighR = bendRight ? 0.16 + deadSeed * 0.08 : 0.06;
-    settledDeadKneeL = bendRight ? 0.08 : 0.22 + deadSeed * 0.12;
-    settledDeadKneeR = bendRight ? 0.22 + deadSeed * 0.12 : 0.08;
-    deadThighOutL = 0.18 + deadSeed * 0.12;
-    deadThighOutR = 0.20 + (1 - deadSeed) * 0.12;
-    deadThighTwistL = 0.34 + deadSeed * 0.16;
-    deadThighTwistR = 0.38 + (1 - deadSeed) * 0.16;
-    deadFootDropL = 0.42 + deadSeed * 0.12;
-    deadFootDropR = 0.44 + (1 - deadSeed) * 0.12;
+    settledDeadThighL = bendRight ? 0.04 : 0.16 + deadSeed * 0.06;
+    settledDeadThighR = bendRight ? 0.16 + deadSeed * 0.06 : 0.04;
+    settledDeadKneeL = bendRight ? 0.06 : 0.20 + deadSeed * 0.08;
+    settledDeadKneeR = bendRight ? 0.20 + deadSeed * 0.08 : 0.06;
+    deadThighOutL = 0.16 + deadSeed * 0.10;
+    deadThighOutR = 0.18 + (1 - deadSeed) * 0.10;
+    deadThighTwistL = 0.26 + deadSeed * 0.12;
+    deadThighTwistR = 0.28 + (1 - deadSeed) * 0.12;
+    deadFootDropL = 0.38 + deadSeed * 0.10;
+    deadFootDropR = 0.40 + (1 - deadSeed) * 0.10;
   }
 
   const legCollapseCurve =
@@ -2761,14 +2865,14 @@ function animateSoldierPose(
       : deathStyle === 'knee_drop_forward'
         ? kneeStage * (1 - tipStage)
         : buckleSmooth * (1 - gravityDrop);
-  const buckleThighAmt = deathStyle === 'knee_drop_forward' ? 1.05 : 0.62;
-  const buckleKneeAmt = deathStyle === 'knee_drop_forward' ? 2.02 : 1.18;
+  const buckleThighAmt = deathStyle === 'knee_drop_forward' ? 0.62 : 0.48;
+  const buckleKneeAmt = deathStyle === 'knee_drop_forward' ? 1.15 : 0.82;
   const deadThighL = buckleThighAmt * earlyBuckle + settledDeadThighL * legCollapseCurve + limbImpL;
   const deadThighR = buckleThighAmt * 0.92 * earlyBuckle + settledDeadThighR * legCollapseCurve + limbImpR;
   const deadKneeL =
-    buckleKneeAmt * earlyBuckle + settledDeadKneeL * legCollapseCurve + Math.abs(limbImpL) * 0.7;
+    buckleKneeAmt * earlyBuckle + settledDeadKneeL * legCollapseCurve + Math.abs(limbImpL) * 0.5;
   const deadKneeR =
-    buckleKneeAmt * 0.94 * earlyBuckle + settledDeadKneeR * legCollapseCurve + Math.abs(limbImpR) * 0.7;
+    buckleKneeAmt * 0.94 * earlyBuckle + settledDeadKneeR * legCollapseCurve + Math.abs(limbImpR) * 0.5;
 
   const downThighL =
     status === 'crawling'
@@ -3013,30 +3117,47 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
     _ragSpine.set(npc.x, npc.y + 0.40, npc.z);
   }
 
-  _ragRShoulder.subtractToRef(_ragLShoulder, _ragLat);
-  _ragLat.y = 0;
-  if (_ragLat.lengthSquared() > 1e-4) {
-    _ragLat.normalize();
-  } else {
-    _ragLat.set(Math.cos(npc.yaw), 0, -Math.sin(npc.yaw));
-  }
-
+  _ragFwd.set(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
   _ragHips.subtractToRef(_ragSpine, _ragTorsoFlat);
   _ragTorsoFlat.y = 0;
-  if (_ragTorsoFlat.lengthSquared() > 1e-4) {
+  const rawTorsoFlatLen = _ragTorsoFlat.length();
+  const dp = npc.status === 'dead' ? npc.deathProgress : inst.downBlend;
+  const defaultFlatDirX = -_ragFwd.x * (npc.fallPitchDir < 0 ? 1 : -1);
+  const defaultFlatDirZ = -_ragFwd.z * (npc.fallPitchDir < 0 ? 1 : -1);
+  if (rawTorsoFlatLen > 0.22) {
+    _ragTorsoFlat.scaleInPlace(1 / rawTorsoFlatLen);
+  } else if (rawTorsoFlatLen > 1e-4) {
+    const t = Math.min(1, rawTorsoFlatLen / 0.22);
+    _ragTorsoFlat.scaleInPlace(1 / rawTorsoFlatLen);
+    _ragTorsoFlat.x = defaultFlatDirX * (1 - t) + _ragTorsoFlat.x * t;
+    _ragTorsoFlat.z = defaultFlatDirZ * (1 - t) + _ragTorsoFlat.z * t;
     _ragTorsoFlat.normalize();
   } else {
-    _ragTorsoFlat.set(-Math.sin(npc.yaw), 0, -Math.cos(npc.yaw));
+    _ragTorsoFlat.set(defaultFlatDirX, 0, defaultFlatDirZ).normalize();
   }
 
-  _ragFwd.set(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
-  const dp = npc.status === 'dead' ? npc.deathProgress : inst.downBlend;
-  // Slightly lagged arm drop so limbs trail the torso and flop softly onto mud
-  const dropNorm = Math.max(0, Math.min(1, (dp - 0.12) / 0.70));
-  const gravityDrop = Math.pow(dropNorm, 1.65);
+  _ragRShoulder.subtractToRef(_ragLShoulder, _ragLat);
+  _ragLat.y = 0;
+  if (_ragLat.lengthSquared() > 0.02) {
+    _ragLat.normalize();
+  } else {
+    // When lying sideways (shoulders stacked vertically), derive stable horizontal lateral axis from torso/yaw
+    _ragLat.set(Math.cos(npc.yaw), 0, -Math.sin(npc.yaw));
+    const perpDot = _ragLat.x * _ragTorsoFlat.x + _ragLat.z * _ragTorsoFlat.z;
+    _ragLat.x -= _ragTorsoFlat.x * perpDot;
+    _ragLat.z -= _ragTorsoFlat.z * perpDot;
+    if (_ragLat.lengthSquared() > 1e-4) {
+      _ragLat.normalize();
+    } else {
+      _ragLat.set(-_ragTorsoFlat.z, 0, _ragTorsoFlat.x).normalize();
+    }
+  }
+
+  const dropNorm = Math.max(0, Math.min(1, (dp - 0.06) / 0.76));
+  const gravityDrop = Math.pow(dropNorm, 1.35);
   const armBounceNorm = dp > 0.78 ? (dp - 0.78) / 0.22 : 0;
   const armSoftBounce =
-    armBounceNorm > 0 ? Math.sin(armBounceNorm * Math.PI) * 0.036 * (1 - armBounceNorm * 0.6) : 0;
+    armBounceNorm > 0 ? Math.sin(armBounceNorm * Math.PI) * 0.022 * (1 - armBounceNorm * 0.6) : 0;
   const seed = npc.deadSeed;
 
   const pushHandOutOfWalls = (pos: Vector3) => {
@@ -3085,7 +3206,7 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
     targetPos.subtractToRef(arm.absolutePosition, _ragToHand);
     const rawDist = _ragToHand.length();
     if (rawDist < 1e-4) return;
-    const d = Math.max(Math.abs(uLen - lLen) + 0.02, Math.min(rawDist, (uLen + lLen) * 0.992));
+    const d = Math.max(Math.abs(uLen - lLen) + 0.02, Math.min(rawDist, (uLen + lLen) * 0.965));
     _ragToHand.scaleToRef(1 / rawDist, _ragUpperDir);
 
     const cosA = Math.max(-1, Math.min(1, (uLen * uLen + d * d - lLen * lLen) / (2 * uLen * d)));
@@ -3120,117 +3241,193 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
     foreArmRest: Quaternion | undefined,
     hand: TransformNode,
     sPos: Vector3,
+    otherSPos: Vector3,
     sideSign: -1 | 1,
     limbImp: number
   ) => {
     const uLen = ik ? ik.upperLen : 0.27;
     const lLen = ik ? ik.lowerLen : 0.24;
-    const maxReach = (uLen + lLen) * 0.87;
+    const totalLen = uLen + lLen;
+    // Keep palm-center distance in [0.85, 1.00] * totalLen so wrist sits ~[0.73, 0.88] * totalLen (~40-72 deg natural bend)
+    const minPalmReach = totalLen * 0.85;
+    const maxPalmReach = totalLen * 1.00;
     const seedSide = sideSign < 0 ? seed : (seed * 1.618) % 1;
 
     const wasGroundedFinish =
       Math.abs(npc.deathStartPitch) > 0.20 || npc.deathStartHipDropM > 0.52;
-    const effGravityDrop = wasGroundedFinish ? Math.max(gravityDrop, 0.55) : gravityDrop;
+    const fallBlendRaw = npc.status === 'dead' ? gravityDrop : inst.downBlend;
+    const fallBlend = wasGroundedFinish ? Math.max(fallBlendRaw, 0.72) : fallBlendRaw;
 
-    if (npc.status === 'dead' && effGravityDrop < 0.34) {
-      // Mid-collapse: arms hang limp downward & slightly outward under gravity
-      _ragLat.scaleToRef(sideSign * (0.20 + seedSide * 0.08), _ragScaled);
-      _ragTarget.copyFrom(sPos).addInPlace(_ragScaled);
-      _ragTorsoFlat.scaleToRef(0.10, _ragScaled);
-      _ragTarget.addInPlace(_ragScaled);
-      _ragTarget.y += -0.44 + limbImp * 0.20;
-      const gy = world.getGroundHeight(_ragTarget.x, _ragTarget.z);
-      _ragTarget.y = Math.max(gy + 0.055, _ragTarget.y);
+    // 1) Natural weapon-release / early-collapse hang near front-down of shoulder (prevents jarring 1-frame side snap!)
+    _ragFwd.scaleToRef(0.22, _ragScaled);
+    _ragHandTarget.copyFrom(sPos).addInPlace(_ragScaled);
+    _ragLat.scaleToRef(sideSign * (0.12 + seedSide * 0.04), _ragScaled);
+    _ragHandTarget.addInPlace(_ragScaled);
+    _ragHandTarget.y = Math.max(
+      world.getGroundHeight(_ragHandTarget.x, _ragHandTarget.z) + 0.06,
+      sPos.y - 0.30 + limbImp * 0.10
+    );
 
-      _ragLat.scaleToRef(sideSign * 0.34, _ragScaled);
-      _ragPole.copyFrom(sPos).addInPlace(_ragScaled);
-      _ragPole.y -= 0.22;
-    } else if (npc.status === 'dead' && npc.deathStyle === 'wall_slump') {
+    // 2) Resting ground/slump target tailored per death style
+    const isWallSlump = npc.status === 'dead' && npc.deathStyle === 'wall_slump';
+    const isSideCrumple = npc.status === 'dead' && npc.deathStyle === 'side_crumple';
+    const isProne =
+      npc.deathStyle === 'knee_drop_forward' || npc.deathStyle === 'prone_sprawl';
+    let gentleAbdomenRest = false;
+    let angledOutSprawl = false;
+
+    if (isWallSlump) {
       const restOnLap = (sideSign > 0 && seed > 0.45) || (sideSign < 0 && seed <= 0.45);
-      if (restOnLap && dp > 0.55) {
-        _ragFwd.scaleToRef(0.20 + seedSide * 0.06, _ragScaled);
+      if (restOnLap) {
+        _ragFwd.scaleToRef(0.22 + seedSide * 0.06, _ragScaled);
         _ragTarget.copyFrom(_ragHips).addInPlace(_ragScaled);
-        _ragLat.scaleToRef(sideSign * 0.05, _ragScaled);
+        _ragLat.scaleToRef(sideSign * (0.14 + seedSide * 0.04), _ragScaled);
         _ragTarget.addInPlace(_ragScaled);
-        _ragTarget.y += 0.06 + limbImp * 0.14;
+        _ragTarget.y = Math.max(
+          world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.055,
+          _ragHips.y + 0.11 + limbImp * 0.06
+        );
       } else {
-        _ragLat.scaleToRef(sideSign * (0.24 + seedSide * 0.12), _ragScaled);
+        _ragLat.scaleToRef(sideSign * (0.24 + seedSide * 0.08), _ragScaled);
         _ragTarget.copyFrom(sPos).addInPlace(_ragScaled);
-        _ragFwd.scaleToRef(0.14 + seedSide * 0.12, _ragScaled);
+        _ragFwd.scaleToRef(0.14 + seedSide * 0.08, _ragScaled);
         _ragTarget.addInPlace(_ragScaled);
-        pushHandOutOfWalls(_ragTarget);
-        _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.045;
+        _ragTarget.y = Math.max(
+          world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.050,
+          sPos.y - 0.36 + limbImp * 0.08
+        );
       }
-      const gyT = world.getGroundHeight(_ragTarget.x, _ragTarget.z);
-      _ragTarget.y = Math.max(gyT + 0.045, _ragTarget.y);
-      Vector3.LerpToRef(sPos, _ragTarget, 0.52, _ragPole);
-      _ragLat.scaleToRef(sideSign * 0.26, _ragScaled);
-      _ragPole.addInPlace(_ragScaled);
-      _ragPole.y = Math.max(world.getGroundHeight(_ragPole.x, _ragPole.z) + 0.065, _ragPole.y - 0.14);
+    } else if (isSideCrumple && sPos.y > otherSPos.y + 0.05) {
+      // Top arm on genuinely side-rolled body drapes smoothly downward onto mud in front of waist/hips
+      _ragLat.scaleToRef(-sideSign * (0.06 + seedSide * 0.05), _ragScaled);
+      _ragTarget.copyFrom(_ragHips).addInPlace(_ragScaled);
+      _ragFwd.scaleToRef(0.16 * (npc.fallPitchDir < 0 ? 1 : -1), _ragScaled);
+      _ragTarget.addInPlace(_ragScaled);
+      _ragTorsoFlat.scaleToRef(-0.04 + seedSide * 0.08, _ragScaled);
+      _ragTarget.addInPlace(_ragScaled);
+      _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.054 + armSoftBounce;
     } else {
-      // Sprawled open-ground corpse (or downed): distinct arm postures per death style
-      const acrossBelt =
+      gentleAbdomenRest =
         npc.status === 'dead' &&
-        (npc.deathStyle === 'supine_sprawl' || npc.deathStyle === 'side_crumple') &&
-        seed > 0.42 &&
+        (npc.deathStyle === 'supine_sprawl' || npc.deathStyle === 'blown_back') &&
+        seed > 0.60 &&
         sideSign === (npc.deathDir > 0 ? 1 : -1);
-      const flungOverhead =
+      angledOutSprawl =
         npc.status === 'dead' &&
-        (npc.deathStyle === 'blown_back' || npc.deathStyle === 'spin_collapse') &&
-        sideSign === (seed > 0.5 ? -1 : 1);
+        ((npc.deathStyle === 'blown_back' || npc.deathStyle === 'spin_collapse') ||
+          (isProne && sideSign === (seed > 0.5 ? 1 : -1))) &&
+        !gentleAbdomenRest &&
+        seed > 0.35;
 
-      if (acrossBelt) {
-        _ragLat.scaleToRef(sideSign * 0.04, _ragScaled);
+      if (gentleAbdomenRest) {
+        _ragLat.scaleToRef(sideSign * (0.10 + seedSide * 0.04), _ragScaled);
         _ragTarget.copyFrom(_ragHips).addInPlace(_ragScaled);
-        _ragTorsoFlat.scaleToRef(-0.06, _ragScaled);
+        _ragTorsoFlat.scaleToRef(0.04 + seedSide * 0.05, _ragScaled);
         _ragTarget.addInPlace(_ragScaled);
-        _ragTarget.y += 0.08 + limbImp * 0.12;
-      } else if (flungOverhead) {
-        const latOut = 0.24 + seedSide * 0.16;
-        const headReach = -(0.28 + seedSide * 0.14);
+        _ragTarget.y = Math.max(
+          world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.052,
+          _ragHips.y + 0.085 + limbImp * 0.05
+        );
+      } else if (angledOutSprawl) {
+        const latOut = isProne ? 0.26 + seedSide * 0.08 : 0.28 + seedSide * 0.09;
+        const headReach = -(0.10 + seedSide * 0.08);
         _ragLat.scaleToRef(sideSign * latOut, _ragScaled);
         _ragTarget.copyFrom(sPos).addInPlace(_ragScaled);
-        _ragTorsoFlat.scaleToRef(headReach + limbImp * 0.16, _ragScaled);
+        _ragTorsoFlat.scaleToRef(headReach + limbImp * 0.08, _ragScaled);
         _ragTarget.addInPlace(_ragScaled);
-        pushHandOutOfWalls(_ragTarget);
-        const groundY = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.045 + armSoftBounce;
-        const fallBlend = gravityDrop;
-        _ragTarget.y = sPos.y * (1 - fallBlend) + groundY * fallBlend;
+        _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.050 + armSoftBounce;
       } else {
-        const isProneTuck = npc.deathStyle === 'knee_drop_forward' || npc.deathStyle === 'prone_sprawl';
-        const latSplay = (isProneTuck ? 0.18 : 0.24) + seedSide * 0.20;
-        const hipStretch = (isProneTuck ? 0.12 : 0.24) + (1 - seedSide) * 0.18;
+        const latSplay = (isProne ? 0.22 : 0.24) + seedSide * 0.10;
+        const hipStretch = (isProne ? 0.14 : 0.20) + (1 - seedSide) * 0.12;
         _ragLat.scaleToRef(sideSign * latSplay, _ragScaled);
         _ragTarget.copyFrom(sPos).addInPlace(_ragScaled);
-        _ragTorsoFlat.scaleToRef(hipStretch + limbImp * 0.18, _ragScaled);
+        _ragTorsoFlat.scaleToRef(hipStretch + limbImp * 0.10, _ragScaled);
         _ragTarget.addInPlace(_ragScaled);
-        pushHandOutOfWalls(_ragTarget);
-        const groundY = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.042 + armSoftBounce;
-        const fallBlend = npc.status === 'dead' ? gravityDrop : inst.downBlend;
-        _ragTarget.y = sPos.y * (1 - fallBlend) + groundY * fallBlend;
+        _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.048 + armSoftBounce;
       }
+    }
 
-      // Clamp reach to anatomical arm length so shoulder never over-stretches
-      _ragTarget.subtractToRef(sPos, _ragToHand);
-      const dist = _ragToHand.length();
-      if (dist > maxReach && dist > 1e-4) {
-        _ragToHand.scaleToRef(maxReach / dist, _ragScaled);
-        sPos.addToRef(_ragScaled, _ragTarget);
-      }
-      const gyFinal = world.getGroundHeight(_ragTarget.x, _ragTarget.z);
-      _ragTarget.y = Math.max(gyFinal + 0.042, _ragTarget.y + Math.abs(limbImp) * 0.16);
+    // Smooth blend from initial weapon-release hang to final resting position
+    Vector3.LerpToRef(_ragHandTarget, _ragTarget, fallBlend, _ragTarget);
+    pushHandOutOfWalls(_ragTarget);
+    _ragTarget.y = Math.max(
+      world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.048,
+      _ragTarget.y + Math.abs(limbImp) * 0.08
+    );
 
-      Vector3.LerpToRef(sPos, _ragTarget, 0.5, _ragPole);
-      _ragLat.scaleToRef(sideSign * (0.24 + seedSide * 0.06), _ragScaled);
+    // Clamp reach uniformly across ALL styles for natural relaxed elbow bend
+    _ragTarget.subtractToRef(sPos, _ragToHand);
+    const dist = _ragToHand.length();
+    if (dist < 1e-4) {
+      _ragLat.scaleToRef(sideSign * minPalmReach, _ragScaled);
+      sPos.addToRef(_ragScaled, _ragTarget);
+    } else if (dist > maxPalmReach) {
+      _ragToHand.scaleToRef(maxPalmReach / dist, _ragScaled);
+      sPos.addToRef(_ragScaled, _ragTarget);
+    } else if (dist < minPalmReach) {
+      _ragToHand.scaleToRef(minPalmReach / dist, _ragScaled);
+      sPos.addToRef(_ragScaled, _ragTarget);
+    }
+    _ragTarget.y = Math.max(
+      world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.048,
+      _ragTarget.y
+    );
+
+    // 3) Anatomical elbow pole: outward & slightly elevated above ground plane so elbows never invert or lock
+    Vector3.LerpToRef(sPos, _ragTarget, 0.48, _ragPole);
+    const midPoleY = _ragPole.y;
+    if (isWallSlump || fallBlend < 0.35) {
+      _ragLat.scaleToRef(sideSign * 0.24, _ragScaled);
       _ragPole.addInPlace(_ragScaled);
-      _ragTorsoFlat.scaleToRef(flungOverhead ? -0.06 : 0.06, _ragScaled);
+      _ragFwd.scaleToRef(-0.18, _ragScaled);
       _ragPole.addInPlace(_ragScaled);
-      _ragPole.y = world.getGroundHeight(_ragPole.x, _ragPole.z) + 0.065 + armSoftBounce * 0.6;
+      _ragPole.y = Math.max(
+        world.getGroundHeight(_ragPole.x, _ragPole.z) + 0.078,
+        midPoleY - 0.02
+      );
+    } else {
+      _ragLat.scaleToRef(sideSign * (0.26 + seedSide * 0.06), _ragScaled);
+      _ragPole.addInPlace(_ragScaled);
+      _ragTorsoFlat.scaleToRef(angledOutSprawl ? 0.06 : -0.08, _ragScaled);
+      _ragPole.addInPlace(_ragScaled);
+      const poleFloorY = world.getGroundHeight(_ragPole.x, _ragPole.z) + 0.078 + armSoftBounce * 0.5;
+      _ragPole.y = Math.max(poleFloorY, midPoleY + 0.032);
     }
 
     if (ik) {
-      _ragTarget.subtractToRef(sPos, _ragFDir);
-      _ragFDir.y *= 0.25;
+      _ragTarget.subtractToRef(sPos, _ragToHand);
+      const rawLen = _ragToHand.length();
+      if (rawLen > 1e-4) {
+        const dApprox = Math.max(
+          Math.abs(uLen - lLen) + 0.02,
+          Math.min(rawLen - 0.04, totalLen * 0.96)
+        );
+        _ragToHand.scaleToRef(1 / rawLen, _ragUpperDir);
+        const cosApprox = Math.max(
+          -1,
+          Math.min(1, (uLen * uLen + dApprox * dApprox - lLen * lLen) / (2 * uLen * dApprox))
+        );
+        const bendApprox = Math.acos(cosApprox);
+        _ragPole.subtractToRef(sPos, _ragScaled);
+        _ragUpperDir.scaleToRef(Vector3.Dot(_ragScaled, _ragUpperDir), _ragLowerDir);
+        _ragScaled.subtractToRef(_ragLowerDir, _ragBendDir);
+        if (_ragBendDir.lengthSquared() > 1e-5) {
+          _ragBendDir.normalize();
+        } else {
+          Vector3.CrossToRef(_ragUpperDir, _UNIT_UP, _ragBendDir);
+          if (_ragBendDir.lengthSquared() > 1e-5) _ragBendDir.normalize();
+        }
+        _ragUpperDir.scaleToRef(Math.cos(bendApprox) * uLen, _ragScaled);
+        sPos.addToRef(_ragScaled, _ragElbowPos);
+        _ragBendDir.scaleToRef(Math.sin(bendApprox) * uLen, _ragScaled);
+        _ragElbowPos.addInPlace(_ragScaled);
+
+        _ragTarget.subtractToRef(_ragElbowPos, _ragFDir);
+        _ragFDir.y = _ragFDir.y * 0.80 - 0.04;
+      } else {
+        _ragLat.scaleToRef(sideSign, _ragFDir);
+      }
+
       if (_ragFDir.lengthSquared() < 1e-4) {
         _ragLat.scaleToRef(sideSign, _ragFDir);
       } else {
@@ -3239,15 +3436,16 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
 
       const palmUp =
         npc.status === 'dead' &&
-        npc.deathStyle === 'supine_sprawl' &&
+        (npc.deathStyle === 'supine_sprawl' || npc.deathStyle === 'blown_back') &&
+        !gentleAbdomenRest &&
         gravityDrop > 0.55;
-      _ragLat.scaleToRef(-sideSign * (palmUp ? 0.55 : 0.50), _ragPDir);
-      _ragPDir.y = palmUp ? 0.78 : -0.82;
+      _ragLat.scaleToRef(-sideSign * (palmUp ? 0.55 : 0.62), _ragPDir);
+      _ragPDir.y = palmUp ? 0.72 : -0.74;
       _ragPDir.normalize();
 
-      solveTwoBoneArmIK(ik, _ragTarget, 0.072, _ragPole, _ragFDir, _ragPDir, 0.28, 0.20, 0.18);
+      // Lock upper arm to elbow plane (true) so shoulder socket/deltoid never twists unnaturally
+      solveTwoBoneArmIK(ik, _ragTarget, 0.068, _ragPole, _ragFDir, _ragPDir, 0.38, 0.28, 0.24, true);
     } else if (armRest && foreArmRest) {
-      // Also ground 1.glb arms onto exact terrain height via 2-bone orientBoneToWorldDir
       solveProceduralArmTwoBone(arm, armRest, foreArm, foreArmRest, hand, _ragTarget, _ragPole);
     }
   };
@@ -3261,6 +3459,7 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
       j.leftForeArmRest,
       j.leftHand!,
       _ragLShoulder,
+      _ragRShoulder,
       -1,
       npc.hitLimbOffL
     );
@@ -3274,6 +3473,7 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld): void {
       j.rightForeArmRest,
       j.rightHand!,
       _ragRShoulder,
+      _ragLShoulder,
       1,
       npc.hitLimbOffR
     );
@@ -3822,6 +4022,77 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   }
 }
 
+const _legLiftDir = new Vector3();
+
+function conformDeadLegsToGround(npc: NpcSoldier, world: TrenchWorld): void {
+  if (!npc.grounded) return;
+  const inst = npc.instance;
+  const j = inst.joints;
+  if (!inst.isRigged || inst.downBlend <= 0.12) return;
+
+  inst.root.computeWorldMatrix(true);
+
+  const clampChainAboveGround = (
+    upLeg: TransformNode | undefined,
+    leg: TransformNode | undefined,
+    foot: TransformNode | undefined
+  ) => {
+    if (!upLeg || !leg || !foot) return;
+    upLeg.computeWorldMatrix(true);
+    leg.computeWorldMatrix(true);
+    const upPos = upLeg.absolutePosition;
+    const kneePos = leg.absolutePosition;
+    const gKnee = world.getGroundHeight(kneePos.x, kneePos.z);
+    if (gKnee - npc.y <= 0.55) {
+      const minKneeY = gKnee + 0.070;
+      if (kneePos.y < minKneeY) {
+        const dx = kneePos.x - upPos.x;
+        const dz = kneePos.z - upPos.z;
+        const dy = kneePos.y - upPos.y;
+        const len = Math.hypot(dx, dy, dz);
+        if (len > 0.08) {
+          const desiredDy = Math.min(len * 0.90, minKneeY - upPos.y);
+          const horizSq = Math.max(0.0004, len * len - desiredDy * desiredDy);
+          const curHoriz = Math.hypot(dx, dz);
+          const hScale = curHoriz > 1e-4 ? Math.sqrt(horizSq) / curHoriz : 0;
+          _legLiftDir.set(dx * hScale, desiredDy, dz * hScale);
+          orientBoneToWorldDir(upLeg, leg, _legLiftDir);
+        }
+      }
+    }
+
+    leg.computeWorldMatrix(true);
+    foot.computeWorldMatrix(true);
+    const curKneePos = leg.absolutePosition;
+    const footPos = foot.absolutePosition;
+    const gFoot = world.getGroundHeight(footPos.x, footPos.z);
+    if (gFoot - npc.y <= 0.55) {
+      const minFootY = gFoot + 0.056;
+      if (footPos.y < minFootY) {
+        const dx = footPos.x - curKneePos.x;
+        const dz = footPos.z - curKneePos.z;
+        const dy = footPos.y - curKneePos.y;
+        const len = Math.hypot(dx, dy, dz);
+        if (len > 0.08) {
+          const desiredDy = Math.min(len * 0.90, minFootY - curKneePos.y);
+          const horizSq = Math.max(0.0004, len * len - desiredDy * desiredDy);
+          const curHoriz = Math.hypot(dx, dz);
+          const hScale = curHoriz > 1e-4 ? Math.sqrt(horizSq) / curHoriz : 0;
+          _legLiftDir.set(dx * hScale, desiredDy, dz * hScale);
+          orientBoneToWorldDir(leg, foot, _legLiftDir);
+        }
+      }
+    }
+  };
+
+  if (npc.severedParts.leftLeg === 'none') {
+    clampChainAboveGround(j.leftUpLeg, j.leftLeg, j.leftFoot);
+  }
+  if (npc.severedParts.rightLeg === 'none') {
+    clampChainAboveGround(j.rightUpLeg, j.rightLeg, j.rightFoot);
+  }
+}
+
 function rayIntersectSegmentSphere(
   origin: Vector3,
   dir: Vector3,
@@ -4135,6 +4406,7 @@ export function createSoldierSystem(
       ctx.fillRect(0, 0, width, height);
     }
     dynTex.update(false);
+    applyMaxAnisotropy(dynTex, scene);
 
     const clonedMat = origMat.clone(`bloodDyeMat_${vfxSeq++}`);
     // Preserve ready shared micro/PBR textures instead of keeping unready cloned DynamicTextures
@@ -4457,24 +4729,140 @@ export function createSoldierSystem(
     const latX = -impulseDir.z;
     const latZ = impulseDir.x;
     const latSign = Math.random() > 0.5 ? 1 : -1;
-    const horizSpd = (3.4 + Math.random() * 1.9) * forceMul;
-    const sideSpd = (0.9 + Math.random() * 1.4) * latSign * forceMul;
+    const horizSpd = (0.48 + Math.random() * 0.42) * forceMul;
+    const sideSpd = (0.18 + Math.random() * 0.30) * latSign * forceMul;
     npc.helmetDropState = {
       x: wPos.x,
-      y: Math.max(world.getGroundHeight(wPos.x, wPos.z) + 0.14, wPos.y),
+      y: Math.max(world.getGroundHeight(wPos.x, wPos.z) + 0.12, wPos.y),
       z: wPos.z,
       vx: impulseDir.x * horizSpd + latX * sideSpd,
-      vy: (3.2 + Math.random() * 1.4) * forceMul,
+      vy: (0.85 + Math.random() * 0.45) * forceMul,
       vz: impulseDir.z * horizSpd + latZ * sideSpd,
       rotQ: wRot,
       angVel: new Vector3(
-        (Math.random() - 0.5) * 18,
-        (Math.random() - 0.5) * 16,
-        (Math.random() > 0.5 ? 1 : -1) * (12 + Math.random() * 10)
+        (Math.random() - 0.5) * 12,
+        (Math.random() - 0.5) * 10,
+        (Math.random() > 0.5 ? 1 : -1) * (8 + Math.random() * 6)
       ),
       settled: false,
     };
     npc.settledDead = false;
+  };
+
+  const paintBulletHoleOnHelmet = (npc: NpcSoldier, impactPoint: Vector3) => {
+    const hMesh = npc.instance.helmetMesh;
+    const hTex = npc.instance.helmetTex;
+    if (!hMesh || !hTex) return;
+
+    hMesh.computeWorldMatrix(true);
+    const invWM = Matrix.Invert(hMesh.getWorldMatrix());
+    const localPt = Vector3.TransformCoordinates(impactPoint, invWM);
+
+    const pos = hMesh.getVerticesData(VertexBuffer.PositionKind);
+    const uvs = hMesh.getVerticesData(VertexBuffer.UVKind);
+    if (!pos || !uvs) return;
+
+    // Outer dome vertices occupy rings 0..11 with stride 29 -> 348 vertices
+    const outerLimit = Math.min(348, Math.floor(pos.length / 3));
+    let bestIdx = 0;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < outerLimit; i++) {
+      const dx = pos[i * 3] - localPt.x;
+      const dy = pos[i * 3 + 1] - localPt.y;
+      const dz = pos[i * 3 + 2] - localPt.z;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestIdx = i;
+      }
+    }
+
+    const v = Math.max(0.06, Math.min(0.76, uvs[bestIdx * 2 + 1]));
+    const dx = localPt.x;
+    const dz = localPt.z - 0.017;
+    let u = uvs[bestIdx * 2];
+    if (dx * dx + dz * dz > 1e-6) {
+      let phi = Math.atan2(dz, dx);
+      if (phi < 0) phi += Math.PI * 2;
+      u = phi / (Math.PI * 2);
+    }
+
+    const texSize = hTex.getSize().width;
+    const ctx = hTex.getContext() as unknown as CanvasRenderingContext2D;
+    const theta = Math.max(0.08, Math.min(0.95, v / 0.80));
+    const sinDome = Math.max(0.24, Math.sin(theta * Math.PI * 0.52));
+    const physR = 0.011;
+    const rv = physR / 0.214;
+    const ru = physR / Math.max(0.07, 0.660 * sinDome);
+    const rxPx = Math.max(3.5, ru * texSize);
+    const ryPx = Math.max(4.5, rv * texSize);
+
+    const vInner = 0.84 + (1 - theta) * 0.15;
+    const rvInner = physR / 1.14;
+    const ryInnerPx = Math.max(2.5, rvInner * texSize);
+
+    const jaggedOffsets = Array.from({ length: 12 }, () => 0.82 + Math.random() * 0.26);
+
+    const drawSeamWrapped = (centerX: number, centerY: number, rx: number, ry: number, outerShell: boolean) => {
+      for (const wrapOff of [-texSize, 0, texSize]) {
+        const cx = centerX + wrapOff;
+        if (cx + rx * 2.2 < 0 || cx - rx * 2.2 > texSize) continue;
+
+        ctx.save();
+        if (outerShell) {
+          // Radial dent/paint fracture lines around entry hole
+          ctx.strokeStyle = 'rgba(24, 24, 22, 0.72)';
+          ctx.lineWidth = 1.4;
+          for (let k = 0; k < 6; k++) {
+            const ang = (k / 6) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+            const len = 1.4 + Math.random() * 0.7;
+            ctx.beginPath();
+            ctx.moveTo(cx + Math.cos(ang) * rx * 0.9, centerY + Math.sin(ang) * ry * 0.9);
+            ctx.lineTo(cx + Math.cos(ang) * rx * len, centerY + Math.sin(ang) * ry * len);
+            ctx.stroke();
+          }
+
+          // Gunpowder soot & scorched paint halo
+          ctx.fillStyle = 'rgba(15, 14, 13, 0.85)';
+          ctx.beginPath();
+          ctx.ellipse(cx, centerY, rx * 1.55, ry * 1.55, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Bright sheared steel rim around bullet entry
+          ctx.fillStyle = '#9aa299';
+          ctx.beginPath();
+          ctx.ellipse(cx, centerY, rx * 1.16, ry * 1.16, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          // Inner liner scorched tear & dark blood/soot edge
+          ctx.fillStyle = '#2a0d0d';
+          ctx.beginPath();
+          ctx.ellipse(cx, centerY, rx * 1.45, ry * 1.45, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Punch physical see-through jagged hole via alpha cutout
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.fillStyle = 'rgba(0, 0, 0, 1)';
+        ctx.beginPath();
+        for (let k = 0; k < jaggedOffsets.length; k++) {
+          const ang = (k / jaggedOffsets.length) * Math.PI * 2;
+          const rScale = jaggedOffsets[k];
+          const px = cx + Math.cos(ang) * rx * rScale;
+          const py = centerY + Math.sin(ang) * ry * rScale;
+          if (k === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    };
+
+    const cxBase = u * texSize;
+    drawSeamWrapped(cxBase, v * texSize, rxPx, ryPx, true);
+    drawSeamWrapped(cxBase, vInner * texSize, rxPx, ryInnerPx, false);
+    hTex.update(false);
   };
 
   const spawnHelmetSparks = (pos: Vector3, shotDir: Vector3) => {
@@ -5074,10 +5462,6 @@ export function createSoldierSystem(
   };
 
   const spawnHeadshotGore = (npc: NpcSoldier) => {
-    if (npc.severedParts.head) {
-      ensureBloodPool(npc, 1.05);
-      return;
-    }
     npc.instance.root.computeWorldMatrix(true);
     ensureBloodPool(npc, 0.92);
     let gx = npc.x;
@@ -5093,32 +5477,11 @@ export function createSoldierSystem(
       gz = npc.z + (gz - npc.z) * 0.35;
     }
 
-    // Gruesome visceral skull/brain splatter chunks on the ground directly beneath the fallen head
-    for (let k = 0; k < 8; k++) {
-      const chunk = MeshBuilder.CreateBox(
-        'headGoreChunk',
-        {
-          width: 0.045 + Math.random() * 0.075,
-          height: 0.02 + Math.random() * 0.035,
-          depth: 0.045 + Math.random() * 0.075,
-        },
-        scene
-      );
-      chunk.isPickable = false;
-      chunk.material = k % 3 === 0 ? goreBrainMat : goreChunkMat;
-      const ang = Math.random() * Math.PI * 2;
-      const dist = Math.random() * 0.32;
-      const cx = gx + Math.cos(ang) * dist;
-      const cz = gz + Math.sin(ang) * dist;
-      chunk.position.set(cx, world.getGroundHeight(cx, cz) + 0.016, cz);
-      chunk.rotation.set(Math.random() * 0.3, Math.random() * Math.PI, Math.random() * 0.3);
-      npc.headGoreMeshes.push(chunk);
-    }
-    // Visceral head-impact splash disc directly under fallen head (slope-aligned!)
-    const splash = MeshBuilder.CreateDisc('headSplash', { radius: 0.40, tessellation: 12 }, scene);
+    // Subtle blood splash decal under the fallen head (slope-aligned, no blocky gore chunks)
+    const splash = MeshBuilder.CreateDisc('headSplash', { radius: 0.36, tessellation: 12 }, scene);
     splash.isPickable = false;
     splash.material = bloodPoolMat;
-    placeDecalOnTerrain(splash, gx, gz, 0.40, Math.random() * Math.PI * 2, 0.018);
+    placeDecalOnTerrain(splash, gx, gz, 0.36, Math.random() * Math.PI * 2, 0.018);
     npc.headGoreMeshes.push(splash);
   };
 
@@ -5250,7 +5613,8 @@ export function createSoldierSystem(
         weaponContainers,
         world,
         scene,
-        microTex.fabricBump
+        microTex.fabricBump,
+        microTex.grimeBump
       );
       inst.root.position.set(sx, sy, sz);
 
@@ -5356,7 +5720,7 @@ export function createSoldierSystem(
       const rootUrl = ENEMY_MODEL_URL.slice(0, ENEMY_MODEL_URL.length - file.length);
       const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene);
       decimateSoldier1Container(container, scene);
-      tuneSoldierMaterials(container, microTex);
+      tuneSoldierMaterials(container, microTex, scene);
       await cacheContainerTextures(container);
       return { kind: 'enemy' as const, container };
     })(),
@@ -5364,7 +5728,7 @@ export function createSoldierSystem(
       const file = wp.url.split('/').pop()!;
       const rootUrl = wp.url.slice(0, wp.url.length - file.length);
       const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene);
-      tuneWeaponMaterials(container);
+      tuneWeaponMaterials(container, scene);
       return { kind: 'weapon' as const, id: wp.id, container };
     }),
   ])
@@ -5419,7 +5783,6 @@ export function createSoldierSystem(
     const bLen = Math.max(0.05, Math.hypot(bdx, bdz));
     const bDirX = bdx / bLen;
     const bDirZ = bdz / bLen;
-    const bDir = new Vector3(bDirX, 0.18, bDirZ).normalize();
     const bLocalFwd = bDirX * npcFwdX + bDirZ * npcFwdZ;
     const bLocalRight = bDirX * npcRightX + bDirZ * npcRightZ;
 
@@ -5427,170 +5790,31 @@ export function createSoldierSystem(
     paintBloodStainOnNpc(npc, hitZone, impactPoint, hitZone === 'head' ? 1.45 : 1.15, false);
     spawnImpactBurst(impactPoint, true, hitZone === 'head' ? 2 : 1);
 
-    // Every bullet rips physical flesh/bone chunks flying off & falling onto the trench mud!
     const isLimb = hitZone === 'leftArm' || hitZone === 'rightArm' || hitZone === 'leftLeg' || hitZone === 'rightLeg';
-    spawnGoreChunks(
-      impactPoint,
-      bDir,
-      hitZone === 'head' ? 5 : 3,
-      hitZone === 'head' ? 2.4 : 1.7,
-      1.3,
-      3.4,
-      hitZone === 'head' ? 'head' : hitZone === 'torso' ? 'torso' : 'flesh'
-    );
-
-    // Progressive part damage & clean triangle-stripped dismemberment (zero stretched bubbles!)
-    const prevPartHp = npc.partHp[hitZone];
-    const partDamage = hitZone === 'head' ? Math.max(46, damage) : Math.max(26, damage);
-    npc.partHp[hitZone] = prevPartHp - partDamage;
-    const j = npc.instance.joints;
-    let dismemberedNow = false;
-    const impactDist = Math.hypot(impactPoint.x - attackerX, impactPoint.z - attackerZ);
-
-    if (hitZone === 'head' && !npc.severedParts.head) {
-      if (npc.partHp.head <= 0) {
-        // Watermelon head explosion: knock off helmet if still worn, strip skull triangles cleanly & leave bloody neck stump!
-        npc.severedParts.head = true;
-        dismemberedNow = true;
-        if (npc.hasHelmet) {
-          detachHelmetFromNpc(npc, bDir, 1.35);
-        }
-        stripSeveredBoneTriangles(npc, /Head_06|HeadTop|Head$/i, /Object_10/i, 0.50);
-        stripSeveredBoneTriangles(npc, /Head_06/i, /Object_8/i, 0.55);
-        npc.instance.meshes.forEach((m) => {
-          if (/Object_9/i.test(m.name) || m === npc.instance.balaclavaMesh) {
-            m.isVisible = false;
-          }
-        });
-        paintBloodStainOnNpc(npc, 'head', impactPoint, 2.2, true, /Neck_05|Spine2_04/i);
-        if (j.head) {
-          const stumpBase = j.neck ?? j.spine;
-          if (stumpBase) {
-            attachBloodyStump(npc, stumpBase, j.head, 0.062);
-          }
-        }
-        spawnGoreChunks(impactPoint, bDir, 16, 3.8, 1.8, 5.2, 'head');
-        spawnGroundBloodSmear(npc.x, npc.z, 0.54);
-        npc.pendingHeadGore = false;
-        ensureBloodPool(npc, 1.08);
-        audio.playGoreCrunch(impactDist);
-        audio.playLanding(7.4);
-      }
-    } else if ((hitZone === 'leftArm' || hitZone === 'rightArm') && npc.severedParts[hitZone] !== 'full') {
-      const isLeft = hitZone === 'leftArm';
-      const upper = isLeft ? j.leftArm : j.rightArm;
-      const fore = isLeft ? j.leftForeArm : j.rightForeArm;
-      const sidePrefix = isLeft ? 'Left' : 'Right';
-      if (npc.partHp[hitZone] <= 0) {
-        if (npc.severedParts[hitZone] === 'none' && upper && fore) {
-          npc.severedParts[hitZone] = 'forearm';
-          npc.partHp[hitZone] = 44; // Next shot takes off upper arm cleanly
-          dismemberedNow = true;
-          const foreRegex = new RegExp(`${sidePrefix}ForeArm|${sidePrefix}Hand`, 'i');
-          stripSeveredBoneTriangles(npc, foreRegex, /Object_8|Object_11/i, 0.45);
-          paintBloodStainOnNpc(npc, hitZone, impactPoint, 1.9, true, new RegExp(`${sidePrefix}Arm`, 'i'));
-          attachBloodyStump(npc, upper, fore, 0.044);
-          spawnSeveredLimbProp(hitZone, 'forearm', false, impactPoint, bDir);
-          spawnGoreChunks(impactPoint, bDir, 6, 2.4, 1.5, 3.8, 'flesh');
-          audio.playGoreCrunch(impactDist);
-        } else if (upper && j.spine) {
-          const hadForearm = npc.severedParts[hitZone] === 'forearm';
-          npc.severedParts[hitZone] = 'full';
-          dismemberedNow = true;
-          const armRegex = new RegExp(`${sidePrefix}Arm|${sidePrefix}ForeArm|${sidePrefix}Hand`, 'i');
-          stripSeveredBoneTriangles(npc, armRegex, /Object_8|Object_11/i, 0.45);
-          paintBloodStainOnNpc(npc, hitZone, impactPoint, 2.1, true, /Spine2|Spine1/i);
-          attachBloodyStump(npc, j.spine, upper, 0.058);
-          spawnSeveredLimbProp(hitZone, 'full', hadForearm, impactPoint, bDir);
-          spawnGoreChunks(impactPoint, bDir, 7, 2.4, 1.5, 3.8, 'flesh');
-          audio.playGoreCrunch(impactDist);
-        }
-      }
-    } else if ((hitZone === 'leftLeg' || hitZone === 'rightLeg') && npc.severedParts[hitZone] !== 'full') {
-      const isLeft = hitZone === 'leftLeg';
-      const upLeg = isLeft ? j.leftUpLeg : j.rightUpLeg;
-      const leg = isLeft ? j.leftLeg : j.rightLeg;
-      const sidePrefix = isLeft ? 'Left' : 'Right';
-      if (npc.partHp[hitZone] <= 0) {
-        if (npc.severedParts[hitZone] === 'none' && upLeg && leg) {
-          npc.severedParts[hitZone] = 'shin';
-          npc.partHp[hitZone] = 48; // Next shot severs full thigh
-          dismemberedNow = true;
-          const shinRegex = new RegExp(`${sidePrefix}Leg|${sidePrefix}Foot|${sidePrefix}ToeBase`, 'i');
-          stripSeveredBoneTriangles(npc, shinRegex, /Object_7/i, 0.45);
-          paintBloodStainOnNpc(npc, hitZone, impactPoint, 1.9, true, new RegExp(`${sidePrefix}UpLeg`, 'i'));
-          attachBloodyStump(npc, upLeg, leg, 0.056);
-          spawnSeveredLimbProp(hitZone, 'shin', false, impactPoint, bDir);
-          spawnGoreChunks(impactPoint, bDir, 6, 2.3, 1.4, 3.6, 'flesh');
-          audio.playGoreCrunch(impactDist);
-        } else if (upLeg && j.hips) {
-          const hadShin = npc.severedParts[hitZone] === 'shin';
-          npc.severedParts[hitZone] = 'full';
-          dismemberedNow = true;
-          const legRegex = new RegExp(`${sidePrefix}UpLeg|${sidePrefix}Leg|${sidePrefix}Foot|${sidePrefix}ToeBase`, 'i');
-          stripSeveredBoneTriangles(npc, legRegex, /Object_7/i, 0.45);
-          paintBloodStainOnNpc(npc, hitZone, impactPoint, 2.2, true, /Hips/i);
-          attachBloodyStump(npc, j.hips, upLeg, 0.074);
-          spawnSeveredLimbProp(hitZone, 'full', hadShin, impactPoint, bDir);
-          spawnGoreChunks(impactPoint, bDir, 7, 2.4, 1.5, 3.8, 'flesh');
-          audio.playGoreCrunch(impactDist);
-        }
-      }
-    } else if (hitZone === 'torso' && !npc.severedParts.torsoRuptured && npc.partHp.torso <= 0) {
-      npc.severedParts.torsoRuptured = true;
-      dismemberedNow = true;
-      attachTorsoRupture(npc, impactPoint);
-      spawnGoreChunks(impactPoint, bDir, 9, 2.6, 1.6, 4.0, 'torso');
-      audio.playGoreCrunch(impactDist);
-    }
-
-    // Force weapon drop if either arm was severed on enemy NPCs
-    if (
-      (npc.severedParts.leftArm !== 'none' || npc.severedParts.rightArm !== 'none') &&
-      npc.instance.heldWeapon &&
-      !npc.weaponDropState
-    ) {
-      const startPos = npc.instance.heldWeapon.root.position.clone();
-      const rgtX = Math.cos(npc.yaw);
-      const rgtZ = -Math.sin(npc.yaw);
-      npc.weaponDropState = {
-        x: startPos.x,
-        y: Math.max(world.getGroundHeight(startPos.x, startPos.z) + 0.1, startPos.y),
-        z: startPos.z,
-        vx: rgtX * 0.55 + bDirX * 0.4,
-        vy: 0.45,
-        vz: rgtZ * 0.55 + bDirZ * 0.4,
-        yaw: npc.yaw + 0.45,
-        pitch: 0.15,
-        roll: 0.25,
-        settled: false,
-      };
-    }
 
     // Pure conservation-of-momentum & friction physics: an 80kg dead body on mud barely twitches & NEVER slides up walls!
     if (npc.status === 'dead') {
-      const mul = dismemberedNow ? 1.55 : 1.0;
       if (hitZone === 'head') {
-        npc.hitHeadVelP += (bLocalFwd * 2.0 + (Math.random() - 0.5) * 0.7) * mul;
-        npc.hitHeadVelR += (bLocalRight * 2.3 + (isLeftSide ? -0.5 : 0.5)) * mul;
+        npc.hitHeadVelP += bLocalFwd * 2.0 + (Math.random() - 0.5) * 0.7;
+        npc.hitHeadVelR += bLocalRight * 2.3 + (isLeftSide ? -0.5 : 0.5);
       } else if (hitZone === 'leftLeg' || hitZone === 'rightLeg') {
-        const kick = (1.35 + Math.random() * 0.55) * mul * (bLocalFwd >= 0 ? -1 : 1);
+        const kick = (1.35 + Math.random() * 0.55) * (bLocalFwd >= 0 ? -1 : 1);
         if (isLeftSide) npc.hitLimbVelL += kick;
         else npc.hitLimbVelR += kick;
       } else if (hitZone === 'leftArm' || hitZone === 'rightArm') {
-        const kick = (1.65 + Math.random() * 0.65) * mul * (bLocalFwd >= 0 ? -1 : 1);
+        const kick = (1.65 + Math.random() * 0.65) * (bLocalFwd >= 0 ? -1 : 1);
         if (isLeftSide) npc.hitLimbVelL += kick;
         else npc.hitLimbVelR += kick;
       } else {
-        npc.hitTorsoVelP += (bLocalFwd * 0.72 + (Math.random() - 0.5) * 0.3) * mul;
-        npc.hitTorsoVelR += (bLocalRight * 0.85 + (isLeftSide ? -0.35 : 0.35)) * mul;
+        npc.hitTorsoVelP += bLocalFwd * 0.72 + (Math.random() - 0.5) * 0.3;
+        npc.hitTorsoVelR += bLocalRight * 0.85 + (isLeftSide ? -0.35 : 0.35);
         npc.hitHeadVelP += -bLocalFwd * 0.55;
       }
       npc.settledDead = false;
       return;
     }
 
-    const liveScale = dismemberedNow ? 1.15 : 0.85;
+    const liveScale = 0.85;
     if (hitZone === 'head') {
       npc.hitHeadVelP += (bLocalFwd * 8.0 + (Math.random() - 0.5) * 2.4) * liveScale;
       npc.hitHeadVelR += (bLocalRight * 8.5 + (isLeftSide ? -1.8 : 1.8)) * liveScale;
@@ -5798,6 +6022,10 @@ export function createSoldierSystem(
     };
 
     if (hitZone === 'head') {
+      if (npc.hasHelmet) {
+        const dropDir = new Vector3(bDirX, 0.18, bDirZ).normalize();
+        detachHelmetFromNpc(npc, dropDir, 0.52);
+      }
       const prevStatus = npc.status;
       npc.hp = 0;
       npc.fatalZone = 'head';
@@ -5848,47 +6076,29 @@ export function createSoldierSystem(
     npc: NpcSoldier,
     impactPoint: Vector3,
     shotDir: Vector3,
-    bluntDamage: number,
+    headDamage: number,
     attackerX: number,
     attackerZ: number
   ) => {
-    const npcFwdX = Math.sin(npc.yaw);
-    const npcFwdZ = Math.cos(npc.yaw);
-    const npcRightX = Math.cos(npc.yaw);
-    const npcRightZ = -Math.sin(npc.yaw);
     const bdx = impactPoint.x - attackerX;
     const bdz = impactPoint.z - attackerZ;
     const bLen = Math.max(0.05, Math.hypot(bdx, bdz));
-    const bDirX = bdx / bLen;
-    const bDirZ = bdz / bLen;
-    const bDir = new Vector3(bDirX, 0.22, bDirZ).normalize();
-    const bLocalFwd = bDirX * npcFwdX + bDirZ * npcFwdZ;
-    const bLocalRight = bDirX * npcRightX + bDirZ * npcRightZ;
+    const bDir = new Vector3(bdx / bLen, 0.22, bdz / bLen).normalize();
 
+    paintBulletHoleOnHelmet(npc, impactPoint);
     detachHelmetFromNpc(npc, bDir, 1.0);
     spawnHelmetSparks(impactPoint, shotDir);
 
-    npc.hitHeadVelP += bLocalFwd * 11.5 + (Math.random() - 0.5) * 2.5;
-    npc.hitHeadVelR += bLocalRight * 10.5 + (Math.random() - 0.5) * 2.5;
-    npc.hitTorsoVelP += bLocalFwd * 3.8;
-    npc.hitTorsoVelR += bLocalRight * 3.2;
-    npc.hitSlideVx += bDirX * 0.24;
-    npc.hitSlideVz += bDirZ * 0.24;
-    npc.flinchTimer = 0.42;
-    npc.settledDead = false;
-
-    if (npc.status !== 'dead') {
-      npc.alertTimer = 8.0;
-      npc.lastThreatX = attackerX;
-      npc.lastThreatZ = attackerZ;
-      npc.hp = Math.max(0, npc.hp - bluntDamage);
-      if (npc.hp <= 0) {
-        npc.status = 'downed';
-        npc.hp = 14;
-        npc.crouching = false;
-        audio.playLanding(5.2);
-      }
-    }
+    // 1 shot to the head kills immediately even through a helmet
+    applyBulletDamageToNpc(
+      npc,
+      'head',
+      headDamage,
+      impactPoint,
+      attackerX,
+      attackerZ,
+      true
+    );
   };
 
   const firePlayerBullet = (
@@ -6092,25 +6302,26 @@ export function createSoldierSystem(
       let bestDmg = isAk ? 38 : 28;
 
       const helmetT = helmetCenter
-        ? rayIntersectSegmentSphere(camera.position, shotDir, helmetCenter, 0.128, closestDist)
+        ? rayIntersectSegmentSphere(camera.position, shotDir, helmetCenter, 0.138, closestDist)
         : null;
       const hT = headCenter
-        ? rayIntersectSegmentSphere(camera.position, shotDir, headCenter, 0.150, closestDist)
+        ? rayIntersectSegmentSphere(camera.position, shotDir, headCenter, 0.145, closestDist)
         : null;
       const cT = rayIntersectSegmentSphere(camera.position, shotDir, upperChestCenter, 0.23, closestDist);
       const wT = rayIntersectSegmentSphere(camera.position, shotDir, waistCenter, 0.22, closestDist);
 
+      let helmetAboveRim = false;
       if (helmetT !== null) {
         const hitPt = camera.position.add(shotDir.scale(helmetT));
-        const aboveBrow = headBasePos ? Vector3.Dot(hitPt.subtract(headBasePos), headUpAxis) >= 0.122 : true;
-        if (aboveBrow || hT === null || helmetT < hT - 0.015) {
+        helmetAboveRim = headBasePos ? Vector3.Dot(hitPt.subtract(headBasePos), headUpAxis) >= 0.088 : true;
+        if (helmetAboveRim || hT === null || helmetT < hT - 0.01) {
           bestNpcT = helmetT;
           bestZone = 'head';
           bestIsHelmet = true;
           bestDmg = isAk ? 22 : 16;
         }
       }
-      if (hT !== null && (!bestIsHelmet || (bestNpcT !== null && hT < bestNpcT - 0.02))) {
+      if (hT !== null && (!bestIsHelmet || (!helmetAboveRim && bestNpcT !== null && hT < bestNpcT - 0.03))) {
         bestNpcT = hT;
         bestZone = 'head';
         bestIsHelmet = false;
@@ -6147,6 +6358,26 @@ export function createSoldierSystem(
       }
     }
 
+    // Also test shooting fallen helmets lying on the ground if no soldier body part is closer
+    let hitDroppedHelmetNpc: NpcSoldier | null = null;
+    if (!hitNpc) {
+      for (const npc of npcSoldiers) {
+        const hd = npc.helmetDropState;
+        if (npc.hasHelmet || !hd) continue;
+        const dhT = rayIntersectSegmentSphere(
+          camera.position,
+          shotDir,
+          new Vector3(hd.x, hd.y, hd.z),
+          0.125,
+          closestDist
+        );
+        if (dhT !== null && dhT < closestDist) {
+          closestDist = dhT;
+          hitDroppedHelmetNpc = npc;
+        }
+      }
+    }
+
     const impactPoint = camera.position.add(shotDir.scale(closestDist));
     spawnTracer(muzzleWorldPos, impactPoint);
 
@@ -6159,11 +6390,20 @@ export function createSoldierSystem(
       }
     }
 
+    const wasAlive = hitNpc ? hitNpc.status !== 'dead' : false;
+
     if (hitNpc && hitIsHelmet) {
       audio.playHelmetRicochet(closestDist);
-      applyHelmetHitToNpc(hitNpc, impactPoint, shotDir, damage, playerState.x, playerState.z);
+      audio.playBulletImpact(true, true, closestDist);
+      if (wasAlive) {
+        audio.playHeadshot();
+      }
+      applyHelmetHitToNpc(hitNpc, impactPoint, shotDir, isAk ? 54 : 46, playerState.x, playerState.z);
     } else if (hitNpc) {
       audio.playBulletImpact(true, hitZone === 'head', closestDist);
+      if (wasAlive && hitZone === 'head') {
+        audio.playHeadshot();
+      }
       applyBulletDamageToNpc(
         hitNpc,
         hitZone,
@@ -6173,6 +6413,21 @@ export function createSoldierSystem(
         playerState.z,
         true
       );
+    } else if (hitDroppedHelmetNpc && hitDroppedHelmetNpc.helmetDropState) {
+      const hd = hitDroppedHelmetNpc.helmetDropState;
+      paintBulletHoleOnHelmet(hitDroppedHelmetNpc, impactPoint);
+      spawnHelmetSparks(impactPoint, shotDir);
+      audio.playHelmetRicochet(closestDist);
+      hd.vx += shotDir.x * 1.15;
+      hd.vz += shotDir.z * 1.15;
+      hd.vy = Math.max(hd.vy, 0.95);
+      hd.angVel.set(
+        (Math.random() - 0.5) * 14,
+        (Math.random() - 0.5) * 12,
+        (Math.random() - 0.5) * 14
+      );
+      hd.settled = false;
+      hitDroppedHelmetNpc.settledDead = false;
     } else if (worldHitDist !== null) {
       spawnImpactBurst(impactPoint, false);
       audio.playBulletImpact(false, false, closestDist);
@@ -7083,9 +7338,8 @@ export function createSoldierSystem(
 
           // Enforce floor & wall collision across live skeleton bones so bodies never clip through ground or walls
           conformNpcToTerrainAndWalls(npc, world);
-
-          // World-space ragdoll arms & relaxed open fingers grounded AFTER body/floor placement (for BOTH 3.glb and 1.glb)
           if (npc.status === 'dead' || npc.status === 'downed') {
+            conformDeadLegsToGround(npc, world);
             solveDeadRagdollArms(npc, world);
           }
 
@@ -7400,7 +7654,7 @@ export function createSoldierSystem(
               hd.rotQ.normalize();
             }
 
-            const floorY = getNpcFloorY(world, hd.x, hd.z, hd.y, 0.12) + 0.095;
+            const floorY = getNpcFloorY(world, hd.x, hd.z, hd.y, 0.12) + 0.082;
             if (hd.y <= floorY) {
               hd.y = floorY;
               const hgx = (world.getGroundHeight(hd.x + 0.16, hd.z) - world.getGroundHeight(hd.x - 0.16, hd.z)) / 0.32;
@@ -7408,17 +7662,17 @@ export function createSoldierSystem(
               const hTan = Math.hypot(hgx, hgz);
               if (hd.vy < -0.95) {
                 if (hd.vy < -1.8) audio.playLanding(2.2);
-                hd.vy = -hd.vy * 0.34;
-                hd.vx *= 0.56;
-                hd.vz *= 0.56;
-                hd.angVel.scaleInPlace(0.58);
-              } else if (hTan > 0.56) {
+                hd.vy = -hd.vy * 0.24;
+                hd.vx *= 0.42;
+                hd.vz *= 0.42;
+                hd.angVel.scaleInPlace(0.45);
+              } else if (hTan > 0.68) {
                 const sec = Math.sqrt(1 + hTan * hTan);
-                const aDown = Math.max(0.9, 9.81 * (hTan / sec - 0.38 / sec));
+                const aDown = Math.max(0.7, 9.81 * (hTan / sec - 0.46 / sec));
                 hd.vx += (-hgx / hTan) * aDown * clampedDt;
                 hd.vz += (-hgz / hTan) * aDown * clampedDt;
                 hd.vy = 0;
-                hd.angVel.scaleInPlace(Math.exp(-4 * clampedDt));
+                hd.angVel.scaleInPlace(Math.exp(-5 * clampedDt));
               } else {
                 hd.vy = 0;
                 hd.vx = 0;
@@ -7455,59 +7709,21 @@ export function createSoldierSystem(
         }
       }
 
-      // 4. Real-time Bodycam Censorship Blur (mode 1 = suspect face mosaic, mode 2 = graphic body/gore/blood blur)
+      // 4. Real-time Strong Rectangular Eye Censor (zero body/face blur elsewhere)
       const blurBoxes: FaceBlurBox[] = [];
       const camPos = camera.position;
       const camFwd = camera.getDirection(Vector3.Forward());
+      camera.getDirectionToRef(Vector3.Right(), _eyeCamRight);
       const tanHalfFov = Math.tan(camera.fov * 0.5);
+      const engine = scene.getEngine();
+      const aspect = engine.getRenderWidth() / Math.max(1, engine.getRenderHeight());
       const viewProj = camera.getViewMatrix(true).multiply(camera.getProjectionMatrix());
 
-      const distStrength = (d: number) =>
-        d <= 14 ? 1.0 : Math.max(0.18, 1.0 - (d - 14) / 36);
-
-      const pushBlurCapsule = (
-        ptA: Vector3,
-        radMA: number,
-        ptB: Vector3,
-        radMB: number,
-        mode: 1 | 2,
-        str: number
-      ) => {
-        if (blurBoxes.length >= 32) return;
-        ptA.subtractToRef(camPos, _projVA);
-        ptB.subtractToRef(camPos, _projVB);
-        const dA = Vector3.Dot(_projVA, camFwd);
-        const dB = Vector3.Dot(_projVB, camFwd);
-        if (dA < 0.25 && dB < 0.25) return;
-
-        Vector3.TransformCoordinatesToRef(ptA, viewProj, _projNdcA);
-        Vector3.TransformCoordinatesToRef(ptB, viewProj, _projNdcB);
-        const u1 = _projNdcA.x * 0.5 + 0.5;
-        const v1 = _projNdcA.y * 0.5 + 0.5;
-        const u2 = _projNdcB.x * 0.5 + 0.5;
-        const v2 = _projNdcB.y * 0.5 + 0.5;
-        if (
-          Math.max(u1, u2) < -0.25 ||
-          Math.min(u1, u2) > 1.25 ||
-          Math.max(v1, v2) < -0.25 ||
-          Math.min(v1, v2) > 1.25
-        ) {
-          return;
-        }
-        const safeA = Math.max(0.35, dA);
-        const safeB = Math.max(0.35, dB);
-        const r1 = Math.min(0.42, radMA / (2 * safeA * tanHalfFov));
-        const r2 = Math.min(0.42, radMB / (2 * safeB * tanHalfFov));
-        blurBoxes.push({
-          u: u1,
-          v: v1,
-          u2,
-          v2,
-          radius: r1,
-          radius2: r2,
-          active: mode,
-          strength: str,
-        });
+      const distStrength = (d: number) => {
+        if (d <= 7.5) return 1.0;
+        if (d >= 15.0) return 0.0;
+        const t = (d - 7.5) / 7.5;
+        return 1.0 - t * t * (3.0 - 2.0 * t);
       };
 
       const checkLosVisible = (pts: Vector3[]): boolean => {
@@ -7522,10 +7738,25 @@ export function createSoldierSystem(
         return false;
       };
 
-      for (let i = 0; i < npcSoldiers.length && blurBoxes.length < 32; i++) {
+      for (let i = 0; i < npcSoldiers.length && blurBoxes.length < 8; i++) {
         const npc = npcSoldiers[i];
         const dist = Math.hypot(npc.x - camPos.x, npc.y + 0.9 - camPos.y, npc.z - camPos.z);
         if (dist > 48) continue;
+
+        // Subtle distance-based material fidelity fade on per-NPC headgear/balaclava
+        const nearQ = dist <= 5 ? 1 : dist >= 24 ? 0 : 1 - (dist - 5) / 19;
+        if (npc.instance.balaclavaMat) {
+          if (npc.instance.balaclavaMat.sheen.isEnabled) {
+            npc.instance.balaclavaMat.sheen.intensity = 0.06 + 0.16 * nearQ;
+          }
+          npc.instance.balaclavaMat.directIntensity = 1.06 + 0.10 * nearQ;
+        }
+        if (npc.instance.helmetMat) {
+          npc.instance.helmetMat.directIntensity = 1.06 + 0.12 * nearQ;
+        }
+
+        const censorStrength = distStrength(dist);
+        if (censorStrength <= 0.02 || npc.severedParts.head) continue;
 
         npc.instance.root.computeWorldMatrix(true);
         const j = npc.instance.joints;
@@ -7533,95 +7764,145 @@ export function createSoldierSystem(
         if (j.spine) j.spine.computeWorldMatrix(true);
         if (j.head) j.head.computeWorldMatrix(true);
 
-        const hipsPos = j.hips
-          ? j.hips.absolutePosition
-          : _blurHipsFallback.set(npc.x, npc.y + (npc.status === 'active' ? 0.9 : 0.18), npc.z);
-        const spinePos = j.spine
-          ? j.spine.absolutePosition
-          : _blurSpineFallback.set(npc.x, npc.y + (npc.status === 'active' ? 1.25 : 0.20), npc.z);
-
-        let headPos: Vector3;
-        if (j.head) {
-          headPos = j.head.absolutePosition;
+        if (npc.instance.headAttach) {
+          npc.instance.headAttach.computeWorldMatrix(true);
+          const hWM = npc.instance.headAttach.getWorldMatrix();
+          // Eye-slit center directly between both eyes in calibrated headAttach coordinates
+          Vector3.TransformCoordinatesFromFloatsToRef(0, 0.106, 0.072, hWM, _eyeCenter);
+          Vector3.TransformNormalFromFloatsToRef(1, 0, 0, hWM, _eyeRightDir);
+          Vector3.TransformNormalFromFloatsToRef(0, 1, 0, hWM, _eyeUpDir);
+          Vector3.TransformNormalFromFloatsToRef(0, 0, 1, hWM, _eyeFwdDir);
+          if (_eyeRightDir.lengthSquared() > 1e-6) _eyeRightDir.normalize();
+          else _eyeRightDir.copyFrom(_eyeCamRight);
+          if (_eyeUpDir.lengthSquared() > 1e-6) _eyeUpDir.normalize();
+          else _eyeUpDir.copyFrom(_UNIT_UP);
+          if (_eyeFwdDir.lengthSquared() > 1e-6) _eyeFwdDir.normalize();
+          else _eyeFwdDir.set(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
         } else {
-          headPos = _blurHeadFallback.set(npc.x, npc.y + (npc.status === 'active' ? 1.56 : 0.22), npc.z);
+          const hipsPos = j.hips
+            ? j.hips.absolutePosition
+            : _blurHipsFallback.set(npc.x, npc.y + (npc.status === 'active' ? 0.9 : 0.18), npc.z);
+          const spinePos = j.spine
+            ? j.spine.absolutePosition
+            : _blurSpineFallback.set(npc.x, npc.y + (npc.status === 'active' ? 1.25 : 0.20), npc.z);
+          const headPos = j.head
+            ? j.head.absolutePosition
+            : _blurHeadFallback.set(npc.x, npc.y + (npc.status === 'active' ? 1.56 : 0.22), npc.z);
+          spinePos.subtractToRef(hipsPos, _blurSpineDir);
+          if (_blurSpineDir.lengthSquared() < 1e-4) _blurSpineDir.copyFrom(_UNIT_UP);
+          else _blurSpineDir.normalize();
+          headPos.subtractToRef(spinePos, _blurHeadDir);
+          if (_blurHeadDir.lengthSquared() < 1e-4) _blurHeadDir.copyFrom(_blurSpineDir);
+          else _blurHeadDir.normalize();
+          _eyeUpDir.copyFrom(_blurHeadDir);
+          _eyeFwdDir.set(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
+          Vector3.CrossToRef(_eyeUpDir, _eyeFwdDir, _eyeRightDir);
+          if (_eyeRightDir.lengthSquared() < 1e-4) _eyeRightDir.copyFrom(_eyeCamRight);
+          else _eyeRightDir.normalize();
+          _blurHeadDir.scaleToRef(0.11, _blurTmp);
+          headPos.addToRef(_blurTmp, _eyeCenter);
         }
 
-        spinePos.subtractToRef(hipsPos, _blurSpineDir);
-        if (_blurSpineDir.lengthSquared() < 1e-4) _blurSpineDir.copyFrom(_UNIT_UP);
-        else _blurSpineDir.normalize();
+        camPos.subtractToRef(_eyeCenter, _eyeToCam);
+        const eyeDist = _eyeToCam.length();
+        if (eyeDist < 0.18) continue;
+        _eyeToCam.scaleInPlace(1 / eyeDist);
+        const facingDot = Vector3.Dot(_eyeFwdDir, _eyeToCam);
+        // Hide only when viewing strictly from behind the skull/helmet
+        if (facingDot < -0.35) continue;
 
-        headPos.subtractToRef(spinePos, _blurHeadDir);
-        if (_blurHeadDir.lengthSquared() < 1e-4) _blurHeadDir.copyFrom(_blurSpineDir);
-        else _blurHeadDir.normalize();
+        // Keep horizontal bar well-formed across the eyes even at 3/4 or side angles
+        const rDotFwd = Vector3.Dot(_eyeRightDir, camFwd);
+        _eyeProjR
+          .copyFrom(_eyeRightDir)
+          .addInPlaceFromFloats(-camFwd.x * rDotFwd, -camFwd.y * rDotFwd, -camFwd.z * rDotFwd);
+        const projRLen = _eyeProjR.length();
 
-        _blurHeadDir.scaleToRef(0.05, _blurTmp);
-        headPos.addToRef(_blurTmp, _blurHeadBot);
-        _blurHeadDir.scaleToRef(0.22, _blurTmp);
-        headPos.addToRef(_blurTmp, _blurHeadTop);
+        const uDotFwd = Vector3.Dot(_eyeUpDir, camFwd);
+        _eyeProjU
+          .copyFrom(_eyeUpDir)
+          .addInPlaceFromFloats(-camFwd.x * uDotFwd, -camFwd.y * uDotFwd, -camFwd.z * uDotFwd);
+        Vector3.CrossToRef(_eyeProjU, camFwd, _eyeFallbackR);
+        if (_eyeFallbackR.lengthSquared() < 1e-4) {
+          _eyeFallbackR.copyFrom(_eyeCamRight);
+        } else {
+          _eyeFallbackR.normalize();
+        }
+        if (projRLen > 1e-4 && Vector3.Dot(_eyeFallbackR, _eyeProjR) < 0) {
+          _eyeFallbackR.scaleInPlace(-1);
+        }
+
+        if (projRLen > 0.08) {
+          _eyeProjR.scaleInPlace(1 / projRLen);
+          const blendProj = Math.min(1, projRLen / 0.52);
+          _eyeBarDir.set(
+            _eyeFallbackR.x * (1 - blendProj) + _eyeProjR.x * blendProj,
+            _eyeFallbackR.y * (1 - blendProj) + _eyeProjR.y * blendProj,
+            _eyeFallbackR.z * (1 - blendProj) + _eyeProjR.z * blendProj
+          );
+          if (_eyeBarDir.lengthSquared() > 1e-6) _eyeBarDir.normalize();
+          else _eyeBarDir.copyFrom(_eyeFallbackR);
+        } else {
+          _eyeBarDir.copyFrom(_eyeFallbackR);
+        }
+
+        const facing = Math.max(0, Math.min(1, (facingDot + 0.15) / 0.85));
+        const halfWidthM = 0.042 + 0.022 * facing;
+        const halfHeightM = 0.024;
+
+        _eyeBarDir.scaleToRef(halfWidthM, _blurTmp);
+        _eyeCenter.subtractToRef(_blurTmp, _eyeLeftWorld);
+        _eyeCenter.addToRef(_blurTmp, _eyeRightWorld);
 
         npc.blurVisTimer -= clampedDt;
         if (npc.blurVisTimer <= 0) {
-          npc.blurVisTimer = 0.11 + Math.random() * 0.04;
-          _visPt0.copyFrom(_blurHeadTop);
-          _visPt1.copyFrom(spinePos);
-          _visPt2.copyFrom(hipsPos);
+          npc.blurVisTimer = 0.075 + Math.random() * 0.03;
+          _visPt0.copyFrom(_eyeCenter);
+          _visPt1.copyFrom(_eyeLeftWorld);
+          _visPt2.copyFrom(_eyeRightWorld);
           npc.cachedBlurVisible = checkLosVisible(_visPts3);
         }
         if (!npc.cachedBlurVisible) continue;
 
-        const str = distStrength(dist);
-        if (npc.status === 'active') {
-          if (!npc.severedParts.head) {
-            pushBlurCapsule(_blurHeadBot, 0.145, _blurHeadTop, 0.145, 1, str);
-          }
-          if (
-            npc.severedParts.torsoRuptured ||
-            npc.severedParts.leftArm !== 'none' ||
-            npc.severedParts.rightArm !== 'none' ||
-            npc.severedParts.head
-          ) {
-            pushBlurCapsule(hipsPos, 0.25, headPos, 0.23, 2, str);
-          }
-        } else {
-          // Dead / downed / crawling casualty: frosted graphic censorship blur over body + blood pool
-          const topTarget = npc.severedParts.head ? spinePos : _blurHeadTop;
-          pushBlurCapsule(hipsPos, 0.30, topTarget, 0.26, 2, str);
+        _eyeCenter.subtractToRef(camPos, _projVA);
+        const dCenter = Vector3.Dot(_projVA, camFwd);
+        if (dCenter < 0.25) continue;
 
-          if (j.leftFoot && j.rightFoot) {
-            j.leftFoot.computeWorldMatrix(true);
-            j.rightFoot.computeWorldMatrix(true);
-            _blurFeetMid
-              .copyFrom(j.leftFoot.absolutePosition)
-              .addInPlace(j.rightFoot.absolutePosition)
-              .scaleInPlace(0.5);
-          } else {
-            _blurFeetMid.set(npc.x, npc.y + 0.12, npc.z);
-          }
-          if (npc.severedParts.leftLeg !== 'full' || npc.severedParts.rightLeg !== 'full') {
-            pushBlurCapsule(hipsPos, 0.24, _blurFeetMid, 0.18, 2, str);
-          }
-          if (npc.bloodPool && npc.bloodPool.currentScale > 0.18) {
-            const pPos = npc.bloodPool.mesh.position;
-            const pr = npc.bloodPool.currentScale * 0.62;
-            pushBlurCapsule(pPos, pr, pPos, pr, 2, str * 0.85);
-          }
+        Vector3.TransformCoordinatesToRef(_eyeLeftWorld, viewProj, _projNdcA);
+        Vector3.TransformCoordinatesToRef(_eyeRightWorld, viewProj, _projNdcB);
+        const u1 = _projNdcA.x * 0.5 + 0.5;
+        const v1 = _projNdcA.y * 0.5 + 0.5;
+        const u2 = _projNdcB.x * 0.5 + 0.5;
+        const v2 = _projNdcB.y * 0.5 + 0.5;
+
+        if (
+          Math.max(u1, u2) < -0.25 ||
+          Math.min(u1, u2) > 1.25 ||
+          Math.max(v1, v2) < -0.25 ||
+          Math.min(v1, v2) > 1.25
+        ) {
+          continue;
         }
-      }
 
-      for (let i = 0; i < severedLimbNodes.length && blurBoxes.length < 32; i++) {
-        const limb = severedLimbNodes[i];
-        const lPos = limb.node.position;
-        const dist = Vector3.Distance(camPos, lPos);
-        if (dist > 34) continue;
-        pushBlurCapsule(lPos, limb.radius, lPos, limb.radius, 2, distStrength(dist));
-      }
+        const safeCenter = Math.max(0.35, dCenter);
+        const halfH = Math.min(0.18, halfHeightM / (2 * safeCenter * tanHalfFov));
+        if (halfH < 0.00075) continue;
 
-      for (let i = 0; i < goreGroundSpots.length && blurBoxes.length < 32; i++) {
-        const spot = goreGroundSpots[i];
-        const dist = Vector3.Distance(camPos, spot.pos);
-        if (dist > 30) continue;
-        pushBlurCapsule(spot.pos, spot.radius, spot.pos, spot.radius, 2, distStrength(dist) * 0.85);
+        const dxA = (u2 - u1) * aspect;
+        const dyA = v2 - v1;
+        const segLen = Math.hypot(dxA, dyA);
+        if (segLen < 0.0012) continue;
+
+        blurBoxes.push({
+          u: u1,
+          v: v1,
+          u2,
+          v2,
+          radius: halfH,
+          radius2: halfH,
+          active: 1,
+          strength: censorStrength,
+        });
       }
 
       return blurBoxes;

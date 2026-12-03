@@ -12,7 +12,7 @@ interface WeaponSampleSlot {
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private samples: Record<'glock' | 'ak', WeaponSampleSlot> = {
+  private samples: Record<'glock' | 'ak' | 'headshot', WeaponSampleSlot> = {
     glock: {
       url: '/assets/audio/pistol_shot.mp3',
       rawBytes: null,
@@ -29,6 +29,14 @@ export class ProceduralAudio {
       fetchStarted: false,
       decoding: false,
     },
+    headshot: {
+      url: '/assets/aistudio/audio_66041527.mp3',
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
   };
   private windGain: GainNode | null = null;
   private windSource: AudioBufferSourceNode | null = null;
@@ -38,9 +46,10 @@ export class ProceduralAudio {
   constructor() {
     this.prefetchSample('glock');
     this.prefetchSample('ak');
+    this.prefetchSample('headshot');
   }
 
-  private prefetchSample(key: 'glock' | 'ak'): void {
+  private prefetchSample(key: 'glock' | 'ak' | 'headshot'): void {
     const slot = this.samples[key];
     if (slot.fetchStarted || typeof fetch !== 'function') return;
     slot.fetchStarted = true;
@@ -56,7 +65,7 @@ export class ProceduralAudio {
       });
   }
 
-  private decodeSampleIfReady(key: 'glock' | 'ak'): void {
+  private decodeSampleIfReady(key: 'glock' | 'ak' | 'headshot'): void {
     const slot = this.samples[key];
     if (!this.ctx || !slot.rawBytes || slot.buffer || slot.decoding) return;
     slot.decoding = true;
@@ -65,6 +74,10 @@ export class ProceduralAudio {
       .decodeAudioData(copy)
       .then((decoded) => {
         slot.buffer = decoded;
+        if (key === 'headshot') {
+          slot.trimStart = 0;
+          return;
+        }
         const ch = decoded.getChannelData(0);
         let firstActive = 0;
         for (let i = 0; i < Math.min(ch.length, Math.floor(decoded.sampleRate * 0.18)); i++) {
@@ -104,8 +117,10 @@ export class ProceduralAudio {
     }
     this.prefetchSample('glock');
     this.prefetchSample('ak');
+    this.prefetchSample('headshot');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
+    this.decodeSampleIfReady('headshot');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
   }
@@ -661,6 +676,23 @@ export class ProceduralAudio {
     filter.connect(gain);
     gain.connect(this.ctx.destination);
     noise.start(now, Math.random() * 0.4, 0.1);
+  }
+
+  public playHeadshot(): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const slot = this.samples.headshot;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('headshot');
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.88, now);
+    src.connect(gain);
+    gain.connect(this.ctx.destination);
+    src.start(now, slot.trimStart);
   }
 
   public playHelmetRicochet(distanceM: number): void {

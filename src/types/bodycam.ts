@@ -54,8 +54,8 @@ export interface FaceBlurBox {
   v2?: number;
   radius: number;
   radius2?: number;
-  active: number; // 0 = off, 1 = face privacy blur, 2 = full-body soft graphic blur
-  strength?: number; // 0.0 to 1.0 distance-attenuated opacity/spread factor
+  active: number; // 0 = off, 1 = strong rectangular eye censor
+  strength?: number; // 0.0 to 1.0 distance-attenuated censor strength
 }
 
 export interface TelemetryState {

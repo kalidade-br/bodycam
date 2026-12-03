@@ -493,14 +493,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   scene.environmentTexture = envCubeTex;
   scene.environmentIntensity = 0.42;
 
-  const shadowGen = new ShadowGenerator(IS_MOBILE ? 512 : 1024, sunLight);
+  const shadowGen = new ShadowGenerator(IS_MOBILE ? 512 : 1536, sunLight);
   shadowGen.usePercentageCloserFiltering = true;
-  shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
-  shadowGen.bias = IS_MOBILE ? 0.0012 : 0.0007;
-  shadowGen.normalBias = IS_MOBILE ? 0.022 : 0.016;
+  shadowGen.filteringQuality = IS_MOBILE ? ShadowGenerator.QUALITY_LOW : ShadowGenerator.QUALITY_MEDIUM;
+  shadowGen.bias = IS_MOBILE ? 0.0012 : 0.0006;
+  shadowGen.normalBias = IS_MOBILE ? 0.022 : 0.014;
   const shadowMap = shadowGen.getShadowMap();
   if (shadowMap) {
-    shadowMap.refreshRate = IS_MOBILE ? 3 : RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYTWOFRAMES;
+    shadowMap.refreshRate = IS_MOBILE ? 3 : 1;
   }
   sunLight.shadowMinZ = 4;
   sunLight.shadowMaxZ = 135;
