@@ -26,7 +26,7 @@ const INITIAL_TELEMETRY: TelemetryState = {
   playerHp: 100,
   isDead: false,
   friendlyFireTimer: 0,
-  enemiesRemaining: 3,
+  enemiesRemaining: 4,
   alliesRemaining: 0,
 };
 

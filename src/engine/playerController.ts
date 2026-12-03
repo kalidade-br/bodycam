@@ -38,6 +38,8 @@ export interface PlayerBodyState {
   freeAimYaw: number;
   freeAimPitch: number;
   yawRate: number;
+  pitchRate: number;
+  strafeSpeed: number;
   speedMs: number;
   stridePhase: number;
   isCrouching: boolean;
@@ -45,6 +47,7 @@ export interface PlayerBodyState {
   isAirborne: boolean;
   leanValue: number;
   isAiming: boolean;
+  flashlightOn: boolean;
   isDead: boolean;
 }
 
@@ -70,6 +73,8 @@ export interface PlayerControllerHandle {
   setReloadHandler: (handler: (() => void) | null) => void;
   triggerReload: () => void;
   toggleFlashlight: () => boolean;
+  setFlashlight: (on: boolean) => void;
+  setFlashlightTransform: (worldPos: Vector3, worldDir: Vector3) => void;
   triggerJump: () => void;
   triggerCrouchOrSlide: () => void;
   setVirtualInput: (input: Partial<VirtualInputState>) => void;
@@ -102,14 +107,14 @@ export function createPlayerController(
     'tacFlashlight',
     new Vector3(0.14, spawnY + STAND_CAM_OFFSET - 0.12, -6),
     new Vector3(0, 0, 1),
-    0.64,
-    18,
+    0.84,
+    6.5,
     scene
   );
-  flashlight.diffuse = new Color3(0.95, 0.97, 1.0);
-  flashlight.specular = new Color3(0.9, 0.94, 1.0);
+  flashlight.diffuse = new Color3(0.96, 0.98, 1.0);
+  flashlight.specular = new Color3(0.94, 0.97, 1.0);
   flashlight.intensity = 0;
-  flashlight.range = 48;
+  flashlight.range = 60;
 
   // Physical state (feet position inside main frontline trench)
   const pos = new Vector3(0, spawnY, -6);
@@ -137,6 +142,9 @@ export function createPlayerController(
   let recoilVelPitch = 0;
   let recoilVelYaw = 0;
   let recoilVelRoll = 0;
+  let recoilClimbPitch = 0;
+  let recoilClimbYaw = 0;
+  let recoilRecoveryDelay = 0;
   let fireTapBufferTimer = 0;
 
   let combatStats: CombatStatsSnapshot = {
@@ -144,7 +152,7 @@ export function createPlayerController(
     maxAmmo: 30,
     isReloading: false,
     friendlyFireTimer: 0,
-    enemiesRemaining: 3,
+    enemiesRemaining: 4,
     alliesRemaining: 0,
   };
 
@@ -167,20 +175,30 @@ export function createPlayerController(
   let smoothFreeYaw = 0;
   let smoothFreePitch = 0;
   let prevSmoothYaw = 0;
+  let prevSmoothPitch = 0.02;
   let latestYawRate = 0;
+  let latestPitchRate = 0;
+  let latestStrafeSpeed = 0;
+  let smoothTurnRoll = 0;
   let pointerLocked = false;
 
-  // Gait / bob / landing spring
+  // Gait / bob / landing / lean springs
   let stridePhase = 0;
   let prevSinPhase = 0;
+  let gaitBlend = 0;
   let landingDip = 0;
   let landingDipVel = 0;
   let impactBlur = 0;
   let leanValue = 0;
+  let leanVel = 0;
+  let smoothLeanOffset = 0;
   let breathTimer = 0.8;
   let exertion = 0;
   let breathInhale = true;
   let flashlightOn = false;
+  let hasRigFlashPose = false;
+  const rigFlashPos = new Vector3();
+  const rigFlashDir = new Vector3(0, 0, 1);
   const smoothFlashDir = new Vector3(0, 0, 1);
 
   let isDragging = false;
@@ -315,13 +333,27 @@ export function createPlayerController(
     }
   };
 
+  const applyPlayerLookWithRecoilComp = (deltaYaw: number, deltaPitch: number) => {
+    if (recoilClimbPitch < 0 && deltaPitch > 0) {
+      recoilClimbPitch = Math.min(0, recoilClimbPitch + deltaPitch);
+    } else if (recoilClimbPitch > 0 && deltaPitch < 0) {
+      recoilClimbPitch = Math.max(0, recoilClimbPitch + deltaPitch);
+    }
+    if (recoilClimbYaw > 0 && deltaYaw < 0) {
+      recoilClimbYaw = Math.max(0, recoilClimbYaw + deltaYaw);
+    } else if (recoilClimbYaw < 0 && deltaYaw > 0) {
+      recoilClimbYaw = Math.min(0, recoilClimbYaw + deltaYaw);
+    }
+    applyLookInput(deltaYaw, deltaPitch);
+  };
+
   const onMouseMove = (e: MouseEvent) => {
     if (!pointerLocked || isDead) return;
     const hasLock = document.pointerLockElement !== null;
     if (!hasLock && !isDragging) return;
     const aimingNow = mouseAimHeld || virtualAimToggled;
     const sensitivity = aimingNow ? 0.0013 : 0.00185;
-    applyLookInput(e.movementX * sensitivity, e.movementY * sensitivity);
+    applyPlayerLookWithRecoilComp(e.movementX * sensitivity, e.movementY * sensitivity);
   };
 
   const onBlur = () => {
@@ -525,6 +557,9 @@ export function createPlayerController(
         virtualFireHeld = false;
         virtualAimToggled = false;
         fireTapBufferTimer = 0;
+        recoilClimbPitch = 0;
+        recoilClimbYaw = 0;
+        recoilRecoveryDelay = 0;
         deathFallRoll = Math.random() > 0.5 ? 0.54 : -0.54;
         if (document.pointerLockElement) {
           document.exitPointerLock();
@@ -538,17 +573,34 @@ export function createPlayerController(
       recoilVelYaw += (Math.random() - 0.5) * amount * 0.18;
     },
     addWeaponRecoil(pitchKick: number, yawKick: number, rollKick = 0, climbFraction = 0.40) {
-      // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
-      applyLookInput(yawKick * 0.24, -pitchKick * climbFraction);
+      const aimingNow = !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled) && !combatStats.isReloading;
 
-      // Snappy spring kick + rotational bodycam shock
-      recoilPitch -= pitchKick * 0.72;
-      recoilYaw += yawKick * 0.72;
-      recoilRoll += rollKick * 0.55;
-      recoilVelPitch -= pitchKick * 5.4;
-      recoilVelYaw += yawKick * 4.8;
-      recoilVelRoll += rollKick * 6.2;
-      impactBlur = Math.min(1, impactBlur + Math.min(0.24, pitchKick * 3.2));
+      // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
+      // and tracks accumulated offset so operator stance actively recovers back toward original aim
+      const rawClimbPitch = -pitchKick * climbFraction;
+      const maxClimbPitch = aimingNow ? -0.10 : -0.24;
+      const nextClimbPitch = Math.max(maxClimbPitch, recoilClimbPitch + rawClimbPitch);
+      const appliedClimbPitch = nextClimbPitch - recoilClimbPitch;
+
+      const rawClimbYaw = yawKick * (aimingNow ? 0.16 : 0.32);
+      const maxClimbYaw = aimingNow ? 0.045 : 0.12;
+      const nextClimbYaw = Math.max(-maxClimbYaw, Math.min(maxClimbYaw, recoilClimbYaw + rawClimbYaw));
+      const appliedClimbYaw = nextClimbYaw - recoilClimbYaw;
+
+      applyLookInput(appliedClimbYaw, appliedClimbPitch);
+      recoilClimbPitch = nextClimbPitch;
+      recoilClimbYaw = nextClimbYaw;
+      recoilRecoveryDelay = aimingNow ? 0.038 : 0.055;
+
+      // Snappy underdamped spring kick + rotational bodycam shock (much tighter while aiming)
+      const shockScale = aimingNow ? 0.52 : 1.0;
+      recoilPitch -= pitchKick * 0.92 * shockScale;
+      recoilYaw += yawKick * 0.95 * shockScale;
+      recoilRoll += rollKick * 0.95 * shockScale;
+      recoilVelPitch -= pitchKick * 7.2 * shockScale;
+      recoilVelYaw += yawKick * 6.8 * shockScale;
+      recoilVelRoll += rollKick * 9.0 * shockScale;
+      impactBlur = Math.min(1, impactBlur + Math.min(0.30, pitchKick * (aimingNow ? 2.2 : 3.8)));
     },
     setVirtualFire(firing: boolean) {
       if (firing && !virtualFireHeld) {
@@ -578,9 +630,28 @@ export function createPlayerController(
     toggleFlashlight() {
       if (isDead) return flashlightOn;
       flashlightOn = !flashlightOn;
-      flashlight.intensity = flashlightOn ? 42 : 0;
+      flashlight.intensity = flashlightOn ? 44 : 0;
       audio.playFlashlightClick();
       return flashlightOn;
+    },
+    setFlashlight(on: boolean) {
+      if (isDead) return;
+      if (flashlightOn !== on) {
+        flashlightOn = on;
+        flashlight.intensity = flashlightOn ? 44 : 0;
+      }
+    },
+    setFlashlightTransform(worldPos: Vector3, worldDir: Vector3) {
+      hasRigFlashPose = true;
+      rigFlashPos.copyFrom(worldPos);
+      rigFlashDir.copyFrom(worldDir);
+      if (rigFlashDir.lengthSquared() > 1e-6) {
+        rigFlashDir.normalize();
+      } else {
+        rigFlashDir.set(0, 0, 1);
+      }
+      flashlight.position.copyFrom(rigFlashPos);
+      flashlight.direction.copyFrom(rigFlashDir);
     },
     triggerJump() {
       doJump();
@@ -597,8 +668,8 @@ export function createPlayerController(
     addLookDelta(dx: number, dy: number) {
       if (isDead) return;
       const aimingNow = mouseAimHeld || virtualAimToggled;
-      const sensitivity = aimingNow ? 0.0029 : 0.0042;
-      applyLookInput(dx * sensitivity, dy * sensitivity);
+      const sensitivity = aimingNow ? 0.0026 : 0.0038;
+      applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
     resetPosition() {
       const y0 = world.getGroundHeight(0, -6);
@@ -611,12 +682,22 @@ export function createPlayerController(
       targetPitch = 0.02;
       smoothYaw = 0;
       smoothPitch = 0.02;
+      prevSmoothYaw = 0;
+      prevSmoothPitch = 0.02;
+      latestYawRate = 0;
+      latestPitchRate = 0;
+      latestStrafeSpeed = 0;
+      smoothTurnRoll = 0;
+      gaitBlend = 0;
       freeAimYaw = 0;
       freeAimPitch = 0;
       smoothFreeYaw = 0;
       smoothFreePitch = 0;
       stamina = 100;
       distanceTraveled = 0;
+      leanValue = 0;
+      leanVel = 0;
+      smoothLeanOffset = 0;
       virtualInput.lean = 0;
       playerHp = 100;
       isDead = false;
@@ -633,6 +714,9 @@ export function createPlayerController(
       recoilVelPitch = 0;
       recoilVelYaw = 0;
       recoilVelRoll = 0;
+      recoilClimbPitch = 0;
+      recoilClimbYaw = 0;
+      recoilRecoveryDelay = 0;
       fireTapBufferTimer = 0;
       mouseFireHeld = false;
       mouseAimHeld = false;
@@ -754,7 +838,7 @@ export function createPlayerController(
       }
 
       const targetH = isCrouching || slideTimer > 0 ? CROUCH_HEIGHT : STAND_HEIGHT;
-      currentHeight += (targetH - currentHeight) * (1 - Math.exp(-14 * clampedDt));
+      currentHeight += (targetH - currentHeight) * (1 - Math.exp(-11.5 * clampedDt));
 
       const prevX = pos.x;
       const prevZ = pos.z;
@@ -793,6 +877,7 @@ export function createPlayerController(
       pos.y = nextY;
 
       const horizSpeed = Math.hypot(vel.x, vel.z);
+      latestStrafeSpeed = vel.x * Math.cos(smoothYaw) - vel.z * Math.sin(smoothYaw);
       distanceTraveled += Math.hypot(pos.x - prevX, pos.z - prevZ);
 
       let stance: MovementStance = 'IDLE';
@@ -809,21 +894,45 @@ export function createPlayerController(
       }
 
       const kbLean = isDead ? 0 : (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
-      const leanInput = kbLean !== 0 ? kbLean : isDead ? 0 : virtualInput.lean;
-      leanValue += (leanInput - leanValue) * (1 - Math.exp(-12 * clampedDt));
+      const leanInput =
+        kbLean !== 0 ? kbLean : isDead ? 0 : Math.max(-1, Math.min(1, virtualInput.lean));
 
-      let leanOffsetDist = leanValue * 0.34;
-      if (Math.abs(leanOffsetDist) > 0.01) {
-        const testX = pos.x + Math.cos(smoothYaw) * leanOffsetDist;
-        const testZ = pos.z - Math.sin(smoothYaw) * leanOffsetDist;
-        for (const box of world.colliders) {
-          if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
-          if (overlapsXZ(testX, testZ, 0.24, box)) {
-            leanOffsetDist *= 0.25;
-            break;
+      // Smooth organic second-order spring so leaning accelerates & settles fluidly instead of snapping stiffly
+      const leanStiffness = 78;
+      const leanDamping = 15.6;
+      leanVel += ((leanInput - leanValue) * leanStiffness - leanVel * leanDamping) * clampedDt;
+      leanValue = Math.max(-1.05, Math.min(1.05, leanValue + leanVel * clampedDt));
+      if (Math.abs(leanInput) < 0.002 && Math.abs(leanValue) < 0.002 && Math.abs(leanVel) < 0.005) {
+        leanValue = 0;
+        leanVel = 0;
+      }
+
+      const desiredLeanOffset = leanValue * 0.42;
+      let safeLeanOffset = desiredLeanOffset;
+      if (Math.abs(desiredLeanOffset) > 0.005) {
+        const leanDirX = Math.cos(smoothYaw);
+        const leanDirZ = -Math.sin(smoothYaw);
+        const collidesAt = (dist: number) => {
+          const testX = pos.x + leanDirX * dist;
+          const testZ = pos.z + leanDirZ * dist;
+          for (const box of world.colliders) {
+            if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
+            if (overlapsXZ(testX, testZ, 0.24, box)) return true;
           }
+          return false;
+        };
+        if (collidesAt(desiredLeanOffset)) {
+          let lo = 0;
+          let hi = desiredLeanOffset;
+          for (let step = 0; step < 5; step++) {
+            const mid = (lo + hi) * 0.5;
+            if (collidesAt(mid)) hi = mid;
+            else lo = mid;
+          }
+          safeLeanOffset = lo;
         }
       }
+      smoothLeanOffset += (safeLeanOffset - smoothLeanOffset) * (1 - Math.exp(-16 * clampedDt));
 
       const targetMountY = isDead
         ? 0.24
@@ -832,39 +941,50 @@ export function createPlayerController(
           : isCrouching
             ? CROUCH_CAM_OFFSET
             : STAND_CAM_OFFSET;
-      camMountY += (targetMountY - camMountY) * (1 - Math.exp((isDead ? -5.5 : -13) * clampedDt));
+      camMountY += (targetMountY - camMountY) * (1 - Math.exp((isDead ? -5.5 : -10.5) * clampedDt));
 
-      let bobY = 0;
-      let bobX = 0;
-      let bobRoll = 0;
-      let bobPitch = 0;
+      const targetGait = !isDead && grounded && slideTimer <= 0
+        ? Math.min(1, Math.max(0, (horizSpeed - 0.14) / 0.85))
+        : 0;
+      gaitBlend += (targetGait - gaitBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
-      if (!isDead && grounded && horizSpeed > 0.4 && slideTimer <= 0) {
+      const aimDamp = aimingNow ? 0.32 : 1.0;
+      let walkBobY = 0;
+      let walkBobX = 0;
+      let walkBobRoll = 0;
+      let walkBobPitch = 0;
+      if (gaitBlend > 0.005) {
         const cadence = 2.15 + horizSpeed * 1.15;
         stridePhase += cadence * clampedDt;
         const s = Math.sin(stridePhase);
         const c = Math.cos(stridePhase);
-        const aimDamp = aimingNow ? 0.35 : 1.0;
-        const ampScale = Math.min(1.3, horizSpeed / 4.2) * (isCrouching ? 0.55 : 1.0) * aimDamp;
+        const ampScale = Math.min(1.25, 0.28 + horizSpeed / 4.2) * (isCrouching ? 0.55 : 1.0) * aimDamp * gaitBlend;
 
-        bobY = -Math.abs(s) * 0.038 * ampScale;
-        bobX = c * 0.022 * ampScale;
-        bobRoll = c * 0.016 * ampScale;
-        bobPitch = Math.sin(stridePhase * 2) * 0.008 * ampScale;
+        walkBobY = -Math.abs(s) * 0.036 * ampScale;
+        walkBobX = c * 0.020 * ampScale;
+        walkBobRoll = c * 0.015 * ampScale;
+        walkBobPitch = Math.sin(stridePhase * 2) * 0.0075 * ampScale;
 
-        if ((prevSinPhase < 0 && s >= 0) || (prevSinPhase > 0 && s <= 0)) {
+        if (horizSpeed > 0.45 && ((prevSinPhase < 0 && s >= 0) || (prevSinPhase > 0 && s <= 0))) {
           const isLeft = s >= 0;
           const surface = world.isOnDuckboard(pos.x, pos.z) && pos.y < -0.95 ? 'wood' : 'mud';
           audio.playFootstep(0.42 + (horizSpeed / 6.8) * 0.65, isLeft, surface);
         }
         prevSinPhase = s;
-      } else if (!isDead) {
-        const aimDamp = aimingNow ? 0.30 : 1.0;
-        const breathRate = 1.45 + effectiveExertion * 3.1;
-        const breathAmp = 0.0038 + effectiveExertion * 0.010;
-        bobY = Math.sin(elapsedSec * breathRate) * breathAmp * aimDamp;
-        bobPitch = Math.cos(elapsedSec * breathRate) * (0.0011 + effectiveExertion * 0.0045) * aimDamp;
       }
+
+      const breathRate = 1.45 + effectiveExertion * 3.1;
+      const breathAmp = (0.0036 + effectiveExertion * 0.009) * (1 - gaitBlend * 0.7);
+      const breathBobY = !isDead ? Math.sin(elapsedSec * breathRate) * breathAmp * aimDamp : 0;
+      const breathBobX = !isDead ? Math.sin(elapsedSec * (breathRate * 0.55)) * 0.0018 * (1 - gaitBlend * 0.7) * aimDamp : 0;
+      const breathBobPitch = !isDead
+        ? Math.cos(elapsedSec * breathRate) * (0.0012 + effectiveExertion * 0.004) * (1 - gaitBlend * 0.7) * aimDamp
+        : 0;
+
+      const bobY = walkBobY + breathBobY;
+      const bobX = walkBobX + breathBobX;
+      const bobRoll = walkBobRoll;
+      const bobPitch = walkBobPitch + breathBobPitch;
 
       if (!isDead) {
         // Trigger faster breathing promptly when starting sprint or recovering from exertion
@@ -902,14 +1022,40 @@ export function createPlayerController(
       landingDip += landingDipVel * clampedDt;
       impactBlur = Math.max(0, impactBlur - clampedDt * 2.8);
 
-      const recK = 165;
-      const recDamp = 17.5;
+      const recK = 148;
+      const recDamp = 13.6;
       recoilVelPitch += (-recK * recoilPitch - recDamp * recoilVelPitch) * clampedDt;
       recoilPitch += recoilVelPitch * clampedDt;
-      recoilVelYaw += (-recK * recoilYaw - recDamp * recoilVelYaw) * clampedDt;
+      recoilVelYaw += (-135 * recoilYaw - 12.8 * recoilVelYaw) * clampedDt;
       recoilYaw += recoilVelYaw * clampedDt;
-      recoilVelRoll += (-185 * recoilRoll - 19.5 * recoilVelRoll) * clampedDt;
+      recoilVelRoll += (-155 * recoilRoll - 13.8 * recoilVelRoll) * clampedDt;
       recoilRoll += recoilVelRoll * clampedDt;
+
+      // Active operator recoil recovery: fights muzzle climb between shots and returns aim to original point
+      if (recoilRecoveryDelay > 0) {
+        recoilRecoveryDelay = Math.max(0, recoilRecoveryDelay - clampedDt);
+      } else if (!isDead && (Math.abs(recoilClimbPitch) > 1e-5 || Math.abs(recoilClimbYaw) > 1e-5)) {
+        const recRate = aimingNow ? 9.8 : 5.8;
+        const alpha = 1 - Math.exp(-recRate * clampedDt);
+        let stepPitch = -recoilClimbPitch * alpha;
+        let stepYaw = -recoilClimbYaw * alpha;
+
+        const minSettle = 0.035 * clampedDt;
+        if (Math.abs(recoilClimbPitch) <= minSettle) {
+          stepPitch = -recoilClimbPitch;
+        } else if (Math.abs(stepPitch) < minSettle) {
+          stepPitch = Math.sign(-recoilClimbPitch) * minSettle;
+        }
+        if (Math.abs(recoilClimbYaw) <= minSettle) {
+          stepYaw = -recoilClimbYaw;
+        } else if (Math.abs(stepYaw) < minSettle) {
+          stepYaw = Math.sign(-recoilClimbYaw) * minSettle;
+        }
+
+        applyLookInput(stepYaw, stepPitch);
+        recoilClimbPitch += stepPitch;
+        recoilClimbYaw += stepYaw;
+      }
 
       // 5. Free-aim ADS/sprint transitions & chest-rig rotational inertia
       if (aimingNow) {
@@ -927,31 +1073,39 @@ export function createPlayerController(
         freeAimPitch *= sprintDecay;
       }
 
-      const rotSmooth = 1 - Math.exp(-42 * clampedDt);
-      smoothYaw += (targetYaw - smoothYaw) * rotSmooth;
-      smoothPitch += (targetPitch - smoothPitch) * rotSmooth;
-      smoothFreeYaw += (freeAimYaw - smoothFreeYaw) * rotSmooth;
-      smoothFreePitch += (freeAimPitch - smoothFreePitch) * rotSmooth;
+      const lookSmooth = 1 - Math.exp((aimingNow ? -24 : -18.5) * clampedDt);
+      const freeSmooth = 1 - Math.exp(-24 * clampedDt);
+      smoothYaw += (targetYaw - smoothYaw) * lookSmooth;
+      smoothPitch += (targetPitch - smoothPitch) * lookSmooth;
+      smoothFreeYaw += (freeAimYaw - smoothFreeYaw) * freeSmooth;
+      smoothFreePitch += (freeAimPitch - smoothFreePitch) * freeSmooth;
 
-      const yawRate = (smoothYaw - prevSmoothYaw) / Math.max(0.001, clampedDt);
+      const invDt = 1 / Math.max(0.001, clampedDt);
+      const yawRate = (smoothYaw - prevSmoothYaw) * invDt;
+      const pitchRate = (smoothPitch - prevSmoothPitch) * invDt;
       prevSmoothYaw = smoothYaw;
+      prevSmoothPitch = smoothPitch;
       latestYawRate = yawRate;
-      const turnRoll = Math.max(-0.055, Math.min(0.055, -yawRate * 0.014));
+      latestPitchRate = pitchRate;
+      const targetTurnRoll = Math.max(-0.055, Math.min(0.055, -yawRate * 0.014));
+      smoothTurnRoll += (targetTurnRoll - smoothTurnRoll) * (1 - Math.exp(-11 * clampedDt));
 
-      const leanRoll = -leanValue * 0.175;
+      const leanRoll = -leanValue * 0.24;
+      const leanDrop = -Math.abs(leanValue) * 0.045;
+      const strafeCamRoll = -latestStrafeSpeed * 0.0045;
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
       const sprintPitchTilt = stance === 'SPRINT' ? 0.022 : 0;
       const deadPitchTilt = isDead ? -0.22 : 0;
 
-      const camX = pos.x + Math.cos(smoothYaw) * (leanOffsetDist + bobX);
-      const camZ = pos.z - Math.sin(smoothYaw) * (leanOffsetDist + bobX);
-      const camY = pos.y + camMountY + bobY + landingDip;
+      const camX = pos.x + Math.cos(smoothYaw) * (smoothLeanOffset + bobX);
+      const camZ = pos.z - Math.sin(smoothYaw) * (smoothLeanOffset + bobX);
+      const camY = pos.y + camMountY + leanDrop + bobY + landingDip;
 
       camera.position.set(camX, camY, camZ);
       camera.rotation.set(
         smoothPitch + recoilPitch + bobPitch + sprintPitchTilt + deadPitchTilt - landingDip * 0.25,
         smoothYaw + recoilYaw,
-        bobRoll + turnRoll + leanRoll + slideRoll + deathFallRoll + recoilRoll
+        bobRoll + smoothTurnRoll + strafeCamRoll + leanRoll + slideRoll + deathFallRoll + recoilRoll
       );
       camera.computeWorldMatrix();
 
@@ -959,28 +1113,36 @@ export function createPlayerController(
       const speedFovBoost = stance === 'SPRINT' ? 6.5 : stance === 'SLIDE' ? 8.5 : 0;
       const baseFov = aimingNow ? optics.fovDegrees * 0.78 : optics.fovDegrees;
       const targetFovRad = ((baseFov + speedFovBoost) * Math.PI) / 180;
-      camera.fov += (targetFovRad - camera.fov) * (1 - Math.exp(-11 * clampedDt));
+      camera.fov += (targetFovRad - camera.fov) * (1 - Math.exp(-9.5 * clampedDt));
 
-      // Update tactical flashlight (follows weapon free-aim angle smoothly)
-      const camMat = camera.getWorldMatrix();
-      const flYaw = smoothFreeYaw * 0.88;
-      const flPitch = smoothFreePitch * 0.88;
-      const flCosP = Math.cos(flPitch);
-      const localFlashDir = new Vector3(
-        flCosP * Math.sin(flYaw),
-        -Math.sin(flPitch),
-        flCosP * Math.cos(flYaw)
-      );
-      const lookDir = Vector3.TransformNormal(localFlashDir, camMat).normalize();
-      smoothFlashDir.x += (lookDir.x - smoothFlashDir.x) * (1 - Math.exp(-18 * clampedDt));
-      smoothFlashDir.y += (lookDir.y - smoothFlashDir.y) * (1 - Math.exp(-18 * clampedDt));
-      smoothFlashDir.z += (lookDir.z - smoothFlashDir.z) * (1 - Math.exp(-18 * clampedDt));
-      flashlight.position.set(
-        camX + Math.cos(smoothYaw) * 0.16,
-        camY - 0.14,
-        camZ - Math.sin(smoothYaw) * 0.16
-      );
-      flashlight.direction.copyFrom(smoothFlashDir.normalize());
+      // Update tactical flashlight parameters (exact emitter pos & forward dir come from weapon tip / left-hand rig)
+      const isNight = optics.lightingPreset === 'night';
+      const tunnelDark = world.getTunnelDarkness(pos.x, pos.z, pos.y);
+      const darkBoost = isNight ? 1 : tunnelDark;
+      flashlight.angle = isNight ? 1.12 : 0.90 + 0.22 * darkBoost;
+      flashlight.exponent = isNight ? 3.8 : 6.4 - 2.6 * darkBoost;
+      flashlight.range = isNight ? 84 : 58 + 26 * darkBoost;
+      flashlight.intensity = flashlightOn && !isDead ? (isNight ? 132 : 62 + 68 * darkBoost) : 0;
+      if (hasRigFlashPose) {
+        flashlight.position.copyFrom(rigFlashPos);
+        flashlight.direction.copyFrom(rigFlashDir);
+      } else {
+        const camMat = camera.getWorldMatrix();
+        const flCosP = Math.cos(smoothFreePitch);
+        const localFlashDir = new Vector3(
+          flCosP * Math.sin(smoothFreeYaw),
+          -Math.sin(smoothFreePitch),
+          flCosP * Math.cos(smoothFreeYaw)
+        );
+        const lookDir = Vector3.TransformNormal(localFlashDir, camMat).normalize();
+        smoothFlashDir.copyFrom(lookDir);
+        flashlight.position.set(
+          camX + lookDir.x * 0.65,
+          camY - 0.14 + lookDir.y * 0.65,
+          camZ + lookDir.z * 0.65
+        );
+        flashlight.direction.copyFrom(smoothFlashDir);
+      }
 
       const headingDeg = (((smoothYaw * 180) / Math.PI) % 360 + 360) % 360;
       const sprintImpact = stance === 'SPRINT' ? 0.22 : stance === 'SLIDE' ? 0.45 : 0;
@@ -1027,6 +1189,8 @@ export function createPlayerController(
         freeAimYaw: smoothFreeYaw,
         freeAimPitch: smoothFreePitch,
         yawRate: latestYawRate,
+        pitchRate: latestPitchRate,
+        strafeSpeed: latestStrafeSpeed,
         speedMs: Math.hypot(vel.x, vel.z),
         stridePhase,
         isCrouching: effectiveCrouching,
@@ -1034,6 +1198,7 @@ export function createPlayerController(
         isAirborne: !grounded,
         leanValue,
         isAiming: !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled),
+        flashlightOn,
         isDead,
       };
     },

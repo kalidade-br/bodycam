@@ -26,6 +26,8 @@ interface MobileControlsProps {
 
 const JOYSTICK_RADIUS = 56;
 const DEADZONE = 0.12;
+const LEAN_TRAVEL = 46;
+const LEAN_DEADZONE = 0.08;
 
 export const MobileControls = memo(function MobileControls({
   controllerRef,
@@ -45,7 +47,14 @@ export const MobileControls = memo(function MobileControls({
 
   const lookPointerId = useRef<number | null>(null);
   const lastLookPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [leanToggle, setLeanToggle] = useState<-1 | 0 | 1>(0);
+
+  const leanTrackRef = useRef<HTMLDivElement | null>(null);
+  const leanKnobRef = useRef<HTMLDivElement | null>(null);
+  const leanFillLeftRef = useRef<HTMLDivElement | null>(null);
+  const leanFillRightRef = useRef<HTMLDivElement | null>(null);
+  const leanCenterXRef = useRef<number | null>(null);
+  const leanPointerId = useRef<number | null>(null);
+  const [isLeaning, setIsLeaning] = useState(false);
 
   const updateJoystick = (clientX: number, clientY: number) => {
     let center = stickCenterRef.current;
@@ -143,10 +152,72 @@ export const MobileControls = memo(function MobileControls({
     lookPointerId.current = null;
   };
 
-  const handleToggleLean = (dir: -1 | 1) => {
-    const next: -1 | 0 | 1 = leanToggle === dir ? 0 : dir;
-    setLeanToggle(next);
-    controllerRef.current?.setVirtualInput({ lean: next });
+  const updateLeanStick = (clientX: number) => {
+    let centerX = leanCenterXRef.current;
+    if (centerX === null) {
+      const el = leanTrackRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      centerX = rect.left + rect.width / 2;
+      leanCenterXRef.current = centerX;
+    }
+
+    const dx = Math.max(-LEAN_TRAVEL, Math.min(LEAN_TRAVEL, clientX - centerX));
+    if (leanKnobRef.current) {
+      leanKnobRef.current.style.transform = `translate3d(${dx}px, 0px, 0)`;
+    }
+
+    const raw = dx / LEAN_TRAVEL;
+    const absRaw = Math.abs(raw);
+    let lean = 0;
+    if (absRaw > LEAN_DEADZONE) {
+      const t = (absRaw - LEAN_DEADZONE) / (1 - LEAN_DEADZONE);
+      lean = Math.sign(raw) * (t * 0.72 + t * t * 0.28);
+    }
+
+    if (leanFillLeftRef.current) {
+      leanFillLeftRef.current.style.width = lean < -0.02 ? `${Math.abs(lean) * 50}%` : '0%';
+    }
+    if (leanFillRightRef.current) {
+      leanFillRightRef.current.style.width = lean > 0.02 ? `${lean * 50}%` : '0%';
+    }
+
+    controllerRef.current?.setVirtualInput({ lean });
+  };
+
+  const resetLeanStick = () => {
+    leanPointerId.current = null;
+    leanCenterXRef.current = null;
+    setIsLeaning(false);
+    if (leanKnobRef.current) {
+      leanKnobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
+    }
+    if (leanFillLeftRef.current) leanFillLeftRef.current.style.width = '0%';
+    if (leanFillRightRef.current) leanFillRightRef.current.style.width = '0%';
+    controllerRef.current?.setVirtualInput({ lean: 0 });
+  };
+
+  const handleLeanPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (leanPointerId.current !== null) return;
+    leanPointerId.current = e.pointerId;
+    const rect = e.currentTarget.getBoundingClientRect();
+    leanCenterXRef.current = rect.left + rect.width / 2;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsLeaning(true);
+    updateLeanStick(e.clientX);
+  };
+
+  const handleLeanPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== leanPointerId.current) return;
+    e.stopPropagation();
+    updateLeanStick(e.clientX);
+  };
+
+  const handleLeanPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerId !== leanPointerId.current) return;
+    e.stopPropagation();
+    resetLeanStick();
   };
 
   return (
@@ -263,24 +334,8 @@ export const MobileControls = memo(function MobileControls({
           </button>
         </div>
 
-        {/* Middle Row: Lean L / Light / Lean R */}
+        {/* Middle Row: Light + Spring-Return Analog Lean Slider */}
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              handleToggleLean(-1);
-            }}
-            aria-label="Lean Left"
-            className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center active:scale-95 transition-transform cursor-pointer ${
-              leanToggle === -1
-                ? 'bg-amber-400/32 border-amber-400 text-amber-300'
-                : 'bg-black/70 border-white/15 text-zinc-200'
-            }`}
-          >
-            <ChevronLeft className="w-5 h-5" />
-          </button>
-
           <button
             type="button"
             onPointerDown={(e) => {
@@ -297,21 +352,46 @@ export const MobileControls = memo(function MobileControls({
             <Flashlight className="w-4 h-4" />
           </button>
 
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              handleToggleLean(1);
-            }}
-            aria-label="Lean Right"
-            className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center active:scale-95 transition-transform cursor-pointer ${
-              leanToggle === 1
-                ? 'bg-amber-400/32 border-amber-400 text-amber-300'
-                : 'bg-black/70 border-white/15 text-zinc-200'
+          <div
+            ref={leanTrackRef}
+            onPointerDown={handleLeanPointerDown}
+            onPointerMove={handleLeanPointerMove}
+            onPointerUp={handleLeanPointerUp}
+            onPointerCancel={handleLeanPointerUp}
+            onLostPointerCapture={handleLeanPointerUp}
+            aria-label="Analog Lean Slider"
+            className={`relative w-[136px] h-[44px] rounded-xl border flex items-center justify-center overflow-hidden touch-none cursor-ew-resize transition-colors ${
+              isLeaning
+                ? 'border-amber-400/80 bg-black/82'
+                : 'border-white/20 bg-black/70'
             }`}
           >
-            <ChevronRight className="w-5 h-5" />
-          </button>
+            {/* Proportional left/right tilt fill bars */}
+            <div
+              ref={leanFillLeftRef}
+              className="absolute right-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
+              style={{ width: '0%' }}
+            />
+            <div
+              ref={leanFillRightRef}
+              className="absolute left-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
+              style={{ width: '0%' }}
+            />
+            <div className="absolute inset-y-2 left-1/2 w-px bg-white/18 pointer-events-none" />
+            <ChevronLeft className="absolute left-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
+            <ChevronRight className="absolute right-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
+            <div
+              ref={leanKnobRef}
+              className={`relative z-10 w-9 h-7 rounded-lg border flex items-center justify-center pointer-events-none will-change-transform ${
+                isLeaning
+                  ? 'bg-amber-400/50 border-amber-300 text-amber-100 transition-none'
+                  : 'bg-white/25 border-white/50 text-zinc-200 transition-transform duration-150 ease-out'
+              }`}
+              style={{ transform: 'translate3d(0px, 0px, 0)' }}
+            >
+              <span className="text-[8px] font-mono font-semibold tracking-wider">LEAN</span>
+            </div>
+          </div>
         </div>
 
         {/* Bottom Row: Reload + Crouch/Slide + Jump */}

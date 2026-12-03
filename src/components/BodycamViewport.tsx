@@ -40,6 +40,7 @@ export function BodycamViewport({
   const soldierSystemRef = useRef<SoldierSystemHandle | null>(null);
   const engineRef = useRef<Engine | null>(null);
   const audioRef = useRef<ProceduralAudio | null>(null);
+  const prevLightingPresetRef = useRef(optics.lightingPreset);
 
   useEffect(() => {
     onSoldierLoadStateRef.current = onSoldierLoadState;
@@ -56,8 +57,13 @@ export function BodycamViewport({
 
   useEffect(() => {
     opticsRef.current = optics;
+    const prevPreset = prevLightingPresetRef.current;
+    prevLightingPresetRef.current = optics.lightingPreset;
     if (worldRef.current) {
       worldRef.current.applyLightingPreset(optics.lightingPreset);
+    }
+    if (optics.lightingPreset === 'night' && prevPreset !== 'night') {
+      playerRef.current?.setFlashlight(true);
     }
     if (engineRef.current) {
       engineRef.current.setHardwareScalingLevel(1 / optics.resolutionScale);
@@ -67,12 +73,16 @@ export function BodycamViewport({
     }
     if (soldierSystemRef.current) {
       soldierSystemRef.current.setSelection(optics.selectedWeapon);
+      soldierSystemRef.current.setNightMode(optics.lightingPreset === 'night');
     }
   }, [optics]);
 
   useEffect(() => {
     if (resetSignal > 0) {
       playerRef.current?.resetPosition();
+      if (opticsRef.current.lightingPreset === 'night') {
+        playerRef.current?.setFlashlight(true);
+      }
       soldierSystemRef.current?.resetCombat();
     }
   }, [resetSignal]);
@@ -139,9 +149,14 @@ export function BodycamViewport({
         onPlayerSuppression: (amount) => player.applySuppression(amount),
         onPlayerRecoil: (pitchKick, yawKick, rollKick, climbFraction) =>
           player.addWeaponRecoil(pitchKick, yawKick, rollKick, climbFraction),
+        onPlayerFlashlightPose: (pos, dir) => player.setFlashlightTransform(pos, dir),
       }
     );
+    soldierSystem.setNightMode(opticsRef.current.lightingPreset === 'night');
     soldierSystemRef.current = soldierSystem;
+    if (opticsRef.current.lightingPreset === 'night') {
+      player.setFlashlight(true);
+    }
     player.setReloadHandler(() => soldierSystem.triggerReload());
 
     const postProcess = createBodycamPostProcess(player.camera, scene, opticsRef.current);

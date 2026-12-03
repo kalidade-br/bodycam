@@ -32,7 +32,7 @@ const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
   { keys: 'Left Stick', action: 'Walk (Push Up Further to Sprint)' },
   { keys: 'Right Screen', action: 'Drag Anywhere to Look' },
   { keys: 'Crouch', action: 'Toggle Crouch (or Slide on Sprint)' },
-  { keys: '< / >', action: 'Toggle Lean Left / Right' },
+  { keys: '< LEAN >', action: 'Drag Analog Lean (Auto-Return)' },
   { keys: 'AK / GLOCK', action: 'Switch Held Weapon' },
   { keys: 'Reload', action: 'Reload Weapon' },
   { keys: 'Jump', action: 'Jump / Climb Barriers' },

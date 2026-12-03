@@ -5,6 +5,7 @@ import {
   Constants,
   DirectionalLight,
   DynamicTexture,
+  Engine,
   HemisphericLight,
   Mesh,
   MeshBuilder,
@@ -15,6 +16,7 @@ import {
   RenderTargetTexture,
   Scene,
   ShadowGenerator,
+  StandardMaterial,
   Texture,
   Vector3,
   VertexData,
@@ -35,6 +37,8 @@ export interface TrenchWorld {
   getGroundHeight: (x: number, z: number) => number;
   raycast: (origin: Vector3, dir: Vector3, maxDist: number) => number | null;
   isOnDuckboard: (x: number, z: number) => boolean;
+  getTunnelDarkness: (x: number, z: number, y?: number) => number;
+  setOutdoorLightsExcluded: (meshes: AbstractMesh[], excluded: boolean) => void;
   addShadowCaster: (mesh: AbstractMesh) => void;
   removeShadowCaster: (mesh: AbstractMesh) => void;
   update: (elapsedSec: number) => void;
@@ -50,6 +54,7 @@ interface TrenchSegment {
   halfWidth: number;
   depth: number;
   hasDuckboard?: boolean;
+  isUnderground?: boolean;
 }
 
 interface CraterDef {
@@ -537,15 +542,25 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     { ax: -18, az: 40, bx: -6, bz: 37, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
     { ax: -6, az: 37, bx: 7, bz: 41, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
     { ax: 7, az: 41, bx: 22, bz: 38, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
+
+    // Pitch-Black Crouch-Only Underground Trench (Z-bend connecting Frontline x:6.5 to Rear Support x:6.5)
+    { ax: 6.5, az: -1.1, bx: 6.5, bz: -5.8, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
+    { ax: 6.5, az: -5.8, bx: 3.6, bz: -5.8, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
+    { ax: 3.6, az: -5.8, bx: 3.6, bz: -12.4, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
+    { ax: 3.6, az: -12.4, bx: 6.5, bz: -12.4, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
+    { ax: 6.5, az: -12.4, bx: 6.5, bz: -17.0, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
   ];
 
-  // Wide gentle trench exit slopes (so exiting to No Man's Land is 100% smooth)
+  // Wide gentle trench exit slopes (so exiting to No Man's Land & entering underground sap is smooth)
   const ramps: RampCut[] = [
     { ax: -2.0, az: 16.5, bx: -3.0, bz: 22.5, halfWidth: 1.25, startY: -1.38, endY: 0.04 },
     { ax: 16.5, az: 20.5, bx: 14.5, bz: 25.5, halfWidth: 1.25, startY: -1.36, endY: 0.04 },
     { ax: -18, az: 4, bx: -22, bz: 10, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
     { ax: 7, az: 41, bx: 7, bz: 35.0, halfWidth: 1.25, startY: -1.48, endY: 0.04 },
     { ax: 18, az: -18, bx: 23.5, bz: -18, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
+    // Underground tunnel portal ramps (-1.55m trench floor <-> -2.15m subterranean floor)
+    { ax: 6.5, az: -0.4, bx: 6.5, bz: -2.2, halfWidth: 0.96, startY: -1.55, endY: -2.15 },
+    { ax: 6.5, az: -15.8, bx: 6.5, bz: -17.7, halfWidth: 0.96, startY: -2.15, endY: -1.55 },
   ];
 
   // Shell craters across No Man's Land (selected deep ones have muddy rainwater puddles)
@@ -1082,6 +1097,214 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   bunkerLight.range = 14;
   bunkerLight.intensity = 5;
 
+  // 6b. Pitch-Black Crouch-Only Underground Trench (Sealed Blackout Interior + Exterior Earth Mound)
+  const tunnelDirtMat = new PBRMaterial('tunnelDirtMat', scene);
+  tunnelDirtMat.albedoTexture = mudAlbedo;
+  tunnelDirtMat.albedoColor = new Color3(0.42, 0.38, 0.34);
+  tunnelDirtMat.bumpTexture = groundBump;
+  tunnelDirtMat.bumpTexture.level = 0.75;
+  tunnelDirtMat.metallic = 0.02;
+  tunnelDirtMat.roughness = 0.90;
+  tunnelDirtMat.environmentIntensity = 0.0;
+  tunnelDirtMat.fogEnabled = false;
+
+  const tunnelWoodMat = new PBRMaterial('tunnelWoodMat', scene);
+  tunnelWoodMat.albedoTexture = woodMat.albedoTexture;
+  tunnelWoodMat.albedoColor = new Color3(0.54, 0.48, 0.42);
+  tunnelWoodMat.metallic = 0.02;
+  tunnelWoodMat.roughness = 0.92;
+  tunnelWoodMat.environmentIntensity = 0.0;
+  tunnelWoodMat.fogEnabled = false;
+
+  const tunnelIronMat = new PBRMaterial('tunnelIronMat', scene);
+  tunnelIronMat.albedoTexture = corrugatedMat.albedoTexture;
+  tunnelIronMat.albedoColor = new Color3(0.44, 0.42, 0.40);
+  tunnelIronMat.metallic = 0.50;
+  tunnelIronMat.roughness = 0.72;
+  tunnelIronMat.environmentIntensity = 0.0;
+  tunnelIronMat.fogEnabled = false;
+
+  const outdoorLightExcludedSet = new Set<AbstractMesh>();
+  const setOutdoorLightsExcluded = (meshes: AbstractMesh[], excluded: boolean) => {
+    for (let i = 0; i < meshes.length; i++) {
+      const m = meshes[i];
+      if (excluded) {
+        if (!outdoorLightExcludedSet.has(m)) {
+          outdoorLightExcludedSet.add(m);
+          hemiLight.excludedMeshes.push(m);
+          sunLight.excludedMeshes.push(m);
+          bunkerLight.excludedMeshes.push(m);
+        }
+      } else if (outdoorLightExcludedSet.has(m)) {
+        outdoorLightExcludedSet.delete(m);
+        const hi = hemiLight.excludedMeshes.indexOf(m);
+        if (hi >= 0) hemiLight.excludedMeshes.splice(hi, 1);
+        const si = sunLight.excludedMeshes.indexOf(m);
+        if (si >= 0) sunLight.excludedMeshes.splice(si, 1);
+        const bi = bunkerLight.excludedMeshes.indexOf(m);
+        if (bi >= 0) bunkerLight.excludedMeshes.splice(bi, 1);
+      }
+    }
+  };
+
+  const tunnelDirtParts: Mesh[] = [];
+  const tunnelWoodParts: Mesh[] = [];
+  const tunnelIronParts: Mesh[] = [];
+  const tunnelOutdoorSandParts: Mesh[] = [];
+  const tunnelOutdoorWoodParts: Mesh[] = [];
+  let tunSeq = 0;
+
+  const addTunnelColliderOnly = (w: number, h: number, d: number, x: number, yCenter: number, z: number) => {
+    colliders.push({
+      minX: x - w / 2,
+      maxX: x + w / 2,
+      minY: yCenter - h / 2,
+      maxY: yCenter + h / 2,
+      minZ: z - d / 2,
+      maxZ: z + d / 2,
+    });
+  };
+
+  const pushPart = (
+    collector: Mesh[],
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    yCenter: number,
+    z: number,
+    withCollider = false
+  ) => {
+    const b = MeshBuilder.CreateBox(`tun_${tunSeq++}`, { width: w, height: h, depth: d }, scene);
+    b.position.set(x, yCenter, z);
+    b.computeWorldMatrix(true);
+    collector.push(b);
+    if (withCollider) {
+      addTunnelColliderOnly(w, h, d, x, yCenter, z);
+    }
+  };
+
+  // Subterranean blackout walls (y: -2.35..-0.61, clear interior width 1.68m along every dogleg)
+  pushPart(tunnelIronParts, 0.36, 1.74, 5.29, 7.52, -1.48, -4.195, true); // North Branch East
+  pushPart(tunnelIronParts, 0.36, 1.74, 3.41, 5.48, -1.48, -3.255, true); // North Branch West
+  pushPart(tunnelIronParts, 3.08, 1.74, 0.36, 4.12, -1.48, -4.78, true); // Upper Dogleg North
+  pushPart(tunnelIronParts, 3.26, 1.74, 0.36, 6.07, -1.48, -6.82, true); // Upper Dogleg South
+  pushPart(tunnelIronParts, 0.36, 1.74, 9.00, 2.58, -1.48, -9.10, true); // Central Chamber West
+  pushPart(tunnelIronParts, 0.36, 1.74, 4.92, 4.62, -1.48, -9.10, true); // Central Chamber East
+  pushPart(tunnelIronParts, 3.26, 1.74, 0.36, 6.07, -1.48, -11.38, true); // Lower Dogleg North
+  pushPart(tunnelIronParts, 3.08, 1.74, 0.36, 4.12, -1.48, -13.42, true); // Lower Dogleg South
+  pushPart(tunnelIronParts, 0.36, 1.74, 3.41, 5.48, -1.48, -14.945, true); // South Branch West
+  pushPart(tunnelIronParts, 0.36, 1.74, 5.45, 7.52, -1.48, -13.925, true); // South Branch East
+
+  // Blackout mud floor slabs (visual cap just above terrain -2.15m so fog/hemi never lights the floor)
+  pushPart(tunnelDirtParts, 1.88, 0.04, 3.90, 6.50, -2.155, -4.15, false);
+  pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -5.80, false);
+  pushPart(tunnelDirtParts, 1.88, 0.04, 8.20, 3.60, -2.155, -9.10, false);
+  pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -12.40, false);
+  pushPart(tunnelDirtParts, 1.88, 0.04, 3.90, 6.50, -2.155, -13.95, false);
+
+  // Dark timber shoring ribs & low plank ceiling (minY = -0.72 -> 1.43m crouch-only headroom)
+  pushPart(tunnelWoodParts, 2.75, 0.14, 4.50, 6.50, -0.65, -4.90, false);
+  pushPart(tunnelWoodParts, 5.20, 0.14, 2.75, 5.05, -0.65, -5.80, false);
+  pushPart(tunnelWoodParts, 2.75, 0.14, 9.20, 3.60, -0.65, -9.10, false);
+  pushPart(tunnelWoodParts, 5.20, 0.14, 2.75, 5.05, -0.65, -12.40, false);
+  pushPart(tunnelWoodParts, 2.75, 0.14, 4.50, 6.50, -0.65, -13.30, false);
+
+  // Stepped ceiling colliders (blocks standing 1.80m at portal while giving smooth crouch clearance)
+  addTunnelColliderOnly(2.60, 0.70, 0.55, 6.50, -0.09, -1.825); // North Portal Lintel 1 (minY=-0.44)
+  addTunnelColliderOnly(2.60, 0.76, 0.55, 6.50, -0.20, -2.375); // North Portal Lintel 2 (minY=-0.58)
+  addTunnelColliderOnly(2.90, 0.90, 4.55, 6.50, -0.27, -4.925); // North Branch Roof (minY=-0.72)
+  addTunnelColliderOnly(5.40, 0.90, 2.90, 5.05, -0.27, -5.80);  // Upper Dogleg Roof
+  addTunnelColliderOnly(2.90, 0.90, 9.40, 3.60, -0.27, -9.10);  // Central Chamber Roof
+  addTunnelColliderOnly(5.40, 0.90, 2.90, 5.05, -0.27, -12.40); // Lower Dogleg Roof
+  addTunnelColliderOnly(2.90, 0.90, 4.55, 6.50, -0.27, -13.275); // South Branch Roof
+  addTunnelColliderOnly(2.60, 0.76, 0.55, 6.50, -0.20, -15.825); // South Portal Lintel 2 (minY=-0.58)
+  addTunnelColliderOnly(2.60, 0.70, 0.55, 6.50, -0.09, -16.375); // South Portal Lintel 1 (minY=-0.44)
+
+  // Blackout portal ceiling steps & side cheek fillers (unlit interior underside on the entry ramps)
+  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -1.85, false);
+  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -2.40, false);
+  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -16.35, false);
+  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -15.80, false);
+  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -2.00, true);
+  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -2.00, true);
+  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -16.20, true);
+  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -16.20, true);
+
+  // Dark interior floor duckboard ties & vertical shoring frames inside the tunnel
+  const ribPositions: Array<[number, number, number]> = [
+    [6.50, -2.75, 0],
+    [6.50, -4.15, 0],
+    [5.05, -5.80, Math.PI / 2],
+    [3.60, -6.90, 0],
+    [3.60, -8.40, 0],
+    [3.60, -9.90, 0],
+    [3.60, -11.40, 0],
+    [5.05, -12.40, Math.PI / 2],
+    [6.50, -14.05, 0],
+    [6.50, -15.45, 0],
+  ];
+  ribPositions.forEach(([rx, rz, rotY]) => {
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+    for (const s of [-0.78, 0.78]) {
+      const p = MeshBuilder.CreateBox(`tunPost_${tunSeq++}`, { width: 0.14, height: 1.46, depth: 0.14 }, scene);
+      p.position.set(rx + cosR * s, -1.43, rz - sinR * s);
+      p.rotation.y = rotY;
+      p.computeWorldMatrix(true);
+      tunnelWoodParts.push(p);
+    }
+    const cap = MeshBuilder.CreateBox(`tunCap_${tunSeq++}`, { width: 1.72, height: 0.14, depth: 0.16 }, scene);
+    cap.position.set(rx, -0.74, rz);
+    cap.rotation.y = rotY;
+    cap.computeWorldMatrix(true);
+    tunnelWoodParts.push(cap);
+
+    const tie = MeshBuilder.CreateBox(`tunTie_${tunSeq++}`, { width: 1.15, height: 0.04, depth: 0.24 }, scene);
+    tie.position.set(rx, -2.12, rz);
+    tie.rotation.y = rotY;
+    tie.computeWorldMatrix(true);
+    tunnelWoodParts.push(tie);
+  });
+
+  // Exterior earth-and-sandbag bunker roof mound (walkable from surface, seals any light seams)
+  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 5.80, 6.50, 0.01, -4.55, false);
+  pushPart(tunnelOutdoorSandParts, 5.70, 0.34, 3.10, 5.05, 0.01, -5.80, false);
+  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 9.60, 3.60, 0.01, -9.10, false);
+  pushPart(tunnelOutdoorSandParts, 5.70, 0.34, 3.10, 5.05, 0.01, -12.40, false);
+  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 5.80, 6.50, 0.01, -13.65, false);
+
+  // Weathered outdoor timber entrance portal frames + sandbag lintel caps at North (-1.55) & South (-16.65)
+  [-1.55, -16.65].forEach((pz) => {
+    pushPart(tunnelOutdoorWoodParts, 0.18, 1.55, 0.22, 5.56, -1.05, pz, false);
+    pushPart(tunnelOutdoorWoodParts, 0.18, 1.55, 0.22, 7.44, -1.05, pz, false);
+    pushPart(tunnelOutdoorWoodParts, 2.24, 0.26, 0.28, 6.50, -0.32, pz, false);
+    pushPart(tunnelOutdoorSandParts, 2.50, 0.34, 0.65, 6.50, 0.02, pz + (pz > -9 ? -0.15 : 0.15), false);
+  });
+
+  const finalizeTunnelMesh = (parts: Mesh[], name: string, mat: PBRMaterial, blackout: boolean) => {
+    if (parts.length === 0) return;
+    const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
+    merged.name = name;
+    merged.material = mat;
+    merged.isPickable = false;
+    merged.receiveShadows = !blackout;
+    merged.doNotSyncBoundingInfo = true;
+    merged.freezeWorldMatrix();
+    if (blackout) {
+      setOutdoorLightsExcluded([merged], true);
+    } else {
+      shadowGen.addShadowCaster(merged, false);
+    }
+    disposableNodes.push(merged);
+  };
+
+  finalizeTunnelMesh(tunnelDirtParts, 'tunnelFloorMerged', tunnelDirtMat, true);
+  finalizeTunnelMesh(tunnelWoodParts, 'tunnelTimberMerged', tunnelWoodMat, true);
+  finalizeTunnelMesh(tunnelIronParts, 'tunnelWallsMerged', tunnelIronMat, true);
+  finalizeTunnelMesh(tunnelOutdoorSandParts, 'tunnelRoofMoundMerged', sandbagMat, false);
+  finalizeTunnelMesh(tunnelOutdoorWoodParts, 'tunnelPortalsMerged', woodMat, false);
+
   // 7. Grounded Sandbag Firing Positions (Merged into 1 static mesh + colliders)
   const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
     { x: -12, z: 3.3, rotY: 0.2, rows: 3 },
@@ -1353,6 +1576,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const grassParts: Mesh[] = [];
   let tuftIdx = 0;
   for (const seg of trenches) {
+    if (seg.isUnderground) continue;
     const dx = seg.bx - seg.ax;
     const dz = seg.bz - seg.az;
     const len = Math.hypot(dx, dz);
@@ -1458,26 +1682,115 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ashParticles.color2 = new Color4(0.62, 0.60, 0.56, 0.18);
   ashParticles.start();
 
+  // 14. Moon Disc & Atmospheric Moonlight Halo for Night Ops
+  const moonTex = new DynamicTexture('nightMoonTex', { width: 128, height: 128 }, scene, true);
+  moonTex.hasAlpha = true;
+  const mctx = moonTex.getContext() as unknown as CanvasRenderingContext2D;
+  mctx.clearRect(0, 0, 128, 128);
+  const mGrad = mctx.createRadialGradient(64, 64, 4, 64, 64, 60);
+  mGrad.addColorStop(0, 'rgba(232, 242, 255, 1.0)');
+  mGrad.addColorStop(0.76, 'rgba(205, 224, 252, 0.96)');
+  mGrad.addColorStop(0.92, 'rgba(170, 200, 245, 0.45)');
+  mGrad.addColorStop(1, 'rgba(140, 180, 240, 0.0)');
+  mctx.fillStyle = mGrad;
+  mctx.beginPath();
+  mctx.arc(64, 64, 60, 0, Math.PI * 2);
+  mctx.fill();
+  // Subtle lunar maria craters
+  mctx.fillStyle = 'rgba(128, 146, 178, 0.22)';
+  [
+    [52, 48, 14],
+    [76, 56, 11],
+    [58, 76, 16],
+    [42, 66, 8],
+  ].forEach(([cx, cy, cr]) => {
+    mctx.beginPath();
+    mctx.arc(cx, cy, cr, 0, Math.PI * 2);
+    mctx.fill();
+  });
+  moonTex.update(false);
+
+  const moonMat = new StandardMaterial('nightMoonMat', scene);
+  moonMat.emissiveTexture = moonTex;
+  moonMat.opacityTexture = moonTex;
+  moonMat.emissiveColor = new Color3(0.84, 0.91, 1.0);
+  moonMat.disableLighting = true;
+  moonMat.fogEnabled = false;
+  moonMat.backFaceCulling = false;
+
+  const moonDir = new Vector3(-0.35, 0.82, 0.45).normalize();
+  const moonDisc = MeshBuilder.CreateDisc('nightMoonDisc', { radius: 7.5, tessellation: 24 }, scene);
+  moonDisc.position = moonDir.scale(155);
+  moonDisc.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  moonDisc.material = moonMat;
+  moonDisc.isPickable = false;
+  moonDisc.isVisible = false;
+  disposableNodes.push(moonDisc);
+
+  const moonHaloTex = new DynamicTexture('nightMoonHaloTex', { width: 128, height: 128 }, scene, true);
+  moonHaloTex.hasAlpha = true;
+  const hctx = moonHaloTex.getContext() as unknown as CanvasRenderingContext2D;
+  const hGrad = hctx.createRadialGradient(64, 64, 2, 64, 64, 64);
+  hGrad.addColorStop(0, 'rgba(155, 190, 245, 0.42)');
+  hGrad.addColorStop(0.35, 'rgba(110, 150, 215, 0.16)');
+  hGrad.addColorStop(0.75, 'rgba(70, 110, 180, 0.04)');
+  hGrad.addColorStop(1, 'rgba(40, 70, 140, 0.0)');
+  hctx.fillStyle = hGrad;
+  hctx.fillRect(0, 0, 128, 128);
+  moonHaloTex.update(false);
+
+  const moonHaloMat = new StandardMaterial('nightMoonHaloMat', scene);
+  moonHaloMat.emissiveTexture = moonHaloTex;
+  moonHaloMat.opacityTexture = moonHaloTex;
+  moonHaloMat.emissiveColor = new Color3(0.56, 0.72, 1.0);
+  moonHaloMat.alphaMode = Engine.ALPHA_ADD;
+  moonHaloMat.disableLighting = true;
+  moonHaloMat.fogEnabled = false;
+  moonHaloMat.disableDepthWrite = true;
+  moonHaloMat.backFaceCulling = false;
+
+  const moonHalo = MeshBuilder.CreateDisc('nightMoonHalo', { radius: 26, tessellation: 24 }, scene);
+  moonHalo.position = moonDir.scale(156);
+  moonHalo.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  moonHalo.material = moonHaloMat;
+  moonHalo.isPickable = false;
+  moonHalo.isVisible = false;
+  disposableNodes.push(moonHalo);
+
+  // Allow up to 10 lights (moon, hemi, bunker, player flashlight, muzzle flash, enemy flashlights)
+  // before freezing static world materials
+  const staticWorldMats = [
+    terrainMat,
+    skirtMat,
+    woodMat,
+    barkMat,
+    sandbagMat,
+    brickMat,
+    corrugatedMat,
+    rustySteelMat,
+    crateMat,
+    puddleMat,
+    dryGrassMat,
+    tunnelDirtMat,
+    tunnelWoodMat,
+    tunnelIronMat,
+  ];
+  staticWorldMats.forEach((m) => {
+    m.maxSimultaneousLights = 10;
+  });
+
   // Freeze static prop & terrain materials once shaders are compiled
   scene.executeWhenReady(() => {
-    [
-      terrainMat,
-      skirtMat,
-      woodMat,
-      barkMat,
-      sandbagMat,
-      brickMat,
-      corrugatedMat,
-      rustySteelMat,
-      crateMat,
-      puddleMat,
-      dryGrassMat,
-    ].forEach((m) => m.freeze());
+    staticWorldMats.forEach((m) => m.freeze());
   });
 
   scene.fogMode = Scene.FOGMODE_EXP2;
 
   const applyLightingPreset = (preset: LightingPreset) => {
+    const isNight = preset === 'night';
+    moonDisc.isVisible = isNight;
+    moonHalo.isVisible = isNight;
+
     if (preset === 'overcast') {
       // Bleak, hazy, tense frontline overcast daylight with dense distant mist
       scene.clearColor = new Color4(0.74, 0.77, 0.80, 1.0);
@@ -1491,6 +1804,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       sunLight.direction = new Vector3(-0.55, -0.74, 0.38).normalize();
       scene.environmentIntensity = 0.42;
       baseBunkerIntensity = 5;
+      bunkerLampMat.emissiveColor = new Color3(0.9, 0.5, 0.14);
     } else if (preset === 'dusk') {
       scene.clearColor = new Color4(0.28, 0.23, 0.22, 1.0);
       scene.fogColor = new Color3(0.30, 0.24, 0.23);
@@ -1503,18 +1817,21 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       sunLight.direction = new Vector3(-0.78, -0.26, 0.56).normalize();
       scene.environmentIntensity = 0.28;
       baseBunkerIntensity = 11;
+      bunkerLampMat.emissiveColor = new Color3(1.0, 0.58, 0.18);
     } else {
-      scene.clearColor = new Color4(0.025, 0.032, 0.045, 1.0);
-      scene.fogColor = new Color3(0.025, 0.032, 0.045);
-      scene.fogDensity = 0.034;
-      hemiLight.intensity = 0.11;
-      hemiLight.diffuse = new Color3(0.22, 0.28, 0.42);
-      hemiLight.groundColor = new Color3(0.03, 0.03, 0.04);
-      sunLight.intensity = 0.18;
-      sunLight.diffuse = new Color3(0.40, 0.52, 0.76);
+      // Pitch-dark Night Ops: cold moonlight + dark mist, requiring tactical flashlights
+      scene.clearColor = new Color4(0.006, 0.009, 0.017, 1.0);
+      scene.fogColor = new Color3(0.007, 0.011, 0.020);
+      scene.fogDensity = 0.044;
+      hemiLight.intensity = 0.022;
+      hemiLight.diffuse = new Color3(0.14, 0.20, 0.36);
+      hemiLight.groundColor = new Color3(0.008, 0.010, 0.016);
+      sunLight.intensity = 0.22;
+      sunLight.diffuse = new Color3(0.44, 0.58, 0.90);
       sunLight.direction = new Vector3(0.35, -0.82, -0.45).normalize();
-      scene.environmentIntensity = 0.08;
-      baseBunkerIntensity = 16;
+      scene.environmentIntensity = 0.018;
+      baseBunkerIntensity = 1.4;
+      bunkerLampMat.emissiveColor = new Color3(0.35, 0.18, 0.05);
     }
   };
 
@@ -1611,11 +1928,26 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return hitFound ? bestT : null;
   };
 
+  const getTunnelDarkness = (x: number, z: number, y?: number): number => {
+    if (y !== undefined && y > -0.75) return 0;
+    // Deep pitch-black dogleg & central chamber
+    if (x >= 2.5 && x <= 4.7 && z >= -13.5 && z <= -4.7) return 1;
+    if (x >= 4.4 && x <= 7.6 && ((z >= -6.9 && z <= -4.7) || (z >= -13.5 && z <= -11.3))) return 1;
+    if (x >= 5.4 && x <= 7.6) {
+      if (z <= -2.35 && z >= -15.75) return 1;
+      if (z > -2.35 && z < -1.45) return (-1.45 - z) / 0.90;
+      if (z < -15.75 && z > -16.65) return (z - -16.65) / 0.90;
+    }
+    return 0;
+  };
+
   return {
     colliders,
     getGroundHeight,
     raycast,
     isOnDuckboard,
+    getTunnelDarkness,
+    setOutdoorLightsExcluded,
     addShadowCaster(mesh: AbstractMesh) {
       shadowGen.addShadowCaster(mesh, false);
     },
@@ -1640,6 +1972,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       mudAlbedo.dispose();
       groundBump.dispose();
       mudBump.dispose();
+      moonTex.dispose();
+      moonMat.dispose();
+      moonHaloTex.dispose();
+      moonHaloMat.dispose();
       disposableNodes.forEach((m) => m.dispose());
     },
   };

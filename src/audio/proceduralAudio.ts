@@ -479,54 +479,186 @@ export class ProceduralAudio {
     osc.stop(now + 0.025);
   }
 
-  public playReloadStage(stage: 'magOut' | 'magIn' | 'boltRack'): void {
+  public playReloadStage(
+    stage:
+      | 'magCatch'
+      | 'magOut'
+      | 'magDrop'
+      | 'magFumble'
+      | 'magIn'
+      | 'magTap'
+      | 'boltPull'
+      | 'boltRack'
+  ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
 
+    if (stage === 'magDrop') {
+      // Double-bounce empty magazine clatter on ground (hollow polymer + steel feed-lip ring)
+      [
+        { t: 0, amp: 1.0, pitch: 1.0 },
+        { t: 0.088 + Math.random() * 0.032, amp: 0.44, pitch: 1.18 },
+      ].forEach((b) => {
+        if (!this.ctx || !this.noiseBuffer) return;
+        const bt = now + b.t;
+        const bodyOsc = this.ctx.createOscillator();
+        const bodyGain = this.ctx.createGain();
+        bodyOsc.type = 'triangle';
+        bodyOsc.frequency.setValueAtTime((260 + Math.random() * 55) * b.pitch, bt);
+        bodyOsc.frequency.exponentialRampToValueAtTime(105 * b.pitch, bt + 0.052);
+        bodyGain.gain.setValueAtTime(0.001, bt);
+        bodyGain.gain.linearRampToValueAtTime(0.11 * b.amp, bt + 0.004);
+        bodyGain.gain.exponentialRampToValueAtTime(0.0008, bt + 0.058);
+        bodyOsc.connect(bodyGain);
+        bodyGain.connect(this.ctx.destination);
+        bodyOsc.start(bt);
+        bodyOsc.stop(bt + 0.065);
+
+        const ringOsc = this.ctx.createOscillator();
+        const ringGain = this.ctx.createGain();
+        ringOsc.type = 'sine';
+        ringOsc.frequency.setValueAtTime((1240 + Math.random() * 240) * b.pitch, bt);
+        ringOsc.frequency.exponentialRampToValueAtTime(680 * b.pitch, bt + 0.045);
+        ringGain.gain.setValueAtTime(0.001, bt);
+        ringGain.gain.linearRampToValueAtTime(0.052 * b.amp, bt + 0.002);
+        ringGain.gain.exponentialRampToValueAtTime(0.0008, bt + 0.05);
+        ringOsc.connect(ringGain);
+        ringGain.connect(this.ctx.destination);
+        ringOsc.start(bt);
+        ringOsc.stop(bt + 0.055);
+
+        const n = this.ctx.createBufferSource();
+        n.buffer = this.noiseBuffer;
+        const bp = this.ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(1450 * b.pitch, bt);
+        bp.Q.setValueAtTime(1.8, bt);
+        const ng = this.ctx.createGain();
+        ng.gain.setValueAtTime(0.001, bt);
+        ng.gain.linearRampToValueAtTime(0.085 * b.amp, bt + 0.003);
+        ng.gain.exponentialRampToValueAtTime(0.0008, bt + 0.048);
+        n.connect(bp);
+        bp.connect(ng);
+        ng.connect(this.ctx.destination);
+        n.start(bt, Math.random() * 0.5, 0.055);
+      });
+      return;
+    }
+
+    if (stage === 'magFumble') {
+      // Nervous mag-tip rim bump / scrape against magwell lip
+      const jitter = 0.88 + Math.random() * 0.26;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(590 * jitter, now);
+      osc.frequency.exponentialRampToValueAtTime(240 * jitter, now + 0.036);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.095, now + 0.003);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.048);
+
+      const scrape = this.ctx.createBufferSource();
+      scrape.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2150 * jitter, now);
+      bp.Q.setValueAtTime(2.6, now);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.001, now);
+      ng.gain.linearRampToValueAtTime(0.082, now + 0.004);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      scrape.connect(bp);
+      bp.connect(ng);
+      ng.connect(this.ctx.destination);
+      scrape.start(now, Math.random() * 0.4, 0.065);
+      return;
+    }
+
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    osc.type = stage === 'boltRack' ? 'sawtooth' : 'triangle';
+    osc.type = stage === 'boltRack' || stage === 'boltPull' ? 'sawtooth' : 'triangle';
 
-    if (stage === 'magOut') {
+    let noiseFreq = 1550;
+    let noisePeak = 0.09;
+    let noiseDur = 0.075;
+
+    if (stage === 'magCatch') {
+      osc.frequency.setValueAtTime(1650, now);
+      osc.frequency.exponentialRampToValueAtTime(720, now + 0.024);
+      gain.gain.setValueAtTime(0.085, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
+      noiseFreq = 2600;
+      noisePeak = 0.065;
+      noiseDur = 0.032;
+    } else if (stage === 'magOut') {
       osc.frequency.setValueAtTime(420, now);
-      osc.frequency.exponentialRampToValueAtTime(160, now + 0.055);
+      osc.frequency.exponentialRampToValueAtTime(155, now + 0.065);
       gain.gain.setValueAtTime(0.11, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.078);
+      noiseFreq = 1480;
+      noisePeak = 0.10;
+      noiseDur = 0.085;
     } else if (stage === 'magIn') {
       osc.frequency.setValueAtTime(210, now);
-      osc.frequency.exponentialRampToValueAtTime(520, now + 0.04);
-      gain.gain.setValueAtTime(0.14, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-    } else {
-      osc.frequency.setValueAtTime(780, now);
-      osc.frequency.exponentialRampToValueAtTime(290, now + 0.075);
+      osc.frequency.exponentialRampToValueAtTime(560, now + 0.044);
       gain.gain.setValueAtTime(0.15, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.072);
+      noiseFreq = 1750;
+      noisePeak = 0.12;
+      noiseDur = 0.075;
+    } else if (stage === 'magTap') {
+      osc.frequency.setValueAtTime(340, now);
+      osc.frequency.exponentialRampToValueAtTime(145, now + 0.045);
+      gain.gain.setValueAtTime(0.10, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      noiseFreq = 1280;
+      noisePeak = 0.075;
+      noiseDur = 0.055;
+    } else if (stage === 'boltPull') {
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(890, now + 0.095);
+      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.105);
+      noiseFreq = 2250;
+      noisePeak = 0.115;
+      noiseDur = 0.105;
+    } else {
+      osc.frequency.setValueAtTime(810, now);
+      osc.frequency.exponentialRampToValueAtTime(275, now + 0.078);
+      gain.gain.setValueAtTime(0.16, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+      noiseFreq = 2500;
+      noisePeak = 0.145;
+      noiseDur = 0.082;
     }
 
     osc.connect(gain);
     gain.connect(this.ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.1);
+    osc.stop(now + noiseDur + 0.03);
 
     const noise = this.ctx.createBufferSource();
     noise.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(stage === 'boltRack' ? 2400 : 1550, now);
+    filter.frequency.setValueAtTime(noiseFreq, now);
     filter.Q.setValueAtTime(2.2, now);
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(stage === 'boltRack' ? 0.14 : 0.09, now + 0.006);
-    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    nGain.gain.linearRampToValueAtTime(noisePeak, now + 0.006);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
 
     noise.connect(filter);
     filter.connect(nGain);
     nGain.connect(this.ctx.destination);
-    noise.start(now, Math.random() * 0.4, 0.09);
+    noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
   public playGunshot(weapon: 'ak' | 'glock', distanceM = 0): void {

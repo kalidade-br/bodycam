@@ -8,6 +8,7 @@ import {
   Camera,
   Color3,
   DynamicTexture,
+  Engine,
   Matrix,
   Mesh,
   MeshBuilder,
@@ -18,6 +19,7 @@ import {
   Scene,
   SceneLoader,
   Skeleton,
+  SpotLight,
   StandardMaterial,
   Texture,
   TransformNode,
@@ -134,6 +136,7 @@ interface WeaponAttachment {
   root: TransformNode;
   alignNode: TransformNode;
   weaponId: WeaponId;
+  meshes: AbstractMesh[];
   dispose: () => void;
 }
 
@@ -144,8 +147,20 @@ interface FirstPersonWeaponRig {
   alignNode: TransformNode;
   weaponId: WeaponId;
   playAnim: (clip: FpAnimClip, loop?: boolean, speed?: number) => void;
-  updateAnim: (dt: number, aimBlend?: number) => void;
+  setReloadPose: (
+    progress01: number | null,
+    stress?: number,
+    magHidden?: boolean,
+    showBullets?: boolean
+  ) => void;
+  getMagazineWorldPose: (outPos: Vector3, outRot: Quaternion) => boolean;
+  spawnDroppedEmptyMag: (
+    seq: number
+  ) => { pivot: TransformNode; meshes: AbstractMesh[]; halfThick: number } | null;
+  updateAnim: (dt: number, aimBlend?: number, flashlightOn?: boolean) => void;
+  setTunnelDarkness: (darkness: number, flashlightOn: boolean, world: TrenchWorld) => void;
   getMuzzleWorld: (outPos: Vector3, outFwd: Vector3) => void;
+  getFlashlightWorld: (outPos: Vector3, outFwd: Vector3) => boolean;
   dispose: () => void;
 }
 
@@ -187,6 +202,12 @@ interface SoldierInstance {
   bloodStainMaterials: Map<AbstractMesh, BloodStainSlot>;
   dispose: () => void;
   heldWeapon?: WeaponAttachment;
+  leftFlashlight?: {
+    root: TransformNode;
+    meshes: AbstractMesh[];
+    lensMat: PBRMaterial;
+    dispose: () => void;
+  };
 }
 
 type NpcCombatStatus = 'active' | 'downed' | 'crawling' | 'dead';
@@ -334,6 +355,11 @@ interface NpcSoldier {
   cachedThreatNpcIdx: number; // -2 none, -1 player, >=0 npcSoldiers index
   blurVisTimer: number;
   cachedBlurVisible: boolean;
+  flashlight: SpotLight;
+  flashlightLens: Mesh;
+  forcedCrouch: boolean;
+  tunnelDarkActive: boolean;
+  tunnelClonedMats: Array<{ mat: PBRMaterial; origEnv: number }>;
 }
 
 interface ActiveTracer {
@@ -372,10 +398,12 @@ export interface CombatCallbacks {
     rollKick?: number,
     climbFraction?: number
   ) => void;
+  onPlayerFlashlightPose?: (pos: Vector3, dir: Vector3) => void;
 }
 
 export interface SoldierSystemHandle {
   setSelection: (weaponId: WeaponId) => void;
+  setNightMode: (enabled: boolean) => void;
   triggerReload: () => void;
   resetCombat: () => void;
   getDynamicObstacles: () => DynamicObstacle[];
@@ -415,6 +443,11 @@ const PATROL_ENEMY_RUINS: Array<[number, number]> = [
   [9.9, 30.2],
   [7.8, 30.2],
   [9.9, 27.8],
+];
+
+const PATROL_ENEMY_TUNNEL: Array<[number, number]> = [
+  [3.6, -10.5],
+  [3.6, -7.4],
 ];
 
 function findNodeByRegex(nodes: TransformNode[], pattern: RegExp): TransformNode | undefined {
@@ -563,6 +596,10 @@ const _npcAimDir = new Vector3();
 const _npcWRight = new Vector3();
 const _npcWUp = new Vector3();
 const _npcWFwd = new Vector3();
+const _npcToCam = new Vector3();
+const _pFlashPos = new Vector3();
+const _pFlashDir = new Vector3();
+const _pToFlash = new Vector3();
 const _npcRPole = new Vector3();
 const _npcLPole = new Vector3();
 const _npcLocalA = new Vector3();
@@ -1295,6 +1332,7 @@ function tuneSoldierMaterials(
     }
     mat.environmentIntensity = 0.86;
     mat.directIntensity = 1.18;
+    mat.maxSimultaneousLights = 10;
   });
 }
 
@@ -1317,6 +1355,7 @@ function tuneWeaponMaterials(container: AssetContainer, scene: Scene): void {
     });
     mat.environmentIntensity = 0.96;
     mat.directIntensity = 1.22;
+    mat.maxSimultaneousLights = 10;
   });
 }
 
@@ -1413,6 +1452,7 @@ function createNormalizedWeapon(
     root,
     alignNode,
     weaponId,
+    meshes: visibleGunMeshes,
     dispose() {
       visibleGunMeshes.forEach((m) => world.removeShadowCaster(m));
       inst.dispose();
@@ -1443,6 +1483,95 @@ const FP_CLIPS: Record<WeaponId, Record<FpAnimClip, ClipRange>> = {
   },
 };
 
+function buildTacticalFlashlightMesh(tag: string, scene: Scene, unitScale: number) {
+  const root = new TransformNode(`tacFlashRoot_${tag}`, scene);
+
+  const bodyMat = new PBRMaterial(`tacFlashBodyMat_${tag}`, scene);
+  bodyMat.albedoColor = new Color3(0.07, 0.075, 0.085);
+  bodyMat.metallic = 0.80;
+  bodyMat.roughness = 0.36;
+  bodyMat.maxSimultaneousLights = 10;
+
+  const bezelMat = new PBRMaterial(`tacFlashBezelMat_${tag}`, scene);
+  bezelMat.albedoColor = new Color3(0.14, 0.15, 0.17);
+  bezelMat.metallic = 0.84;
+  bezelMat.roughness = 0.28;
+  bezelMat.maxSimultaneousLights = 10;
+
+  const lensMat = new PBRMaterial(`tacFlashLensMat_${tag}`, scene);
+  lensMat.albedoColor = new Color3(0.65, 0.72, 0.80);
+  lensMat.emissiveColor = new Color3(0.01, 0.01, 0.015);
+  lensMat.metallic = 0.15;
+  lensMat.roughness = 0.12;
+  lensMat.backFaceCulling = false;
+  lensMat.maxSimultaneousLights = 10;
+
+  const body = MeshBuilder.CreateCylinder(
+    `tacFlashBody_${tag}`,
+    { height: 11.5 * unitScale, diameter: 2.4 * unitScale, tessellation: 14 },
+    scene
+  );
+  body.material = bodyMat;
+  body.rotation.x = Math.PI / 2;
+  body.parent = root;
+
+  const bezel = MeshBuilder.CreateCylinder(
+    `tacFlashBezel_${tag}`,
+    {
+      height: 3.0 * unitScale,
+      diameterTop: 3.1 * unitScale,
+      diameterBottom: 2.7 * unitScale,
+      tessellation: 14,
+    },
+    scene
+  );
+  bezel.material = bezelMat;
+  bezel.rotation.x = Math.PI / 2;
+  bezel.position.z = 6.4 * unitScale;
+  bezel.parent = root;
+
+  const tail = MeshBuilder.CreateCylinder(
+    `tacFlashTail_${tag}`,
+    { height: 2.0 * unitScale, diameter: 2.55 * unitScale, tessellation: 12 },
+    scene
+  );
+  tail.material = bezelMat;
+  tail.rotation.x = Math.PI / 2;
+  tail.position.z = -6.2 * unitScale;
+  tail.parent = root;
+
+  const lens = MeshBuilder.CreateDisc(
+    `tacFlashLens_${tag}`,
+    { radius: 1.18 * unitScale, tessellation: 14 },
+    scene
+  );
+  lens.material = lensMat;
+  lens.position.z = 7.92 * unitScale;
+  lens.parent = root;
+
+  const meshes: AbstractMesh[] = [body, bezel, tail, lens];
+  for (const m of meshes) {
+    m.isPickable = false;
+    m.alwaysSelectAsActiveMesh = true;
+    m.receiveShadows = true;
+  }
+
+  return {
+    root,
+    meshes,
+    bodyMat,
+    bezelMat,
+    lensMat,
+    dispose() {
+      meshes.forEach((m) => m.dispose());
+      bodyMat.dispose();
+      bezelMat.dispose();
+      lensMat.dispose();
+      root.dispose();
+    },
+  };
+}
+
 function createFirstPersonWeaponRig(
   weaponId: WeaponId,
   container: AssetContainer,
@@ -1464,14 +1593,50 @@ function createFirstPersonWeaponRig(
     rn.parent = alignNode;
   });
 
-  alignNode.scaling.setAll(weaponId === 'ak' ? 0.0086 : 0.0090);
+  const fpScale = weaponId === 'ak' ? 0.0086 : 0.0090;
+  alignNode.scaling.setAll(fpScale);
 
-  const leftArmRig: { arm: TransformNode | null; elbow: TransformNode | null } = {
+  const leftArmRig: {
+    arm: TransformNode | null;
+    elbow: TransformNode | null;
+    wrist: TransformNode | null;
+    thumb1: TransformNode | null;
+    point2: TransformNode | null;
+    point3: TransformNode | null;
+    mid2: TransformNode | null;
+    mid3: TransformNode | null;
+  } = {
     arm: null,
     elbow: null,
+    wrist: null,
+    thumb1: null,
+    point2: null,
+    point3: null,
+    mid2: null,
+    mid3: null,
   };
-  const weaponRigNodes: { barrel: TransformNode | null } = { barrel: null };
+  const rightArmRig: {
+    arm: TransformNode | null;
+    elbow: TransformNode | null;
+    wrist: TransformNode | null;
+  } = {
+    arm: null,
+    elbow: null,
+    wrist: null,
+  };
+  const weaponRigNodes: {
+    barrel: TransformNode | null;
+    magNode: TransformNode | null;
+    magMesh: AbstractMesh | null;
+    bulletMeshes: AbstractMesh[];
+  } = {
+    barrel: null,
+    magNode: null,
+    magMesh: null,
+    bulletMeshes: [],
+  };
 
+  const fpMeshes: AbstractMesh[] = [];
   const walk = (node: TransformNode | AbstractMesh) => {
     if (node instanceof AbstractMesh) {
       if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
@@ -1479,12 +1644,27 @@ function createFirstPersonWeaponRig(
         node.isVisible = true;
         node.receiveShadows = true;
         node.alwaysSelectAsActiveMesh = true;
+        fpMeshes.push(node);
+        if (weaponId === 'ak' && /mag_ak74/i.test(node.name)) weaponRigNodes.magMesh = node;
+        else if (weaponId === 'glock' && /clip_Mat/i.test(node.name)) weaponRigNodes.magMesh = node;
+        if (/bullet/i.test(node.name)) weaponRigNodes.bulletMeshes.push(node);
       }
     } else if (node instanceof TransformNode) {
       if (/L_arm_\d+$/i.test(node.name)) leftArmRig.arm = node;
       else if (/L_elbow_\d+$/i.test(node.name)) leftArmRig.elbow = node;
+      else if (/L_wrist_\d+$/i.test(node.name)) leftArmRig.wrist = node;
+      else if (/L_thumb1_\d+$/i.test(node.name)) leftArmRig.thumb1 = node;
+      else if (/L_point2_\d+$/i.test(node.name)) leftArmRig.point2 = node;
+      else if (/L_point3_\d+$/i.test(node.name)) leftArmRig.point3 = node;
+      else if (/L_middle2_\d+$/i.test(node.name)) leftArmRig.mid2 = node;
+      else if (/L_middle3_\d+$/i.test(node.name)) leftArmRig.mid3 = node;
+      else if (/R_arm_\d+$/i.test(node.name)) rightArmRig.arm = node;
+      else if (/R_elbow_\d+$/i.test(node.name)) rightArmRig.elbow = node;
+      else if (/R_wrist_\d+$/i.test(node.name)) rightArmRig.wrist = node;
       if (weaponId === 'ak' && node.name.endsWith('_base')) weaponRigNodes.barrel = node;
       else if (weaponId === 'glock' && node.name.endsWith('_muzzlebreak')) weaponRigNodes.barrel = node;
+      if (weaponId === 'ak' && node.name.endsWith('_mag')) weaponRigNodes.magNode = node;
+      else if (weaponId === 'glock' && node.name.endsWith('_clip')) weaponRigNodes.magNode = node;
     }
     node.getChildren().forEach((c) => {
       if (c instanceof TransformNode || c instanceof AbstractMesh) walk(c);
@@ -1493,6 +1673,32 @@ function createFirstPersonWeaponRig(
   inst.rootNodes.forEach((rn) => {
     if (rn instanceof TransformNode || rn instanceof AbstractMesh) walk(rn);
   });
+
+  const magLocalCenter = weaponRigNodes.magMesh
+    ? weaponRigNodes.magMesh.getBoundingInfo().boundingBox.center.clone()
+    : new Vector3(0, 0, 0);
+  const magHalfThick = weaponId === 'ak' ? 0.013 : 0.0145;
+  let droppedMagSharedMat: PBRMaterial | null = null;
+
+  // Extend rear open sleeve cuffs backward into shoulder socket so ultra-wide 108deg FOV + weapon cant never exposes hollow arm ends
+  for (let i = 0; i < fpMeshes.length; i++) {
+    const m = fpMeshes[i];
+    if (!(m instanceof Mesh) || !m.skeleton) continue;
+    m.makeGeometryUnique();
+    const posData = m.getVerticesData(VertexBuffer.PositionKind);
+    if (posData && posData.length > 0) {
+      for (let v = 0; v < posData.length; v += 3) {
+        const pz = posData[v + 2];
+        if (pz < -24.0) {
+          posData[v + 2] = pz - ((-24.0 - pz) / 7.4) * 18.0;
+        }
+      }
+      m.updateVerticesData(VertexBuffer.PositionKind, posData);
+      const bi = m.getBoundingInfo();
+      const pad = new Vector3(24, 24, 24);
+      m.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
+    }
+  }
 
   // Attach muzzle anchor directly to the weapon barrel node at exact bore centerline
   const muzzleAnchor = new TransformNode(`fpMuzzleAnchor_${weaponId}`, scene);
@@ -1514,10 +1720,66 @@ function createFirstPersonWeaponRig(
   muzzleChain.push(root);
   muzzleChain.reverse();
 
+  // Attach physical tactical flashlight + forward emitter anchor:
+  // - AK: rail-mounted on the front-left of the AK barrel, emitting from the barrel tip forward
+  // - Glock: held in the player's left hand aiming straight forward
+  const flashMesh = buildTacticalFlashlightMesh(`fp_${weaponId}`, scene, 1.0);
+  let akRailClamp: Mesh | null = null;
+  const flashAnchor = new TransformNode(`fpFlashAnchor_${weaponId}`, scene);
+
+  if (weaponId === 'ak') {
+    const akParent = weaponRigNodes.barrel ?? root;
+    flashMesh.root.parent = akParent;
+    if (weaponRigNodes.barrel) {
+      flashMesh.root.position.set(2.85, 7.2, 54.0);
+      akRailClamp = MeshBuilder.CreateBox(
+        'fpAkFlashClamp',
+        { width: 2.3, height: 1.5, depth: 3.4 },
+        scene
+      );
+      akRailClamp.material = flashMesh.bodyMat;
+      akRailClamp.isPickable = false;
+      akRailClamp.alwaysSelectAsActiveMesh = true;
+      akRailClamp.parent = akParent;
+      akRailClamp.position.set(1.6, 7.3, 54.0);
+
+      flashAnchor.parent = akParent;
+      flashAnchor.position.set(2.85, 7.2, 76.6);
+    } else {
+      flashMesh.root.position.set(-0.025, 0.10, 0.48);
+      flashAnchor.parent = root;
+      flashAnchor.position.set(-0.025, 0.10, 0.66);
+    }
+  } else {
+    if (leftArmRig.wrist) {
+      flashMesh.root.parent = leftArmRig.wrist;
+      flashMesh.root.position.set(0.2, -0.4, -14.2);
+      const gripAxis = new Vector3(-0.88, 0.36, -0.31).normalize();
+      const gripUp = new Vector3(-0.35, 0.90, -0.25).normalize();
+      flashMesh.root.rotationQuaternion = Quaternion.FromLookDirectionLH(gripAxis, gripUp);
+    } else {
+      flashMesh.root.parent = root;
+      flashMesh.root.position.set(-0.11, 0.04, 0.16);
+    }
+    flashAnchor.parent = flashMesh.root;
+    flashAnchor.position.set(0, 0, 8.2);
+    flashMesh.meshes.forEach((m) => {
+      m.isVisible = false;
+    });
+  }
+
+  const flashChain: BabylonNode[] = [];
+  for (let cur: BabylonNode | null = flashAnchor; cur && cur !== root; cur = cur.parent) {
+    flashChain.push(cur);
+  }
+  flashChain.push(root);
+  flashChain.reverse();
+
   // AK-47 first-person rig has ~115deg axial Z-twist at L_elbow_02 causing candy-wrapper sleeve collapse;
   // transfer axial twist around upper-arm bone axis onto L_arm_01 so elbow bends cleanly while keeping hand grip exact.
   const lArmNode = leftArmRig.arm;
   const lElbowNode = leftArmRig.elbow;
+  const lWristNode = leftArmRig.wrist;
   const canUntwistAkElbow =
     weaponId === 'ak' &&
     lArmNode !== null &&
@@ -1567,18 +1829,443 @@ function createFirstPersonWeaponRig(
     lElbowNode.markAsDirty();
   };
 
-  const afterAnimObserver = canUntwistAkElbow
-    ? scene.onAfterAnimationsObservable.add(untwistLeftElbow)
-    : null;
+  // Glock left-hand tactical flashlight pose (2-bone IK + wrist orientation + finger wrap)
+  const canPoseGlockLeftHand =
+    weaponId === 'glock' &&
+    lArmNode !== null &&
+    lElbowNode !== null &&
+    lWristNode !== null &&
+    lElbowNode.parent === lArmNode &&
+    lWristNode.parent === lElbowNode;
+  const glockUpperLen = canPoseGlockLeftHand ? lElbowNode.position.length() : 31.832;
+  const glockLowerLen = canPoseGlockLeftHand ? lWristNode.position.length() : 32.108;
+  const glockArmUpRef = new Vector3(-0.75, 0.35, 0.10).normalize();
+  const glockPolePos = new Vector3(28.5, -14.0, -14.0);
+  const glockTargetWrist = new Vector3();
+  const glockToTarget = new Vector3();
+  const glockDir = new Vector3();
+  const glockToPole = new Vector3();
+  const glockPerp = new Vector3();
+  const glockBendDir = new Vector3();
+  const glockElbowPos = new Vector3();
+  const glockUDir = new Vector3();
+  const glockFDir = new Vector3();
+  const glockNegUDir = new Vector3();
+  const glockNegFDir = new Vector3();
+  const glockIkArmQ = new Quaternion();
+  const glockInvArmQ = new Quaternion();
+  const glockIkElbowWorldQ = new Quaternion();
+  const glockIkElbowLocalQ = new Quaternion();
+  const glockInvElbowWorldQ = new Quaternion();
+  const glockIkWristLocalQ = new Quaternion();
+  // Exact verified basis R = B * A^T keeping gripAxis -> (0,0,+1) and upright hand anatomy
+  const glockWristRotMat = Matrix.FromValues(
+    -0.05915, 0.47136, -0.87996, 0,
+    0.56442, 0.74286, 0.35998, 0,
+    0.82337, -0.47537, -0.30998, 0,
+    0, 0, 0, 1
+  );
+  const glockIkWristWorldQ = Quaternion.FromRotationMatrix(glockWristRotMat);
+  const glockFingerCurlY = Quaternion.RotationAxis(Vector3.Up(), -0.34);
+  const glockThumbCurl = Quaternion.RotationAxis(new Vector3(0.2, 0.9, 0.2).normalize(), -0.26);
+  const glockFingerTargetQ = new Quaternion();
+
+  let currentAimBlend = 0;
+  let flashPoseBlend = 0;
+  let flashBreathPhase = 0;
+  let currentClip: FpAnimClip = 'draw';
+
+  const applyGlockLeftHandFlashlight = () => {
+    if (!canPoseGlockLeftHand || !lArmNode || !lElbowNode || !lWristNode) return;
+    const b = flashPoseBlend;
+    if (b <= 0.001) return;
+
+    const qArm = lArmNode.rotationQuaternion;
+    const qElbow = lElbowNode.rotationQuaternion;
+    const qWrist = lWristNode.rotationQuaternion;
+    if (!qArm || !qElbow || !qWrist) return;
+
+    const swayX = Math.sin(flashBreathPhase * 0.9) * 0.14;
+    const swayY = Math.cos(flashBreathPhase * 1.15) * 0.16;
+    glockTargetWrist.set(
+      13.2 + (11.6 - 13.2) * currentAimBlend + swayX,
+      4.2 + (3.6 - 4.2) * currentAimBlend + swayY,
+      11.8 + (12.6 - 11.8) * currentAimBlend
+    );
+
+    glockTargetWrist.subtractToRef(lArmNode.position, glockToTarget);
+    const rawD = glockToTarget.length();
+    if (rawD < 1e-4) return;
+    const minD = Math.abs(glockUpperLen - glockLowerLen) + 0.4;
+    const maxD = (glockUpperLen + glockLowerLen) * 0.992;
+    const d = Math.max(minD, Math.min(maxD, rawD));
+    glockToTarget.scaleToRef(1 / rawD, glockDir);
+
+    glockPolePos.subtractToRef(lArmNode.position, glockToPole);
+    const proj = Vector3.Dot(glockToPole, glockDir);
+    glockPerp.copyFrom(glockToPole).addInPlaceFromFloats(
+      -glockDir.x * proj,
+      -glockDir.y * proj,
+      -glockDir.z * proj
+    );
+    if (glockPerp.lengthSquared() > 1e-5) {
+      glockBendDir.copyFrom(glockPerp).normalize();
+    } else {
+      glockBendDir.set(0.55, -0.82, -0.15).normalize();
+    }
+
+    const cosA = Math.max(
+      -1,
+      Math.min(1, (glockUpperLen * glockUpperLen + d * d - glockLowerLen * glockLowerLen) / (2 * glockUpperLen * d))
+    );
+    const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+    glockElbowPos.set(
+      lArmNode.position.x + glockDir.x * (cosA * glockUpperLen) + glockBendDir.x * (sinA * glockUpperLen),
+      lArmNode.position.y + glockDir.y * (cosA * glockUpperLen) + glockBendDir.y * (sinA * glockUpperLen),
+      lArmNode.position.z + glockDir.z * (cosA * glockUpperLen) + glockBendDir.z * (sinA * glockUpperLen)
+    );
+
+    glockElbowPos.subtractToRef(lArmNode.position, glockUDir);
+    glockUDir.normalize();
+    glockTargetWrist.subtractToRef(glockElbowPos, glockFDir);
+    glockFDir.normalize();
+
+    glockUDir.scaleToRef(-1, glockNegUDir);
+    glockFDir.scaleToRef(-1, glockNegFDir);
+
+    Quaternion.FromLookDirectionLHToRef(glockNegUDir, glockArmUpRef, glockIkArmQ);
+    Quaternion.FromLookDirectionLHToRef(glockNegFDir, glockArmUpRef, glockIkElbowWorldQ);
+
+    glockIkArmQ.conjugateToRef(glockInvArmQ);
+    glockInvArmQ.multiplyToRef(glockIkElbowWorldQ, glockIkElbowLocalQ);
+
+    glockIkElbowWorldQ.conjugateToRef(glockInvElbowWorldQ);
+    glockInvElbowWorldQ.multiplyToRef(glockIkWristWorldQ, glockIkWristLocalQ);
+
+    if (b >= 0.998) {
+      qArm.copyFrom(glockIkArmQ);
+      qElbow.copyFrom(glockIkElbowLocalQ);
+      qWrist.copyFrom(glockIkWristLocalQ);
+    } else {
+      Quaternion.SlerpToRef(qArm, glockIkArmQ, b, qArm);
+      Quaternion.SlerpToRef(qElbow, glockIkElbowLocalQ, b, qElbow);
+      Quaternion.SlerpToRef(qWrist, glockIkWristLocalQ, b, qWrist);
+    }
+
+    const curlNodes = [leftArmRig.point2, leftArmRig.point3, leftArmRig.mid2, leftArmRig.mid3];
+    for (let k = 0; k < curlNodes.length; k++) {
+      const fn = curlNodes[k];
+      if (fn && fn.rotationQuaternion) {
+        fn.rotationQuaternion.multiplyToRef(glockFingerCurlY, glockFingerTargetQ);
+        Quaternion.SlerpToRef(fn.rotationQuaternion, glockFingerTargetQ, b, fn.rotationQuaternion);
+        fn.markAsDirty();
+      }
+    }
+    if (leftArmRig.thumb1 && leftArmRig.thumb1.rotationQuaternion) {
+      leftArmRig.thumb1.rotationQuaternion.multiplyToRef(glockThumbCurl, glockFingerTargetQ);
+      Quaternion.SlerpToRef(
+        leftArmRig.thumb1.rotationQuaternion,
+        glockFingerTargetQ,
+        b,
+        leftArmRig.thumb1.rotationQuaternion
+      );
+      leftArmRig.thumb1.markAsDirty();
+    }
+
+    lArmNode.markAsDirty();
+    lElbowNode.markAsDirty();
+    lWristNode.markAsDirty();
+  };
 
   const animGroup: AnimationGroup | null = inst.animationGroups[0] ?? null;
   const animFps = animGroup?.targetedAnimations[0]?.animation.framePerSecond || 60;
-  let currentClip: FpAnimClip = 'draw';
   let clipLoop = true;
   let clipElapsed = 0;
   let clipDuration = 0.8;
   let clipSpeed = 1.0;
   let idlePhase = 0;
+
+  // Shoulder-pinned 2-bone IK setup so upper arms stay anchored behind camera while gun/hands cant freely
+  const rArmNode = rightArmRig.arm;
+  const rElbowNode = rightArmRig.elbow;
+  const rWristNode = rightArmRig.wrist;
+  const canPinLeftArm =
+    lArmNode !== null &&
+    lElbowNode !== null &&
+    lWristNode !== null &&
+    lElbowNode.parent === lArmNode &&
+    lWristNode.parent === lElbowNode &&
+    lArmNode.parent !== null;
+  const canPinRightArm =
+    rArmNode !== null &&
+    rElbowNode !== null &&
+    rWristNode !== null &&
+    rElbowNode.parent === rArmNode &&
+    rWristNode.parent === rElbowNode &&
+    rArmNode.parent !== null;
+
+  let lArmRestPos: Vector3 | null = null;
+  let rArmRestPos: Vector3 | null = null;
+  let lUpperLen = 0.27;
+  let lLowerLen = 0.27;
+  let rUpperLen = 0.27;
+  let rLowerLen = 0.27;
+  let lArmRefLocal = new Vector3(0, 1, 0);
+  let lForeRefLocal = new Vector3(0, 1, 0);
+  let rArmRefLocal = new Vector3(0, 1, 0);
+  let rForeRefLocal = new Vector3(0, 1, 0);
+
+  if (animGroup) {
+    const setupFrame = weaponId === 'ak' ? 398 : 358;
+    const setupRange = FP_CLIPS[weaponId].idle;
+    animGroup.start(true, 1.0, setupRange.from, setupRange.to, false);
+    animGroup.pause();
+    animGroup.goToFrame(setupFrame);
+    if (canUntwistAkElbow) untwistLeftElbow();
+    root.computeWorldMatrix(true);
+
+    if (canPinLeftArm && lArmNode && lElbowNode && lWristNode) {
+      lArmNode.computeWorldMatrix(true);
+      lElbowNode.computeWorldMatrix(true);
+      lWristNode.computeWorldMatrix(true);
+      lArmRestPos = lArmNode.position.clone();
+      lUpperLen = lElbowNode.position.length() * fpScale;
+      lLowerLen = lWristNode.position.length() * fpScale;
+      lArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(lArmNode.getWorldMatrix())).normalize();
+      lForeRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(lElbowNode.getWorldMatrix())).normalize();
+    }
+    if (canPinRightArm && rArmNode && rElbowNode && rWristNode) {
+      rArmNode.computeWorldMatrix(true);
+      rElbowNode.computeWorldMatrix(true);
+      rWristNode.computeWorldMatrix(true);
+      rArmRestPos = rArmNode.position.clone();
+      rUpperLen = rElbowNode.position.length() * fpScale;
+      rLowerLen = rWristNode.position.length() * fpScale;
+      rArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rArmNode.getWorldMatrix())).normalize();
+      rForeRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rElbowNode.getWorldMatrix())).normalize();
+    }
+    animGroup.stop();
+  }
+
+  const lShoulderCam = weaponId === 'ak' ? new Vector3(-0.17, -0.24, -0.06) : new Vector3(-0.17, -0.16, -0.22);
+  const rShoulderCam = weaponId === 'ak' ? new Vector3(0.08, -0.18, -0.22) : new Vector3(0.07, -0.15, -0.23);
+  const lPoleCam = new Vector3(-0.32, -0.36, 0.14);
+  const rPoleCam = new Vector3(0.36, -0.34, 0.04);
+
+  const _fpShWorld = new Vector3();
+  const _fpPoleWorld = new Vector3();
+  const _fpTgtWristPos = new Vector3();
+  const _fpTgtWristWM = new Matrix();
+  const _fpTgtWristUp = new Vector3();
+  const _fpInvMat = new Matrix();
+  const _fpToW0 = new Vector3();
+  const _fpClampedSh = new Vector3();
+  const _fpToW = new Vector3();
+  const _fpDir = new Vector3();
+  const _fpPoleVec = new Vector3();
+  const _fpScaled = new Vector3();
+  const _fpPerp = new Vector3();
+  const _fpElbowPos = new Vector3();
+  const _fpUDir = new Vector3();
+  const _fpFDir = new Vector3();
+  const _fpArmTwist = new Vector3();
+  const _fpLocalMat = new Matrix();
+
+  const restoreShoulderRestPos = () => {
+    if (lArmNode && lArmRestPos) {
+      lArmNode.position.copyFrom(lArmRestPos);
+    }
+    if (rArmNode && rArmRestPos) {
+      rArmNode.position.copyFrom(rArmRestPos);
+    }
+  };
+
+  const solvePinnedArmChain = (
+    arm: TransformNode,
+    elbow: TransformNode,
+    wrist: TransformNode,
+    shoulderCam: Vector3,
+    poleCam: Vector3,
+    camWM: Matrix,
+    uLen: number,
+    lLen: number,
+    armRef: Vector3,
+    foreRef: Vector3
+  ) => {
+    if (!arm.parent) return;
+    wrist.computeWorldMatrix(true);
+    _fpTgtWristPos.copyFrom(wrist.absolutePosition);
+    _fpTgtWristWM.copyFrom(wrist.getWorldMatrix());
+    Vector3.TransformNormalToRef(Vector3.Up(), _fpTgtWristWM, _fpTgtWristUp);
+    if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+
+    Vector3.TransformCoordinatesToRef(shoulderCam, camWM, _fpShWorld);
+    Vector3.TransformCoordinatesToRef(poleCam, camWM, _fpPoleWorld);
+
+    _fpTgtWristPos.subtractToRef(_fpShWorld, _fpToW0);
+    const rawD0 = _fpToW0.length();
+    if (rawD0 < 1e-4) return;
+    const maxR = (uLen + lLen) * 0.99;
+    if (rawD0 > maxR) {
+      _fpToW0.scaleToRef(maxR / rawD0, _fpScaled);
+      _fpTgtWristPos.subtractToRef(_fpScaled, _fpClampedSh);
+    } else {
+      _fpClampedSh.copyFrom(_fpShWorld);
+    }
+
+    arm.parent.computeWorldMatrix(true);
+    arm.parent.getWorldMatrix().invertToRef(_fpInvMat);
+    Vector3.TransformCoordinatesToRef(_fpClampedSh, _fpInvMat, arm.position);
+    arm.computeWorldMatrix(true);
+
+    _fpTgtWristPos.subtractToRef(arm.absolutePosition, _fpToW);
+    const rawD = _fpToW.length();
+    if (rawD < 1e-4) return;
+    const d = Math.max(Math.abs(uLen - lLen) + 0.01, Math.min(rawD, (uLen + lLen) * 0.996));
+    _fpToW.scaleToRef(1 / rawD, _fpDir);
+
+    _fpPoleWorld.subtractToRef(arm.absolutePosition, _fpPoleVec);
+    _fpDir.scaleToRef(Vector3.Dot(_fpPoleVec, _fpDir), _fpScaled);
+    _fpPoleVec.subtractToRef(_fpScaled, _fpPerp);
+    if (_fpPerp.lengthSquared() > 1e-5) {
+      _fpPerp.normalize();
+    } else {
+      Vector3.CrossToRef(_fpDir, _UNIT_UP, _fpPerp);
+      _fpPerp.normalize();
+    }
+
+    const cosA = Math.max(-1, Math.min(1, (uLen * uLen + d * d - lLen * lLen) / (2 * uLen * d)));
+    const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+    _fpDir.scaleToRef(cosA * uLen, _fpScaled);
+    arm.absolutePosition.addToRef(_fpScaled, _fpElbowPos);
+    _fpPerp.scaleToRef(sinA * uLen, _fpScaled);
+    _fpElbowPos.addInPlace(_fpScaled);
+
+    _fpElbowPos.subtractToRef(arm.absolutePosition, _fpUDir);
+    _fpUDir.normalize();
+    _fpTgtWristPos.subtractToRef(_fpElbowPos, _fpFDir);
+    _fpFDir.normalize();
+    _fpPerp.scaleToRef(-1, _fpArmTwist);
+
+    orientBoneToWorldDir(arm, elbow, _fpUDir, _fpArmTwist, armRef);
+    orientBoneToWorldDir(elbow, wrist, _fpFDir, _fpTgtWristUp, foreRef);
+
+    elbow.computeWorldMatrix(true);
+    elbow.getWorldMatrix().invertToRef(_fpInvMat);
+    _fpTgtWristWM.multiplyToRef(_fpInvMat, _fpLocalMat);
+    if (!wrist.rotationQuaternion) wrist.rotationQuaternion = new Quaternion();
+    _fpLocalMat.decompose(undefined, wrist.rotationQuaternion, undefined);
+    arm.markAsDirty();
+    elbow.markAsDirty();
+    wrist.markAsDirty();
+  };
+
+  const pinShouldersAndSolveIK = () => {
+    const camNode = root.parent?.parent;
+    if (!camNode || !(camNode instanceof TransformNode || camNode instanceof Camera)) return;
+    camNode.computeWorldMatrix(false);
+    const camWM = camNode.getWorldMatrix();
+    root.computeWorldMatrix(true);
+    if (canPinLeftArm && lArmNode && lElbowNode && lWristNode && lArmRestPos) {
+      solvePinnedArmChain(
+        lArmNode,
+        lElbowNode,
+        lWristNode,
+        lShoulderCam,
+        lPoleCam,
+        camWM,
+        lUpperLen,
+        lLowerLen,
+        lArmRefLocal,
+        lForeRefLocal
+      );
+    }
+    if (canPinRightArm && rArmNode && rElbowNode && rWristNode && rArmRestPos) {
+      solvePinnedArmChain(
+        rArmNode,
+        rElbowNode,
+        rWristNode,
+        rShoulderCam,
+        rPoleCam,
+        camWM,
+        rUpperLen,
+        rLowerLen,
+        rArmRefLocal,
+        rForeRefLocal
+      );
+    }
+  };
+
+  const beforeAnimObserver = scene.onBeforeAnimationsObservable.add(restoreShoulderRestPos);
+  const afterAnimObserver = scene.onAfterAnimationsObservable.add(() => {
+    if (canUntwistAkElbow) untwistLeftElbow();
+    else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
+    pinShouldersAndSolveIK();
+  });
+
+  const evalCurve = (t: number, keys: ReadonlyArray<readonly [number, number]>): number => {
+    if (t <= keys[0][0]) return keys[0][1];
+    const last = keys.length - 1;
+    if (t >= keys[last][0]) return keys[last][1];
+    for (let i = 0; i < last; i++) {
+      const t0 = keys[i][0];
+      const t1 = keys[i + 1][0];
+      if (t >= t0 && t <= t1) {
+        const u = Math.max(0, Math.min(1, (t - t0) / Math.max(1e-5, t1 - t0)));
+        const s = u * u * (3 - 2 * u);
+        return keys[i][1] + (keys[i + 1][1] - keys[i][1]) * s;
+      }
+    }
+    return keys[last][1];
+  };
+
+  // Non-linear combat reload timelines with authentic alignment fumbling under stress:
+  // - AK: rip out dry mag -> pouch reach -> cant AK sideways & rock-and-lock lip miss/retry -> lug tug -> rack bolt
+  // - Glock: drop dry mag -> pouch reach -> nervous magwell misses around the hole -> palm slam -> slide release
+  const AK_RELOAD_CURVE: ReadonlyArray<readonly [number, number]> = [
+    [0.0, 16],
+    [0.14, 48],
+    [0.24, 64],
+    [0.35, 78],
+    [0.44, 96],
+    [0.48, 102.5], // Fumble 1: front lug misses/bumps receiver lip
+    [0.51, 95.5],
+    [0.55, 103.5], // Fumble 2: second nervous alignment attempt
+    [0.58, 97.5],
+    [0.64, 121], // Hooks lug & rocks mag into lock
+    [0.68, 126], // Quick tactile seat tug/check
+    [0.71, 123],
+    [0.78, 148], // Pulls charging handle back
+    [0.82, 154], // Brief spring tension hold
+    [0.86, 166], // Bolt slams forward
+    [1.0, 194],
+  ];
+
+  const GLOCK_RELOAD_CURVE: ReadonlyArray<readonly [number, number]> = [
+    [0.0, 18],
+    [0.14, 34],
+    [0.24, 48],
+    [0.35, 62],
+    [0.43, 71],
+    [0.47, 77.2], // Miss 1: hits edge of pistol magwell funnel
+    [0.51, 68.5],
+    [0.55, 78.2], // Miss 2: nervous correction jabs opposite rim
+    [0.59, 70.0],
+    [0.62, 76.5], // Miss 3: quick rim graze before sliding into funnel
+    [0.65, 72.5],
+    [0.71, 92], // Clean slide-in & palm tap
+    [0.81, 103], // Slide catch drop
+    [0.87, 106],
+    [1.0, 128],
+  ];
+
+  const _fumbleDeltaWorld = new Vector3();
+  const _fumbleInvMat = new Matrix();
+  const _fumbleLocalDelta = new Vector3();
+  const _magWorldScale = new Vector3();
+  const _magWorldRot = new Quaternion();
+  const _magWorldPos = new Vector3();
+  let customReloadControlled = false;
 
   const playAnim = (clip: FpAnimClip, loop?: boolean, speed = 1.0) => {
     const range = FP_CLIPS[weaponId][clip];
@@ -1588,7 +2275,13 @@ function createFirstPersonWeaponRig(
     clipElapsed = 0;
     clipDuration = Math.max(0.05, (range.to - range.from) / animFps);
     clipSpeed = speed;
+    customReloadControlled = clip === 'reload';
+    if (weaponRigNodes.magMesh) weaponRigNodes.magMesh.isVisible = true;
+    for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
+      weaponRigNodes.bulletMeshes[i].isVisible = true;
+    }
     if (animGroup) {
+      restoreShoulderRestPos();
       animGroup.stop();
       if (clip === 'idle') {
         idlePhase = 0;
@@ -1596,35 +2289,244 @@ function createFirstPersonWeaponRig(
         animGroup.start(true, 1.0, range.from, range.to, false);
         animGroup.pause();
         animGroup.goToFrame(startFrame);
+      } else if (clip === 'reload') {
+        animGroup.start(false, 1.0, range.from, range.to, false);
+        animGroup.pause();
+        animGroup.goToFrame(range.from);
       } else {
         animGroup.start(isLoop, speed, range.from, range.to, false);
         animGroup.goToFrame(range.from);
       }
-      untwistLeftElbow();
+      if (canUntwistAkElbow) untwistLeftElbow();
+      else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
     }
   };
 
   playAnim('draw', false, 1.0);
+
+  // Clone weapon container materials once for FP rig so tunnel darkening never alters enemy weapons
+  const fpMatCache = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
+  const fpAllMeshes: AbstractMesh[] = [...fpMeshes, ...flashMesh.meshes];
+  if (akRailClamp) fpAllMeshes.push(akRailClamp);
+  for (let i = 0; i < fpMeshes.length; i++) {
+    const orig = fpMeshes[i].material;
+    if (!(orig instanceof PBRMaterial)) continue;
+    let entry = fpMatCache.get(orig);
+    if (!entry) {
+      const cloned = orig.clone(`fpMat_${weaponId}_${fpMatCache.size}`);
+      if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) cloned.albedoTexture.dispose();
+      cloned.albedoTexture = orig.albedoTexture;
+      if (cloned.bumpTexture && cloned.bumpTexture !== orig.bumpTexture) cloned.bumpTexture.dispose();
+      cloned.bumpTexture = orig.bumpTexture;
+      if (cloned.metallicTexture && cloned.metallicTexture !== orig.metallicTexture) cloned.metallicTexture.dispose();
+      cloned.metallicTexture = orig.metallicTexture;
+      if (cloned.ambientTexture && cloned.ambientTexture !== orig.ambientTexture) cloned.ambientTexture.dispose();
+      cloned.ambientTexture = orig.ambientTexture;
+      if (cloned.emissiveTexture && cloned.emissiveTexture !== orig.emissiveTexture) cloned.emissiveTexture.dispose();
+      cloned.emissiveTexture = orig.emissiveTexture;
+      if (cloned.opacityTexture && cloned.opacityTexture !== orig.opacityTexture) cloned.opacityTexture.dispose();
+      cloned.opacityTexture = orig.opacityTexture;
+      entry = { mat: cloned, origEnv: orig.environmentIntensity };
+      fpMatCache.set(orig, entry);
+    }
+    fpMeshes[i].material = entry.mat;
+  }
+  const fpMatEntries = [
+    ...Array.from(fpMatCache.values()),
+    { mat: flashMesh.bodyMat, origEnv: flashMesh.bodyMat.environmentIntensity },
+    { mat: flashMesh.bezelMat, origEnv: flashMesh.bezelMat.environmentIntensity },
+  ];
+  if (weaponRigNodes.magMesh && weaponRigNodes.magMesh.material instanceof PBRMaterial) {
+    const srcMat = weaponRigNodes.magMesh.material;
+    const magCloneMat = srcMat.clone(`fpDroppedMagSharedMat_${weaponId}`);
+    if (magCloneMat.albedoTexture && magCloneMat.albedoTexture !== srcMat.albedoTexture) {
+      magCloneMat.albedoTexture.dispose();
+    }
+    magCloneMat.albedoTexture = srcMat.albedoTexture;
+    if (magCloneMat.bumpTexture && magCloneMat.bumpTexture !== srcMat.bumpTexture) {
+      magCloneMat.bumpTexture.dispose();
+    }
+    magCloneMat.bumpTexture = srcMat.bumpTexture;
+    if (magCloneMat.metallicTexture && magCloneMat.metallicTexture !== srcMat.metallicTexture) {
+      magCloneMat.metallicTexture.dispose();
+    }
+    magCloneMat.metallicTexture = srcMat.metallicTexture;
+    if (magCloneMat.ambientTexture && magCloneMat.ambientTexture !== srcMat.ambientTexture) {
+      magCloneMat.ambientTexture.dispose();
+    }
+    magCloneMat.ambientTexture = srcMat.ambientTexture;
+    droppedMagSharedMat = magCloneMat;
+  }
+  let fpOutdoorExcluded = false;
+  let fpExclusionWorld: TrenchWorld | null = null;
 
   return {
     root,
     alignNode,
     weaponId,
     playAnim,
-    updateAnim(dt: number, aimBlend = 0) {
-      if (currentClip === 'idle' && animGroup) {
-        idlePhase += dt * 1.65;
+    setReloadPose(progress01: number | null, stress = 0.5, magHidden = false, showBullets = true) {
+      if (weaponRigNodes.magMesh) {
+        weaponRigNodes.magMesh.isVisible = !magHidden;
+      }
+      for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
+        weaponRigNodes.bulletMeshes[i].isVisible = !magHidden && showBullets;
+      }
+      if (progress01 === null || !animGroup || currentClip !== 'reload') {
+        customReloadControlled = false;
+        return;
+      }
+      customReloadControlled = true;
+      const t = Math.max(0, Math.min(1, progress01));
+      const frame =
+        weaponId === 'ak'
+          ? evalCurve(t, AK_RELOAD_CURVE)
+          : evalCurve(t, GLOCK_RELOAD_CURVE);
+
+      restoreShoulderRestPos();
+      animGroup.goToFrame(frame);
+
+      // Apply physical lateral/fore-aft rim-miss jitter simultaneously to left hand & magazine
+      // so the operator visibly misses/grazes the magwell opening under combat pressure
+      const fumbleStart = weaponId === 'ak' ? 0.44 : 0.43;
+      const fumbleEnd = weaponId === 'ak' ? 0.59 : 0.65;
+      if (t >= fumbleStart && t <= fumbleEnd && lWristNode && weaponRigNodes.magNode) {
+        const u = (t - fumbleStart) / (fumbleEnd - fumbleStart);
+        const env = Math.sin(u * Math.PI);
+        const ampScale = (0.65 + 0.55 * Math.min(1, stress)) * env;
+        const missLateral =
+          weaponId === 'glock'
+            ? (Math.sin(u * Math.PI * 3.1) * 0.017 + Math.sin(u * 42.0) * 0.0038) * ampScale
+            : (Math.sin(u * Math.PI * 2.2) * 0.015 + Math.sin(u * 36.0) * 0.0032) * ampScale;
+        const missForeAft =
+          weaponId === 'glock'
+            ? (Math.cos(u * Math.PI * 2.7) * 0.014 + Math.cos(u * 35.0) * 0.0032) * ampScale
+            : (Math.cos(u * Math.PI * 2.0) * 0.012 + Math.cos(u * 31.0) * 0.0028) * ampScale;
+        const missVert =
+          (Math.sin(u * 48.0) * 0.0035 - Math.abs(Math.sin(u * Math.PI * 3.0)) * 0.005) * ampScale;
+
+        root.computeWorldMatrix(true);
+        const rootWM = root.getWorldMatrix();
+        _fumbleLocalDelta.set(missLateral, missVert, missForeAft);
+        Vector3.TransformNormalToRef(_fumbleLocalDelta, rootWM, _fumbleDeltaWorld);
+
+        if (lWristNode.parent) {
+          lWristNode.parent.computeWorldMatrix(true);
+          lWristNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
+          Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
+          lWristNode.position.addInPlace(_fumbleLocalDelta);
+          lWristNode.markAsDirty();
+        }
+        if (weaponRigNodes.magNode.parent) {
+          weaponRigNodes.magNode.parent.computeWorldMatrix(true);
+          weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
+          Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
+          weaponRigNodes.magNode.position.addInPlace(_fumbleLocalDelta);
+          weaponRigNodes.magNode.markAsDirty();
+        }
+      }
+
+      if (canUntwistAkElbow) untwistLeftElbow();
+    },
+    getMagazineWorldPose(outPos: Vector3, outRot: Quaternion): boolean {
+      const m = weaponRigNodes.magMesh;
+      if (!m) return false;
+      m.computeWorldMatrix(true);
+      const wm = m.getWorldMatrix();
+      Vector3.TransformCoordinatesToRef(magLocalCenter, wm, outPos);
+      wm.decompose(_magWorldScale, _magWorldRot, _magWorldPos);
+      outRot.copyFrom(_magWorldRot);
+      return true;
+    },
+    spawnDroppedEmptyMag(seq: number) {
+      const m = weaponRigNodes.magMesh;
+      if (!m || !(m instanceof Mesh)) return null;
+      const pivot = new TransformNode(`droppedMagPivot_${weaponId}_${seq}`, scene);
+      const mirror = new TransformNode(`droppedMagMirror_${weaponId}_${seq}`, scene);
+      mirror.parent = pivot;
+      // Match glTF handedness mirror (Y-negative) so backface culling stays right-side-out
+      mirror.scaling.set(fpScale, -fpScale, fpScale);
+      const clone = m.clone(`droppedMagMesh_${weaponId}_${seq}`, mirror, true);
+      if (!clone) {
+        mirror.dispose();
+        pivot.dispose();
+        return null;
+      }
+      clone.isPickable = false;
+      clone.isVisible = true;
+      clone.receiveShadows = true;
+      clone.alwaysSelectAsActiveMesh = false;
+      clone.rotationQuaternion = null;
+      clone.rotation.set(0, 0, 0);
+      clone.scaling.set(1, 1, 1);
+      clone.position.set(-magLocalCenter.x, -magLocalCenter.y, -magLocalCenter.z);
+      if (droppedMagSharedMat) {
+        clone.material = droppedMagSharedMat;
+      }
+      return {
+        pivot,
+        meshes: [clone],
+        halfThick: magHalfThick,
+      };
+    },
+    updateAnim(dt: number, aimBlend = 0, flashlightOn = false) {
+      currentAimBlend = Math.max(0, Math.min(1, aimBlend));
+      flashBreathPhase += dt * 1.5;
+
+      if (weaponId === 'glock') {
+        const wantLeftFlash = flashlightOn && currentClip !== 'reload';
+        const targetBlend = wantLeftFlash ? 1 : 0;
+        const rate = wantLeftFlash ? 14 : 18;
+        flashPoseBlend += (targetBlend - flashPoseBlend) * (1 - Math.exp(-rate * dt));
+        if (Math.abs(targetBlend - flashPoseBlend) < 0.002) flashPoseBlend = targetBlend;
+        const showFlashMesh = flashPoseBlend > 0.12;
+        for (let i = 0; i < flashMesh.meshes.length; i++) {
+          flashMesh.meshes[i].isVisible = showFlashMesh;
+        }
+      }
+
+      if (flashlightOn) {
+        flashMesh.lensMat.emissiveColor.set(0.55, 0.65, 0.80);
+      } else {
+        flashMesh.lensMat.emissiveColor.set(0.01, 0.01, 0.015);
+      }
+
+      if (currentClip === 'reload' && customReloadControlled) {
+        // Reload frames are driven explicitly by setReloadPose()
+        return;
+      } else if (currentClip === 'idle' && animGroup) {
+        restoreShoulderRestPos();
+        idlePhase += dt * 1.85;
         const breathOsc = 0.5 - 0.5 * Math.cos(idlePhase);
-        const adsDamp = 1 - Math.max(0, Math.min(1, aimBlend)) * 0.75;
+        const adsDamp = 1 - currentAimBlend * 0.72;
         const startFrame = weaponId === 'ak' ? 398 : 358;
-        const maxSpan = (weaponId === 'ak' ? 4.5 : 4.2) * adsDamp;
+        const maxSpan = (weaponId === 'ak' ? 7.2 : 6.4) * adsDamp;
         animGroup.goToFrame(startFrame + breathOsc * maxSpan);
-        untwistLeftElbow();
+        if (canUntwistAkElbow) untwistLeftElbow();
+        else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
       } else if (!clipLoop) {
         clipElapsed += dt * clipSpeed;
         if (clipElapsed >= clipDuration || (animGroup && !animGroup.isPlaying)) {
           playAnim('idle', true, 1.0);
+        } else if (canPoseGlockLeftHand) {
+          applyGlockLeftHandFlashlight();
         }
+      } else if (canPoseGlockLeftHand) {
+        applyGlockLeftHandFlashlight();
+      }
+    },
+    setTunnelDarkness(darkness: number, flashlightOn: boolean, world: TrenchWorld) {
+      fpExclusionWorld = world;
+      const shouldExclude = darkness > 0.35;
+      if (shouldExclude !== fpOutdoorExcluded) {
+        fpOutdoorExcluded = shouldExclude;
+        world.setOutdoorLightsExcluded(fpAllMeshes, shouldExclude);
+      }
+      for (let i = 0; i < fpMatEntries.length; i++) {
+        const e = fpMatEntries[i];
+        e.mat.environmentIntensity =
+          e.origEnv * (1 - darkness) + (flashlightOn ? 0.04 * darkness : 0);
+        e.mat.fogEnabled = !shouldExclude;
       }
     },
     getMuzzleWorld(outPos: Vector3, outFwd: Vector3) {
@@ -1636,10 +2538,33 @@ function createFirstPersonWeaponRig(
       Vector3.TransformNormalToRef(Vector3.Forward(), m, outFwd);
       outFwd.normalize();
     },
+    getFlashlightWorld(outPos: Vector3, outFwd: Vector3): boolean {
+      for (let i = 0; i < flashChain.length; i++) {
+        flashChain[i].computeWorldMatrix(true);
+      }
+      const m = flashAnchor.getWorldMatrix();
+      outPos.copyFrom(flashAnchor.absolutePosition);
+      Vector3.TransformNormalToRef(Vector3.Forward(), m, outFwd);
+      outFwd.normalize();
+      return weaponId === 'ak' || flashPoseBlend > 0.05;
+    },
     dispose() {
+      if (beforeAnimObserver) {
+        scene.onBeforeAnimationsObservable.remove(beforeAnimObserver);
+      }
       if (afterAnimObserver) {
         scene.onAfterAnimationsObservable.remove(afterAnimObserver);
       }
+      if (fpOutdoorExcluded && fpExclusionWorld) {
+        fpExclusionWorld.setOutdoorLightsExcluded(fpAllMeshes, false);
+      }
+      fpMatCache.forEach((e) => e.mat.dispose());
+      fpMatCache.clear();
+      droppedMagSharedMat?.dispose();
+      droppedMagSharedMat = null;
+      flashAnchor.dispose();
+      akRailClamp?.dispose();
+      flashMesh.dispose();
       muzzleAnchor.dispose();
       inst.animationGroups.forEach((ag) => {
         ag.stop();
@@ -1703,6 +2628,7 @@ function buildWarHelmetMesh(
   }
   mat.environmentIntensity = 0.86;
   mat.directIntensity = 1.18;
+  mat.maxSimultaneousLights = 10;
 
   // Classic combat steel/kevlar war helmet shell (outer dome + flared neck skirt + thick lip + inner liner)
   const radSegs = 28;
@@ -1947,6 +2873,7 @@ function buildBalaclavaFromHeadMesh(
   }
   mat.environmentIntensity = 0.78;
   mat.directIntensity = 1.16;
+  mat.maxSimultaneousLights = 10;
 
   const mesh = new Mesh(`balaclava_${tag}`, scene);
   mesh.setVerticesData(VertexBuffer.PositionKind, newPos, false);
@@ -2350,6 +3277,20 @@ function createSoldierInstance(
     }
   }
 
+  let leftFlashlight: SoldierInstance['leftFlashlight'];
+  if (isRigged && heldWeaponId === 'glock') {
+    const builtLeftFlash = buildTacticalFlashlightMesh(`${tag}_leftFlash`, scene, 0.01);
+    builtLeftFlash.meshes.forEach((m) => {
+      m.isVisible = false;
+    });
+    leftFlashlight = {
+      root: builtLeftFlash.root,
+      meshes: builtLeftFlash.meshes,
+      lensMat: builtLeftFlash.lensMat,
+      dispose: builtLeftFlash.dispose,
+    };
+  }
+
   return {
     root,
     pivot,
@@ -2378,7 +3319,9 @@ function createSoldierInstance(
     uniqueGeoMeshes,
     bloodStainMaterials,
     heldWeapon,
+    leftFlashlight,
     dispose() {
+      leftFlashlight?.dispose();
       heldWeapon?.dispose();
       if (helmetMesh) world.removeShadowCaster(helmetMesh);
       helmetMesh?.dispose();
@@ -4233,6 +5176,8 @@ export function createSoldierSystem(
   const weaponContainers = new Map<WeaponId, AssetContainer>();
   let loadState: 'loading' | 'ready' | 'error' = 'loading';
   let selectedWeapon: WeaponId = initialWeapon;
+  let nightModeActive = false;
+  let playerGunshotRevealTimer = 0;
   let disposed = false;
 
   let weaponMount: TransformNode | null = null;
@@ -4243,9 +5188,21 @@ export function createSoldierSystem(
   let crouchBlendVm = 0;
   let slideBlendVm = 0;
   let aimBlend = 0;
+  let walkBobBlend = 0;
   let swayYaw = 0;
+  let swayPitch = 0;
+  let swayX = 0;
+  let swayY = 0;
+  let swayRoll = 0;
+  let strafeBank = 0;
+  let strafeShiftX = 0;
+  let airborneLift = 0;
   let prevFreeAimYaw = 0;
   let freeYawRoll = 0;
+  let vmRecoilX = 0;
+  let vmRecoilXVel = 0;
+  let vmRecoilY = 0;
+  let vmRecoilYVel = 0;
   let vmRecoilZ = 0;
   let vmRecoilZVel = 0;
   let vmRecoilPitch = 0;
@@ -4255,6 +5212,9 @@ export function createSoldierSystem(
   let vmRecoilRoll = 0;
   let vmRecoilRollVel = 0;
   let vmClimbPitch = 0;
+  let vmClimbYaw = 0;
+  let vmClimbDelay = 0;
+  let recoilRollSign = 1;
   let recoilHeat = 0;
   let reloadTimer = -1;
   let reloadDuration = 2.966;
@@ -4324,39 +5284,47 @@ export function createSoldierSystem(
   bloodPoolMat.roughness = 0.09;
   bloodPoolMat.metallic = 0.04;
   bloodPoolMat.backFaceCulling = false;
+  bloodPoolMat.maxSimultaneousLights = 10;
 
   const woundHoleMat = new PBRMaterial('woundHoleMat', scene);
   woundHoleMat.albedoColor = new Color3(0.09, 0.004, 0.004);
   woundHoleMat.emissiveColor = new Color3(0.025, 0.001, 0.001);
   woundHoleMat.roughness = 0.16;
+  woundHoleMat.maxSimultaneousLights = 10;
 
   const goreChunkMat = new PBRMaterial('goreChunkMat', scene);
   goreChunkMat.albedoColor = new Color3(0.28, 0.018, 0.018);
   goreChunkMat.roughness = 0.22;
   goreChunkMat.metallic = 0.02;
+  goreChunkMat.maxSimultaneousLights = 10;
 
   const goreBoneMat = new PBRMaterial('goreBoneMat', scene);
   goreBoneMat.albedoColor = new Color3(0.76, 0.71, 0.62);
   goreBoneMat.roughness = 0.50;
   goreBoneMat.metallic = 0.02;
+  goreBoneMat.maxSimultaneousLights = 10;
 
   const goreBrainMat = new PBRMaterial('goreBrainMat', scene);
   goreBrainMat.albedoColor = new Color3(0.46, 0.12, 0.13);
   goreBrainMat.roughness = 0.18;
   goreBrainMat.metallic = 0.03;
+  goreBrainMat.maxSimultaneousLights = 10;
 
   const goreSleeveMat = new PBRMaterial('goreSleeveMat', scene);
   goreSleeveMat.albedoColor = new Color3(0.15, 0.16, 0.13);
   goreSleeveMat.roughness = 0.88;
   goreSleeveMat.metallic = 0.04;
+  goreSleeveMat.maxSimultaneousLights = 10;
 
   const goreGloveMat = new PBRMaterial('goreGloveMat', scene);
   goreGloveMat.albedoColor = new Color3(0.05, 0.05, 0.05);
   goreGloveMat.roughness = 0.68;
+  goreGloveMat.maxSimultaneousLights = 10;
 
   const goreBootMat = new PBRMaterial('goreBootMat', scene);
   goreBootMat.albedoColor = new Color3(0.08, 0.06, 0.05);
   goreBootMat.roughness = 0.72;
+  goreBootMat.maxSimultaneousLights = 10;
 
   const dustMat = new StandardMaterial('dustImpactMat', scene);
   dustMat.emissiveColor = new Color3(0.42, 0.36, 0.28);
@@ -4370,6 +5338,7 @@ export function createSoldierSystem(
   brassMat.albedoColor = new Color3(0.84, 0.66, 0.28);
   brassMat.metallic = 0.88;
   brassMat.roughness = 0.24;
+  brassMat.maxSimultaneousLights = 10;
 
   const smokeMat = new StandardMaterial('gunSmokeMat', scene);
   smokeMat.diffuseColor = new Color3(0.56, 0.55, 0.52);
@@ -4431,6 +5400,29 @@ export function createSoldierSystem(
   sparkMaster.isPickable = false;
   sparkMaster.isVisible = false;
 
+  const npcFlashLensTex = new DynamicTexture('npcFlashLensTex', { width: 128, height: 128 }, scene, true);
+  npcFlashLensTex.hasAlpha = true;
+  const flCtx = npcFlashLensTex.getContext() as unknown as CanvasRenderingContext2D;
+  flCtx.clearRect(0, 0, 128, 128);
+  const flGrad = flCtx.createRadialGradient(64, 64, 1, 64, 64, 58);
+  flGrad.addColorStop(0.0, 'rgba(255, 255, 255, 0.95)');
+  flGrad.addColorStop(0.18, 'rgba(235, 245, 255, 0.65)');
+  flGrad.addColorStop(0.46, 'rgba(190, 220, 255, 0.18)');
+  flGrad.addColorStop(0.85, 'rgba(160, 200, 255, 0.02)');
+  flGrad.addColorStop(1.0, 'rgba(160, 200, 255, 0.0)');
+  flCtx.fillStyle = flGrad;
+  flCtx.fillRect(0, 0, 128, 128);
+  npcFlashLensTex.update(false);
+
+  const npcFlashLensMat = new StandardMaterial('npcFlashLensMat', scene);
+  npcFlashLensMat.emissiveTexture = npcFlashLensTex;
+  npcFlashLensMat.opacityTexture = npcFlashLensTex;
+  npcFlashLensMat.emissiveColor = new Color3(0.96, 0.98, 1.0);
+  npcFlashLensMat.alphaMode = Engine.ALPHA_ADD;
+  npcFlashLensMat.disableLighting = true;
+  npcFlashLensMat.disableDepthWrite = true;
+  npcFlashLensMat.backFaceCulling = false;
+
   scene.executeWhenReady(() => {
     if (disposed) return;
     tracerMat.freeze();
@@ -4441,6 +5433,7 @@ export function createSoldierSystem(
     brassMat.freeze();
     smokeMat.freeze();
     sparkMat.freeze();
+    npcFlashLensMat.freeze();
   });
 
   let vfxSeq = 0;
@@ -5693,7 +6686,109 @@ export function createSoldierSystem(
     muzzleLightTimer = 0;
   };
 
+  const collectNpcAllMeshes = (npc: NpcSoldier): AbstractMesh[] => {
+    const list: AbstractMesh[] = [...npc.instance.meshes];
+    if (npc.instance.helmetMesh) list.push(npc.instance.helmetMesh);
+    if (npc.instance.heldWeapon) list.push(...npc.instance.heldWeapon.meshes);
+    if (npc.instance.leftFlashlight) list.push(...npc.instance.leftFlashlight.meshes);
+    for (let i = 0; i < npc.goreStumps.length; i++) list.push(npc.goreStumps[i]);
+    for (let i = 0; i < npc.headGoreMeshes.length; i++) list.push(npc.headGoreMeshes[i]);
+    for (let i = 0; i < npc.wounds.length; i++) {
+      list.push(...npc.wounds[i].anchor.getChildMeshes());
+    }
+    if (npc.bloodPool) list.push(npc.bloodPool.mesh);
+    return list;
+  };
+
+  const syncNpcTunnelDarkness = (npc: NpcSoldier, isDark: boolean) => {
+    const meshes = collectNpcAllMeshes(npc);
+    if (isDark) {
+      if (npc.tunnelClonedMats.length === 0) {
+        const cloneMap = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
+        const sharedMeshes: AbstractMesh[] = [...npc.instance.meshes];
+        if (npc.instance.heldWeapon) sharedMeshes.push(...npc.instance.heldWeapon.meshes);
+        for (let i = 0; i < sharedMeshes.length; i++) {
+          const m = sharedMeshes[i];
+          if (m === npc.instance.balaclavaMesh) continue;
+          const orig = m.material;
+          if (!(orig instanceof PBRMaterial)) continue;
+          let entry = cloneMap.get(orig);
+          if (!entry) {
+            const cloned = orig.clone(`npcDarkMat_${vfxSeq++}`);
+            if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
+              cloned.albedoTexture.dispose();
+            }
+            cloned.albedoTexture = orig.albedoTexture;
+            if (cloned.bumpTexture && cloned.bumpTexture !== orig.bumpTexture) cloned.bumpTexture.dispose();
+            cloned.bumpTexture = orig.bumpTexture;
+            if (cloned.metallicTexture && cloned.metallicTexture !== orig.metallicTexture) {
+              cloned.metallicTexture.dispose();
+            }
+            cloned.metallicTexture = orig.metallicTexture;
+            if (cloned.ambientTexture && cloned.ambientTexture !== orig.ambientTexture) {
+              cloned.ambientTexture.dispose();
+            }
+            cloned.ambientTexture = orig.ambientTexture;
+            if (cloned.emissiveTexture && cloned.emissiveTexture !== orig.emissiveTexture) {
+              cloned.emissiveTexture.dispose();
+            }
+            cloned.emissiveTexture = orig.emissiveTexture;
+            if (cloned.opacityTexture && cloned.opacityTexture !== orig.opacityTexture) {
+              cloned.opacityTexture.dispose();
+            }
+            cloned.opacityTexture = orig.opacityTexture;
+            entry = { mat: cloned, origEnv: orig.environmentIntensity };
+            cloneMap.set(orig, entry);
+          }
+          m.material = entry.mat;
+        }
+        npc.tunnelClonedMats = Array.from(cloneMap.values());
+      }
+      world.setOutdoorLightsExcluded(meshes, true);
+      for (let i = 0; i < npc.tunnelClonedMats.length; i++) {
+        npc.tunnelClonedMats[i].mat.environmentIntensity = 0;
+        npc.tunnelClonedMats[i].mat.fogEnabled = false;
+      }
+      if (npc.instance.helmetMat) {
+        npc.instance.helmetMat.environmentIntensity = 0;
+        npc.instance.helmetMat.fogEnabled = false;
+      }
+      if (npc.instance.balaclavaMat) {
+        npc.instance.balaclavaMat.environmentIntensity = 0;
+        npc.instance.balaclavaMat.fogEnabled = false;
+      }
+      npc.instance.bloodStainMaterials.forEach((slot) => {
+        slot.mat.environmentIntensity = 0;
+        slot.mat.fogEnabled = false;
+      });
+    } else if (npc.tunnelDarkActive) {
+      world.setOutdoorLightsExcluded(meshes, false);
+      for (let i = 0; i < npc.tunnelClonedMats.length; i++) {
+        npc.tunnelClonedMats[i].mat.environmentIntensity = npc.tunnelClonedMats[i].origEnv;
+        npc.tunnelClonedMats[i].mat.fogEnabled = true;
+      }
+      if (npc.instance.helmetMat) {
+        npc.instance.helmetMat.environmentIntensity = 0.86;
+        npc.instance.helmetMat.fogEnabled = true;
+      }
+      if (npc.instance.balaclavaMat) {
+        npc.instance.balaclavaMat.environmentIntensity = 0.78;
+        npc.instance.balaclavaMat.fogEnabled = true;
+      }
+      npc.instance.bloodStainMaterials.forEach((slot) => {
+        slot.mat.environmentIntensity = 0.86;
+        slot.mat.fogEnabled = true;
+      });
+    }
+    npc.tunnelDarkActive = isDark;
+  };
+
   const disposeNpcVisuals = (npc: NpcSoldier) => {
+    world.setOutdoorLightsExcluded(collectNpcAllMeshes(npc), false);
+    npc.tunnelClonedMats.forEach((entry) => entry.mat.dispose());
+    npc.tunnelClonedMats = [];
+    npc.flashlight.dispose();
+    npc.flashlightLens.dispose();
     npc.wounds.forEach((w) => w.anchor.dispose());
     npc.wounds = [];
     npc.goreStumps.forEach((m) => m.dispose());
@@ -5721,6 +6816,22 @@ export function createSoldierSystem(
   const rebuildPlayerWeapon = () => {
     if (disposed || loadState !== 'ready') return;
     reloadTimer = -1;
+    vmRecoilX = 0;
+    vmRecoilXVel = 0;
+    vmRecoilY = 0;
+    vmRecoilYVel = 0;
+    vmRecoilZ = 0;
+    vmRecoilZVel = 0;
+    vmRecoilPitch = 0;
+    vmRecoilPitchVel = 0;
+    vmRecoilYaw = 0;
+    vmRecoilYawVel = 0;
+    vmRecoilRoll = 0;
+    vmRecoilRollVel = 0;
+    vmClimbPitch = 0;
+    vmClimbYaw = 0;
+    vmClimbDelay = 0;
+    recoilHeat = 0;
     playerWeapon?.dispose();
     playerWeapon = null;
     weaponMount?.dispose();
@@ -5749,10 +6860,12 @@ export function createSoldierSystem(
     const spawns: Array<{
       weaponId: WeaponId;
       route: Array<[number, number]>;
+      forcedCrouch?: boolean;
     }> = [
       { weaponId: 'ak', route: PATROL_ENEMY_WEST },
       { weaponId: 'ak', route: PATROL_ENEMY_EAST },
       { weaponId: 'glock', route: PATROL_ENEMY_RUINS },
+      { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL, forcedCrouch: true },
     ];
 
     spawns.forEach((spec, idx) => {
@@ -5768,9 +6881,35 @@ export function createSoldierSystem(
         microTex.fabricBump,
         microTex.grimeBump
       );
+      if (spec.forcedCrouch) {
+        inst.crouchBlend = 1.0;
+      }
       inst.root.position.set(sx, sy, sz);
 
-      npcSoldiers.push({
+      const npcFlashlight = new SpotLight(
+        `npcFlash_${idx}`,
+        new Vector3(sx, sy + 1.25, sz),
+        new Vector3(0, 0, -1),
+        1.08,
+        3.9,
+        scene
+      );
+      npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
+      npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
+      npcFlashlight.range = 78;
+      npcFlashlight.intensity = 0;
+
+      const flashlightLens = MeshBuilder.CreatePlane(
+        `npcFlashLens_${idx}`,
+        { size: 0.14 },
+        scene
+      );
+      flashlightLens.material = npcFlashLensMat;
+      flashlightLens.billboardMode = Mesh.BILLBOARDMODE_ALL;
+      flashlightLens.isPickable = false;
+      flashlightLens.isVisible = false;
+
+      const npc: NpcSoldier = {
         team: 'enemy',
         weaponId: spec.weaponId,
         instance: inst,
@@ -5779,12 +6918,12 @@ export function createSoldierSystem(
         x: sx,
         y: sy,
         z: sz,
-        yaw: Math.PI,
+        yaw: spec.forcedCrouch ? 0 : Math.PI,
         aimPitch: 0,
         stridePhase: idx * 1.4,
         crawlPhase: idx * 0.9,
         pauseTimer: idx % 2 === 0 ? 1.1 : 0.3,
-        crouching: false,
+        crouching: Boolean(spec.forcedCrouch),
         phaseOffset: idx * 2.1,
         hp: 100,
         partHp: {
@@ -5862,7 +7001,16 @@ export function createSoldierSystem(
         cachedThreatNpcIdx: -2,
         blurVisTimer: idx * 0.02,
         cachedBlurVisible: true,
-      });
+        flashlight: npcFlashlight,
+        flashlightLens,
+        forcedCrouch: Boolean(spec.forcedCrouch),
+        tunnelDarkActive: false,
+        tunnelClonedMats: [],
+      };
+      if (world.getTunnelDarkness(sx, sz, sy) > 0.35) {
+        syncNpcTunnelDarkness(npc, true);
+      }
+      npcSoldiers.push(npc);
     });
   };
 
@@ -6274,37 +7422,52 @@ export function createSoldierSystem(
     playerFireCooldown = isAk ? 0.098 : 0.28;
     playerWeapon?.playAnim('fire', false, isAk ? 1.45 : 1.15);
 
-    const adsScale = playerState.isAiming ? 0.72 : 1.0;
+    const adsScale = playerState.isAiming ? 0.36 : 1.0;
     const crouchScale = playerState.isCrouching ? 0.82 : 1.0;
-    recoilHeat = Math.min(1, recoilHeat + (isAk ? 0.16 : 0.22));
-    const heatMul = 1.0 + recoilHeat * 0.44;
+    const heatGain = playerState.isAiming ? (isAk ? 0.10 : 0.14) : (isAk ? 0.17 : 0.23);
+    recoilHeat = Math.min(1, recoilHeat + heatGain);
+    const heatMul = 1.0 + recoilHeat * (playerState.isAiming ? 0.28 : 0.48);
+    recoilRollSign = Math.random() < 0.72 ? -recoilRollSign : recoilRollSign;
+
+    const maxClimbP = playerState.isAiming ? (isAk ? 0.024 : 0.028) : (isAk ? 0.065 : 0.072);
+    const maxClimbY = playerState.isAiming ? 0.009 : 0.028;
 
     if (isAk) {
-      vmRecoilZ += 0.018 * adsScale;
-      vmRecoilZVel += 0.28 * adsScale;
-      vmRecoilPitch += 0.024 * adsScale;
-      vmRecoilPitchVel += 0.82 * adsScale * heatMul;
-      vmRecoilRollVel += (Math.random() > 0.5 ? 1 : -1) * (0.65 + Math.random() * 0.45) * adsScale;
-      vmRecoilYawVel += (Math.random() - 0.5) * 0.65 * adsScale;
-      vmClimbPitch = Math.min(0.030, vmClimbPitch + 0.0045 * adsScale * crouchScale);
+      vmRecoilZ += 0.026 * (playerState.isAiming ? 0.55 : 1.0);
+      vmRecoilZVel += 0.42 * (playerState.isAiming ? 0.55 : 1.0);
+      vmRecoilY += 0.004 * adsScale;
+      vmRecoilYVel += 0.14 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.07 + Math.random() * 0.06) * adsScale;
+      vmRecoilPitch += 0.036 * adsScale;
+      vmRecoilPitchVel += 1.32 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (1.25 + Math.random() * 0.75) * adsScale * heatMul;
+      vmRecoilYawVel += (recoilRollSign * 0.45 + (Math.random() - 0.5) * 0.95) * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0085 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.007 * adsScale));
     } else {
-      vmRecoilZ += 0.015 * adsScale;
-      vmRecoilZVel += 0.24 * adsScale;
-      vmRecoilPitch += 0.034 * adsScale;
-      vmRecoilPitchVel += 1.05 * adsScale * heatMul;
-      vmRecoilRollVel += (Math.random() > 0.5 ? 1 : -1) * (0.78 + Math.random() * 0.45) * adsScale;
-      vmRecoilYawVel += (Math.random() - 0.5) * 0.55 * adsScale;
-      vmClimbPitch = Math.min(0.036, vmClimbPitch + 0.0055 * adsScale * crouchScale);
+      vmRecoilZ += 0.022 * (playerState.isAiming ? 0.55 : 1.0);
+      vmRecoilZVel += 0.36 * (playerState.isAiming ? 0.55 : 1.0);
+      vmRecoilY += 0.005 * adsScale;
+      vmRecoilYVel += 0.16 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.06 + Math.random() * 0.05) * adsScale;
+      vmRecoilPitch += 0.052 * adsScale;
+      vmRecoilPitchVel += 1.68 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (1.40 + Math.random() * 0.75) * adsScale * heatMul;
+      vmRecoilYawVel += (Math.random() - 0.5) * 0.95 * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.011 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.006 * adsScale));
     }
+    vmClimbDelay = playerState.isAiming ? 0.038 : 0.055;
 
     audio.playGunshot(selectedWeapon, 0);
+    playerGunshotRevealTimer = 2.6;
     spawnMuzzleFlash(muzzleWorldPos, isAk ? 26 : 20, wFwd);
     spawnGunSmokeAndShell(muzzleWorldPos, ejectWorldPos, wRight, wUp, wFwd, isAk);
 
-    const pitchKick = (isAk ? 0.028 : 0.036) * adsScale * crouchScale * heatMul;
-    const yawKick = (Math.random() - 0.5) * (isAk ? 0.020 : 0.014) * adsScale * heatMul;
-    const rollKick = (Math.random() - 0.5) * (isAk ? 0.024 : 0.020) * adsScale;
-    callbacks?.onPlayerRecoil?.(pitchKick, yawKick, rollKick, playerState.isAiming ? 0.36 : 0.46);
+    const pitchKick = (isAk ? 0.036 : 0.044) * adsScale * crouchScale * heatMul;
+    const yawKick = (Math.random() - 0.5) * (isAk ? 0.026 : 0.020) * adsScale * heatMul;
+    const rollKick = recoilRollSign * (0.024 + Math.random() * 0.016) * adsScale;
+    callbacks?.onPlayerRecoil?.(pitchKick, yawKick, rollKick, playerState.isAiming ? 0.28 : 0.58);
 
     const baseSpread = isAk
       ? playerState.isAiming
@@ -6620,7 +7783,8 @@ export function createSoldierSystem(
     const distToTarget = Math.max(0.5, rawDir.length());
     const dirNorm = rawDir.scale(1 / distToTarget);
 
-    const spread = isAk ? 0.058 : 0.068;
+    const nightAimPenalty = nightModeActive && !playerState.flashlightOn ? 1.48 : nightModeActive ? 1.18 : 1.0;
+    const spread = (isAk ? 0.058 : 0.068) * nightAimPenalty;
     const shotDir = new Vector3(
       dirNorm.x + (Math.random() - 0.5) * 2 * spread,
       dirNorm.y + (Math.random() - 0.5) * 1.4 * spread,
@@ -6697,12 +7861,19 @@ export function createSoldierSystem(
         rebuildPlayerWeapon();
       }
     },
+    setNightMode(enabled: boolean) {
+      nightModeActive = enabled;
+    },
     triggerReload,
     resetCombat() {
       ammoByWeapon.ak = 30;
       ammoByWeapon.glock = 17;
       reloadTimer = -1;
       playerFireCooldown = 0;
+      vmRecoilX = 0;
+      vmRecoilXVel = 0;
+      vmRecoilY = 0;
+      vmRecoilYVel = 0;
       vmRecoilZ = 0;
       vmRecoilZVel = 0;
       vmRecoilPitch = 0;
@@ -6712,7 +7883,10 @@ export function createSoldierSystem(
       vmRecoilRoll = 0;
       vmRecoilRollVel = 0;
       vmClimbPitch = 0;
+      vmClimbYaw = 0;
+      vmClimbDelay = 0;
       recoilHeat = 0;
+      playerGunshotRevealTimer = 0;
       clearVfx();
       if (loadState === 'ready') {
         rebuildActors();
@@ -6914,18 +8088,32 @@ export function createSoldierSystem(
       const wantAim = playerState.isAiming && !isSprinting && reloadTimer < 0 && !playerState.isDead;
       aimBlend += ((wantAim ? 1 : 0) - aimBlend) * (1 - Math.exp(-13 * clampedDt));
 
-      // Multi-axis spring-damper for physical weapon recoil & rapid-fire muzzle climb
-      vmRecoilZVel += (-260 * vmRecoilZ - 26 * vmRecoilZVel) * clampedDt;
-      vmRecoilZ = Math.max(-0.012, Math.min(0.085, vmRecoilZ + vmRecoilZVel * clampedDt));
-      vmRecoilPitchVel += (-240 * vmRecoilPitch - 22 * vmRecoilPitchVel) * clampedDt;
-      vmRecoilPitch = Math.max(-0.04, Math.min(0.28, vmRecoilPitch + vmRecoilPitchVel * clampedDt));
-      vmRecoilYawVel += (-220 * vmRecoilYaw - 21 * vmRecoilYawVel) * clampedDt;
+      // Underdamped multi-axis spring-damper for physical weapon recoil, sway & climb-recovery cycle
+      vmRecoilZVel += (-215 * vmRecoilZ - 18.0 * vmRecoilZVel) * clampedDt;
+      vmRecoilZ = Math.max(-0.016, Math.min(0.115, vmRecoilZ + vmRecoilZVel * clampedDt));
+      vmRecoilXVel += (-155 * vmRecoilX - 13.0 * vmRecoilXVel) * clampedDt;
+      vmRecoilX = Math.max(-0.035, Math.min(0.035, vmRecoilX + vmRecoilXVel * clampedDt));
+      vmRecoilYVel += (-175 * vmRecoilY - 14.5 * vmRecoilYVel) * clampedDt;
+      vmRecoilY = Math.max(-0.025, Math.min(0.040, vmRecoilY + vmRecoilYVel * clampedDt));
+      vmRecoilPitchVel += (-170 * vmRecoilPitch - 14.0 * vmRecoilPitchVel) * clampedDt;
+      vmRecoilPitch = Math.max(-0.055, Math.min(0.36, vmRecoilPitch + vmRecoilPitchVel * clampedDt));
+      vmRecoilYawVel += (-145 * vmRecoilYaw - 12.2 * vmRecoilYawVel) * clampedDt;
       vmRecoilYaw += vmRecoilYawVel * clampedDt;
-      vmRecoilRollVel += (-230 * vmRecoilRoll - 22 * vmRecoilRollVel) * clampedDt;
+      vmRecoilRollVel += (-150 * vmRecoilRoll - 12.0 * vmRecoilRollVel) * clampedDt;
       vmRecoilRoll += vmRecoilRollVel * clampedDt;
 
-      vmClimbPitch *= Math.exp(-7.5 * clampedDt);
-      recoilHeat *= Math.exp(-4.2 * clampedDt);
+      if (vmClimbDelay > 0) {
+        vmClimbDelay = Math.max(0, vmClimbDelay - clampedDt);
+      } else {
+        const climbReturnRate = wantAim ? 6.8 : 5.4;
+        const climbDecay = Math.exp(-climbReturnRate * clampedDt);
+        vmClimbPitch *= climbDecay;
+        vmClimbYaw *= climbDecay;
+        if (vmClimbPitch < 0.0002) vmClimbPitch = 0;
+        if (Math.abs(vmClimbYaw) < 0.0002) vmClimbYaw = 0;
+      }
+      recoilHeat *= Math.exp(-3.4 * clampedDt);
+      playerGunshotRevealTimer = Math.max(0, playerGunshotRevealTimer - clampedDt);
 
       // 1. Sync First-Person Animated Weapon + Arms Rig (ak.glb / glock.glb)
       if (weaponMount && playerWeapon) {
@@ -6933,30 +8121,90 @@ export function createSoldierSystem(
           weaponMount.parent = camera;
         }
 
+        const playerTunnelDark = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y);
+        playerWeapon.setTunnelDarkness(
+          playerTunnelDark,
+          playerState.flashlightOn && !playerState.isDead,
+          world
+        );
+
         if (playerState.isDead) {
           weaponMount.position.set(0.25, -0.85, 0.1);
         } else {
-          playerWeapon.updateAnim(clampedDt, aimBlend);
+          playerWeapon.updateAnim(clampedDt, aimBlend, playerState.flashlightOn && !playerState.isDead);
 
-          const targetSway = Math.max(-0.032, Math.min(0.032, -playerState.yawRate * 0.007));
-          swayYaw += (targetSway - swayYaw) * (1 - Math.exp(-12 * clampedDt));
+          const swayRate = 1 - Math.exp(-10.5 * clampedDt);
+          const swayAdsScale = 1 - aimBlend * 0.70;
+          const targetSwayYaw = Math.max(-0.062, Math.min(0.062, -playerState.yawRate * 0.013)) * swayAdsScale;
+          const targetSwayPitch = Math.max(-0.052, Math.min(0.052, -playerState.pitchRate * 0.011)) * swayAdsScale;
+          const targetSwayX = Math.max(-0.020, Math.min(0.020, -playerState.yawRate * 0.0048)) * (1 - aimBlend * 0.76);
+          const targetSwayY = Math.max(-0.016, Math.min(0.016, playerState.pitchRate * 0.0042)) * (1 - aimBlend * 0.76);
+          const targetSwayRoll = Math.max(-0.072, Math.min(0.072, -playerState.yawRate * 0.018)) * (1 - aimBlend * 0.72);
+          swayYaw += (targetSwayYaw - swayYaw) * swayRate;
+          swayPitch += (targetSwayPitch - swayPitch) * swayRate;
+          swayX += (targetSwayX - swayX) * swayRate;
+          swayY += (targetSwayY - swayY) * swayRate;
+          swayRoll += (targetSwayRoll - swayRoll) * swayRate;
+
+          const strafeSmooth = 1 - Math.exp(-8.5 * clampedDt);
+          const targetStrafeBank = Math.max(-0.055, Math.min(0.055, -playerState.strafeSpeed * 0.012)) * (1 - aimBlend * 0.76);
+          const targetStrafeShift = Math.max(-0.014, Math.min(0.014, -playerState.strafeSpeed * 0.003)) * (1 - aimBlend * 0.78);
+          strafeBank += (targetStrafeBank - strafeBank) * strafeSmooth;
+          strafeShiftX += (targetStrafeShift - strafeShiftX) * strafeSmooth;
+
+          const targetAirLift = playerState.isAirborne ? 1 : 0;
+          airborneLift += (targetAirLift - airborneLift) * (1 - Math.exp(-7.5 * clampedDt));
 
           const freeYawRate = (playerState.freeAimYaw - prevFreeAimYaw) / Math.max(0.001, clampedDt);
           prevFreeAimYaw = playerState.freeAimYaw;
           const targetFreeRoll =
-            Math.max(-0.055, Math.min(0.055, -freeYawRate * 0.016)) * (1 - aimBlend * 0.85);
-          freeYawRoll += (targetFreeRoll - freeYawRoll) * (1 - Math.exp(-15 * clampedDt));
+            Math.max(-0.065, Math.min(0.065, -freeYawRate * 0.018)) * (1 - aimBlend * 0.85);
+          freeYawRoll += (targetFreeRoll - freeYawRoll) * (1 - Math.exp(-13 * clampedDt));
 
-          const aimDamp = 1 - aimBlend * 0.72;
-          const moveAmp = Math.min(1.2, playerState.speedMs / 4.2) * aimDamp;
-          const bobX =
-            !playerState.isAirborne && playerState.speedMs > 0.3
-              ? Math.cos(playerState.stridePhase) * 0.011 * moveAmp
-              : Math.sin(elapsedSec * 1.15) * 0.0008 * aimDamp;
+          // Alive natural idle hand breathing + smooth stride weapon sway
+          const targetWalkBlend = !playerState.isAirborne
+            ? Math.min(1, Math.max(0, (playerState.speedMs - 0.12) / 1.9))
+            : 0;
+          walkBobBlend += (targetWalkBlend - walkBobBlend) * (1 - Math.exp(-8.5 * clampedDt));
+
+          const aimIdleDamp = 1 - aimBlend * 0.78;
+          const idlePosX =
+            (Math.sin(elapsedSec * 1.18) * 0.0040 + Math.sin(elapsedSec * 0.58 + 1.2) * 0.0022) *
+            aimIdleDamp;
+          const idlePosY =
+            (Math.sin(elapsedSec * 2.36 + 0.4) * 0.0034 + Math.cos(elapsedSec * 0.88) * 0.0024) *
+            aimIdleDamp;
+          const idlePitch =
+            (Math.cos(elapsedSec * 1.65) * 0.012 + Math.sin(elapsedSec * 0.72) * 0.007) * aimIdleDamp;
+          const idleYaw =
+            (Math.sin(elapsedSec * 1.08 + 0.8) * 0.013 + Math.cos(elapsedSec * 0.53) * 0.007) *
+            aimIdleDamp;
+          const idleRoll = Math.sin(elapsedSec * 1.38 + 1.9) * 0.018 * aimIdleDamp;
+
+          const strideS = Math.sin(playerState.stridePhase);
+          const strideC = Math.cos(playerState.stridePhase);
+          const strideS2 = Math.sin(playerState.stridePhase * 2);
+          const strideAmp =
+            Math.min(1.32, 0.30 + playerState.speedMs / 4.1) * (1 - aimBlend * 0.72) * walkBobBlend;
+
+          const walkPosX = strideC * 0.017 * strideAmp;
+          const walkPosY = -Math.abs(strideS) * 0.018 * strideAmp;
+          const walkPosZ = strideS2 * 0.005 * strideAmp;
+          const walkPitch = (strideS2 * 0.015 + Math.abs(strideS) * 0.010) * strideAmp;
+          const walkYaw = strideC * 0.022 * strideAmp;
+          const walkRoll = strideC * 0.028 * strideAmp;
+
+          const bobX = idlePosX * (1 - walkBobBlend * 0.5) + walkPosX + swayX + strafeShiftX;
           const bobY =
-            !playerState.isAirborne && playerState.speedMs > 0.3
-              ? -Math.abs(Math.sin(playerState.stridePhase)) * 0.012 * moveAmp
-              : Math.cos(elapsedSec * 1.15) * 0.0009 * aimDamp;
+            idlePosY * (1 - walkBobBlend * 0.5) +
+            walkPosY +
+            swayY +
+            airborneLift * (1 - aimBlend * 0.65) * 0.016;
+          const bobZ = walkPosZ;
+          const handPitch =
+            idlePitch * (1 - walkBobBlend * 0.4) + walkPitch + airborneLift * (1 - aimBlend * 0.65) * -0.04;
+          const handYaw = idleYaw * (1 - walkBobBlend * 0.4) + walkYaw;
+          const handRoll = idleRoll * (1 - walkBobBlend * 0.4) + walkRoll;
 
           const isAk = playerWeapon.weaponId === 'ak';
           if (reloadTimer >= 0) {
@@ -6994,54 +8242,93 @@ export function createSoldierSystem(
           const freePivotY =
             -Math.sin(playerState.freeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimBlend) * freeWeight;
 
-          if (isAk) {
-            const hipX = 0.045 + bobX + freePivotX - sprintBlend * 0.03 + playerState.leanValue * 0.02;
-            const hipY = -0.205 + bobY + freePivotY - sprintBlend * 0.045 - crouchBlendVm * 0.012;
-            const hipZ = 0.22 - sprintBlend * 0.03;
+          const fightLevel = Math.min(1, recoilHeat * 0.85 + vmClimbPitch * 9.0);
+          const fightScale = fightLevel * (1 - aimBlend * 0.80);
+          const fightPitch =
+            (Math.sin(elapsedSec * 29.0) * 0.0055 + Math.cos(elapsedSec * 43.0) * 0.0032) * fightScale;
+          const fightYaw =
+            (Math.sin(elapsedSec * 23.0 + 1.1) * 0.0075 + Math.cos(elapsedSec * 37.0) * 0.0035) * fightScale;
+          const fightRoll =
+            (Math.sin(elapsedSec * 19.0 + 0.4) * 0.016 + Math.cos(elapsedSec * 31.0) * 0.008) * fightScale;
 
-            const adsX = 0;
-            const adsY = -0.1625;
-            const adsZ = 0.20;
+          // Proportional tactical weapon cant when leaning: turns almost sideways (~56-72 deg total world roll)
+          const lean = playerState.leanValue;
+          const absLean = Math.abs(lean);
+          const cantRoll = -lean * (0.98 - 0.22 * aimBlend);
+          const hipCantX = -lean * 0.034;
+          const hipCantY = absLean * 0.052;
+          const hipCantZ = -absLean * 0.015;
+          const hipCantYaw = lean * 0.085;
+          const hipCantPitch = absLean * 0.035;
+
+          const sightH = isAk ? 0.1625 : 0.1561;
+          const adsX = sightH * Math.sin(cantRoll);
+          const adsY = -sightH * Math.cos(cantRoll);
+          const adsZ = isAk ? 0.20 : 0.16;
+
+          if (isAk) {
+            const hipX = 0.045 + bobX + freePivotX - sprintBlend * 0.03 + hipCantX;
+            const hipY = -0.205 + bobY + freePivotY - sprintBlend * 0.045 - crouchBlendVm * 0.012 + hipCantY;
+            const hipZ = 0.205 - sprintBlend * 0.03 + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * 0.12,
+              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78),
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.14 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72),
               hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ
             );
 
-            const hipRx = sprintBlend * 0.20 + slideBlendVm * 0.14 + bobY * 0.55;
-            const hipRy = -sprintBlend * 0.38 + swayYaw;
-            const hipRz = sprintBlend * 0.18 + playerState.leanValue * 0.08;
+            const hipRx = sprintBlend * 0.20 + slideBlendVm * 0.14 + hipCantPitch;
+            const hipRy = -sprintBlend * 0.38 + hipCantYaw;
+            const hipRz = sprintBlend * 0.18;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch),
-              hipRy * (1 - aimBlend) + playerState.freeAimYaw * freeWeight + vmRecoilYaw,
-              hipRz * (1 - aimBlend) + freeYawRoll * (1 - aimBlend) + vmRecoilRoll * (1 - aimBlend * 0.72)
+              hipRx * (1 - aimBlend) + handPitch + swayPitch + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch),
+              hipRy * (1 - aimBlend) + handYaw + swayYaw + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw,
+              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll + strafeBank + freeYawRoll * (1 - aimBlend) + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll
             );
           } else {
-            const hipX = 0.036 + bobX + freePivotX - sprintBlend * 0.025 + playerState.leanValue * 0.018;
-            const hipY = -0.195 + bobY + freePivotY - sprintBlend * 0.045 - crouchBlendVm * 0.010;
-            const hipZ = 0.18 - sprintBlend * 0.03;
-
-            const adsX = 0;
-            const adsY = -0.1561;
-            const adsZ = 0.16;
+            const hipX = 0.036 + bobX + freePivotX - sprintBlend * 0.025 + hipCantX * 0.85;
+            const hipY = -0.195 + bobY + freePivotY - sprintBlend * 0.045 - crouchBlendVm * 0.010 + hipCantY * 0.9;
+            const hipZ = 0.165 - sprintBlend * 0.03 + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * 0.14,
+              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78),
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.16 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72),
               hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ
             );
 
-            const hipRx = sprintBlend * 0.24 + slideBlendVm * 0.14 + bobY * 0.55;
-            const hipRy = -sprintBlend * 0.28 + swayYaw;
-            const hipRz = sprintBlend * 0.14 + playerState.leanValue * 0.06;
+            const hipRx = sprintBlend * 0.24 + slideBlendVm * 0.14 + hipCantPitch;
+            const hipRy = -sprintBlend * 0.28 + hipCantYaw;
+            const hipRz = sprintBlend * 0.14;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch),
-              hipRy * (1 - aimBlend) + playerState.freeAimYaw * freeWeight + vmRecoilYaw,
-              hipRz * (1 - aimBlend) + freeYawRoll * (1 - aimBlend) + vmRecoilRoll * (1 - aimBlend * 0.72)
+              hipRx * (1 - aimBlend) + handPitch + swayPitch + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch),
+              hipRy * (1 - aimBlend) + handYaw + swayYaw + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw,
+              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll + strafeBank + freeYawRoll * (1 - aimBlend) + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll
             );
+          }
+
+          weaponMount.computeWorldMatrix(true);
+          if (playerState.flashlightOn && callbacks?.onPlayerFlashlightPose) {
+            const flashReady = playerWeapon.getFlashlightWorld(_pFlashPos, _pFlashDir);
+            if (!flashReady) {
+              playerWeapon.getMuzzleWorld(_pFlashPos, _pFlashDir);
+            }
+            _pFlashPos.subtractToRef(camera.position, _pToFlash);
+            const distToFlash = _pToFlash.length();
+            if (distToFlash > 0.06) {
+              _pToFlash.scaleInPlace(1 / distToFlash);
+              const wallHitDist = world.raycast(camera.position, _pToFlash, distToFlash);
+              if (wallHitDist !== null && wallHitDist < distToFlash - 0.05) {
+                const safeDist = Math.max(0.05, wallHitDist - 0.05);
+                _pFlashPos.set(
+                  camera.position.x + _pToFlash.x * safeDist,
+                  camera.position.y + _pToFlash.y * safeDist,
+                  camera.position.z + _pToFlash.z * safeDist
+                );
+              }
+            }
+            callbacks.onPlayerFlashlightPose(_pFlashPos, _pFlashDir);
           }
 
           const canTriggerShot = isAk
@@ -7052,7 +8339,6 @@ export function createSoldierSystem(
           }
           if (canTriggerShot && reloadTimer < 0 && playerFireCooldown <= 0 && !isSprinting) {
             onShotTapConsumed?.();
-            weaponMount.computeWorldMatrix(true);
             const wm = weaponMount.getWorldMatrix();
             const ejectLocal = isAk ? new Vector3(0.017, 0.122, 0.189) : new Vector3(0.014, 0.141, 0.196);
             const muzzleWorld = new Vector3();
@@ -7070,6 +8356,8 @@ export function createSoldierSystem(
       // 3. Update Allied & Enemy NPC AI, Bleeding Wounds, Ground Blood Pools & Dual-Hand IK
       for (let i = 0; i < npcSoldiers.length; i++) {
         const npc = npcSoldiers[i];
+        const inDarkTunnel = world.getTunnelDarkness(npc.x, npc.z, npc.y) > 0.35;
+        syncNpcTunnelDarkness(npc, inDarkTunnel);
         npc.flinchTimer = Math.max(0, npc.flinchTimer - clampedDt);
         npc.recoilKick = Math.max(0, npc.recoilKick - clampedDt * 8.5);
         npc.fireCooldown = Math.max(0, npc.fireCooldown - clampedDt);
@@ -7300,7 +8588,17 @@ export function createSoldierSystem(
           if (npc.losCheckTimer <= 0) {
             npc.losCheckTimer = 0.13 + Math.random() * 0.04;
             npc.cachedThreatNpcIdx = -2;
-            let closestThreatDist = 44;
+            const isInDarkArea = nightModeActive || inDarkTunnel;
+            const maxNightVisionDist = isInDarkArea
+              ? playerState.flashlightOn
+                ? 30
+                : playerGunshotRevealTimer > 0
+                  ? 24
+                  : inDarkTunnel
+                    ? 4.2
+                    : 12
+              : 44;
+            let closestThreatDist = maxNightVisionDist;
 
             const hasLineOfSight = (target: Vector3): boolean => {
               target.subtractToRef(npcEye, _aiDelta);
@@ -7326,12 +8624,26 @@ export function createSoldierSystem(
               }
             }
           } else if (npc.cachedThreatNpcIdx === -1 && !playerState.isDead) {
+            const isInDarkArea = nightModeActive || inDarkTunnel;
+            const keepTrackDist = isInDarkArea
+              ? playerState.flashlightOn
+                ? 34
+                : playerGunshotRevealTimer > 0
+                  ? 26
+                  : inDarkTunnel
+                    ? 5.0
+                    : 15
+              : 46;
             _aiBestThreat.set(
               playerState.x,
               playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
               playerState.z
             );
-            if (Vector3.Distance(npcEye, _aiBestThreat) < 46) threatPos = _aiBestThreat;
+            if (Vector3.Distance(npcEye, _aiBestThreat) < keepTrackDist) {
+              threatPos = _aiBestThreat;
+            } else {
+              npc.cachedThreatNpcIdx = -2;
+            }
           } else if (npc.cachedThreatNpcIdx >= 0 && npc.cachedThreatNpcIdx < npcSoldiers.length) {
             const other = npcSoldiers[npc.cachedThreatNpcIdx];
             if (other.status === 'active') {
@@ -7358,7 +8670,7 @@ export function createSoldierSystem(
 
             npc.coverTimer -= clampedDt;
             if (npc.coverTimer <= 0) {
-              npc.crouching = !npc.crouching;
+              npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
               npc.coverTimer = npc.crouching ? 1.15 + Math.random() * 0.9 : 1.55 + Math.random() * 1.1;
             }
 
@@ -7404,7 +8716,7 @@ export function createSoldierSystem(
             } else if (distToPlayer < 1.15) {
               headScan = Math.sin(elapsedSec * 1.1 + npc.phaseOffset) * 0.18;
             } else {
-              npc.crouching = false;
+              npc.crouching = npc.forcedCrouch ? true : false;
               const [tx, tz] = npc.waypoints[npc.waypointIdx];
               const dx = tx - npc.x;
               const dz = tz - npc.z;
@@ -7413,9 +8725,9 @@ export function createSoldierSystem(
               if (dist < 0.38) {
                 npc.waypointIdx = (npc.waypointIdx + 1) % npc.waypoints.length;
                 npc.pauseTimer = 1.5 + Math.random() * 1.4;
-                npc.crouching = Math.random() > 0.42;
+                npc.crouching = npc.forcedCrouch ? true : Math.random() > 0.42;
               } else {
-                npcSpeed = npc.team === 'enemy' ? 1.85 : 1.72;
+                npcSpeed = npc.forcedCrouch ? 1.18 : npc.team === 'enemy' ? 1.85 : 1.72;
                 const step = Math.min(dist, npcSpeed * clampedDt);
                 const rawNextX = npc.x + (dx / dist) * step;
                 const rawNextZ = npc.z + (dz / dist) * step;
@@ -7426,7 +8738,9 @@ export function createSoldierSystem(
                   npc.z,
                   rawNextX,
                   rawNextZ,
-                  npc.y
+                  npc.y,
+                  NPC_RADIUS,
+                  npc.forcedCrouch ? 1.05 : NPC_HEIGHT
                 );
                 npc.x = worldResolved.x;
                 npc.z = worldResolved.z;
@@ -7455,7 +8769,9 @@ export function createSoldierSystem(
               npc.z,
               npc.x + (pdx / pDist) * push,
               npc.z + (pdz / pDist) * push,
-              npc.y
+              npc.y,
+              NPC_RADIUS,
+              npc.forcedCrouch ? 1.05 : NPC_HEIGHT
             );
             npc.x = pushed.x;
             npc.z = pushed.z;
@@ -7476,7 +8792,9 @@ export function createSoldierSystem(
                 npc.z,
                 npc.x + (odx / oDist) * push,
                 npc.z + (odz / oDist) * push,
-                npc.y
+                npc.y,
+                NPC_RADIUS,
+                npc.forcedCrouch ? 1.05 : NPC_HEIGHT
               );
               npc.x = pushed.x;
               npc.z = pushed.z;
@@ -7674,6 +8992,13 @@ export function createSoldierSystem(
             Quaternion.FromUnitVectorsToRef(_UNIT_UP, _wepNormal, _wepSlopeQ);
             Quaternion.FromEulerAnglesToRef(wd.pitch, wd.yaw, wd.roll, _wepLocalQ);
             _wepSlopeQ.multiplyToRef(_wepLocalQ, held.root.rotationQuaternion);
+            npc.flashlight.intensity = 0;
+            npc.flashlightLens.isVisible = false;
+            if (npc.instance.leftFlashlight) {
+              for (let m = 0; m < npc.instance.leftFlashlight.meshes.length; m++) {
+                npc.instance.leftFlashlight.meshes[m].isVisible = false;
+              }
+            }
           } else if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
             npc.instance.root.computeWorldMatrix(true);
             const sinY = Math.sin(npc.yaw);
@@ -7691,11 +9016,15 @@ export function createSoldierSystem(
               npc.z - sinY * sideOff + cosY * fwdOff
             );
 
+            const patrolSweep =
+              nightModeActive && npc.cachedThreatNpcIdx === -2 && npc.alertTimer <= 0
+                ? headScan * 0.55
+                : 0;
             _npcAimDir
               .set(
-                Math.sin(npc.yaw - (isAk ? 0.06 : 0.02)),
+                Math.sin(npc.yaw + patrolSweep - (isAk ? 0.06 : 0.02)),
                 -npc.aimPitch - 0.04 + npc.recoilKick * 0.09,
-                Math.cos(npc.yaw - (isAk ? 0.06 : 0.02))
+                Math.cos(npc.yaw + patrolSweep - (isAk ? 0.06 : 0.02))
               )
               .normalize();
 
@@ -7707,6 +9036,78 @@ export function createSoldierSystem(
             Vector3.TransformNormalToRef(Vector3.Right(), wMat, _npcWRight).normalize();
             Vector3.TransformNormalToRef(Vector3.Up(), wMat, _npcWUp).normalize();
             Vector3.TransformNormalToRef(Vector3.Forward(), wMat, _npcWFwd).normalize();
+
+            const tunnelFlashOn = inDarkTunnel && (npc.cachedThreatNpcIdx !== -2 || npc.alertTimer > 0);
+            const enemyFlashAllowed = (nightModeActive && !inDarkTunnel) || tunnelFlashOn;
+            const glockLeftFlashActive = !isAk && enemyFlashAllowed && npc.status === 'active';
+            if (enemyFlashAllowed && npc.status !== 'dead') {
+              let lx: number;
+              let ly: number;
+              let lz: number;
+              if (glockLeftFlashActive) {
+                lx = held.root.position.x + _npcWRight.x * -0.14 + _npcWUp.x * -0.02 + _npcWFwd.x * 0.24;
+                ly = held.root.position.y + _npcWRight.y * -0.14 + _npcWUp.y * -0.02 + _npcWFwd.y * 0.24;
+                lz = held.root.position.z + _npcWRight.z * -0.14 + _npcWUp.z * -0.02 + _npcWFwd.z * 0.24;
+              } else {
+                const railZ = isAk ? 0.46 : 0.17;
+                const railY = isAk ? -0.022 : -0.018;
+                lx = held.root.position.x + _npcWFwd.x * railZ + _npcWUp.x * railY + _npcWRight.x * 0.012;
+                ly = held.root.position.y + _npcWFwd.y * railZ + _npcWUp.y * railY + _npcWRight.y * 0.012;
+                lz = held.root.position.z + _npcWFwd.z * railZ + _npcWUp.z * railY + _npcWRight.z * 0.012;
+              }
+              npc.flashlight.position.set(
+                lx + _npcWFwd.x * 0.05,
+                ly + _npcWFwd.y * 0.05,
+                lz + _npcWFwd.z * 0.05
+              );
+              npc.flashlight.direction.copyFrom(_npcWFwd);
+              npc.flashlight.intensity = npc.status === 'active' ? 118 : 28;
+
+              _npcToCam.set(
+                camera.position.x - lx,
+                camera.position.y - ly,
+                camera.position.z - lz
+              );
+              const camDistSq = _npcToCam.lengthSquared();
+              if (npc.status === 'active' && camDistSq > 0.09) {
+                const invCamDist = 1 / Math.sqrt(camDistSq);
+                const dotCam =
+                  (_npcWFwd.x * _npcToCam.x + _npcWFwd.y * _npcToCam.y + _npcWFwd.z * _npcToCam.z) *
+                  invCamDist;
+                if (dotCam > 0.34) {
+                  const tGlare = Math.min(1, (dotCam - 0.34) / 0.60);
+                  const smoothGlare = tGlare * tGlare * (3 - 2 * tGlare);
+                  const glareScale = 0.42 + smoothGlare * 1.45;
+                  npc.flashlightLens.position.set(lx, ly, lz);
+                  npc.flashlightLens.scaling.set(glareScale, glareScale, glareScale);
+                  npc.flashlightLens.isVisible = true;
+                } else {
+                  npc.flashlightLens.isVisible = false;
+                }
+              } else {
+                npc.flashlightLens.isVisible = false;
+              }
+            } else {
+              npc.flashlight.intensity = 0;
+              npc.flashlightLens.isVisible = false;
+            }
+
+            if (npc.instance.leftFlashlight) {
+              const lf = npc.instance.leftFlashlight;
+              if (glockLeftFlashActive) {
+                lf.root.position.set(
+                  held.root.position.x + _npcWRight.x * -0.14 + _npcWUp.x * -0.02 + _npcWFwd.x * 0.16,
+                  held.root.position.y + _npcWRight.y * -0.14 + _npcWUp.y * -0.02 + _npcWFwd.y * 0.16,
+                  held.root.position.z + _npcWRight.z * -0.14 + _npcWUp.z * -0.02 + _npcWFwd.z * 0.16
+                );
+                if (!lf.root.rotationQuaternion) lf.root.rotationQuaternion = new Quaternion();
+                Quaternion.FromLookDirectionLHToRef(_npcWFwd, _npcWUp, lf.root.rotationQuaternion);
+                lf.lensMat.emissiveColor.set(0.55, 0.65, 0.80);
+                for (let m = 0; m < lf.meshes.length; m++) lf.meshes[m].isVisible = true;
+              } else {
+                for (let m = 0; m < lf.meshes.length; m++) lf.meshes[m].isVisible = false;
+              }
+            }
 
             const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
             const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
@@ -7771,7 +9172,11 @@ export function createSoldierSystem(
               );
             } else {
               _npcLocalA.set(0.020, -0.010, -0.012);
-              _npcLocalB.set(-0.026, -0.014, 0.004);
+              if (glockLeftFlashActive) {
+                _npcLocalB.set(-0.14, -0.02, 0.14);
+              } else {
+                _npcLocalB.set(-0.026, -0.014, 0.004);
+              }
               Vector3.TransformCoordinatesToRef(_npcLocalA, wMat, _npcRPalm);
               Vector3.TransformCoordinatesToRef(_npcLocalB, wMat, _npcLPalm);
 
@@ -7796,16 +9201,29 @@ export function createSoldierSystem(
                 0.55,
                 0.58
               );
-              _npcDirA.set(
-                _npcWRight.x * 0.72 + _npcWFwd.x * 0.66 + _npcWUp.x * -0.22,
-                _npcWRight.y * 0.72 + _npcWFwd.y * 0.66 + _npcWUp.y * -0.22,
-                _npcWRight.z * 0.72 + _npcWFwd.z * 0.66 + _npcWUp.z * -0.22
-              );
-              _npcDirB.set(
-                _npcWRight.x * 0.64 + _npcWUp.x * 0.28 + _npcWFwd.x * -0.71,
-                _npcWRight.y * 0.64 + _npcWUp.y * 0.28 + _npcWFwd.y * -0.71,
-                _npcWRight.z * 0.64 + _npcWUp.z * 0.28 + _npcWFwd.z * -0.71
-              );
+              if (glockLeftFlashActive) {
+                _npcDirA.set(
+                  _npcWRight.x * 0.94 + _npcWUp.x * 0.25 + _npcWFwd.x * 0.22,
+                  _npcWRight.y * 0.94 + _npcWUp.y * 0.25 + _npcWFwd.y * 0.22,
+                  _npcWRight.z * 0.94 + _npcWUp.z * 0.25 + _npcWFwd.z * 0.22
+                );
+                _npcDirB.set(
+                  _npcWUp.x * 0.92 + _npcWRight.x * -0.35 + _npcWFwd.x * 0.15,
+                  _npcWUp.y * 0.92 + _npcWRight.y * -0.35 + _npcWFwd.y * 0.15,
+                  _npcWUp.z * 0.92 + _npcWRight.z * -0.35 + _npcWFwd.z * 0.15
+                );
+              } else {
+                _npcDirA.set(
+                  _npcWRight.x * 0.72 + _npcWFwd.x * 0.66 + _npcWUp.x * -0.22,
+                  _npcWRight.y * 0.72 + _npcWFwd.y * 0.66 + _npcWUp.y * -0.22,
+                  _npcWRight.z * 0.72 + _npcWFwd.z * 0.66 + _npcWUp.z * -0.22
+                );
+                _npcDirB.set(
+                  _npcWRight.x * 0.64 + _npcWUp.x * 0.28 + _npcWFwd.x * -0.71,
+                  _npcWRight.y * 0.64 + _npcWUp.y * 0.28 + _npcWFwd.y * -0.71,
+                  _npcWRight.z * 0.64 + _npcWUp.z * 0.28 + _npcWFwd.z * -0.71
+                );
+              }
               solveTwoBoneArmIK(
                 npc.instance.joints.leftIK,
                 _npcLPalm,
@@ -7813,9 +9231,9 @@ export function createSoldierSystem(
                 _npcLPole,
                 _npcDirA,
                 _npcDirB,
-                1.02,
-                1.02,
-                0.56
+                1.08,
+                1.04,
+                0.68
               );
             }
           }
@@ -7957,6 +9375,14 @@ export function createSoldierSystem(
 
         const censorStrength = distStrength(dist);
         if (censorStrength <= 0.02 || npc.severedParts.head) continue;
+        if (
+          world.getTunnelDarkness(npc.x, npc.z, npc.y) > 0.45 &&
+          !playerState.flashlightOn &&
+          npc.flashlight.intensity <= 1 &&
+          muzzleLightTimer <= 0
+        ) {
+          continue;
+        }
 
         npc.instance.root.computeWorldMatrix(true);
         const j = npc.instance.joints;
@@ -8138,6 +9564,8 @@ export function createSoldierSystem(
       brassMat.dispose();
       smokeMat.dispose();
       sparkMat.dispose();
+      npcFlashLensTex.dispose();
+      npcFlashLensMat.dispose();
       sourceTexCanvasCache.clear();
       microTex.fabricBump.dispose();
       microTex.grimeBump.dispose();
