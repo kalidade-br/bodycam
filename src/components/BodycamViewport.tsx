@@ -16,6 +16,7 @@ interface BodycamViewportProps {
   resetSignal: number;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   controllerRef: React.MutableRefObject<PlayerControllerHandle | null>;
+  reticleRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 export function BodycamViewport({
@@ -27,10 +28,13 @@ export function BodycamViewport({
   resetSignal,
   canvasRef,
   controllerRef,
+  reticleRef,
 }: BodycamViewportProps) {
   const [contextError, setContextError] = useState<string | null>(null);
   const opticsRef = useRef<OpticsConfig>(optics);
   const onSoldierLoadStateRef = useRef(onSoldierLoadState);
+  const reticleRefHolder = useRef(reticleRef);
+  reticleRefHolder.current = reticleRef;
   const worldRef = useRef<TrenchWorld | null>(null);
   const playerRef = useRef<PlayerControllerHandle | null>(null);
   const soldierSystemRef = useRef<SoldierSystemHandle | null>(null);
@@ -193,11 +197,12 @@ export function BodycamViewport({
         elapsedSec,
         opticsRef.current
       );
+      const bodyState = player.getBodyState();
       world.update(elapsedSec);
       const faceBlurs = soldierSystem.update(
         dt,
         elapsedSec,
-        player.getBodyState(),
+        bodyState,
         player.camera,
         player.wantsFire(),
         player.hasBufferedShotTap(),
@@ -211,6 +216,37 @@ export function BodycamViewport({
         damageShader,
         suppressionShader
       );
+
+      const reticleEl = reticleRefHolder.current?.current;
+      if (reticleEl && !bodyState.isAiming && !bodyState.isDead) {
+        const aspect = Math.max(0.25, engine.getRenderWidth() / Math.max(1, engine.getRenderHeight()));
+        const fy = 1 / Math.tan(player.camera.fov * 0.5);
+        const fx = fy / aspect;
+        const fpCosP = Math.cos(bodyState.freeAimPitch);
+        const lx = fpCosP * Math.sin(bodyState.freeAimYaw);
+        const ly = -Math.sin(bodyState.freeAimPitch);
+        const lz = Math.max(0.1, fpCosP * Math.cos(bodyState.freeAimYaw));
+        const scX = (lx / lz) * fx * 0.5;
+        const scY = (ly / lz) * fy * 0.5;
+
+        const k = opticsRef.current.lensDistortion;
+        const edgeScale = 1 / (1 + k * (0.25 * aspect * aspect + 0.25) * 0.42);
+        const s = Math.hypot(scX * aspect, scY);
+        let factor = edgeScale;
+        if (k > 0.0001 && s > 1e-5) {
+          let r = s / edgeScale;
+          for (let it = 0; it < 4; it++) {
+            const r2 = r * r;
+            const poly = (1 + k * r2 + 0.35 * k * r2 * r2) * edgeScale;
+            const dPoly = (1 + 3 * k * r2 + 1.75 * k * r2 * r2) * edgeScale;
+            r -= (r * poly - s) / Math.max(1e-4, dPoly);
+          }
+          const r2 = r * r;
+          factor = (1 + k * r2 + 0.35 * k * r2 * r2) * edgeScale;
+        }
+        reticleEl.style.left = `${(0.5 + scX / factor) * 100}%`;
+        reticleEl.style.top = `${(0.5 - scY / factor) * 100}%`;
+      }
 
       scene.render();
 

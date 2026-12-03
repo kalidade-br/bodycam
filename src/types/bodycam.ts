@@ -107,7 +107,7 @@ export function createDefaultOpticsConfig(): OpticsConfig {
     vignette: 0.52,
     resolutionScale: detectTouchDevice() ? 0.75 : 1.0,
     lightingPreset: 'overcast',
-    showReticle: true,
+    showReticle: false,
     audioEnabled: true,
     irNightMode: false,
     touchControls: detectTouchDevice(),

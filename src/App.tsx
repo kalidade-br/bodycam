@@ -38,6 +38,7 @@ export default function App() {
   const [resetSignal, setResetSignal] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
+  const reticleRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -116,6 +117,7 @@ export default function App() {
         resetSignal={resetSignal}
         canvasRef={canvasRef}
         controllerRef={controllerRef}
+        reticleRef={reticleRef}
       />
 
       <BodycamHud
@@ -123,6 +125,7 @@ export default function App() {
         optics={optics}
         isLocked={isLocked}
         onRedeploy={handleRedeploy}
+        reticleRef={reticleRef}
       />
 
       {isLocked && optics.touchControls && !telemetry.isDead && (

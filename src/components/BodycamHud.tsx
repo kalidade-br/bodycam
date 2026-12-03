@@ -7,6 +7,7 @@ interface BodycamHudProps {
   optics: OpticsConfig;
   isLocked: boolean;
   onRedeploy?: () => void;
+  reticleRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 function formatRecordingClock(totalTenths: number): string {
@@ -60,7 +61,7 @@ function RecordingStamp({ isRecording, isDead, isLocked }: { isRecording: boolea
   );
 }
 
-export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamHudProps) {
+export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef }: BodycamHudProps) {
 
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
@@ -131,7 +132,8 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
       {/* Center Reticle (hidden while aiming down sights or dead) */}
       {optics.showReticle && isLocked && !telemetry.isAiming && !telemetry.isDead && (
         <div
-          className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center"
+          ref={reticleRef}
+          className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center will-change-[left,top]"
           aria-hidden="true"
         >
           <div className="w-1 h-1 rounded-full bg-white/80 shadow-[0_0_4px_rgba(0,0,0,0.9)]" />
