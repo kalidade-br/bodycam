@@ -1458,6 +1458,11 @@ function createFirstPersonWeaponRig(
 
   alignNode.scaling.setAll(weaponId === 'ak' ? 0.0086 : 0.0090);
 
+  const leftArmRig: { arm: TransformNode | null; elbow: TransformNode | null } = {
+    arm: null,
+    elbow: null,
+  };
+
   const walk = (node: TransformNode | AbstractMesh) => {
     if (node instanceof AbstractMesh) {
       if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
@@ -1466,6 +1471,9 @@ function createFirstPersonWeaponRig(
         node.receiveShadows = true;
         node.alwaysSelectAsActiveMesh = true;
       }
+    } else if (node instanceof TransformNode) {
+      if (/L_arm_\d+$/i.test(node.name)) leftArmRig.arm = node;
+      else if (/L_elbow_\d+$/i.test(node.name)) leftArmRig.elbow = node;
     }
     node.getChildren().forEach((c) => {
       if (c instanceof TransformNode || c instanceof AbstractMesh) walk(c);
@@ -1474,6 +1482,63 @@ function createFirstPersonWeaponRig(
   inst.rootNodes.forEach((rn) => {
     if (rn instanceof TransformNode || rn instanceof AbstractMesh) walk(rn);
   });
+
+  // AK-47 first-person rig has ~115deg axial Z-twist at L_elbow_02 causing candy-wrapper sleeve collapse;
+  // transfer axial twist around upper-arm bone axis onto L_arm_01 so elbow bends cleanly while keeping hand grip exact.
+  const lArmNode = leftArmRig.arm;
+  const lElbowNode = leftArmRig.elbow;
+  const canUntwistAkElbow =
+    weaponId === 'ak' &&
+    lArmNode !== null &&
+    lElbowNode !== null &&
+    lElbowNode.parent === lArmNode;
+  const elbowBoneAxis =
+    canUntwistAkElbow && lElbowNode.position.lengthSquared() > 1e-6
+      ? lElbowNode.position.clone().normalize()
+      : new Vector3(0, 0, -1);
+  const twistQ = new Quaternion();
+  const twistInvQ = new Quaternion();
+  const nextArmQ = new Quaternion();
+  const nextElbowQ = new Quaternion();
+
+  const untwistLeftElbow = () => {
+    if (!canUntwistAkElbow || !lArmNode || !lElbowNode) return;
+    const q1 = lArmNode.rotationQuaternion;
+    const q2 = lElbowNode.rotationQuaternion;
+    if (!q1 || !q2) return;
+
+    const sign = q2.w < 0 ? -1 : 1;
+    const qx = q2.x * sign;
+    const qy = q2.y * sign;
+    const qz = q2.z * sign;
+    const qw = q2.w * sign;
+    const proj = qx * elbowBoneAxis.x + qy * elbowBoneAxis.y + qz * elbowBoneAxis.z;
+    twistQ.set(
+      elbowBoneAxis.x * proj,
+      elbowBoneAxis.y * proj,
+      elbowBoneAxis.z * proj,
+      qw
+    );
+    const lenSq = twistQ.lengthSquared();
+    if (lenSq <= 1e-8) return;
+    twistQ.scaleInPlace(1 / Math.sqrt(lenSq));
+    if (Math.abs(twistQ.w) > 0.99995) return;
+
+    twistInvQ.set(-twistQ.x, -twistQ.y, -twistQ.z, twistQ.w);
+    q1.multiplyToRef(twistQ, nextArmQ);
+    nextArmQ.normalize();
+    twistInvQ.multiplyToRef(q2, nextElbowQ);
+    nextElbowQ.normalize();
+
+    q1.copyFrom(nextArmQ);
+    q2.copyFrom(nextElbowQ);
+    lArmNode.markAsDirty();
+    lElbowNode.markAsDirty();
+  };
+
+  const afterAnimObserver = canUntwistAkElbow
+    ? scene.onAfterAnimationsObservable.add(untwistLeftElbow)
+    : null;
 
   const animGroup: AnimationGroup | null = inst.animationGroups[0] ?? null;
   const animFps = animGroup?.targetedAnimations[0]?.animation.framePerSecond || 60;
@@ -1504,6 +1569,7 @@ function createFirstPersonWeaponRig(
         animGroup.start(isLoop, speed, range.from, range.to, false);
         animGroup.goToFrame(range.from);
       }
+      untwistLeftElbow();
     }
   };
 
@@ -1522,6 +1588,7 @@ function createFirstPersonWeaponRig(
         const startFrame = weaponId === 'ak' ? 398 : 358;
         const maxSpan = (weaponId === 'ak' ? 4.5 : 4.2) * adsDamp;
         animGroup.goToFrame(startFrame + breathOsc * maxSpan);
+        untwistLeftElbow();
       } else if (!clipLoop) {
         clipElapsed += dt * clipSpeed;
         if (clipElapsed >= clipDuration || (animGroup && !animGroup.isPlaying)) {
@@ -1530,6 +1597,9 @@ function createFirstPersonWeaponRig(
       }
     },
     dispose() {
+      if (afterAnimObserver) {
+        scene.onAfterAnimationsObservable.remove(afterAnimObserver);
+      }
       inst.animationGroups.forEach((ag) => {
         ag.stop();
         ag.dispose();
