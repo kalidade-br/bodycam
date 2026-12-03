@@ -143,7 +143,7 @@ export function createPlayerController(
     isReloading: false,
     friendlyFireTimer: 0,
     enemiesRemaining: 3,
-    alliesRemaining: 2,
+    alliesRemaining: 0,
   };
 
   // Slide state
@@ -818,11 +818,11 @@ export function createPlayerController(
         }
         prevSinPhase = s;
       } else if (!isDead) {
-        const aimDamp = aimingNow ? 0.35 : 1.0;
-        const breathRate = 1.55 + effectiveExertion * 3.1;
-        const breathAmp = 0.007 + effectiveExertion * 0.011;
+        const aimDamp = aimingNow ? 0.30 : 1.0;
+        const breathRate = 1.45 + effectiveExertion * 3.1;
+        const breathAmp = 0.0038 + effectiveExertion * 0.010;
         bobY = Math.sin(elapsedSec * breathRate) * breathAmp * aimDamp;
-        bobPitch = Math.cos(elapsedSec * breathRate) * (0.0022 + effectiveExertion * 0.005) * aimDamp;
+        bobPitch = Math.cos(elapsedSec * breathRate) * (0.0011 + effectiveExertion * 0.0045) * aimDamp;
       }
 
       if (!isDead) {

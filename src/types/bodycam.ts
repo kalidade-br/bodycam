@@ -1,33 +1,8 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
-export type SoldierId = 1 | 3;
+export type WeaponId = 'ak' | 'glock';
 
-export type WeaponId = 'ak47' | 'pistol';
-
-export interface SoldierProfile {
-  id: SoldierId;
-  name: string;
-  faction: string;
-  role: string;
-  url: string;
-}
-
-export const SOLDIER_PROFILES: SoldierProfile[] = [
-  {
-    id: 1,
-    name: 'Lado Alfa (01)',
-    faction: 'Aliados 1.glb · Inimigos 3.glb',
-    role: 'Esquadrão da Trincheira',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/1.glb',
-  },
-  {
-    id: 3,
-    name: 'Lado Bravo (03)',
-    faction: 'Aliados 3.glb · Inimigos 1.glb',
-    role: 'Força de Assalto',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/3.glb',
-  },
-];
+export const ENEMY_MODEL_URL = 'https://kalidade-br.github.io/bodycam/soldado/1.glb';
 
 export interface WeaponProfile {
   id: WeaponId;
@@ -37,14 +12,14 @@ export interface WeaponProfile {
 
 export const WEAPON_PROFILES: WeaponProfile[] = [
   {
-    id: 'ak47',
-    name: 'AK-47',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/ak47.glb',
+    id: 'ak',
+    name: 'AK-74',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/ak.glb',
   },
   {
-    id: 'pistol',
-    name: 'Pistola 9mm',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/pistola_9mm.glb',
+    id: 'glock',
+    name: 'Glock 19',
+    url: 'https://kalidade-br.github.io/bodycam/soldado/glock.glb',
   },
 ];
 
@@ -69,7 +44,6 @@ export interface OpticsConfig {
   audioEnabled: boolean;
   irNightMode: boolean;
   touchControls: boolean;
-  selectedSoldier: SoldierId;
   selectedWeapon: WeaponId;
 }
 
@@ -81,6 +55,7 @@ export interface FaceBlurBox {
   radius: number;
   radius2?: number;
   active: number; // 0 = off, 1 = face privacy blur, 2 = full-body soft graphic blur
+  strength?: number; // 0.0 to 1.0 distance-attenuated opacity/spread factor
 }
 
 export interface TelemetryState {
@@ -136,8 +111,7 @@ export function createDefaultOpticsConfig(): OpticsConfig {
     audioEnabled: true,
     irNightMode: false,
     touchControls: detectTouchDevice(),
-    selectedSoldier: 1,
-    selectedWeapon: 'ak47',
+    selectedWeapon: 'ak',
   };
 }
 

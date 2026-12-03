@@ -12,8 +12,8 @@ interface WeaponSampleSlot {
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private samples: Record<'pistol' | 'ak47', WeaponSampleSlot> = {
-    pistol: {
+  private samples: Record<'glock' | 'ak', WeaponSampleSlot> = {
+    glock: {
       url: '/assets/audio/pistol_shot.mp3',
       rawBytes: null,
       buffer: null,
@@ -21,7 +21,7 @@ export class ProceduralAudio {
       fetchStarted: false,
       decoding: false,
     },
-    ak47: {
+    ak: {
       url: '/assets/aistudio/sovetsky_rastov72-ak74-sound-effect-351437_5ee165b8.mp3',
       rawBytes: null,
       buffer: null,
@@ -36,11 +36,11 @@ export class ProceduralAudio {
   private artilleryTimer: number | null = null;
 
   constructor() {
-    this.prefetchSample('pistol');
-    this.prefetchSample('ak47');
+    this.prefetchSample('glock');
+    this.prefetchSample('ak');
   }
 
-  private prefetchSample(key: 'pistol' | 'ak47'): void {
+  private prefetchSample(key: 'glock' | 'ak'): void {
     const slot = this.samples[key];
     if (slot.fetchStarted || typeof fetch !== 'function') return;
     slot.fetchStarted = true;
@@ -56,7 +56,7 @@ export class ProceduralAudio {
       });
   }
 
-  private decodeSampleIfReady(key: 'pistol' | 'ak47'): void {
+  private decodeSampleIfReady(key: 'glock' | 'ak'): void {
     const slot = this.samples[key];
     if (!this.ctx || !slot.rawBytes || slot.buffer || slot.decoding) return;
     slot.decoding = true;
@@ -102,10 +102,10 @@ export class ProceduralAudio {
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
-    this.prefetchSample('pistol');
-    this.prefetchSample('ak47');
-    this.decodeSampleIfReady('pistol');
-    this.decodeSampleIfReady('ak47');
+    this.prefetchSample('glock');
+    this.prefetchSample('ak');
+    this.decodeSampleIfReady('glock');
+    this.decodeSampleIfReady('ak');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
   }
@@ -514,13 +514,13 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, 0.09);
   }
 
-  public playGunshot(weapon: 'ak47' | 'pistol', distanceM = 0): void {
+  public playGunshot(weapon: 'ak' | 'glock', distanceM = 0): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
     const atten = distanceM <= 0.5 ? 1.0 : Math.max(0.045, 1.0 / (1.0 + distanceM * 0.14));
-    const isAk = weapon === 'ak47';
+    const isAk = weapon === 'ak';
 
     // Real MP3 weapon gunshot processed in real time with distance absorption & trench reflection
     const slot = this.samples[weapon];

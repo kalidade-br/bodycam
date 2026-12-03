@@ -64,7 +64,7 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
 
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
-  const lowAmmo = telemetry.ammo <= (optics.selectedWeapon === 'ak47' ? 6 : 3);
+  const lowAmmo = telemetry.ammo <= (optics.selectedWeapon === 'ak' ? 6 : 3);
   const lowHp = telemetry.playerHp <= 40;
 
   return (
@@ -89,8 +89,6 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
           </div>
           {!compactTouchHud ? (
             <div className="mt-1 flex items-center gap-2 text-[11px] text-zinc-400 tabular-nums">
-              <span>ALLY {telemetry.alliesRemaining}</span>
-              <span aria-hidden="true">·</span>
               <span className="text-red-400/90">HOSTILE {telemetry.enemiesRemaining}</span>
               {optics.irNightMode && (
                 <>
@@ -124,18 +122,11 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
           <RecordingStamp isRecording={isLocked && !telemetry.isDead} isDead={telemetry.isDead} isLocked={isLocked} />
           <div className="mt-0.5 text-[10px] sm:text-[11px] text-zinc-400 tracking-wide">
             {compactTouchHud
-              ? `A:${telemetry.alliesRemaining} E:${telemetry.enemiesRemaining} · ${telemetry.fps} FPS`
-              : `BODYCAM OP-0${optics.selectedSoldier} · ${optics.selectedWeapon === 'ak47' ? 'AK-47' : '9MM'} · ${telemetry.fps} FPS`}
+              ? `E:${telemetry.enemiesRemaining} · ${telemetry.fps} FPS`
+              : `BODYCAM AXON-01 · ${optics.selectedWeapon === 'ak' ? 'AK-74' : 'GLOCK 19'} · ${telemetry.fps} FPS`}
           </div>
         </div>
       </div>
-
-      {/* Friendly Fire Alert Banner */}
-      {telemetry.friendlyFireTimer > 0 && !telemetry.isDead && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-red-950/85 border border-red-500/70 px-4 py-1.5 rounded text-xs font-semibold tracking-widest text-red-200 animate-pulse">
-          FRIENDLY FIRE — CHECK YOUR FIRE
-        </div>
-      )}
 
       {/* Center Reticle (hidden while aiming down sights or dead) */}
       {optics.showReticle && isLocked && !telemetry.isAiming && !telemetry.isDead && (
@@ -226,7 +217,7 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy }: BodycamH
           <div className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md text-right min-w-[230px]">
             <div className="flex items-baseline justify-end gap-2.5 tabular-nums">
               <span className="text-[11px] text-zinc-400">
-                {optics.selectedWeapon === 'ak47' ? '7.62×39 AUTO' : '9×19 SEMI'}
+                {optics.selectedWeapon === 'ak' ? '5.45×39 AUTO' : '9×19 SEMI'}
               </span>
               <span className={`text-lg font-bold ${lowAmmo ? 'text-red-400' : 'text-white'}`}>
                 {telemetry.isReloading ? 'RELOAD' : `${telemetry.ammo}`}

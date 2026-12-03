@@ -19,7 +19,7 @@ import {
   Vector3,
   VertexData,
 } from '@babylonjs/core';
-import type { LightingPreset } from '../types/bodycam';
+import { detectTouchDevice, type LightingPreset } from '../types/bodycam';
 
 export interface ColliderBox {
   minX: number;
@@ -70,9 +70,10 @@ interface RampCut {
   endY: number;
 }
 
+const IS_MOBILE = detectTouchDevice();
 const TERRAIN_HALF = 60;
-const CELL_SIZE = 0.5; // 0.5m resolution -> crisp trench walls & smooth craters
-const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 240 x 240
+const CELL_SIZE = IS_MOBILE ? 0.625 : 0.5; // 0.625m on mobile (36% fewer tris), 0.5m on desktop
+const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 192 (mobile) or 240 (desktop) — both divisible by 4
 
 function distToSegment(
   px: number,
@@ -105,57 +106,127 @@ function terrainNoise(x: number, z: number): number {
   return n1 * 0.20 + n2 * 0.10 + n3 * 0.05;
 }
 
-function createMudTexture(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
-  const size = 512;
-  const albedo = new DynamicTexture('mudAlbedoTex', { width: size, height: size }, scene, true);
-  const ctx = albedo.getContext() as unknown as CanvasRenderingContext2D;
+const GROUND_TEXTURE_URL = '/assets/aistudio/file_000000002c08820e931e81109970b48a_c4ac40bf.png';
 
-  ctx.fillStyle = '#685c50';
-  ctx.fillRect(0, 0, size, size);
+function createMudTexture(
+  scene: Scene,
+  isDisposed: () => boolean,
+  isMobile: boolean
+): { albedo: Texture; groundBump: DynamicTexture; propBump: DynamicTexture } {
+  // Terrain is 120m x 120m; uploaded texture is 1672x941 (~16:9).
+  // Tiling 34x60 (~3.5m x 2.0m per tile) preserves realistic rock, twig & bootprint scale.
+  const uScale = 34;
+  const vScale = 60;
 
-  for (let i = 0; i < 480; i++) {
-    const x = Math.random() * size;
-    const y = Math.random() * size;
-    const r = 5 + Math.random() * 22;
-    const dark = Math.random() > 0.42;
-    ctx.fillStyle = dark ? 'rgba(42, 36, 30, 0.25)' : 'rgba(132, 118, 104, 0.18)';
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, Math.PI * 2);
-    ctx.fill();
+  let albedo: Texture;
+  let mobileAlbedoDyn: DynamicTexture | null = null;
+  if (isMobile) {
+    // Power-of-two 1024x512 texture with low anisotropy keeps mobile GPU bandwidth fast & mipmaps hardware-native
+    mobileAlbedoDyn = new DynamicTexture('mudAlbedoTex', { width: 1024, height: 512 }, scene, true);
+    const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
+    actx.fillStyle = '#3c342c';
+    actx.fillRect(0, 0, 1024, 512);
+    mobileAlbedoDyn.update();
+    albedo = mobileAlbedoDyn;
+  } else {
+    albedo = new Texture(GROUND_TEXTURE_URL, scene, false, true, Texture.TRILINEAR_SAMPLINGMODE);
+    albedo.name = 'mudAlbedoTex';
   }
+  albedo.wrapU = Texture.MIRROR_ADDRESSMODE;
+  albedo.wrapV = Texture.MIRROR_ADDRESSMODE;
+  albedo.uScale = uScale;
+  albedo.vScale = vScale;
+  albedo.anisotropicFilteringLevel = isMobile ? 2 : 4;
 
-  for (let i = 0; i < 8500; i++) {
-    const x = Math.random() * size;
-    const y = Math.random() * size;
-    const v = 48 + Math.floor(Math.random() * 88);
-    ctx.fillStyle = `rgba(${v + 8}, ${v + 2}, ${v - 4}, 0.26)`;
-    ctx.fillRect(x, y, 2, 2);
-  }
-  albedo.update();
-  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
-  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
-  albedo.uScale = 20;
-  albedo.vScale = 20;
-  albedo.anisotropicFilteringLevel = 4;
+  const bumpW = isMobile ? 256 : 512;
+  const bumpH = isMobile ? 144 : 288;
+  const groundBump = new DynamicTexture('groundMudNormalTex', { width: bumpW, height: bumpH }, scene, true);
+  const gctx = groundBump.getContext() as unknown as CanvasRenderingContext2D;
+  gctx.fillStyle = 'rgb(128, 128, 255)';
+  gctx.fillRect(0, 0, bumpW, bumpH);
+  groundBump.update();
+  groundBump.wrapU = Texture.MIRROR_ADDRESSMODE;
+  groundBump.wrapV = Texture.MIRROR_ADDRESSMODE;
+  groundBump.uScale = uScale;
+  groundBump.vScale = vScale;
+  groundBump.anisotropicFilteringLevel = isMobile ? 2 : 4;
 
-  const bump = new DynamicTexture('mudBumpTex', { width: size, height: size }, scene, true);
-  const bctx = bump.getContext() as unknown as CanvasRenderingContext2D;
+  // Derive tangent-space normal map from the ground photo luminance so rocks/bootprints catch light
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    if (isDisposed()) return;
+    if (mobileAlbedoDyn) {
+      const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
+      actx.drawImage(img, 0, 0, 1024, 512);
+      mobileAlbedoDyn.update();
+    }
+    const offscreen = document.createElement('canvas');
+    offscreen.width = bumpW;
+    offscreen.height = bumpH;
+    const octx = offscreen.getContext('2d');
+    if (!octx) return;
+    octx.drawImage(img, 0, 0, bumpW, bumpH);
+    const src = octx.getImageData(0, 0, bumpW, bumpH).data;
+    const lum = new Float32Array(bumpW * bumpH);
+    for (let i = 0; i < lum.length; i++) {
+      const p = i * 4;
+      lum[i] = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) / 255;
+    }
+
+    const outImg = gctx.createImageData(bumpW, bumpH);
+    const out = outImg.data;
+    const strength = isMobile ? 2.1 : 2.6;
+    const sampleL = (x: number, y: number) => {
+      const cx = Math.max(0, Math.min(bumpW - 1, x));
+      const cy = Math.max(0, Math.min(bumpH - 1, y));
+      return lum[cy * bumpW + cx];
+    };
+
+    for (let y = 0; y < bumpH; y++) {
+      for (let x = 0; x < bumpW; x++) {
+        const dx =
+          sampleL(x + 1, y - 1) + 2 * sampleL(x + 1, y) + sampleL(x + 1, y + 1) -
+          (sampleL(x - 1, y - 1) + 2 * sampleL(x - 1, y) + sampleL(x - 1, y + 1));
+        const dy =
+          sampleL(x - 1, y + 1) + 2 * sampleL(x, y + 1) + sampleL(x + 1, y + 1) -
+          (sampleL(x - 1, y - 1) + 2 * sampleL(x, y - 1) + sampleL(x + 1, y - 1));
+
+        const nx = -dx * strength;
+        const ny = -dy * strength;
+        const nz = 1.0;
+        const invLen = 1 / Math.hypot(nx, ny, nz);
+        const p = (y * bumpW + x) * 4;
+        out[p] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+        out[p + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+        out[p + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+        out[p + 3] = 255;
+      }
+    }
+    gctx.putImageData(outImg, 0, 0);
+    groundBump.update();
+  };
+  img.src = GROUND_TEXTURE_URL;
+
+  const propSize = 256;
+  const propBump = new DynamicTexture('mudBumpTex', { width: propSize, height: propSize }, scene, true);
+  const bctx = propBump.getContext() as unknown as CanvasRenderingContext2D;
   bctx.fillStyle = '#808080';
-  bctx.fillRect(0, 0, size, size);
-  for (let i = 0; i < 7500; i++) {
-    const x = Math.random() * size;
-    const y = Math.random() * size;
+  bctx.fillRect(0, 0, propSize, propSize);
+  for (let i = 0; i < 4500; i++) {
+    const x = Math.random() * propSize;
+    const y = Math.random() * propSize;
     const g = 65 + Math.floor(Math.random() * 125);
     bctx.fillStyle = `rgb(${g},${g},${g})`;
-    bctx.fillRect(x, y, 2.5, 2.5);
+    bctx.fillRect(x, y, 2, 2);
   }
-  bump.update();
-  bump.wrapU = Texture.WRAP_ADDRESSMODE;
-  bump.wrapV = Texture.WRAP_ADDRESSMODE;
-  bump.uScale = 20;
-  bump.vScale = 20;
+  propBump.update();
+  propBump.wrapU = Texture.WRAP_ADDRESSMODE;
+  propBump.wrapV = Texture.WRAP_ADDRESSMODE;
+  propBump.uScale = 20;
+  propBump.vScale = 20;
 
-  return { albedo, bump };
+  return { albedo, groundBump, propBump };
 }
 
 function createWoodTexture(scene: Scene): DynamicTexture {
@@ -371,6 +442,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const disposableNodes: Mesh[] = [];
   const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
   let baseBunkerIntensity = 5;
+  let worldDisposed = false;
 
   // Disable automatic pointer-move scene picking (prevents costly raycasts every mouse movement)
   scene.skipPointerMovePicking = true;
@@ -421,14 +493,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   scene.environmentTexture = envCubeTex;
   scene.environmentIntensity = 0.42;
 
-  const shadowGen = new ShadowGenerator(1024, sunLight);
+  const shadowGen = new ShadowGenerator(IS_MOBILE ? 512 : 1024, sunLight);
   shadowGen.usePercentageCloserFiltering = true;
   shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
-  shadowGen.bias = 0.0007;
-  shadowGen.normalBias = 0.016;
+  shadowGen.bias = IS_MOBILE ? 0.0012 : 0.0007;
+  shadowGen.normalBias = IS_MOBILE ? 0.022 : 0.016;
   const shadowMap = shadowGen.getShadowMap();
   if (shadowMap) {
-    shadowMap.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYTWOFRAMES;
+    shadowMap.refreshRate = IS_MOBILE ? 3 : RenderTargetTexture.REFRESHRATE_RENDER_ONEVERYTWOFRAMES;
   }
   sunLight.shadowMinZ = 4;
   sunLight.shadowMaxZ = 135;
@@ -591,13 +663,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   }
 
-  const { albedo: mudAlbedo, bump: mudBump } = createMudTexture(scene);
+  const { albedo: mudAlbedo, groundBump, propBump: mudBump } = createMudTexture(
+    scene,
+    () => worldDisposed,
+    IS_MOBILE
+  );
   const terrainMat = new PBRMaterial('terrainMudMat', scene);
   terrainMat.albedoTexture = mudAlbedo;
-  terrainMat.bumpTexture = mudBump;
-  terrainMat.bumpTexture.level = 0.78;
-  terrainMat.metallic = 0.03;
-  terrainMat.roughness = 0.91;
+  terrainMat.albedoColor = new Color3(1.16, 1.14, 1.12);
+  terrainMat.bumpTexture = groundBump;
+  terrainMat.bumpTexture.level = 0.65;
+  terrainMat.metallic = 0.04;
+  terrainMat.roughness = 0.78;
 
   const TILE_DIVS = 4;
   const TILE_CELLS = GRID_RES / TILE_DIVS; // 60 x 60 cells per tile
@@ -664,9 +741,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   // Seamless outer horizon ground skirts outside ±60m (separate material without vertex colors)
   const skirtMat = new PBRMaterial('skirtMudMat', scene);
   skirtMat.albedoTexture = mudAlbedo;
-  skirtMat.albedoColor = new Color3(0.75, 0.70, 0.64);
-  skirtMat.metallic = 0.02;
-  skirtMat.roughness = 0.93;
+  skirtMat.albedoColor = new Color3(0.85, 0.82, 0.78);
+  skirtMat.metallic = 0.03;
+  skirtMat.roughness = 0.84;
 
   const skirtSpecs: Array<[string, number, number, number, number]> = [
     ['skirtN', 360, 120, 0, 120],
@@ -1254,7 +1331,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     tree.receiveShadows = true;
     tree.doNotSyncBoundingInfo = true;
     tree.freezeWorldMatrix();
-    if (Math.abs(tx) < 34 && tz > -28 && tz < 46) {
+    const shadowLimX = IS_MOBILE ? 24 : 34;
+    const shadowMinZ = IS_MOBILE ? -16 : -28;
+    const shadowMaxZ = IS_MOBILE ? 38 : 46;
+    if (Math.abs(tx) < shadowLimX && tz > shadowMinZ && tz < shadowMaxZ) {
       shadowGen.addShadowCaster(tree, false);
     }
 
@@ -1361,7 +1441,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   dustTex.hasAlpha = true;
   dustTex.update();
 
-  const ashParticles = new ParticleSystem('battlefieldAsh', 85, scene);
+  const ashParticles = new ParticleSystem('battlefieldAsh', IS_MOBILE ? 45 : 85, scene);
   ashParticles.particleTexture = dustTex;
   ashParticles.emitter = new Vector3(0, 1.4, 14);
   ashParticles.minEmitBox = new Vector3(-26, -1.5, -24);
@@ -1370,7 +1450,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ashParticles.maxSize = 0.075;
   ashParticles.minLifeTime = 4.0;
   ashParticles.maxLifeTime = 8.0;
-  ashParticles.emitRate = 15;
+  ashParticles.emitRate = IS_MOBILE ? 8 : 15;
   ashParticles.gravity = new Vector3(0.45, -0.06, 0.22);
   ashParticles.minEmitPower = 0.2;
   ashParticles.maxEmitPower = 0.65;
@@ -1553,9 +1633,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     },
     applyLightingPreset,
     dispose() {
+      worldDisposed = true;
       ashParticles.dispose();
       shadowGen.dispose();
       envCubeTex.dispose();
+      mudAlbedo.dispose();
+      groundBump.dispose();
+      mudBump.dispose();
       disposableNodes.forEach((m) => m.dispose());
     },
   };

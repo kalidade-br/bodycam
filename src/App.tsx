@@ -27,7 +27,7 @@ const INITIAL_TELEMETRY: TelemetryState = {
   isDead: false,
   friendlyFireTimer: 0,
   enemiesRemaining: 3,
-  alliesRemaining: 2,
+  alliesRemaining: 0,
 };
 
 export default function App() {
@@ -44,9 +44,9 @@ export default function App() {
       if (e.code === 'Escape' && isLocked && document.pointerLockElement === null) {
         setIsLocked(false);
       } else if (isLocked && e.code === 'Digit1') {
-        setOptics((prev) => ({ ...prev, selectedWeapon: 'ak47' }));
+        setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
       } else if (isLocked && e.code === 'Digit2') {
-        setOptics((prev) => ({ ...prev, selectedWeapon: 'pistol' }));
+        setOptics((prev) => ({ ...prev, selectedWeapon: 'glock' }));
       }
     };
     const onPointerLockError = () => {
@@ -101,7 +101,7 @@ export default function App() {
   const handleToggleWeapon = useCallback(() => {
     setOptics((prev) => ({
       ...prev,
-      selectedWeapon: prev.selectedWeapon === 'ak47' ? 'pistol' : 'ak47',
+      selectedWeapon: prev.selectedWeapon === 'ak' ? 'glock' : 'ak',
     }));
   }, []);
 

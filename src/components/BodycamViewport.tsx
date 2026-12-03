@@ -62,7 +62,7 @@ export function BodycamViewport({
       audioRef.current.setEnabled(optics.audioEnabled);
     }
     if (soldierSystemRef.current) {
-      soldierSystemRef.current.setSelection(optics.selectedSoldier, optics.selectedWeapon);
+      soldierSystemRef.current.setSelection(optics.selectedWeapon);
     }
   }, [optics]);
 
@@ -128,7 +128,6 @@ export function BodycamViewport({
       scene,
       world,
       audio,
-      opticsRef.current.selectedSoldier,
       opticsRef.current.selectedWeapon,
       (state) => onSoldierLoadStateRef.current?.(state),
       {
