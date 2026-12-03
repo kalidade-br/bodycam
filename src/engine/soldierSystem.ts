@@ -876,6 +876,7 @@ function autoRigSoldier1(
   }
   const nodes: TransformNode[] = [];
 
+  const skelRoot = bodyMesh.parent ?? bodyMesh;
   const mkJoint = (
     name: string,
     parentTN: TransformNode | null,
@@ -885,7 +886,7 @@ function autoRigSoldier1(
     wz: number
   ) => {
     const tn = new TransformNode(`${tag}_${name}`, scene);
-    tn.parent = parentTN ?? bodyMesh;
+    tn.parent = parentTN ?? skelRoot;
     const targetLocal = toLocal(wx, wy, wz);
     let relLocal: Vector3;
     if (parentTN) {
@@ -937,120 +938,146 @@ function autoRigSoldier1(
   const rHand = mkJoint('RightHand', rFore.tn, rFore.bone, 0.49, 0.86, 0.04);
   mkJoint('RightHandMiddle1', rHand.tn, rHand.bone, 0.51, 0.78, 0.05);
 
-  const nVerts = pos.length / 3;
-  const idx = new Float32Array(nVerts * 4);
-  const wts = new Float32Array(nVerts * 4);
   const _wpTmp = new Vector3();
-
-  for (let i = 0; i < nVerts; i++) {
-    Vector3.TransformCoordinatesFromFloatsToRef(
-      pos[i * 3],
-      pos[i * 3 + 1],
-      pos[i * 3 + 2],
-      bodyWM,
-      _wpTmp
-    );
-    const wx = _wpTmp.x;
-    const wy = _wpTmp.y;
-    const wz = _wpTmp.z;
-    const absX = Math.abs(wx);
-
-    let b0 = 1;
-    let b1 = 0;
-    let w0 = 1;
-    let w1 = 0;
-
-    // 1. Head
-    if (wy > 1.46 && absX < 0.16 && wz < 0.22) {
-      const t = Math.max(0, Math.min(1, (wy - 1.46) / 0.08));
-      b0 = 2;
-      b1 = 1;
-      w0 = t;
-      w1 = 1 - t;
-    } else if (wy >= 0.70 && wy <= 1.50 && absX > (wy > 1.28 ? 0.195 : 0.235)) {
-      // 2. A-pose hanging arms MUST run BEFORE legs because hands hang down to y ≈ 0.76
-      const isLeftSide = wx < 0;
-      const armB = isLeftSide ? 10 : 14;
-      const foreB = isLeftSide ? 11 : 15;
-      const handB = isLeftSide ? 12 : 16;
-
-      if (wy <= 0.90) {
-        const t = Math.max(0, Math.min(1, (0.90 - wy) / 0.06));
-        b0 = handB;
-        b1 = foreB;
-        w0 = 0.65 + 0.35 * t;
-        w1 = 1 - w0;
-      } else if (wy < 1.16) {
-        const t = Math.max(0, Math.min(1, (1.16 - wy) / 0.08));
-        b0 = foreB;
-        b1 = armB;
-        w0 = 0.52 + 0.48 * t;
-        w1 = 1 - w0;
-      } else {
-        const shT = Math.max(0, Math.min(1, (absX - 0.195) / 0.045));
-        b0 = armB;
-        b1 = 1;
-        w0 = 0.50 + 0.50 * shT;
-        w1 = 1 - w0;
-      }
-    } else if (wy < 0.90) {
-      // 3. Legs & feet
-      const isLeft = wx < 0;
-      const upIdx = isLeft ? 4 : 7;
-      const lowIdx = isLeft ? 5 : 8;
-      const footIdx = isLeft ? 6 : 9;
-      const crotchBlend = Math.max(0, 1 - absX / 0.045);
-
-      if (wy > 0.82 && crotchBlend > 0.15) {
-        b0 = upIdx;
-        b1 = 0;
-        w0 = 1 - crotchBlend * 0.55;
-        w1 = crotchBlend * 0.55;
-      } else if (wy >= 0.50) {
-        b0 = upIdx;
-        w0 = 1;
-      } else if (wy >= 0.42) {
-        const t = (wy - 0.42) / 0.08;
-        b0 = upIdx;
-        b1 = lowIdx;
-        w0 = t;
-        w1 = 1 - t;
-      } else if (wy >= 0.12) {
-        b0 = lowIdx;
-        w0 = 1;
-      } else {
-        const t = Math.max(0, Math.min(1, (0.12 - wy) / 0.06));
-        b0 = footIdx;
-        b1 = lowIdx;
-        w0 = 0.5 + 0.5 * t;
-        w1 = 1 - w0;
-      }
-    } else if (wy < 0.98) {
-      // 4. Pelvis -> spine transition
-      const t = (wy - 0.90) / 0.08;
-      b0 = 1;
-      b1 = 0;
-      w0 = t;
-      w1 = 1 - t;
-    }
-
-    idx[i * 4] = b0;
-    idx[i * 4 + 1] = b1;
-    wts[i * 4] = w0;
-    wts[i * 4 + 1] = w1;
-  }
-
   const worldScale = Vector3.TransformNormal(Vector3.Up(), bodyWM).length();
   const padLocal = 1.8 / Math.max(0.01, worldScale);
   const padVec = new Vector3(padLocal, padLocal, padLocal);
 
-  bodyMesh.skeleton = skel;
-  bodyMesh.numBoneInfluencers = 4;
-  const bi = bodyMesh.getBoundingInfo();
-  bodyMesh.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(padVec), bi.maximum.add(padVec)));
-  bodyMesh.alwaysSelectAsActiveMesh = true;
-  bodyMesh.setVerticesData(VertexBuffer.MatricesIndicesKind, idx, false, 4);
-  bodyMesh.setVerticesData(VertexBuffer.MatricesWeightsKind, wts, false, 4);
+  for (let mi = 0; mi < meshes.length; mi++) {
+    const mesh = meshes[mi];
+    const mPos = mesh.getVerticesData('position');
+    if (!mPos || mPos.length === 0) continue;
+
+    mesh.computeWorldMatrix(true);
+    const mWM = mesh.getWorldMatrix();
+    const nVerts = mPos.length / 3;
+    const idx = new Float32Array(nVerts * 4);
+    const wts = new Float32Array(nVerts * 4);
+    const isChestGear = mi > 0;
+
+    for (let i = 0; i < nVerts; i++) {
+      Vector3.TransformCoordinatesFromFloatsToRef(
+        mPos[i * 3],
+        mPos[i * 3 + 1],
+        mPos[i * 3 + 2],
+        mWM,
+        _wpTmp
+      );
+      const wx = _wpTmp.x;
+      const wy = _wpTmp.y;
+      const wz = _wpTmp.z;
+      const absX = Math.abs(wx);
+
+      let b0 = 1;
+      let b1 = 0;
+      let w0 = 1;
+      let w1 = 0;
+
+      if (isChestGear) {
+        // Front chest-rig / slung rifle meshes stay anchored to torso/hips so arms never tear them
+        if (wy < 0.98) {
+          const t = Math.max(0, Math.min(1, (wy - 0.86) / 0.12));
+          b0 = 1;
+          b1 = 0;
+          w0 = t;
+          w1 = 1 - t;
+        }
+      } else if (wy > 1.46 && absX < 0.16 && wz < 0.22) {
+        // 1. Head
+        const t = Math.max(0, Math.min(1, (wy - 1.46) / 0.08));
+        b0 = 2;
+        b1 = 1;
+        w0 = t;
+        w1 = 1 - t;
+      } else if (wy >= 0.72 && wy <= 1.50 && absX > (wy > 1.24 ? 0.185 : 0.225)) {
+        // 2. A-pose hanging arms with smooth shoulder/torso blend
+        const isLeftSide = wx < 0;
+        const armB = isLeftSide ? 10 : 14;
+        const foreB = isLeftSide ? 11 : 15;
+        const handB = isLeftSide ? 12 : 16;
+
+        if (wy <= 0.90) {
+          const t = Math.max(0, Math.min(1, (0.90 - wy) / 0.06));
+          b0 = handB;
+          b1 = foreB;
+          w0 = 0.65 + 0.35 * t;
+          w1 = 1 - w0;
+        } else if (wy < 1.16) {
+          const t = Math.max(0, Math.min(1, (1.16 - wy) / 0.08));
+          const latFade = Math.max(0, Math.min(1, (absX - 0.225) / 0.035));
+          if (latFade < 0.98) {
+            b0 = foreB;
+            b1 = 1;
+            w0 = latFade;
+            w1 = 1 - latFade;
+          } else {
+            b0 = foreB;
+            b1 = armB;
+            w0 = 0.52 + 0.48 * t;
+            w1 = 1 - w0;
+          }
+        } else {
+          const shT = Math.max(0, Math.min(1, (absX - 0.185) / 0.055));
+          b0 = armB;
+          b1 = 1;
+          w0 = 0.25 + 0.75 * shT;
+          w1 = 1 - w0;
+        }
+      } else if (wy < 0.90) {
+        // 3. Legs & feet
+        const isLeft = wx < 0;
+        const upIdx = isLeft ? 4 : 7;
+        const lowIdx = isLeft ? 5 : 8;
+        const footIdx = isLeft ? 6 : 9;
+        const crotchBlend = Math.max(0, 1 - absX / 0.045);
+
+        if (wy > 0.82 && crotchBlend > 0.15) {
+          b0 = upIdx;
+          b1 = 0;
+          w0 = 1 - crotchBlend * 0.55;
+          w1 = crotchBlend * 0.55;
+        } else if (wy >= 0.50) {
+          b0 = upIdx;
+          w0 = 1;
+        } else if (wy >= 0.42) {
+          const t = (wy - 0.42) / 0.08;
+          b0 = upIdx;
+          b1 = lowIdx;
+          w0 = t;
+          w1 = 1 - t;
+        } else if (wy >= 0.12) {
+          b0 = lowIdx;
+          w0 = 1;
+        } else {
+          const t = Math.max(0, Math.min(1, (0.12 - wy) / 0.06));
+          b0 = footIdx;
+          b1 = lowIdx;
+          w0 = 0.5 + 0.5 * t;
+          w1 = 1 - w0;
+        }
+      } else if (wy < 0.98) {
+        // 4. Pelvis -> spine transition
+        const t = (wy - 0.90) / 0.08;
+        b0 = 1;
+        b1 = 0;
+        w0 = t;
+        w1 = 1 - t;
+      }
+
+      idx[i * 4] = b0;
+      idx[i * 4 + 1] = b1;
+      wts[i * 4] = w0;
+      wts[i * 4 + 1] = w1;
+    }
+
+    mesh.skeleton = skel;
+    mesh.numBoneInfluencers = 4;
+    const bi = mesh.getBoundingInfo();
+    mesh.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(padVec), bi.maximum.add(padVec)));
+    mesh.alwaysSelectAsActiveMesh = true;
+    mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, idx, false, 4);
+    mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, wts, false, 4);
+  }
 
   return { skeleton: skel, nodes };
 }
@@ -1121,259 +1148,9 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   return { fabricBump, grimeBump };
 }
 
-function decimateSoldier1Container(container: AssetContainer, scene: Scene): void {
-  const origMeshes = container.meshes.filter(
-    (m): m is Mesh => m instanceof Mesh && m.name !== '__root__' && m.getTotalVertices() > 0
-  );
-  if (origMeshes.length === 0) return;
-
-  container.meshes.forEach((m) => m.computeWorldMatrix(true));
-  const templateParent = origMeshes[0].parent;
-  const primaryMat = origMeshes[0].material;
-  const parentWM = templateParent ? templateParent.getWorldMatrix() : Matrix.Identity();
-  const invParentWM = Matrix.Invert(parentWM);
-
-  let totalVerts = 0;
-  let totalIndices = 0;
-  let hasNormals = true;
-  let hasUVs = true;
-
-  const meshInfos = origMeshes.map((m) => {
-    const pos = m.getVerticesData(VertexBuffer.PositionKind)!;
-    const norm = m.getVerticesData(VertexBuffer.NormalKind);
-    const uv = m.getVerticesData(VertexBuffer.UVKind);
-    const ind = m.getIndices();
-    const localMat = m.getWorldMatrix().multiply(invParentWM);
-    const isIdentity = localMat.isIdentity();
-    const vCount = pos ? pos.length / 3 : 0;
-    const iCount = ind ? ind.length : 0;
-    if (!norm) hasNormals = false;
-    if (!uv) hasUVs = false;
-    const vOffset = totalVerts;
-    totalVerts += vCount;
-    totalIndices += iCount;
-    return { mesh: m, pos, norm, uv, ind, localMat, isIdentity, vCount, vOffset };
-  });
-
-  if (totalVerts === 0 || totalIndices === 0) return;
-
-  const _tp = new Vector3();
-  const _tn = new Vector3();
-  let minX = Infinity;
-  let minY = Infinity;
-  let minZ = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let maxZ = -Infinity;
-
-  for (let mi = 0; mi < meshInfos.length; mi++) {
-    const info = meshInfos[mi];
-    const pos = info.pos;
-    for (let i = 0; i < pos.length; i += 3) {
-      let x = pos[i];
-      let y = pos[i + 1];
-      let z = pos[i + 2];
-      if (!info.isIdentity) {
-        Vector3.TransformCoordinatesFromFloatsToRef(x, y, z, info.localMat, _tp);
-        x = _tp.x;
-        y = _tp.y;
-        z = _tp.z;
-      }
-      if (x < minX) minX = x;
-      if (y < minY) minY = y;
-      if (z < minZ) minZ = z;
-      if (x > maxX) maxX = x;
-      if (y > maxY) maxY = y;
-      if (z > maxZ) maxZ = z;
-    }
-  }
-
-  const rawHeight = Math.max(0.01, maxY - minY);
-  let cell = (IS_MOBILE ? 0.0115 : 0.0085) * (rawHeight / 1.78);
-  const maxClusters = 58000;
-  const vertToCluster = new Uint32Array(totalVerts);
-
-  let numClusters = 0;
-  let sumX = new Float32Array(0);
-  let sumY = new Float32Array(0);
-  let sumZ = new Float32Array(0);
-  let sumNX = new Float32Array(0);
-  let sumNY = new Float32Array(0);
-  let sumNZ = new Float32Array(0);
-  let sumU = new Float32Array(0);
-  let sumV = new Float32Array(0);
-  let cCount = new Uint32Array(0);
-
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const invCell = 1 / Math.max(1e-5, cell);
-    const cellHead = new Map<number, number>();
-    const cap = maxClusters + 64;
-    sumX = new Float32Array(cap);
-    sumY = new Float32Array(cap);
-    sumZ = new Float32Array(cap);
-    sumNX = new Float32Array(cap);
-    sumNY = new Float32Array(cap);
-    sumNZ = new Float32Array(cap);
-    sumU = new Float32Array(cap);
-    sumV = new Float32Array(cap);
-    const repU = new Float32Array(cap);
-    const repV = new Float32Array(cap);
-    cCount = new Uint32Array(cap);
-    const nextInCell = new Int32Array(cap);
-    numClusters = 0;
-    let overflowed = false;
-
-    for (let mi = 0; mi < meshInfos.length && !overflowed; mi++) {
-      const info = meshInfos[mi];
-      const pos = info.pos;
-      const norm = info.norm;
-      const uv = info.uv;
-      const vOffset = info.vOffset;
-
-      for (let i = 0; i < info.vCount; i++) {
-        const pIdx = i * 3;
-        let x = pos[pIdx];
-        let y = pos[pIdx + 1];
-        let z = pos[pIdx + 2];
-        if (!info.isIdentity) {
-          Vector3.TransformCoordinatesFromFloatsToRef(x, y, z, info.localMat, _tp);
-          x = _tp.x;
-          y = _tp.y;
-          z = _tp.z;
-        }
-
-        let nx = norm ? norm[pIdx] : 0;
-        let ny = norm ? norm[pIdx + 1] : 1;
-        let nz = norm ? norm[pIdx + 2] : 0;
-        if (norm && !info.isIdentity) {
-          Vector3.TransformNormalFromFloatsToRef(nx, ny, nz, info.localMat, _tn);
-          nx = _tn.x;
-          ny = _tn.y;
-          nz = _tn.z;
-        }
-
-        const u = uv ? uv[i * 2] : 0;
-        const v = uv ? uv[i * 2 + 1] : 0;
-
-        const ix = Math.floor((x - minX) * invCell) & 0xfff;
-        const iy = Math.floor((y - minY) * invCell) & 0xfff;
-        const iz = Math.floor((z - minZ) * invCell) & 0xfff;
-        const key = ix * 16777216 + iy * 4096 + iz;
-
-        let head = cellHead.get(key);
-        let found = -1;
-        if (head !== undefined) {
-          let cur = head;
-          while (cur !== -1) {
-            if (!hasUVs || (Math.abs(u - repU[cur]) < 0.06 && Math.abs(v - repV[cur]) < 0.06)) {
-              found = cur;
-              break;
-            }
-            cur = nextInCell[cur];
-          }
-        }
-
-        if (found === -1) {
-          if (numClusters >= maxClusters) {
-            overflowed = true;
-            break;
-          }
-          found = numClusters++;
-          repU[found] = u;
-          repV[found] = v;
-          nextInCell[found] = head !== undefined ? head : -1;
-          cellHead.set(key, found);
-        }
-
-        sumX[found] += x;
-        sumY[found] += y;
-        sumZ[found] += z;
-        sumNX[found] += nx;
-        sumNY[found] += ny;
-        sumNZ[found] += nz;
-        sumU[found] += u;
-        sumV[found] += v;
-        cCount[found] += 1;
-        vertToCluster[vOffset + i] = found;
-      }
-    }
-
-    if (!overflowed) break;
-    cell *= 1.42;
-  }
-
-  if (numClusters === 0) return;
-
-  const outPos = new Float32Array(numClusters * 3);
-  const outNorm = hasNormals ? new Float32Array(numClusters * 3) : null;
-  const outUV = hasUVs ? new Float32Array(numClusters * 2) : null;
-
-  for (let c = 0; c < numClusters; c++) {
-    const invN = 1 / Math.max(1, cCount[c]);
-    outPos[c * 3] = sumX[c] * invN;
-    outPos[c * 3 + 1] = sumY[c] * invN;
-    outPos[c * 3 + 2] = sumZ[c] * invN;
-    if (outNorm) {
-      const nx = sumNX[c];
-      const ny = sumNY[c];
-      const nz = sumNZ[c];
-      const len = Math.hypot(nx, ny, nz) || 1;
-      outNorm[c * 3] = nx / len;
-      outNorm[c * 3 + 1] = ny / len;
-      outNorm[c * 3 + 2] = nz / len;
-    }
-    if (outUV) {
-      outUV[c * 2] = sumU[c] * invN;
-      outUV[c * 2 + 1] = sumV[c] * invN;
-    }
-  }
-
-  const tmpIndices = new Uint16Array(totalIndices);
-  let triWrite = 0;
-  for (let mi = 0; mi < meshInfos.length; mi++) {
-    const info = meshInfos[mi];
-    const ind = info.ind;
-    if (!ind) continue;
-    const vOffset = info.vOffset;
-    for (let i = 0; i + 2 < ind.length; i += 3) {
-      const c0 = vertToCluster[vOffset + ind[i]];
-      const c1 = vertToCluster[vOffset + ind[i + 1]];
-      const c2 = vertToCluster[vOffset + ind[i + 2]];
-      if (c0 === c1 || c1 === c2 || c2 === c0) continue;
-      tmpIndices[triWrite++] = c0;
-      tmpIndices[triWrite++] = c1;
-      tmpIndices[triWrite++] = c2;
-    }
-  }
-
-  const outIndices = tmpIndices.slice(0, triWrite);
-  const decimated = new Mesh('soldier1_decimated', scene);
-  scene.removeMesh(decimated);
-
-  const vd = new VertexData();
-  vd.positions = outPos;
-  if (outNorm) vd.normals = outNorm;
-  if (outUV) vd.uvs = outUV;
-  vd.indices = outIndices;
-  vd.applyToMesh(decimated, false);
-  if (!outNorm) {
-    decimated.createNormals(true);
-  }
-  decimated.overrideMaterialSideOrientation = origMeshes[0].overrideMaterialSideOrientation;
-  decimated.material = primaryMat;
-  decimated.parent = templateParent;
-
-  for (const om of origMeshes) {
-    om.parent = null;
-    const mIdx = container.meshes.indexOf(om);
-    if (mIdx >= 0) container.meshes.splice(mIdx, 1);
-    scene.removeMesh(om);
-    om.dispose(true, false);
-  }
-  container.meshes.push(decimated);
-  if (!templateParent) {
-    container.rootNodes.push(decimated);
-  }
+function decimateSoldier1Container(_container: AssetContainer, _scene: Scene): void {
+  // Preserve original multi-material GLB geometry intact without vertex clustering
+  // so UV seams, thin triangles, and per-part materials stay 100% watertight with zero cracks.
 }
 
 function tuneSoldierMaterials(
@@ -1384,6 +1161,7 @@ function tuneSoldierMaterials(
     if (!(mat instanceof PBRMaterial)) return;
     mat.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
     mat.useAlphaFromAlbedoTexture = false;
+    mat.backFaceCulling = false;
     mat.forceDepthWrite = true;
     mat.roughness = 0.84;
     mat.metallic = 0.04;
@@ -1702,9 +1480,10 @@ function createSoldierInstance(
   });
 
   root.computeWorldMatrix(true);
+  const bodyRefMeshes = activeMeshes[0] ? [activeMeshes[0]] : activeMeshes;
   let minV = new Vector3(Infinity, Infinity, Infinity);
   let maxV = new Vector3(-Infinity, -Infinity, -Infinity);
-  activeMeshes.forEach((m) => {
+  bodyRefMeshes.forEach((m) => {
     m.computeWorldMatrix(true);
     const bi = m.getBoundingInfo();
     minV = Vector3.Minimize(minV, bi.boundingBox.minimumWorld);
@@ -1726,7 +1505,7 @@ function createSoldierInstance(
   root.computeWorldMatrix(true);
   minV = new Vector3(Infinity, Infinity, Infinity);
   maxV = new Vector3(-Infinity, -Infinity, -Infinity);
-  activeMeshes.forEach((m) => {
+  bodyRefMeshes.forEach((m) => {
     m.computeWorldMatrix(true);
     const bi = m.getBoundingInfo();
     minV = Vector3.Minimize(minV, bi.boundingBox.minimumWorld);
@@ -1769,7 +1548,7 @@ function createSoldierInstance(
           root.computeWorldMatrix(true);
           minV = new Vector3(Infinity, Infinity, Infinity);
           maxV = new Vector3(-Infinity, -Infinity, -Infinity);
-          activeMeshes.forEach((m) => {
+          bodyRefMeshes.forEach((m) => {
             m.computeWorldMatrix(true);
             const bi = m.getBoundingInfo();
             minV = Vector3.Minimize(minV, bi.boundingBox.minimumWorld);
@@ -2131,14 +1910,14 @@ function animateSoldierPose(
         // Finishing shot on downed or crawling soldier: seamless in-place collapse (ZERO flip/teleport!)
         const endPitch =
           deathStyle === 'prone_sprawl'
-            ? 1.54
+            ? 1.56
             : deathStyle === 'supine_sprawl'
-              ? -1.53
-              : Math.sign(startPitch || fallSign) * 1.47;
+              ? -1.56
+              : Math.sign(startPitch || fallSign) * 1.54;
         const endRoll =
           deathStyle === 'side_crumple'
             ? deathDir * (0.72 + deadSeed * 0.24)
-            : deathDir * (0.16 + deadSeed * 0.16);
+            : deathDir * (0.14 + deadSeed * 0.14);
         const endYaw = deathDir * (0.08 + deadSeed * 0.12);
         curPivotPitch = startPitch + (endPitch - startPitch) * contSmooth;
         curPivotYaw = startYaw + (endYaw - startYaw) * contSmooth;
@@ -2147,17 +1926,17 @@ function animateSoldierPose(
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
-          inst.basePivotPos.y + 0.025 * contSmooth,
+          inst.basePivotPos.y,
           inst.basePivotPos.z
         );
       } else {
         // Open-ground limp sprawl: full flat stretch on back, face-down, or crumpled on side
         const fullPitch =
           deathStyle === 'prone_sprawl'
-            ? 1.54
+            ? 1.56
             : deathStyle === 'supine_sprawl'
-              ? -1.53
-              : fallSign * 1.44;
+              ? -1.56
+              : fallSign * 1.54;
         curPivotPitch =
           startPitch * (1 - gravityDrop) +
           fallSign * (buckleSmooth * 0.12 * (1 - gravityDrop)) +
@@ -2166,28 +1945,28 @@ function animateSoldierPose(
         curPivotRoll =
           startRoll * (1 - gravityDrop) +
           (deathStyle === 'side_crumple'
-            ? deathDir * (0.74 + deadSeed * 0.24) * gravityDrop
-            : deathDir * (0.14 + deadSeed * 0.16) * gravityDrop);
+            ? deathDir * (0.72 + deadSeed * 0.22) * gravityDrop
+            : deathDir * (0.12 + deadSeed * 0.14) * gravityDrop);
         curPivotYaw = startYaw * (1 - gravityDrop) + deathDir * (0.08 + deadSeed * 0.14) * gravityDrop;
         Quaternion.FromEulerAnglesToRef(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
-          inst.basePivotPos.y + 0.03 * gravityDrop + thudBounce * 0.08,
+          inst.basePivotPos.y + thudBounce * 0.04,
           inst.basePivotPos.z
         );
       }
     } else {
       // Downed collapse onto trench floor (slumped onto side/back breathing heavily)
-      const targetPitch = 1.46;
-      const targetRoll = deathDir * 0.38 + torsoImpR * 0.25;
+      const targetPitch = 1.53;
+      const targetRoll = deathDir * 0.34 + torsoImpR * 0.25;
       curPivotPitch = targetPitch * gravityDrop + torsoImpP * 0.2;
       curPivotRoll = targetRoll * db;
       Quaternion.FromEulerAnglesToRef(curPivotPitch, 0, curPivotRoll, _poseQuat);
       inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
       inst.pivot.position.set(
         inst.basePivotPos.x,
-        inst.basePivotPos.y + 0.05 * gravityDrop,
+        inst.basePivotPos.y,
         inst.basePivotPos.z
       );
     }
@@ -2220,27 +1999,27 @@ function animateSoldierPose(
     !isAirborne && !isSliding && speedMs > 0.25
       ? Math.abs(Math.sin(stridePhase)) * 0.042 * moveFactor
       : 0;
-  // Positive downward drop along spine/leg axis (continuous from crawling/downed hips so corpse NEVER shoots across floor!)
+  // Positive downward drop along spine/leg axis (matched to knee buckle so feet stay grounded, never levitating!)
   const crouchDropM = 0.46 * cb * (1 - sb) + 0.56 * sb;
   const deadHipDropTarget =
     deathStyle === 'wall_slump'
       ? 0.78
       : startHipDrop > 0.50 && deathStyle === 'supine_sprawl'
         ? Math.max(0.58, startHipDrop * 0.82)
-        : 0.020;
-  const bucklePhaseDrop = startHipDrop + (Math.max(startHipDrop, 0.34) - startHipDrop) * buckleSmooth;
+        : 0.015;
+  const bucklePhaseDrop = startHipDrop + (Math.max(startHipDrop, 0.12) - startHipDrop) * buckleSmooth;
   const deadHipDropM =
     wasAlreadyGrounded
       ? startHipDrop + (deadHipDropTarget - startHipDrop) * contSmooth
       : deathStyle === 'wall_slump'
         ? startHipDrop + (0.78 - startHipDrop) * dp
-        : (bucklePhaseDrop * (1 - gravityDrop) + 0.020 * gravityDrop) * db;
+        : (bucklePhaseDrop * (1 - gravityDrop) + 0.015 * gravityDrop) * db;
   const downDropM =
     status === 'crawling'
       ? 0.80 * db
       : status === 'dead'
         ? deadHipDropM
-        : (0.36 * (1 - gravityDrop) + 0.025 * gravityDrop) * db;
+        : (0.14 * (1 - gravityDrop) + 0.015 * gravityDrop) * db;
   const totalHipDropM = hipBobDropM + crouchDropM * (1 - db) + downDropM;
   inst.lastHipDropM = totalHipDropM;
 
@@ -2268,20 +2047,20 @@ function animateSoldierPose(
         ? (0.34 + deadSeed * 0.16) * dp
         : -fallSign * 0.20 * buckleSmooth * (1 - gravityDrop) +
           (deathStyle === 'supine_sprawl'
-            ? 0.09 + deadSeed * 0.06
+            ? -0.02
             : deathStyle === 'side_crumple'
-              ? 0.22 + deadSeed * 0.10
-              : -0.06) *
+              ? 0.14 + deadSeed * 0.08
+              : 0.02) *
             gravityDrop +
-          headFlopBounce * 0.35
+          headFlopBounce * 0.30
       : status === 'downed'
-        ? 0.14 * db
+        ? 0.04 * db
         : 0;
   const deadSpineSide =
     status === 'dead'
       ? deathStyle === 'wall_slump'
         ? deathDir * (0.28 + deadSeed * 0.14) * dp
-        : deathDir * (0.14 + deadSeed * 0.12) * gravityDrop
+        : deathDir * (0.10 + deadSeed * 0.10) * gravityDrop
       : status === 'downed'
         ? deathDir * 0.10 * db
         : 0;
@@ -2430,51 +2209,51 @@ function animateSoldierPose(
     deadFootDropL = 0.35;
     deadFootDropR = 0.40;
   } else if (deathStyle === 'prone_sprawl') {
-    settledDeadThighL = 0.04 + deadSeed * 0.06;
-    settledDeadThighR = 0.06 + (1 - deadSeed) * 0.08;
-    settledDeadKneeL = 0.10 + deadSeed * 0.16;
-    settledDeadKneeR = 0.16 + (1 - deadSeed) * 0.20;
+    settledDeadThighL = 0.02 + deadSeed * 0.04;
+    settledDeadThighR = 0.04 + (1 - deadSeed) * 0.04;
+    settledDeadKneeL = 0.06 + deadSeed * 0.08;
+    settledDeadKneeR = 0.08 + (1 - deadSeed) * 0.10;
     deadThighOutL = 0.14 + deadSeed * 0.12;
     deadThighOutR = 0.18 + (1 - deadSeed) * 0.12;
-    deadThighTwistL = 0.22 + deadSeed * 0.18;
-    deadThighTwistR = 0.26 + (1 - deadSeed) * 0.16;
-    deadFootDropL = 0.62 + deadSeed * 0.14;
-    deadFootDropR = 0.65 + (1 - deadSeed) * 0.14;
+    deadThighTwistL = 0.26 + deadSeed * 0.18;
+    deadThighTwistR = 0.30 + (1 - deadSeed) * 0.16;
+    deadFootDropL = 0.10 + deadSeed * 0.08;
+    deadFootDropR = 0.12 + (1 - deadSeed) * 0.08;
   } else if (deathStyle === 'side_crumple') {
     const leftTop = deathDir < 0;
-    settledDeadThighL = leftTop ? 0.64 + deadSeed * 0.26 : 0.18;
-    settledDeadThighR = leftTop ? 0.18 : 0.64 + deadSeed * 0.26;
-    settledDeadKneeL = leftTop ? 0.98 + deadSeed * 0.26 : 0.28 + deadSeed * 0.14;
-    settledDeadKneeR = leftTop ? 0.28 + deadSeed * 0.14 : 0.98 + deadSeed * 0.26;
-    deadThighOutL = leftTop ? 0.08 : 0.18;
-    deadThighOutR = leftTop ? 0.18 : 0.08;
-    deadThighTwistL = leftTop ? -0.18 : 0.24;
-    deadThighTwistR = leftTop ? 0.24 : -0.18;
-    deadFootDropL = 0.56;
-    deadFootDropR = 0.56;
+    settledDeadThighL = leftTop ? 0.44 + deadSeed * 0.16 : 0.10;
+    settledDeadThighR = leftTop ? 0.10 : 0.44 + deadSeed * 0.16;
+    settledDeadKneeL = leftTop ? 0.62 + deadSeed * 0.18 : 0.14 + deadSeed * 0.08;
+    settledDeadKneeR = leftTop ? 0.14 + deadSeed * 0.08 : 0.62 + deadSeed * 0.18;
+    deadThighOutL = leftTop ? 0.06 : 0.12;
+    deadThighOutR = leftTop ? 0.12 : 0.06;
+    deadThighTwistL = leftTop ? -0.14 : 0.20;
+    deadThighTwistR = leftTop ? 0.20 : -0.14;
+    deadFootDropL = 0.26;
+    deadFootDropR = 0.26;
   } else {
-    // supine_sprawl: legs splayed outward, ankles relaxed, one knee softly drooped
+    // supine_sprawl: legs splayed outward & relaxed flat so heels/knees never lever the torso upward
     const bendRight = deadSeed > 0.48;
-    settledDeadThighL = bendRight ? 0.08 : 0.26 + deadSeed * 0.14;
-    settledDeadThighR = bendRight ? 0.26 + deadSeed * 0.14 : 0.08;
-    settledDeadKneeL = bendRight ? 0.16 : 0.44 + deadSeed * 0.24;
-    settledDeadKneeR = bendRight ? 0.44 + deadSeed * 0.24 : 0.16;
+    settledDeadThighL = bendRight ? 0.06 : 0.16 + deadSeed * 0.08;
+    settledDeadThighR = bendRight ? 0.16 + deadSeed * 0.08 : 0.06;
+    settledDeadKneeL = bendRight ? 0.08 : 0.18 + deadSeed * 0.10;
+    settledDeadKneeR = bendRight ? 0.18 + deadSeed * 0.10 : 0.08;
     deadThighOutL = 0.18 + deadSeed * 0.12;
     deadThighOutR = 0.20 + (1 - deadSeed) * 0.12;
     deadThighTwistL = 0.34 + deadSeed * 0.16;
     deadThighTwistR = 0.38 + (1 - deadSeed) * 0.16;
-    deadFootDropL = 0.56 + deadSeed * 0.14;
-    deadFootDropR = 0.60 + (1 - deadSeed) * 0.14;
+    deadFootDropL = 0.42 + deadSeed * 0.12;
+    deadFootDropR = 0.44 + (1 - deadSeed) * 0.12;
   }
 
   const legCollapseCurve = deathStyle === 'wall_slump' ? dp : gravityDrop;
   const earlyBuckle = deathStyle === 'wall_slump' ? 0 : buckleSmooth * (1 - gravityDrop);
-  const deadThighL = 0.65 * earlyBuckle + settledDeadThighL * legCollapseCurve + limbImpL;
-  const deadThighR = 0.58 * earlyBuckle + settledDeadThighR * legCollapseCurve + limbImpR;
+  const deadThighL = 0.62 * earlyBuckle + settledDeadThighL * legCollapseCurve + limbImpL;
+  const deadThighR = 0.56 * earlyBuckle + settledDeadThighR * legCollapseCurve + limbImpR;
   const deadKneeL =
-    1.15 * earlyBuckle + settledDeadKneeL * legCollapseCurve + Math.abs(limbImpL) * 0.7;
+    1.18 * earlyBuckle + settledDeadKneeL * legCollapseCurve + Math.abs(limbImpL) * 0.7;
   const deadKneeR =
-    1.02 * earlyBuckle + settledDeadKneeR * legCollapseCurve + Math.abs(limbImpR) * 0.7;
+    1.08 * earlyBuckle + settledDeadKneeR * legCollapseCurve + Math.abs(limbImpR) * 0.7;
 
   const downThighL =
     status === 'crawling'
@@ -3423,13 +3202,18 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   let maxDeficit = -Infinity;
   let sampledCount = 0;
 
-  const sampleBoneFloor = (node: TransformNode | undefined, clearance: number, refGround: number) => {
+  const sampleBoneFloor = (
+    node: TransformNode | undefined,
+    clearance: number,
+    refGround: number,
+    maxSlopeDelta = 0.22
+  ) => {
     if (!node) return;
     node.computeWorldMatrix(true);
     const wp = node.absolutePosition;
     const gy = world.getGroundHeight(wp.x, wp.z);
     // Ignore bones touching an adjacent steep trench embankment/wall so a wall beside the body NEVER launches it into the sky
-    if (Math.abs(gy - refGround) > 0.22) return;
+    if (Math.abs(gy - refGround) > maxSlopeDelta) return;
     const deficit = gy + clearance - wp.y;
     if (deficit > maxDeficit) {
       maxDeficit = deficit;
@@ -3443,21 +3227,32 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
     const gHipsFloor = j.hips
       ? world.getGroundHeight(j.hips.absolutePosition.x, j.hips.absolutePosition.z)
       : npc.y;
-    const refFloor = Math.abs(gHipsFloor - npc.y) <= 0.22 ? gHipsFloor : npc.y;
-    sampleBoneFloor(j.hips, 0.092, refFloor);
-    sampleBoneFloor(j.spine, 0.098, refFloor);
+    const refFloor = Math.abs(gHipsFloor - npc.y) <= 0.45 ? gHipsFloor : npc.y;
+    const isLyingFlat =
+      (npc.status === 'dead' && (npc.deathProgress >= 0.45 || Math.abs(npc.deathStartPitch) > 0.20 || npc.deathStartHipDropM > 0.52)) ||
+      npc.status === 'downed';
+
+    // Core torso/pelvis/head bones define the true ground contact plane so a dangling foot never levitates the whole corpse
+    sampleBoneFloor(j.hips, 0.086, refFloor, 0.42);
+    sampleBoneFloor(j.spine, 0.088, refFloor, 0.42);
     if (j.head && !npc.severedParts.head) {
-      sampleBoneFloor(j.head, 0.092, refFloor);
+      sampleBoneFloor(j.head, 0.086, refFloor, 0.42);
     }
-    if (npc.status === 'dead' || npc.status === 'crawling') {
-      sampleBoneFloor(j.leftLeg, 0.074, refFloor);
-      sampleBoneFloor(j.rightLeg, 0.074, refFloor);
-      sampleBoneFloor(j.leftFoot, 0.062, refFloor);
-      sampleBoneFloor(j.rightFoot, 0.062, refFloor);
-      if (npc.status === 'crawling') {
-        const pushHand = npc.injuredSide === 'left' ? j.rightHand : j.leftHand;
-        sampleBoneFloor(pushHand, 0.052, refFloor);
-      }
+
+    if (npc.status === 'crawling') {
+      sampleBoneFloor(j.leftLeg, 0.070, refFloor, 0.24);
+      sampleBoneFloor(j.rightLeg, 0.070, refFloor, 0.24);
+      sampleBoneFloor(j.leftFoot, 0.056, refFloor, 0.24);
+      sampleBoneFloor(j.rightFoot, 0.056, refFloor, 0.24);
+      const pushHand = npc.injuredSide === 'left' ? j.rightHand : j.leftHand;
+      sampleBoneFloor(pushHand, 0.052, refFloor, 0.24);
+    } else if (!isLyingFlat) {
+      // Mid-fall before body hits horizontal: keep feet on floor without lifting above hip support
+      sampleBoneFloor(j.leftFoot, 0.045, npc.y, 0.22);
+      sampleBoneFloor(j.rightFoot, 0.045, npc.y, 0.22);
+    } else if (sampledCount === 0) {
+      sampleBoneFloor(j.leftLeg, 0.070, refFloor, 0.35);
+      sampleBoneFloor(j.rightLeg, 0.070, refFloor, 0.35);
     }
   } else {
     sampleBoneFloor(j.hips, 0.36, npc.y);
@@ -3486,11 +3281,11 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
 
   if (sampledCount > 0 && Number.isFinite(maxDeficit)) {
     if (maxDeficit > 0.002) {
-      inst.pivot.position.y += Math.min(0.14, maxDeficit);
+      inst.pivot.position.y += Math.min(0.45, maxDeficit);
       inst.root.computeWorldMatrix(true);
-    } else if (db > 0.45 && maxDeficit < -0.008) {
-      // Gravity-settle any floating torso/pelvis/limbs firmly down onto mud/duckboard
-      inst.pivot.position.y += Math.max(-0.18, maxDeficit * 0.85);
+    } else if (db > 0.40 && maxDeficit < -0.004) {
+      // Gravity-settle any floating torso/pelvis/head firmly down onto mud/duckboard
+      inst.pivot.position.y += Math.max(-0.65, maxDeficit);
       inst.root.computeWorldMatrix(true);
     }
   }
