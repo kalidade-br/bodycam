@@ -261,6 +261,18 @@ export function BodycamViewport({
       ref={canvasRef}
       tabIndex={0}
       aria-label="Bodycam 3D Simulation Viewport"
+      onClick={() => {
+        const canvas = canvasRef.current;
+        if (!canvas || !isLocked || opticsRef.current.touchControls) return;
+        if (document.pointerLockElement !== canvas) {
+          try {
+            const p = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch {
+            // Stay in drag-look fallback
+          }
+        }
+      }}
       className="block w-full h-full outline-none cursor-crosshair touch-none"
     />
   );

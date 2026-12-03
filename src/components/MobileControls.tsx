@@ -122,6 +122,7 @@ export const MobileControls = memo(function MobileControls({
 
   const handleLookPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (lookPointerId.current !== null) return;
+    e.preventDefault();
     lookPointerId.current = e.pointerId;
     lastLookPos.current = { x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -129,6 +130,7 @@ export const MobileControls = memo(function MobileControls({
 
   const handleLookPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== lookPointerId.current) return;
+    e.preventDefault();
     const dx = e.clientX - lastLookPos.current.x;
     const dy = e.clientY - lastLookPos.current.y;
     lastLookPos.current = { x: e.clientX, y: e.clientY };
@@ -137,6 +139,7 @@ export const MobileControls = memo(function MobileControls({
 
   const handleLookPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== lookPointerId.current) return;
+    e.preventDefault();
     lookPointerId.current = null;
   };
 

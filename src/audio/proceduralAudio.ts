@@ -663,6 +663,69 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, 0.1);
   }
 
+  public playHelmetRicochet(distanceM: number): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.12, 1.0 / (1.0 + distanceM * 0.075));
+
+    // Steel war-helmet dome metallic ring (two inharmonic partials)
+    const freqs = [1860 + Math.random() * 240, 2980 + Math.random() * 340];
+    freqs.forEach((f, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(f, now);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.72, now + 0.24);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime((idx === 0 ? 0.22 : 0.16) * atten, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0006, now + (idx === 0 ? 0.26 : 0.18));
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.28);
+    });
+
+    // High-velocity spark crack / graze transient
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'bandpass';
+    hp.frequency.setValueAtTime(4200 + Math.random() * 800, now);
+    hp.Q.setValueAtTime(1.8, now);
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.28 * atten, now + 0.002);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    noise.connect(hp);
+    hp.connect(nGain);
+    nGain.connect(this.ctx.destination);
+    noise.start(now, Math.random() * 0.5, 0.09);
+  }
+
+  public playGoreCrunch(distanceM: number): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.10, 1.0 / (1.0 + distanceM * 0.08));
+
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(920, now);
+    bp.frequency.exponentialRampToValueAtTime(340, now + 0.16);
+    bp.Q.setValueAtTime(1.1, now);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.26 * atten, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    noise.connect(bp);
+    bp.connect(g);
+    g.connect(this.ctx.destination);
+    noise.start(now, Math.random() * 0.4, 0.2);
+  }
+
   public playPlayerHit(): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;

@@ -177,6 +177,7 @@ export function createPlayerController(
   let mouseAimHeld = false;
   let virtualFireHeld = false;
   let virtualAimToggled = false;
+  let touchControlsActive = initialOptics.touchControls;
 
   // Input map & Virtual Touch state
   const keys = new Set<string>();
@@ -239,13 +240,23 @@ export function createPlayerController(
   };
 
   const onMouseDown = (e: MouseEvent) => {
-    if (!pointerLocked || isDead) return;
+    if (!pointerLocked || isDead || touchControlsActive) return;
+    const canvas = scene.getEngine().getRenderingCanvas();
+    const hasCanvasLock = canvas !== null && document.pointerLockElement === canvas;
     if (e.button === 0) {
-      isDragging = true;
-      mouseFireHeld = true;
-      fireTapBufferTimer = 0.16;
+      if (hasCanvasLock) {
+        mouseFireHeld = true;
+        fireTapBufferTimer = 0.075;
+      } else if (e.target === canvas) {
+        // Drag-look fallback only pans camera and never fires on screen click
+        isDragging = true;
+        mouseFireHeld = false;
+        fireTapBufferTimer = 0;
+      }
     } else if (e.button === 2) {
-      mouseAimHeld = true;
+      if (hasCanvasLock || e.target === canvas) {
+        mouseAimHeld = true;
+      }
     }
   };
 
@@ -512,7 +523,7 @@ export function createPlayerController(
     },
     setVirtualFire(firing: boolean) {
       if (firing && !virtualFireHeld) {
-        fireTapBufferTimer = 0.16;
+        fireTapBufferTimer = 0.075;
       }
       virtualFireHeld = firing;
     },
@@ -601,6 +612,7 @@ export function createPlayerController(
     },
     update(dt: number, elapsedSec: number, optics: OpticsConfig) {
       const clampedDt = Math.min(dt, 0.05);
+      touchControlsActive = optics.touchControls;
 
       timeSinceHit += clampedDt;
       damageFlash = Math.max(0, damageFlash - clampedDt * 0.85);

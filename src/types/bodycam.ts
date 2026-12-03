@@ -2,7 +2,7 @@ export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
 export type WeaponId = 'ak' | 'glock';
 
-export const ENEMY_MODEL_URL = 'https://kalidade-br.github.io/bodycam/soldado/1.glb';
+export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
 export interface WeaponProfile {
   id: WeaponId;
