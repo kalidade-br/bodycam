@@ -303,7 +303,13 @@ interface FirstPersonWeaponRig {
     startRot: Quaternion;
     sourceMat: PBRMaterial | null;
   } | null;
-  updateAnim: (dt: number, aimBlend?: number, flashlightOn?: boolean, leanAmount?: number) => void;
+  updateAnim: (
+    dt: number,
+    aimBlend?: number,
+    flashlightOn?: boolean,
+    leanAmount?: number,
+    exertion?: number
+  ) => void;
   setDeviceMode: (mode: TacticalDeviceMode, animateSwap?: boolean) => void;
   getSwapMotion: () => number;
   setCameraAdjustProgress: (progress01: number | null) => void;
@@ -3344,13 +3350,14 @@ function createFirstPersonWeaponRig(
     setCameraAdjustProgress(progress01: number | null) {
       cameraAdjustProgress = progress01;
     },
-    updateAnim(dt: number, aimBlend = 0, flashlightOn = false, leanAmount = 0) {
-      currentAimBlend = Math.max(0, Math.min(1, aimBlend));
-      currentLeanAmount = Math.max(-1.1, Math.min(1.1, leanAmount));
+    updateAnim(dt: number, aimBlend = 0, flashlightOn = false, leanAmount = 0, exertion = 0) {
+      currentAimBlend = Math.max(0, Math.min(1, Number.isFinite(aimBlend) ? aimBlend : 0));
+      currentLeanAmount = Math.max(-1.1, Math.min(1.1, Number.isFinite(leanAmount) ? leanAmount : 0));
+      const ex = Math.max(0, Math.min(1.5, Number.isFinite(exertion) ? exertion : 0));
       const targetAkReload = weaponId === 'ak' && currentClip === 'reload' ? 1 : 0;
       akReloadBlend += (targetAkReload - akReloadBlend) * (1 - Math.exp(-16 * dt));
       if (Math.abs(targetAkReload - akReloadBlend) < 0.002) akReloadBlend = targetAkReload;
-      flashBreathPhase += dt * 1.5;
+      flashBreathPhase += dt * (1.35 + ex * 0.95);
 
       if (deviceSwapTimer > 0) {
         deviceSwapTimer = Math.max(0, deviceSwapTimer - dt);
@@ -3388,12 +3395,14 @@ function createFirstPersonWeaponRig(
         return;
       } else if (currentClip === 'idle' && animGroup) {
         restoreShoulderRestPos();
-        idlePhase += dt * 1.85;
-        const breathOsc = 0.5 - 0.5 * Math.cos(idlePhase);
-        const adsDamp = 1 - currentAimBlend * 0.72;
+        idlePhase += dt * (1.65 + ex * 1.15);
+        // Asymmetric inhale/exhale cycle with secondary drift so breathing never feels robotic
+        const breathOsc =
+          0.5 - 0.36 * Math.cos(idlePhase) - 0.14 * Math.sin(idlePhase * 0.61 + 0.7);
+        const adsDamp = 1 - currentAimBlend * 0.74;
         const startFrame = weaponId === 'ak' ? 398 : 358;
-        const maxSpan = (weaponId === 'ak' ? 7.2 : 6.4) * adsDamp;
-        animGroup.goToFrame(startFrame + breathOsc * maxSpan);
+        const maxSpan = (weaponId === 'ak' ? 7.6 : 6.8) * (1 + ex * 0.36) * adsDamp;
+        animGroup.goToFrame(startFrame + Math.max(0, Math.min(1, breathOsc)) * maxSpan);
         if (canUntwistAkElbow) untwistLeftElbow();
         else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
       } else if (!clipLoop) {
@@ -7102,17 +7111,36 @@ export function createSoldierSystem(
   let crouchBlendVm = 0;
   let slideBlendVm = 0;
   let aimBlend = 0;
+  let aimBlendVel = 0;
   let walkBobBlend = 0;
   let swayYaw = 0;
+  let swayYawVel = 0;
   let swayPitch = 0;
+  let swayPitchVel = 0;
   let swayX = 0;
+  let swayXVel = 0;
   let swayY = 0;
+  let swayYVel = 0;
   let swayRoll = 0;
+  let swayRollVel = 0;
   let strafeBank = 0;
+  let strafeBankVel = 0;
   let strafeShiftX = 0;
+  let strafeShiftXVel = 0;
   let airborneLift = 0;
+  let vmAirY = 0;
+  let vmAirYVel = 0;
+  let vmAirPitch = 0;
+  let vmAirPitchVel = 0;
+  let vmMomZ = 0;
+  let vmMomZVel = 0;
+  let vmMomPitch = 0;
+  let vmMomPitchVel = 0;
+  let vmMomRoll = 0;
+  let vmMomRollVel = 0;
   let prevFreeAimYaw = 0;
   let freeYawRoll = 0;
+  let freeYawRollVel = 0;
   let vmRecoilX = 0;
   let vmRecoilXVel = 0;
   let vmRecoilY = 0;
@@ -9115,6 +9143,25 @@ export function createSoldierSystem(
     vmClimbDelay = 0;
     recoilHeat = 0;
     playerFireCooldown = 0;
+    aimBlendVel = 0;
+    swayYawVel = 0;
+    swayPitchVel = 0;
+    swayXVel = 0;
+    swayYVel = 0;
+    swayRollVel = 0;
+    strafeBankVel = 0;
+    strafeShiftXVel = 0;
+    freeYawRollVel = 0;
+    vmAirY = 0;
+    vmAirYVel = 0;
+    vmAirPitch = 0;
+    vmAirPitchVel = 0;
+    vmMomZ = 0;
+    vmMomZVel = 0;
+    vmMomPitch = 0;
+    vmMomPitchVel = 0;
+    vmMomRoll = 0;
+    vmMomRollVel = 0;
     playerWeapon?.dispose();
     playerWeapon = null;
     weaponMount?.dispose();
@@ -10371,6 +10418,13 @@ export function createSoldierSystem(
       selectedWeapon = weaponId;
       if (weaponChanged) {
         rebuildPlayerWeapon();
+        if (!menuOpenState) {
+          // Subtle physical shoulder raise/settle impulse on weapon draw
+          reloadBumpY = -0.036;
+          reloadBumpYVel = 0.18;
+          reloadBumpPitch = 0.14;
+          reloadBumpRoll = weaponId === 'ak' ? -0.14 : 0.11;
+        }
       }
     },
     setNightMode(enabled: boolean) {
@@ -10475,6 +10529,34 @@ export function createSoldierSystem(
       vmClimbYaw = 0;
       vmClimbDelay = 0;
       recoilHeat = 0;
+      aimBlend = 0;
+      aimBlendVel = 0;
+      swayYaw = 0;
+      swayYawVel = 0;
+      swayPitch = 0;
+      swayPitchVel = 0;
+      swayX = 0;
+      swayXVel = 0;
+      swayY = 0;
+      swayYVel = 0;
+      swayRoll = 0;
+      swayRollVel = 0;
+      strafeBank = 0;
+      strafeBankVel = 0;
+      strafeShiftX = 0;
+      strafeShiftXVel = 0;
+      freeYawRoll = 0;
+      freeYawRollVel = 0;
+      vmAirY = 0;
+      vmAirYVel = 0;
+      vmAirPitch = 0;
+      vmAirPitchVel = 0;
+      vmMomZ = 0;
+      vmMomZVel = 0;
+      vmMomPitch = 0;
+      vmMomPitchVel = 0;
+      vmMomRoll = 0;
+      vmMomRollVel = 0;
       continuousMagShots = 0;
       lastPlayerShotElapsed = -999;
       cameraAdjustTimer = -1;
@@ -10536,7 +10618,9 @@ export function createSoldierSystem(
       onShotTapConsumed?: () => void,
       lensDistortion = 0.34
     ): FaceBlurBox[] {
-      const clampedDt = Math.min(dt, 0.05);
+      const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
+      const vmSteps = clampedDt > 0.02 ? 4 : 2;
+      const vmSubDt = clampedDt / vmSteps;
       // Preserve up to ~1 frame of sub-frame fire interval carryover during full-auto AK bursts, clamp at 0 when idle
       const rawNextCooldown = playerFireCooldown - clampedDt;
       const akTriggerActive =
@@ -11011,41 +11095,65 @@ export function createSoldierSystem(
 
       const isSprinting =
         playerState.speedMs > 4.6 && !playerState.isCrouching && !playerState.isSliding;
-      sprintBlend += ((isSprinting ? 1 : 0) - sprintBlend) * (1 - Math.exp(-9 * clampedDt));
+      sprintBlend += ((isSprinting ? 1 : 0) - sprintBlend) * (1 - Math.exp(-8.5 * clampedDt));
       crouchBlendVm +=
-        ((playerState.isCrouching ? 1 : 0) - crouchBlendVm) * (1 - Math.exp(-11 * clampedDt));
+        ((playerState.isCrouching ? 1 : 0) - crouchBlendVm) * (1 - Math.exp(-10.5 * clampedDt));
       slideBlendVm +=
-        ((playerState.isSliding ? 1 : 0) - slideBlendVm) * (1 - Math.exp(-12 * clampedDt));
+        ((playerState.isSliding ? 1 : 0) - slideBlendVm) * (1 - Math.exp(-11.5 * clampedDt));
       const wantAim = playerState.isAiming && !isSprinting && reloadTimer < 0 && !playerState.isDead;
-      aimBlend += ((wantAim ? 1 : 0) - aimBlend) * (1 - Math.exp(-13 * clampedDt));
+      // Unconditionally stable 2nd-order shoulder-pocket ADS spring
+      const aimTarget = wantAim ? 1 : 0;
+      const isAkSelected = selectedWeapon === 'ak';
+      const aimSpringK = isAkSelected ? (wantAim ? 175 : 145) : (wantAim ? 235 : 185);
+      const aimSpringDamp = isAkSelected ? (wantAim ? 23.5 : 21.5) : (wantAim ? 27.2 : 24.2);
+      const aimDenom = 1 + vmSubDt * aimSpringDamp + vmSubDt * vmSubDt * aimSpringK;
+      for (let s = 0; s < vmSteps; s++) {
+        aimBlendVel = (aimBlendVel + vmSubDt * aimSpringK * (aimTarget - aimBlend)) / aimDenom;
+        aimBlend = Math.max(-0.015, Math.min(1.015, aimBlend + aimBlendVel * vmSubDt));
+      }
+      if (Math.abs(aimTarget - aimBlend) < 0.0008 && Math.abs(aimBlendVel) < 0.004) {
+        aimBlend = aimTarget;
+        aimBlendVel = 0;
+      }
+      const aimClamped = Math.max(0, Math.min(1, aimBlend));
+      const aimArc = Math.sin(aimClamped * Math.PI);
 
-      // Underdamped multi-axis spring-damper for physical weapon recoil, sway & climb-recovery cycle
-      vmRecoilZVel += (-215 * vmRecoilZ - 18.0 * vmRecoilZVel) * clampedDt;
-      vmRecoilZ = Math.max(-0.016, Math.min(0.115, vmRecoilZ + vmRecoilZVel * clampedDt));
-      vmRecoilXVel += (-155 * vmRecoilX - 13.0 * vmRecoilXVel) * clampedDt;
-      vmRecoilX = Math.max(-0.035, Math.min(0.035, vmRecoilX + vmRecoilXVel * clampedDt));
-      vmRecoilYVel += (-175 * vmRecoilY - 14.5 * vmRecoilYVel) * clampedDt;
-      vmRecoilY = Math.max(-0.025, Math.min(0.040, vmRecoilY + vmRecoilYVel * clampedDt));
-      vmRecoilPitchVel += (-170 * vmRecoilPitch - 14.0 * vmRecoilPitchVel) * clampedDt;
-      vmRecoilPitch = Math.max(-0.055, Math.min(0.36, vmRecoilPitch + vmRecoilPitchVel * clampedDt));
-      vmRecoilYawVel += (-145 * vmRecoilYaw - 12.2 * vmRecoilYawVel) * clampedDt;
-      vmRecoilYaw += vmRecoilYawVel * clampedDt;
-      vmRecoilRollVel += (-150 * vmRecoilRoll - 12.0 * vmRecoilRollVel) * clampedDt;
-      vmRecoilRoll += vmRecoilRollVel * clampedDt;
+      // Sub-stepped implicit spring-dampers for physical weapon recoil & reload jolts
+      const recZDenom = 1 + vmSubDt * 18.0 + vmSubDt * vmSubDt * 215;
+      const recXDenom = 1 + vmSubDt * 13.0 + vmSubDt * vmSubDt * 155;
+      const recYDenom = 1 + vmSubDt * 14.5 + vmSubDt * vmSubDt * 175;
+      const recPDenom = 1 + vmSubDt * 14.0 + vmSubDt * vmSubDt * 170;
+      const recYADenom = 1 + vmSubDt * 12.2 + vmSubDt * vmSubDt * 145;
+      const recRDenom = 1 + vmSubDt * 12.0 + vmSubDt * vmSubDt * 150;
+      const bumpPosDenom = 1 + vmSubDt * 16.5 + vmSubDt * vmSubDt * 210;
+      const bumpRotDenom = 1 + vmSubDt * 15.5 + vmSubDt * vmSubDt * 195;
+      for (let s = 0; s < vmSteps; s++) {
+        vmRecoilZVel = (vmRecoilZVel - vmSubDt * 215 * vmRecoilZ) / recZDenom;
+        vmRecoilZ = Math.max(-0.016, Math.min(0.115, vmRecoilZ + vmRecoilZVel * vmSubDt));
+        vmRecoilXVel = (vmRecoilXVel - vmSubDt * 155 * vmRecoilX) / recXDenom;
+        vmRecoilX = Math.max(-0.035, Math.min(0.035, vmRecoilX + vmRecoilXVel * vmSubDt));
+        vmRecoilYVel = (vmRecoilYVel - vmSubDt * 175 * vmRecoilY) / recYDenom;
+        vmRecoilY = Math.max(-0.025, Math.min(0.040, vmRecoilY + vmRecoilYVel * vmSubDt));
+        vmRecoilPitchVel = (vmRecoilPitchVel - vmSubDt * 170 * vmRecoilPitch) / recPDenom;
+        vmRecoilPitch = Math.max(-0.055, Math.min(0.36, vmRecoilPitch + vmRecoilPitchVel * vmSubDt));
+        vmRecoilYawVel = (vmRecoilYawVel - vmSubDt * 145 * vmRecoilYaw) / recYADenom;
+        vmRecoilYaw = Math.max(-0.22, Math.min(0.22, vmRecoilYaw + vmRecoilYawVel * vmSubDt));
+        vmRecoilRollVel = (vmRecoilRollVel - vmSubDt * 150 * vmRecoilRoll) / recRDenom;
+        vmRecoilRoll = Math.max(-0.28, Math.min(0.28, vmRecoilRoll + vmRecoilRollVel * vmSubDt));
 
-      // Sympathetic spring-damper for reload jolts (mag release, rim misses, lock slam, charging handle)
-      reloadBumpXVel += (-210 * reloadBumpX - 16.5 * reloadBumpXVel) * clampedDt;
-      reloadBumpX = Math.max(-0.04, Math.min(0.04, reloadBumpX + reloadBumpXVel * clampedDt));
-      reloadBumpYVel += (-210 * reloadBumpY - 16.5 * reloadBumpYVel) * clampedDt;
-      reloadBumpY = Math.max(-0.04, Math.min(0.04, reloadBumpY + reloadBumpYVel * clampedDt));
-      reloadBumpZVel += (-210 * reloadBumpZ - 16.5 * reloadBumpZVel) * clampedDt;
-      reloadBumpZ = Math.max(-0.045, Math.min(0.045, reloadBumpZ + reloadBumpZVel * clampedDt));
-      reloadBumpPitchVel += (-195 * reloadBumpPitch - 15.5 * reloadBumpPitchVel) * clampedDt;
-      reloadBumpPitch = Math.max(-0.22, Math.min(0.22, reloadBumpPitch + reloadBumpPitchVel * clampedDt));
-      reloadBumpYawVel += (-195 * reloadBumpYaw - 15.5 * reloadBumpYawVel) * clampedDt;
-      reloadBumpYaw = Math.max(-0.22, Math.min(0.22, reloadBumpYaw + reloadBumpYawVel * clampedDt));
-      reloadBumpRollVel += (-195 * reloadBumpRoll - 15.5 * reloadBumpRollVel) * clampedDt;
-      reloadBumpRoll = Math.max(-0.28, Math.min(0.28, reloadBumpRoll + reloadBumpRollVel * clampedDt));
+        reloadBumpXVel = (reloadBumpXVel - vmSubDt * 210 * reloadBumpX) / bumpPosDenom;
+        reloadBumpX = Math.max(-0.04, Math.min(0.04, reloadBumpX + reloadBumpXVel * vmSubDt));
+        reloadBumpYVel = (reloadBumpYVel - vmSubDt * 210 * reloadBumpY) / bumpPosDenom;
+        reloadBumpY = Math.max(-0.04, Math.min(0.04, reloadBumpY + reloadBumpYVel * vmSubDt));
+        reloadBumpZVel = (reloadBumpZVel - vmSubDt * 210 * reloadBumpZ) / bumpPosDenom;
+        reloadBumpZ = Math.max(-0.045, Math.min(0.045, reloadBumpZ + reloadBumpZVel * vmSubDt));
+        reloadBumpPitchVel = (reloadBumpPitchVel - vmSubDt * 195 * reloadBumpPitch) / bumpRotDenom;
+        reloadBumpPitch = Math.max(-0.22, Math.min(0.22, reloadBumpPitch + reloadBumpPitchVel * vmSubDt));
+        reloadBumpYawVel = (reloadBumpYawVel - vmSubDt * 195 * reloadBumpYaw) / bumpRotDenom;
+        reloadBumpYaw = Math.max(-0.22, Math.min(0.22, reloadBumpYaw + reloadBumpYawVel * vmSubDt));
+        reloadBumpRollVel = (reloadBumpRollVel - vmSubDt * 195 * reloadBumpRoll) / bumpRotDenom;
+        reloadBumpRoll = Math.max(-0.28, Math.min(0.28, reloadBumpRoll + reloadBumpRollVel * vmSubDt));
+      }
 
       if (vmClimbDelay > 0) {
         vmClimbDelay = Math.max(0, vmClimbDelay - clampedDt);
@@ -11115,95 +11223,195 @@ export function createSoldierSystem(
           if (Math.abs(targetReloadLock - reloadPoseLock) < 0.002) reloadPoseLock = targetReloadLock;
           const nonReloadWeight = Math.max(0, 1 - reloadPoseLock);
 
+          const isAk = playerWeapon.weaponId === 'ak';
+
           playerWeapon.updateAnim(
             clampedDt,
-            aimBlend,
+            aimClamped,
             playerState.flashlightOn && !playerState.isDead,
-            playerState.leanValue * nonReloadWeight
+            playerState.leanValue * nonReloadWeight,
+            playerState.exertion
           );
 
-          const swayRate = 1 - Math.exp(-10.5 * clampedDt);
-          const swayAdsScale = 1 - aimBlend * 0.70;
-          const targetSwayYaw = Math.max(-0.062, Math.min(0.062, -playerState.yawRate * 0.013)) * swayAdsScale;
-          const targetSwayPitch = Math.max(-0.052, Math.min(0.052, -playerState.pitchRate * 0.011)) * swayAdsScale;
-          const targetSwayX = Math.max(-0.020, Math.min(0.020, -playerState.yawRate * 0.0048)) * (1 - aimBlend * 0.76);
-          const targetSwayY = Math.max(-0.016, Math.min(0.016, playerState.pitchRate * 0.0042)) * (1 - aimBlend * 0.76);
-          const targetSwayRoll = Math.max(-0.072, Math.min(0.072, -playerState.yawRate * 0.018)) * (1 - aimBlend * 0.72);
-          swayYaw += (targetSwayYaw - swayYaw) * swayRate;
-          swayPitch += (targetSwayPitch - swayPitch) * swayRate;
-          swayX += (targetSwayX - swayX) * swayRate;
-          swayY += (targetSwayY - swayY) * swayRate;
-          swayRoll += (targetSwayRoll - swayRoll) * swayRate;
+          // Soft tanh-saturated sub-stepped implicit 2nd-order arm/wrist inertia springs
+          const safeYawRate = Math.max(-16, Math.min(16, Number.isFinite(playerState.yawRate) ? playerState.yawRate : 0));
+          const safePitchRate = Math.max(-16, Math.min(16, Number.isFinite(playerState.pitchRate) ? playerState.pitchRate : 0));
+          const safeFreeAimYaw = Math.max(-0.32, Math.min(0.32, Number.isFinite(playerState.freeAimYaw) ? playerState.freeAimYaw : 0));
+          const safeFreeAimPitch = Math.max(-0.24, Math.min(0.24, Number.isFinite(playerState.freeAimPitch) ? playerState.freeAimPitch : 0));
 
-          const strafeSmooth = 1 - Math.exp(-8.5 * clampedDt);
+          const swayK = isAk ? 132 : 184;
+          const swayDamp = isAk ? 18.2 : 21.8;
+          const swayDenom = 1 + vmSubDt * swayDamp + vmSubDt * vmSubDt * swayK;
+          const swayAdsScale = 1 - aimClamped * 0.74;
+          const swayAdsPosScale = 1 - aimClamped * 0.80;
+          const targetSwayYaw =
+            Math.tanh(-safeYawRate * 0.22) * (isAk ? 0.072 : 0.056) * swayAdsScale;
+          const targetSwayPitch =
+            Math.tanh(-safePitchRate * 0.22) * (isAk ? 0.058 : 0.046) * swayAdsScale;
+          const targetSwayX =
+            Math.tanh(-safeYawRate * 0.22) * (isAk ? 0.024 : 0.018) * swayAdsPosScale;
+          const targetSwayY =
+            Math.tanh(safePitchRate * 0.22) * (isAk ? 0.018 : 0.014) * swayAdsPosScale;
+          const targetSwayRoll =
+            Math.tanh(-safeYawRate * 0.24) * (isAk ? 0.088 : 0.068) * (1 - aimClamped * 0.76);
+
+          const strafeK = isAk ? 115 : 145;
+          const strafeDamp = isAk ? 17.2 : 19.6;
+          const strafeDenom = 1 + vmSubDt * strafeDamp + vmSubDt * vmSubDt * strafeK;
           const targetStrafeBank =
-            Math.max(-0.055, Math.min(0.055, -playerState.strafeSpeed * 0.012)) *
-            (1 - aimBlend * 0.76) *
+            Math.tanh(-playerState.strafeSpeed * 0.24) *
+            (isAk ? 0.062 : 0.048) *
+            (1 - aimClamped * 0.76) *
             nonReloadWeight;
           const targetStrafeShift =
-            Math.max(-0.014, Math.min(0.014, -playerState.strafeSpeed * 0.003)) *
-            (1 - aimBlend * 0.78) *
+            Math.tanh(-playerState.strafeSpeed * 0.24) *
+            (isAk ? 0.017 : 0.013) *
+            (1 - aimClamped * 0.78) *
             nonReloadWeight;
-          strafeBank += (targetStrafeBank - strafeBank) * strafeSmooth;
-          strafeShiftX += (targetStrafeShift - strafeShiftX) * strafeSmooth;
+
+          const momK = isAk ? 92 : 118;
+          const momDamp = isAk ? 15.2 : 17.6;
+          const momDenom = 1 + vmSubDt * momDamp + vmSubDt * vmSubDt * momK;
+          const targetMomZ =
+            Math.tanh(-playerState.accelFwd * 0.05) * 0.016 * (1 - aimClamped * 0.74) * nonReloadWeight;
+          const targetMomPitch =
+            Math.tanh(-playerState.accelFwd * 0.055) * 0.036 * (1 - aimClamped * 0.76) * nonReloadWeight;
+          const targetMomRoll =
+            Math.tanh(-playerState.accelStrafe * 0.05) *
+            (isAk ? 0.048 : 0.036) *
+            (1 - aimClamped * 0.78) *
+            nonReloadWeight;
 
           const targetAirLift = playerState.isAirborne ? 1 : 0;
           airborneLift += (targetAirLift - airborneLift) * (1 - Math.exp(-7.5 * clampedDt));
+          const airScale = (1 - aimClamped * 0.68) * nonReloadWeight;
+          const targetAirY = Math.tanh(-playerState.velY * 0.14) * 0.024 * airScale;
+          const targetAirPitch = Math.tanh(playerState.velY * 0.12) * 0.054 * airScale;
+          const airK = isAk ? 110 : 140;
+          const airDamp = isAk ? 15.6 : 18.4;
+          const airDenom = 1 + vmSubDt * airDamp + vmSubDt * vmSubDt * airK;
+          const safeLandingImpulse = Math.max(-4, Math.min(4, Number.isFinite(playerState.landingImpulse) ? playerState.landingImpulse : 0));
 
-          const freeYawRate = (playerState.freeAimYaw - prevFreeAimYaw) / Math.max(0.001, clampedDt);
-          prevFreeAimYaw = playerState.freeAimYaw;
+          const freeYawRate = Math.max(-16, Math.min(16, (safeFreeAimYaw - prevFreeAimYaw) / Math.max(0.001, clampedDt)));
+          prevFreeAimYaw = safeFreeAimYaw;
           const targetFreeRoll =
-            Math.max(-0.065, Math.min(0.065, -freeYawRate * 0.018)) *
-            (1 - aimBlend * 0.85) *
+            Math.tanh(-freeYawRate * 0.24) *
+            (isAk ? 0.074 : 0.058) *
+            (1 - aimClamped * 0.85) *
             nonReloadWeight;
-          freeYawRoll += (targetFreeRoll - freeYawRoll) * (1 - Math.exp(-13 * clampedDt));
+          const freeRollDenom = 1 + vmSubDt * 22.5 + vmSubDt * vmSubDt * 190;
 
-          // Alive natural idle hand breathing + smooth stride weapon sway
+          for (let s = 0; s < vmSteps; s++) {
+            swayYawVel = (swayYawVel + vmSubDt * swayK * (targetSwayYaw - swayYaw)) / swayDenom;
+            swayYaw = Math.max(-0.095, Math.min(0.095, swayYaw + swayYawVel * vmSubDt));
+            swayPitchVel = (swayPitchVel + vmSubDt * swayK * (targetSwayPitch - swayPitch)) / swayDenom;
+            swayPitch = Math.max(-0.080, Math.min(0.080, swayPitch + swayPitchVel * vmSubDt));
+            swayXVel = (swayXVel + vmSubDt * swayK * (targetSwayX - swayX)) / swayDenom;
+            swayX = Math.max(-0.032, Math.min(0.032, swayX + swayXVel * vmSubDt));
+            swayYVel = (swayYVel + vmSubDt * swayK * (targetSwayY - swayY)) / swayDenom;
+            swayY = Math.max(-0.026, Math.min(0.026, swayY + swayYVel * vmSubDt));
+            swayRollVel = (swayRollVel + vmSubDt * swayK * (targetSwayRoll - swayRoll)) / swayDenom;
+            swayRoll = Math.max(-0.115, Math.min(0.115, swayRoll + swayRollVel * vmSubDt));
+
+            strafeBankVel = (strafeBankVel + vmSubDt * strafeK * (targetStrafeBank - strafeBank)) / strafeDenom;
+            strafeBank = Math.max(-0.080, Math.min(0.080, strafeBank + strafeBankVel * vmSubDt));
+            strafeShiftXVel = (strafeShiftXVel + vmSubDt * strafeK * (targetStrafeShift - strafeShiftX)) / strafeDenom;
+            strafeShiftX = Math.max(-0.024, Math.min(0.024, strafeShiftX + strafeShiftXVel * vmSubDt));
+
+            vmMomZVel = (vmMomZVel + vmSubDt * momK * (targetMomZ - vmMomZ)) / momDenom;
+            vmMomZ = Math.max(-0.028, Math.min(0.028, vmMomZ + vmMomZVel * vmSubDt));
+            vmMomPitchVel = (vmMomPitchVel + vmSubDt * momK * (targetMomPitch - vmMomPitch)) / momDenom;
+            vmMomPitch = Math.max(-0.065, Math.min(0.065, vmMomPitch + vmMomPitchVel * vmSubDt));
+            vmMomRollVel = (vmMomRollVel + vmSubDt * momK * (targetMomRoll - vmMomRoll)) / momDenom;
+            vmMomRoll = Math.max(-0.085, Math.min(0.085, vmMomRoll + vmMomRollVel * vmSubDt));
+
+            vmAirYVel =
+              (vmAirYVel +
+                vmSubDt * (airK * (targetAirY - vmAirY) - safeLandingImpulse * 0.26 * airScale)) /
+              airDenom;
+            vmAirY = Math.max(-0.042, Math.min(0.042, vmAirY + vmAirYVel * vmSubDt));
+            vmAirPitchVel =
+              (vmAirPitchVel +
+                vmSubDt * (airK * (targetAirPitch - vmAirPitch) + safeLandingImpulse * 0.42 * airScale)) /
+              airDenom;
+            vmAirPitch = Math.max(-0.095, Math.min(0.095, vmAirPitch + vmAirPitchVel * vmSubDt));
+
+            freeYawRollVel = (freeYawRollVel + vmSubDt * 190 * (targetFreeRoll - freeYawRoll)) / freeRollDenom;
+            freeYawRoll = Math.max(-0.095, Math.min(0.095, freeYawRoll + freeYawRollVel * vmSubDt));
+          }
+
+          // Alive natural idle hand breathing (exertion-modulated + multi-harmonic figure-8 drift)
           const targetWalkBlend = !playerState.isAirborne
-            ? Math.min(1, Math.max(0, (playerState.speedMs - 0.12) / 1.9))
+            ? Math.min(1, Math.max(0, (playerState.speedMs - 0.10) / 1.85))
             : 0;
           walkBobBlend += (targetWalkBlend - walkBobBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
-          const aimIdleDamp = 1 - aimBlend * 0.78;
+          const exertionAmp = 1 + playerState.exertion * 0.72;
+          const breathSpeed = 1 + playerState.exertion * 0.42;
+          const aimIdleDamp = (1 - aimClamped * 0.80) * (1 + playerState.exertion * 0.22);
+          const bT = elapsedSec * breathSpeed;
           const idlePosX =
-            (Math.sin(elapsedSec * 1.18) * 0.0040 + Math.sin(elapsedSec * 0.58 + 1.2) * 0.0022) *
+            (Math.sin(elapsedSec * 1.13) * 0.0042 +
+              Math.sin(elapsedSec * 0.51 + 1.2) * 0.0024 +
+              Math.cos(elapsedSec * 0.29 + 2.4) * 0.0014) *
             aimIdleDamp;
           const idlePosY =
-            (Math.sin(elapsedSec * 2.36 + 0.4) * 0.0034 + Math.cos(elapsedSec * 0.88) * 0.0024) *
+            (Math.sin(bT * 2.18 + 0.4) * 0.0036 * exertionAmp +
+              Math.cos(elapsedSec * 0.83) * 0.0024 +
+              Math.sin(elapsedSec * 0.37 + 0.9) * 0.0012) *
             aimIdleDamp;
           const idlePitch =
-            (Math.cos(elapsedSec * 1.65) * 0.012 + Math.sin(elapsedSec * 0.72) * 0.007) * aimIdleDamp;
-          const idleYaw =
-            (Math.sin(elapsedSec * 1.08 + 0.8) * 0.013 + Math.cos(elapsedSec * 0.53) * 0.007) *
+            (Math.cos(bT * 1.62) * 0.0125 * exertionAmp +
+              Math.sin(elapsedSec * 0.67) * 0.0072 +
+              Math.cos(elapsedSec * 0.31 + 1.7) * 0.004) *
             aimIdleDamp;
-          const idleRoll = Math.sin(elapsedSec * 1.38 + 1.9) * 0.018 * aimIdleDamp;
+          const idleYaw =
+            (Math.sin(elapsedSec * 1.04 + 0.8) * 0.0135 +
+              Math.cos(elapsedSec * 0.49) * 0.0075 +
+              Math.sin(elapsedSec * 0.27 + 2.1) * 0.004) *
+            aimIdleDamp;
+          const idleRoll =
+            (Math.sin(elapsedSec * 1.34 + 1.9) * 0.019 +
+              Math.cos(elapsedSec * 0.63 + 0.5) * 0.009) *
+            aimIdleDamp;
 
+          // Rounded anatomical heel-strike & push-off gait bob (no harsh robotic triangle edges)
           const strideS = Math.sin(playerState.stridePhase);
           const strideC = Math.cos(playerState.stridePhase);
-          const strideS2 = Math.sin(playerState.stridePhase * 2);
+          const strideS2 = Math.sin(playerState.stridePhase * 2 - 0.32);
+          const heelDrop = Math.pow(Math.abs(strideS), 1.45);
+          const stepAsym = 1 + 0.06 * strideS;
           const strideAmp =
-            Math.min(1.32, 0.30 + playerState.speedMs / 4.1) * (1 - aimBlend * 0.72) * walkBobBlend;
+            Math.min(1.35, 0.28 + playerState.speedMs / 4.0) *
+            (1 - aimClamped * 0.74) *
+            walkBobBlend *
+            stepAsym;
 
-          const walkPosX = strideC * 0.017 * strideAmp;
-          const walkPosY = -Math.abs(strideS) * 0.018 * strideAmp;
-          const walkPosZ = strideS2 * 0.005 * strideAmp;
-          const walkPitch = (strideS2 * 0.015 + Math.abs(strideS) * 0.010) * strideAmp;
-          const walkYaw = strideC * 0.022 * strideAmp;
-          const walkRoll = strideC * 0.028 * strideAmp;
+          const walkPosX = strideC * 0.0185 * strideAmp;
+          const walkPosY = -heelDrop * 0.019 * strideAmp;
+          const walkPosZ = strideS2 * 0.006 * strideAmp;
+          const walkPitch = (strideS2 * 0.016 + heelDrop * 0.011) * strideAmp;
+          const walkYaw = strideC * 0.024 * strideAmp;
+          const walkRoll = strideC * 0.032 * strideAmp;
 
-          const bobX = idlePosX * (1 - walkBobBlend * 0.5) + walkPosX + swayX + strafeShiftX * nonReloadWeight;
+          const bobX =
+            idlePosX * (1 - walkBobBlend * 0.45) + walkPosX + swayX + strafeShiftX * nonReloadWeight;
           const bobY =
-            idlePosY * (1 - walkBobBlend * 0.5) +
+            idlePosY * (1 - walkBobBlend * 0.45) +
             walkPosY +
             swayY +
-            airborneLift * (1 - aimBlend * 0.65) * 0.016;
-          const bobZ = walkPosZ;
+            vmAirY +
+            airborneLift * (1 - aimClamped * 0.65) * 0.012;
+          const bobZ = walkPosZ + vmMomZ;
           const handPitch =
-            idlePitch * (1 - walkBobBlend * 0.4) + walkPitch + airborneLift * (1 - aimBlend * 0.65) * -0.04;
-          const handYaw = idleYaw * (1 - walkBobBlend * 0.4) + walkYaw * (1 - reloadPoseLock * 0.65);
-          const handRoll = idleRoll * (1 - walkBobBlend * 0.4) + walkRoll * (1 - reloadPoseLock * 0.72);
-
-          const isAk = playerWeapon.weaponId === 'ak';
+            idlePitch * (1 - walkBobBlend * 0.35) +
+            walkPitch +
+            vmAirPitch +
+            vmMomPitch +
+            airborneLift * (1 - aimClamped * 0.65) * -0.028;
+          const handYaw = idleYaw * (1 - walkBobBlend * 0.35) + walkYaw * (1 - reloadPoseLock * 0.65);
+          const handRoll =
+            idleRoll * (1 - walkBobBlend * 0.35) + walkRoll * (1 - reloadPoseLock * 0.72) + vmMomRoll;
           let reloadCantPosX = 0;
           let reloadCantPosY = 0;
           let reloadCantPosZ = 0;
@@ -11494,12 +11702,12 @@ export function createSoldierSystem(
           const reloadSprintDamp = 1 - reloadPoseLock * 0.85;
           const freeWeight = (1 - sprintBlend) * nonReloadWeight;
           const freePivotX =
-            Math.sin(playerState.freeAimYaw) * (isAk ? 0.13 : 0.105) * (1 - aimBlend) * freeWeight;
+            Math.sin(safeFreeAimYaw) * (isAk ? 0.13 : 0.105) * (1 - aimClamped) * freeWeight;
           const freePivotY =
-            -Math.sin(playerState.freeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimBlend) * freeWeight;
+            -Math.sin(safeFreeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimClamped) * freeWeight;
 
           const fightLevel = Math.min(1, recoilHeat * 0.85 + vmClimbPitch * 9.0);
-          const fightScale = fightLevel * 0.55 * (1 - aimBlend * 0.85);
+          const fightScale = fightLevel * 0.55 * (1 - aimClamped * 0.85);
           const fightPitch =
             (Math.sin(elapsedSec * 29.0) * 0.0055 + Math.cos(elapsedSec * 43.0) * 0.0032) * fightScale;
           const fightYaw =
@@ -11510,7 +11718,7 @@ export function createSoldierSystem(
           // Proportional tactical weapon cant synchronized with camera + shoulder peek (~32 deg relative to camera, ~51 deg world cant)
           const lean = playerState.leanValue * nonReloadWeight;
           const absLean = Math.abs(lean);
-          const cantRoll = -lean * (0.56 - 0.14 * aimBlend);
+          const cantRoll = -lean * (0.56 - 0.14 * aimClamped);
           const hipCantX = -lean * 0.056;
           const hipCantY = absLean * 0.026;
           const hipCantZ = -absLean * 0.020;
@@ -11534,47 +11742,89 @@ export function createSoldierSystem(
           const menuStowZ = -0.09 * menuStowEase;
           const menuStowPitch = 0.62 * menuStowEase;
 
+          // Curved shoulder-elbow arc during ADS raise/lower (zero at both hip=0 and ADS=1)
+          const arcScale = aimArc * nonReloadWeight;
+          const aimArcX = (isAk ? -0.015 : -0.009) * arcScale;
+          const aimArcY = (isAk ? 0.016 : 0.020) * arcScale;
+          const aimArcZ = (isAk ? -0.014 : -0.010) * arcScale;
+          const aimArcPitch = (isAk ? -0.044 : -0.028) * arcScale;
+          const aimArcYaw = (isAk ? -0.032 : -0.022) * arcScale;
+          const aimArcRoll = (isAk ? 0.095 : 0.068) * arcScale;
+
+          // Dynamic rhythmic cross-body two-handed arm swing while sprinting
+          const sprintSwing = sprintBlend * reloadSprintDamp * (1 - aimClamped);
+          const sprintSwingX = strideC * (isAk ? 0.026 : 0.020) * sprintSwing;
+          const sprintSwingY = -heelDrop * (isAk ? 0.022 : 0.018) * sprintSwing;
+          const sprintSwingZ = strideS2 * (isAk ? 0.012 : 0.009) * sprintSwing;
+          const sprintSwingPitch = (strideS2 * 0.034 + heelDrop * 0.020) * sprintSwing;
+          const sprintSwingYaw = strideC * (isAk ? 0.056 : 0.044) * sprintSwing;
+          const sprintSwingRoll = strideC * (isAk ? 0.072 : 0.054) * sprintSwing;
+
           if (isAk) {
-            const hipX = 0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + hipCantX;
+            const hipX =
+              0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX;
             const hipY =
-              -0.205 + bobY + freePivotY - sprintBlend * reloadSprintDamp * 0.045 - crouchBlendVm * 0.012 + hipCantY;
-            const hipZ = 0.205 - sprintBlend * reloadSprintDamp * 0.03 + bobZ + hipCantZ;
+              -0.205 +
+              bobY +
+              freePivotY -
+              sprintBlend * reloadSprintDamp * 0.045 +
+              sprintSwingY -
+              crouchBlendVm * 0.012 +
+              hipCantY;
+            const hipZ =
+              0.205 - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.14 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
+              hipY + (adsY - hipY) * aimBlend + aimArcY + vmRecoilZ * (0.14 - aimClamped * 0.06) + vmRecoilY * (1 - aimClamped * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
+              hipZ + (adsZ - hipZ) * aimBlend + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
             );
 
-            const hipRx = sprintBlend * reloadSprintDamp * 0.20 + slideBlendVm * reloadSprintDamp * 0.14 + hipCantPitch;
-            const hipRy = -sprintBlend * reloadSprintDamp * 0.38 + hipCantYaw;
-            const hipRz = sprintBlend * reloadSprintDamp * 0.18;
+            const hipRx =
+              sprintBlend * reloadSprintDamp * 0.20 +
+              sprintSwingPitch +
+              slideBlendVm * reloadSprintDamp * 0.14 +
+              hipCantPitch;
+            const hipRy = -sprintBlend * reloadSprintDamp * 0.38 + sprintSwingYaw + hipCantYaw;
+            const hipRz = sprintBlend * reloadSprintDamp * 0.18 + sprintSwingRoll;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
-              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
-              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
+              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + swayYaw * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.45) + vmClimbYaw * (1 - aimClamped * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           } else {
-            const hipX = 0.036 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + hipCantX * 0.85;
+            const hipX =
+              0.036 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85;
             const hipY =
-              -0.195 + bobY + freePivotY - sprintBlend * reloadSprintDamp * 0.045 - crouchBlendVm * 0.010 + hipCantY * 0.9;
-            const hipZ = 0.165 - sprintBlend * reloadSprintDamp * 0.03 + bobZ + hipCantZ;
+              -0.195 +
+              bobY +
+              freePivotY -
+              sprintBlend * reloadSprintDamp * 0.045 +
+              sprintSwingY -
+              crouchBlendVm * 0.010 +
+              hipCantY * 0.9;
+            const hipZ =
+              0.165 - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.16 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
+              hipY + (adsY - hipY) * aimBlend + aimArcY + vmRecoilZ * (0.16 - aimClamped * 0.06) + vmRecoilY * (1 - aimClamped * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
+              hipZ + (adsZ - hipZ) * aimBlend + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
             );
 
-            const hipRx = sprintBlend * reloadSprintDamp * 0.24 + slideBlendVm * reloadSprintDamp * 0.14 + hipCantPitch;
-            const hipRy = -sprintBlend * reloadSprintDamp * 0.28 + hipCantYaw;
-            const hipRz = sprintBlend * reloadSprintDamp * 0.14;
+            const hipRx =
+              sprintBlend * reloadSprintDamp * 0.24 +
+              sprintSwingPitch +
+              slideBlendVm * reloadSprintDamp * 0.14 +
+              hipCantPitch;
+            const hipRy = -sprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw;
+            const hipRz = sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
-              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
-              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
+              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + swayYaw * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.45) + vmClimbYaw * (1 - aimClamped * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           }
 

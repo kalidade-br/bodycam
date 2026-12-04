@@ -51,7 +51,11 @@ export interface PlayerBodyState {
   freeAimPitch: number;
   yawRate: number;
   pitchRate: number;
+  fwdSpeed: number;
   strafeSpeed: number;
+  velY: number;
+  accelFwd: number;
+  accelStrafe: number;
   speedMs: number;
   stridePhase: number;
   isCrouching: boolean;
@@ -62,6 +66,8 @@ export interface PlayerBodyState {
   flashlightOn: boolean;
   isDead: boolean;
   suppression: number;
+  exertion: number;
+  landingImpulse: number;
 }
 
 export interface PlayerControllerHandle {
@@ -147,8 +153,18 @@ export function createPlayerController(
   let effectiveCrouching = false;
   let currentHeight = STAND_HEIGHT;
   let camMountY = STAND_CAM_OFFSET;
+  let camMountVel = 0;
   let stamina = 100;
   let distanceTraveled = 0;
+  let prevVelX = 0;
+  let prevVelZ = 0;
+  let prevHorizSpeed = 0;
+  let smoothAccelFwd = 0;
+  let smoothAccelStrafe = 0;
+  let bodyMomentumPitch = 0;
+  let bodyMomentumPitchVel = 0;
+  let bodyMomentumRoll = 0;
+  let bodyMomentumRollVel = 0;
 
   // Combat, health, suppression & weapon recoil state
   let playerHp = 100;
@@ -183,25 +199,32 @@ export function createPlayerController(
   const slideDir = new Vector3(0, 0, 1);
 
   // Camera look, Bodycam free-aim deadzone & chest-rig dynamics
-  const MAX_FREE_YAW = 0.22; // ~12.6 deg horizontal free weapon sweep before body/cam turns
-  const MAX_FREE_PITCH_UP = 0.145; // ~8.3 deg upward free weapon sweep
-  const MAX_FREE_PITCH_DOWN = 0.115; // ~6.6 deg downward free weapon sweep
+  const MAX_FREE_YAW = 0.24; // ~13.8 deg horizontal free weapon sweep with soft torso transfer
+  const MAX_FREE_PITCH_UP = 0.16; // ~9.2 deg upward free weapon sweep
+  const MAX_FREE_PITCH_DOWN = 0.13; // ~7.4 deg downward free weapon sweep
   const MAX_PITCH = (84 * Math.PI) / 180;
 
   let targetYaw = 0;
   let targetPitch = 0.02;
   let smoothYaw = 0;
+  let smoothYawVel = 0;
   let smoothPitch = 0.02;
+  let smoothPitchVel = 0;
   let freeAimYaw = 0;
   let freeAimPitch = 0;
   let smoothFreeYaw = 0;
+  let smoothFreeYawVel = 0;
   let smoothFreePitch = 0;
+  let smoothFreePitchVel = 0;
   let prevSmoothYaw = 0;
   let prevSmoothPitch = 0.02;
   let latestYawRate = 0;
   let latestPitchRate = 0;
+  let latestFwdSpeed = 0;
   let latestStrafeSpeed = 0;
   let smoothTurnRoll = 0;
+  let smoothTurnRollVel = 0;
+  let smoothTurnPitchDip = 0;
   let pointerLocked = false;
 
   // Gait / bob / landing / lean / bodycam harness springs
@@ -210,6 +233,8 @@ export function createPlayerController(
   let gaitBlend = 0;
   let landingDip = 0;
   let landingDipVel = 0;
+  let harnessDip = 0;
+  let harnessDipVel = 0;
   let stepJoltPitch = 0;
   let stepJoltPitchVel = 0;
   let stepJoltRoll = 0;
@@ -289,6 +314,9 @@ export function createPlayerController(
       grounded = false;
       coyoteTimer = 0;
       slideTimer = 0;
+      landingDipVel += 0.34;
+      harnessDipVel -= 0.24;
+      recoilVelPitch -= 0.16;
       exertion = Math.min(1, exertion + 0.14);
       audio.playCrouchToggle(false);
     }
@@ -394,7 +422,16 @@ export function createPlayerController(
       return;
     }
 
-    freeAimYaw += deltaYaw;
+    // Soft-knee elastic deadzone: wrists/arms lead effortlessly while torso progressively follows
+    // without hitting a jarring brick wall at the edge of the free-aim zone.
+    const outwardYaw = deltaYaw * freeAimYaw >= 0;
+    const yawEdge = Math.min(1, Math.abs(freeAimYaw) / MAX_FREE_YAW);
+    const armShareYaw = outwardYaw ? 0.80 * (1 - Math.pow(yawEdge, 1.75)) : 0.86;
+    const armYawStep = deltaYaw * armShareYaw;
+    const torsoYawStep = deltaYaw - armYawStep;
+
+    freeAimYaw += armYawStep;
+    targetYaw += torsoYawStep;
     if (freeAimYaw > MAX_FREE_YAW) {
       targetYaw += freeAimYaw - MAX_FREE_YAW;
       freeAimYaw = MAX_FREE_YAW;
@@ -403,7 +440,15 @@ export function createPlayerController(
       freeAimYaw = -MAX_FREE_YAW;
     }
 
-    freeAimPitch += deltaPitch;
+    const pitchLimit = deltaPitch < 0 ? MAX_FREE_PITCH_UP : MAX_FREE_PITCH_DOWN;
+    const outwardPitch = deltaPitch * freeAimPitch >= 0;
+    const pitchEdge = Math.min(1, Math.abs(freeAimPitch) / pitchLimit);
+    const armSharePitch = outwardPitch ? 0.78 * (1 - Math.pow(pitchEdge, 1.75)) : 0.84;
+    const armPitchStep = deltaPitch * armSharePitch;
+    const torsoPitchStep = deltaPitch - armPitchStep;
+
+    freeAimPitch += armPitchStep;
+    targetPitch = clampPitch(targetPitch + torsoPitchStep);
     if (freeAimPitch > MAX_FREE_PITCH_DOWN) {
       targetPitch = clampPitch(targetPitch + (freeAimPitch - MAX_FREE_PITCH_DOWN));
       freeAimPitch = MAX_FREE_PITCH_DOWN;
@@ -434,7 +479,9 @@ export function createPlayerController(
     const aimingNow = isAimInputHeld();
     const sensScale = aimingNow ? controlSettings.sensitivity.mouseAds : controlSettings.sensitivity.mouseNormal;
     const sensitivity = 0.00185 * sensScale;
-    applyPlayerLookWithRecoilComp(e.movementX * sensitivity, e.movementY * sensitivity);
+    const rawDx = Number.isFinite(e.movementX) ? Math.max(-350, Math.min(350, e.movementX)) : 0;
+    const rawDy = Number.isFinite(e.movementY) ? Math.max(-350, Math.min(350, e.movementY)) : 0;
+    applyPlayerLookWithRecoilComp(rawDx * sensitivity, rawDy * sensitivity);
   };
 
   const onBlur = () => {
@@ -856,18 +903,37 @@ export function createPlayerController(
       targetYaw = 0;
       targetPitch = 0.02;
       smoothYaw = 0;
+      smoothYawVel = 0;
       smoothPitch = 0.02;
+      smoothPitchVel = 0;
       prevSmoothYaw = 0;
       prevSmoothPitch = 0.02;
       latestYawRate = 0;
       latestPitchRate = 0;
+      latestFwdSpeed = 0;
       latestStrafeSpeed = 0;
       smoothTurnRoll = 0;
+      smoothTurnRollVel = 0;
+      smoothTurnPitchDip = 0;
       gaitBlend = 0;
       freeAimYaw = 0;
       freeAimPitch = 0;
       smoothFreeYaw = 0;
+      smoothFreeYawVel = 0;
       smoothFreePitch = 0;
+      smoothFreePitchVel = 0;
+      camMountVel = 0;
+      prevVelX = 0;
+      prevVelZ = 0;
+      prevHorizSpeed = 0;
+      smoothAccelFwd = 0;
+      smoothAccelStrafe = 0;
+      bodyMomentumPitch = 0;
+      bodyMomentumPitchVel = 0;
+      bodyMomentumRoll = 0;
+      bodyMomentumRollVel = 0;
+      harnessDip = 0;
+      harnessDipVel = 0;
       stamina = 100;
       distanceTraveled = 0;
       leanValue = 0;
@@ -924,7 +990,9 @@ export function createPlayerController(
       gamepadSprintToggled = false;
     },
     update(dt: number, elapsedSec: number, optics: OpticsConfig) {
-      const clampedDt = Math.min(dt, 0.05);
+      const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
+      const springSteps = clampedDt > 0.02 ? 4 : 2;
+      const subDt = clampedDt / springSteps;
       touchControlsActive = optics.touchControls;
 
       timeSinceHit += clampedDt;
@@ -1141,12 +1209,36 @@ export function createPlayerController(
       );
       const effectiveExertion = Math.min(1, Math.max(exertion, fatigueFloor));
 
-      const accel = grounded ? (slideTimer > 0 ? 18 : 13.5) : 4.5;
+      const currentHorizSpeed = Math.hypot(vel.x, vel.z);
+      const targetSpeedMag = Math.hypot(wishX * maxSpeed, wishZ * maxSpeed);
+      const isStopping = targetSpeedMag < 0.25 && currentHorizSpeed > 0.35;
+      const isStarting = currentHorizSpeed < 0.8 && targetSpeedMag > 0.8;
+      const accel = grounded
+        ? slideTimer > 0
+          ? 18
+          : isStarting
+            ? 10.2
+            : isStopping
+              ? 11.4
+              : 13.0
+        : 4.2;
       const targetVx = wishX * maxSpeed;
       const targetVz = wishZ * maxSpeed;
       const lerpAlpha = 1 - Math.exp(-accel * clampedDt);
       vel.x += (targetVx - vel.x) * lerpAlpha;
       vel.z += (targetVz - vel.z) * lerpAlpha;
+
+      const rawAccelX = (vel.x - prevVelX) / Math.max(0.001, clampedDt);
+      const rawAccelZ = (vel.z - prevVelZ) / Math.max(0.001, clampedDt);
+      prevVelX = vel.x;
+      prevVelZ = vel.z;
+      const cosSmooth = Math.cos(smoothYaw);
+      const sinSmooth = Math.sin(smoothYaw);
+      const localAccelFwd = rawAccelX * sinSmooth + rawAccelZ * cosSmooth;
+      const localAccelStrafe = rawAccelX * cosSmooth - rawAccelZ * sinSmooth;
+      const accelSmoothAlpha = 1 - Math.exp(-10.5 * clampedDt);
+      smoothAccelFwd += (localAccelFwd - smoothAccelFwd) * accelSmoothAlpha;
+      smoothAccelStrafe += (localAccelStrafe - smoothAccelStrafe) * accelSmoothAlpha;
 
       if (!grounded) {
         vel.y += GRAVITY * clampedDt;
@@ -1181,7 +1273,8 @@ export function createPlayerController(
       if (nextY <= fc.floorY + 0.01 && vel.y <= 0) {
         if (!grounded && vel.y < -3.2) {
           const impactSpeed = Math.abs(vel.y);
-          landingDipVel -= Math.min(2.4, impactSpeed * 0.21);
+          landingDipVel -= Math.min(2.6, impactSpeed * 0.23);
+          harnessDipVel -= Math.min(2.2, impactSpeed * 0.19);
           impactBlur = Math.min(1.0, impactSpeed / 11.0);
           if (impactSpeed > 4.2) {
             const landSide = Math.random() < 0.5 ? -1 : 1;
@@ -1203,7 +1296,14 @@ export function createPlayerController(
       pos.y = nextY;
 
       const horizSpeed = Math.hypot(vel.x, vel.z);
-      latestStrafeSpeed = vel.x * Math.cos(smoothYaw) - vel.z * Math.sin(smoothYaw);
+      latestFwdSpeed = vel.x * sinSmooth + vel.z * cosSmooth;
+      latestStrafeSpeed = vel.x * cosSmooth - vel.z * sinSmooth;
+      if (grounded && prevHorizSpeed > 3.6 && horizSpeed < prevHorizSpeed - 1.5 * clampedDt && isStopping) {
+        // Sudden stop weight-shift forward impulse
+        bodyMomentumPitchVel += 0.24;
+        harnessDipVel -= 0.14;
+      }
+      prevHorizSpeed = horizSpeed;
       distanceTraveled += Math.hypot(pos.x - prevX, pos.z - prevZ);
 
       let stance: MovementStance = 'IDLE';
@@ -1233,8 +1333,11 @@ export function createPlayerController(
       // Smooth organic second-order spring so leaning accelerates & settles fluidly instead of snapping stiffly
       const leanStiffness = 78;
       const leanDamping = 15.6;
-      leanVel += ((leanInput - leanValue) * leanStiffness - leanVel * leanDamping) * clampedDt;
-      leanValue = Math.max(-1.05, Math.min(1.05, leanValue + leanVel * clampedDt));
+      const leanDenom = 1 + subDt * leanDamping + subDt * subDt * leanStiffness;
+      for (let s = 0; s < springSteps; s++) {
+        leanVel = (leanVel + subDt * leanStiffness * (leanInput - leanValue)) / leanDenom;
+        leanValue = Math.max(-1.05, Math.min(1.05, leanValue + subDt * leanVel));
+      }
       if (Math.abs(leanInput) < 0.002 && Math.abs(leanValue) < 0.002 && Math.abs(leanVel) < 0.005) {
         leanValue = 0;
         leanVel = 0;
@@ -1281,7 +1384,29 @@ export function createPlayerController(
           : isCrouching
             ? CROUCH_CAM_OFFSET
             : STAND_CAM_OFFSET;
-      camMountY += (targetMountY - camMountY) * (1 - Math.exp((isDead ? -5.5 : -10.5) * clampedDt));
+      const mountK = isDead ? 36 : 118;
+      const mountDamp = isDead ? 11.5 : 17.6;
+      const mountDenom = 1 + subDt * mountDamp + subDt * subDt * mountK;
+
+      // Body momentum lean from acceleration, braking & lateral weight transfer
+      const targetMomPitch = !isDead
+        ? Math.tanh(-smoothAccelFwd * 0.0022 + latestFwdSpeed * 0.0026) * 0.032 * (aimingNow ? 0.45 : 1.0)
+        : 0;
+      const targetMomRoll = !isDead
+        ? Math.tanh(-smoothAccelStrafe * 0.0030 - latestStrafeSpeed * 0.0022) * 0.038 * (aimingNow ? 0.35 : 1.0)
+        : 0;
+      const momPitchDenom = 1 + subDt * 11.5 + subDt * subDt * 64;
+      const momRollDenom = 1 + subDt * 11.8 + subDt * subDt * 68;
+      for (let s = 0; s < springSteps; s++) {
+        camMountVel = (camMountVel + subDt * mountK * (targetMountY - camMountY)) / mountDenom;
+        camMountY = Math.max(0.18, Math.min(1.72, camMountY + subDt * camMountVel));
+        bodyMomentumPitchVel =
+          (bodyMomentumPitchVel + subDt * 64 * (targetMomPitch - bodyMomentumPitch)) / momPitchDenom;
+        bodyMomentumPitch += subDt * bodyMomentumPitchVel;
+        bodyMomentumRollVel =
+          (bodyMomentumRollVel + subDt * 68 * (targetMomRoll - bodyMomentumRoll)) / momRollDenom;
+        bodyMomentumRoll += subDt * bodyMomentumRollVel;
+      }
 
       const targetGait = !isDead && grounded && slideTimer <= 0
         ? Math.min(1, Math.max(0, (horizSpeed - 0.14) / 0.85))
@@ -1299,21 +1424,27 @@ export function createPlayerController(
         stridePhase += cadence * clampedDt;
         const s = Math.sin(stridePhase);
         const c = Math.cos(stridePhase);
-        const ampScale = Math.min(1.30, 0.30 + horizSpeed / 4.0) * (isCrouching ? 0.58 : 1.0) * aimDamp * gaitBlend;
+        // Rounded anatomical foot-strike & asymmetric left/right stride
+        const heelWave = Math.pow(Math.abs(s), 1.38);
+        const pushWave = Math.sin(stridePhase * 2 - 0.48);
+        const asym = 1 + 0.065 * Math.sin(stridePhase * 0.5);
+        const mudRollNoise = Math.sin(stridePhase * 1.5 + 0.8) * 0.14 + Math.cos(elapsedSec * 2.7) * 0.08;
+        const ampScale = Math.min(1.32, 0.30 + horizSpeed / 3.95) * (isCrouching ? 0.58 : 1.0) * aimDamp * gaitBlend;
 
-        walkBobY = -Math.abs(s) * 0.044 * ampScale;
-        walkBobX = c * 0.026 * ampScale;
-        walkBobRoll = c * 0.024 * ampScale;
-        walkBobPitch = Math.sin(stridePhase * 2) * 0.0105 * ampScale;
-        walkBobYaw = s * 0.010 * ampScale;
+        walkBobY = (-heelWave * 0.044 + pushWave * 0.006) * ampScale * asym;
+        walkBobX = (c * 0.027 + Math.sin(stridePhase * 2) * 0.003) * ampScale;
+        walkBobRoll = (c * 0.024 + mudRollNoise * 0.012) * ampScale;
+        walkBobPitch = (pushWave * 0.0115 + heelWave * 0.005) * ampScale;
+        walkBobYaw = (s * 0.011 + Math.sin(stridePhase * 0.5) * 0.003) * ampScale;
 
         if (horizSpeed > 0.45 && ((prevSinPhase < 0 && s >= 0) || (prevSinPhase > 0 && s <= 0))) {
           const isLeft = s >= 0;
           const stepSide = isLeft ? 1 : -1;
-          const stepIntensity = Math.min(1.4, 0.35 + horizSpeed / 5.0) * (isCrouching ? 0.55 : 1.0) * aimDamp;
-          stepJoltPitchVel += 0.22 * stepIntensity;
-          stepJoltRollVel += stepSide * 0.26 * stepIntensity;
+          const stepIntensity = Math.min(1.42, 0.35 + horizSpeed / 4.9) * (isCrouching ? 0.55 : 1.0) * aimDamp;
+          stepJoltPitchVel += 0.24 * stepIntensity;
+          stepJoltRollVel += stepSide * (0.25 + (isLeft ? 0.03 : 0)) * stepIntensity;
           landingDipVel -= 0.14 * stepIntensity;
+          harnessDipVel -= 0.18 * stepIntensity;
 
           const surface = world.isOnDuckboard(pos.x, pos.z) && pos.y < -0.95 ? 'wood' : 'mud';
           audio.playFootstep(0.42 + (horizSpeed / 6.8) * 0.65, isLeft, surface);
@@ -1323,26 +1454,26 @@ export function createPlayerController(
 
       // Continuous multi-frequency chest-harness sway & breathing (authentic bodycam micro-motion)
       const breathRate = 1.45 + effectiveExertion * 3.1;
-      const breathAmp = (0.0065 + effectiveExertion * 0.0115) * (1 - gaitBlend * 0.55);
+      const breathAmp = (0.0068 + effectiveExertion * 0.012) * (1 - gaitBlend * 0.55);
       const breathBobY = !isDead ? Math.sin(elapsedSec * breathRate) * breathAmp * aimDamp : 0;
-      const breathBobX = !isDead ? Math.sin(elapsedSec * (breathRate * 0.55)) * 0.0042 * (1 - gaitBlend * 0.55) * aimDamp : 0;
+      const breathBobX = !isDead ? Math.sin(elapsedSec * (breathRate * 0.55) + 0.5) * 0.0046 * (1 - gaitBlend * 0.55) * aimDamp : 0;
       const breathBobPitch = !isDead
-        ? Math.cos(elapsedSec * breathRate) * (0.0032 + effectiveExertion * 0.006) * (1 - gaitBlend * 0.55) * aimDamp
+        ? Math.cos(elapsedSec * breathRate) * (0.0034 + effectiveExertion * 0.0064) * (1 - gaitBlend * 0.55) * aimDamp
         : 0;
 
       const harnessEnergy = (1 + effectiveExertion * 1.15) * aimDamp;
       const harnessSwayRoll = !isDead
-        ? (Math.sin(elapsedSec * 0.85) * 0.011 +
-            Math.sin(elapsedSec * 1.93 + 0.7) * 0.0055 +
-            Math.cos(elapsedSec * 3.41) * 0.0022) *
+        ? (Math.sin(elapsedSec * 0.85) * 0.0115 +
+            Math.sin(elapsedSec * 1.93 + 0.7) * 0.0058 +
+            Math.cos(elapsedSec * 3.41) * 0.0024) *
           harnessEnergy
         : 0;
       const harnessSwayPitch = !isDead
-        ? (Math.sin(elapsedSec * 1.17 + 0.4) * 0.0065 + Math.cos(elapsedSec * 2.53) * 0.0030) *
+        ? (Math.sin(elapsedSec * 1.17 + 0.4) * 0.0068 + Math.cos(elapsedSec * 2.53) * 0.0032) *
           harnessEnergy
         : 0;
       const harnessSwayYaw = !isDead
-        ? (Math.cos(elapsedSec * 0.73 + 1.1) * 0.0075 + Math.sin(elapsedSec * 1.61) * 0.0032) *
+        ? (Math.cos(elapsedSec * 0.73 + 1.1) * 0.0078 + Math.sin(elapsedSec * 1.61) * 0.0034) *
           harnessEnergy
         : 0;
 
@@ -1382,25 +1513,32 @@ export function createPlayerController(
       timeSinceLastShot += clampedDt;
       shotShakeAmp *= Math.exp(-8.5 * clampedDt);
 
-      // Spring-damper for landing, footfalls & ballistic recoil
-      const springK = 140;
-      const springDamp = 16;
-      landingDipVel += (-springK * landingDip - springDamp * landingDipVel) * clampedDt;
-      landingDip += landingDipVel * clampedDt;
-      stepJoltPitchVel += (-185 * stepJoltPitch - 17.5 * stepJoltPitchVel) * clampedDt;
-      stepJoltPitch += stepJoltPitchVel * clampedDt;
-      stepJoltRollVel += (-165 * stepJoltRoll - 15.5 * stepJoltRollVel) * clampedDt;
-      stepJoltRoll += stepJoltRollVel * clampedDt;
-      impactBlur = Math.max(0, impactBlur - clampedDt * 2.8);
+      // Sub-stepped implicit spring-dampers for landing, footfalls, vest harness & ballistic recoil
+      const landDenom = 1 + subDt * 15.2 + subDt * subDt * 136;
+      const harnDenom = 1 + subDt * 10.2 + subDt * subDt * 86;
+      const joltPDenom = 1 + subDt * 16.5 + subDt * subDt * 175;
+      const joltRDenom = 1 + subDt * 14.4 + subDt * subDt * 152;
+      const recPDenom = 1 + subDt * 13.6 + subDt * subDt * 148;
+      const recYDenom = 1 + subDt * 12.8 + subDt * subDt * 135;
+      const recRDenom = 1 + subDt * 13.8 + subDt * subDt * 155;
+      for (let s = 0; s < springSteps; s++) {
+        landingDipVel = (landingDipVel - subDt * 136 * landingDip) / landDenom;
+        landingDip += landingDipVel * subDt;
+        harnessDipVel = (harnessDipVel - subDt * 86 * harnessDip) / harnDenom;
+        harnessDip += harnessDipVel * subDt;
+        stepJoltPitchVel = (stepJoltPitchVel - subDt * 175 * stepJoltPitch) / joltPDenom;
+        stepJoltPitch += stepJoltPitchVel * subDt;
+        stepJoltRollVel = (stepJoltRollVel - subDt * 152 * stepJoltRoll) / joltRDenom;
+        stepJoltRoll += stepJoltRollVel * subDt;
 
-      const recK = 148;
-      const recDamp = 13.6;
-      recoilVelPitch += (-recK * recoilPitch - recDamp * recoilVelPitch) * clampedDt;
-      recoilPitch += recoilVelPitch * clampedDt;
-      recoilVelYaw += (-135 * recoilYaw - 12.8 * recoilVelYaw) * clampedDt;
-      recoilYaw += recoilVelYaw * clampedDt;
-      recoilVelRoll += (-155 * recoilRoll - 13.8 * recoilVelRoll) * clampedDt;
-      recoilRoll += recoilVelRoll * clampedDt;
+        recoilVelPitch = (recoilVelPitch - subDt * 148 * recoilPitch) / recPDenom;
+        recoilPitch += recoilVelPitch * subDt;
+        recoilVelYaw = (recoilVelYaw - subDt * 135 * recoilYaw) / recYDenom;
+        recoilYaw += recoilVelYaw * subDt;
+        recoilVelRoll = (recoilVelRoll - subDt * 155 * recoilRoll) / recRDenom;
+        recoilRoll += recoilVelRoll * subDt;
+      }
+      impactBlur = Math.max(0, impactBlur - clampedDt * 2.8);
 
       // Post-fire bodycam readjustment ("se balança muito forte ele tenta ajustar quando para de atirar")
       if (!isDead) {
@@ -1498,7 +1636,7 @@ export function createPlayerController(
         recoilClimbYaw += stepYaw;
       }
 
-      // 5. Free-aim ADS/sprint/reload transitions & chest-rig rotational inertia
+      // 5. Free-aim ADS/sprint/reload transitions, natural torso alignment & chest-rig rotational inertia
       if (aimingNow || (!isDead && combatStats.isReloading)) {
         // Transfer free-aim offset into camera/body orientation so sights/reload stay centered in front of the bodycam
         const adsDecay = Math.exp(-16 * clampedDt);
@@ -1512,36 +1650,86 @@ export function createPlayerController(
         const sprintDecay = Math.exp((isDead ? -6 : -7.5) * clampedDt);
         freeAimYaw *= sprintDecay;
         freeAimPitch *= sprintDecay;
+      } else {
+        // Natural human posture catch-up: torso gently squares behind aimed arms without drifting world aim!
+        const alignRate = horizSpeed > 0.35 ? 1.85 : 0.42;
+        const alignDecay = Math.exp(-alignRate * clampedDt);
+        const nextFreeYaw = freeAimYaw * alignDecay;
+        const nextFreePitch = freeAimPitch * Math.exp(-(alignRate * 0.55) * clampedDt);
+        targetYaw += freeAimYaw - nextFreeYaw;
+        targetPitch = clampPitch(targetPitch + (freeAimPitch - nextFreePitch));
+        freeAimYaw = nextFreeYaw;
+        freeAimPitch = nextFreePitch;
       }
 
-      const lookSmooth = 1 - Math.exp((aimingNow ? -24 : -18.5) * clampedDt);
-      const freeSmooth = 1 - Math.exp(-24 * clampedDt);
-      smoothYaw += (targetYaw - smoothYaw) * lookSmooth;
-      smoothPitch += (targetPitch - smoothPitch) * lookSmooth;
-      smoothFreeYaw += (freeAimYaw - smoothFreeYaw) * freeSmooth;
-      smoothFreePitch += (freeAimPitch - smoothFreePitch) * freeSmooth;
+      // Unconditionally stable sub-stepped 2nd-order torso & chest-cam spring
+      const camSpringK = aimingNow ? 520 : 320;
+      const camSpringDamp = aimingNow ? 43.0 : 32.5;
+      const camDenom = 1 + subDt * camSpringDamp + subDt * subDt * camSpringK;
+      const freeSpringK = 360;
+      const freeSpringDamp = 32.0;
+      const freeDenom = 1 + subDt * freeSpringDamp + subDt * subDt * freeSpringK;
+      for (let s = 0; s < springSteps; s++) {
+        smoothYawVel = (smoothYawVel + subDt * camSpringK * (targetYaw - smoothYaw)) / camDenom;
+        smoothYaw += smoothYawVel * subDt;
+        smoothPitchVel =
+          (smoothPitchVel + subDt * camSpringK * (targetPitch - smoothPitch)) / camDenom;
+        smoothPitch = clampPitch(smoothPitch + smoothPitchVel * subDt);
+
+        smoothFreeYawVel =
+          (smoothFreeYawVel + subDt * freeSpringK * (freeAimYaw - smoothFreeYaw)) / freeDenom;
+        smoothFreeYaw = Math.max(
+          -MAX_FREE_YAW * 1.12,
+          Math.min(MAX_FREE_YAW * 1.12, smoothFreeYaw + smoothFreeYawVel * subDt)
+        );
+        smoothFreePitchVel =
+          (smoothFreePitchVel + subDt * freeSpringK * (freeAimPitch - smoothFreePitch)) / freeDenom;
+        smoothFreePitch = Math.max(
+          -MAX_FREE_PITCH_UP * 1.12,
+          Math.min(MAX_FREE_PITCH_DOWN * 1.12, smoothFreePitch + smoothFreePitchVel * subDt)
+        );
+      }
+
+      if (!Number.isFinite(smoothYaw)) {
+        smoothYaw = targetYaw;
+        smoothYawVel = 0;
+      }
+      if (!Number.isFinite(smoothPitch)) {
+        smoothPitch = targetPitch;
+        smoothPitchVel = 0;
+      }
 
       const invDt = 1 / Math.max(0.001, clampedDt);
-      const yawRate = (smoothYaw - prevSmoothYaw) * invDt;
-      const pitchRate = (smoothPitch - prevSmoothPitch) * invDt;
+      const yawRate = Math.max(-16, Math.min(16, (smoothYaw - prevSmoothYaw) * invDt));
+      const pitchRate = Math.max(-16, Math.min(16, (smoothPitch - prevSmoothPitch) * invDt));
       prevSmoothYaw = smoothYaw;
       prevSmoothPitch = smoothPitch;
       latestYawRate = yawRate;
       latestPitchRate = pitchRate;
-      const targetTurnRoll = Math.max(-0.068, Math.min(0.068, -yawRate * 0.017));
-      smoothTurnRoll += (targetTurnRoll - smoothTurnRoll) * (1 - Math.exp(-11 * clampedDt));
+
+      // Soft-saturated chest-harness turn roll + subtle turn pitch dip (human shoulder inertia)
+      const targetTurnRoll = Math.tanh(-yawRate * 0.24) * 0.088;
+      const turnDenom = 1 + subDt * 16.5 + subDt * subDt * 125;
+      for (let s = 0; s < springSteps; s++) {
+        smoothTurnRollVel =
+          (smoothTurnRollVel + subDt * 125 * (targetTurnRoll - smoothTurnRoll)) / turnDenom;
+        smoothTurnRoll = Math.max(-0.11, Math.min(0.11, smoothTurnRoll + smoothTurnRollVel * subDt));
+      }
+      const targetTurnDip = Math.min(0.028, Math.abs(yawRate) * 0.0065);
+      smoothTurnPitchDip += (targetTurnDip - smoothTurnPitchDip) * (1 - Math.exp(-12 * clampedDt));
 
       const leanRoll = -leanValue * 0.34;
       const leanDrop = -Math.abs(leanValue) * 0.072;
       const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (combatStats.isReloading ? 0.25 : 1);
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
-      const sprintPitchTilt = stance === 'SPRINT' ? 0.022 : 0;
+      const sprintPitchTilt = stance === 'SPRINT' ? 0.024 : 0;
       const deadPitchTilt = isDead ? -0.22 : 0;
 
       const shotJitterPitch = !isDead ? Math.sin(elapsedSec * 58.0) * 0.0072 * shotShakeAmp : 0;
       const shotJitterYaw = !isDead ? Math.cos(elapsedSec * 49.0 + 1.3) * 0.0062 * shotShakeAmp : 0;
       const shotJitterRoll = !isDead ? Math.sin(elapsedSec * 43.0 + 0.6) * 0.016 * shotShakeAmp : 0;
 
+      const totalHarnessDip = landingDip * 0.55 + harnessDip * 0.45;
       const camX =
         pos.x +
         Math.cos(smoothYaw) * (smoothLeanOffset + bobX + camSkewX) +
@@ -1550,7 +1738,7 @@ export function createPlayerController(
         pos.z -
         Math.sin(smoothYaw) * (smoothLeanOffset + bobX + camSkewX) +
         Math.cos(smoothYaw) * smoothLeanForwardPeek;
-      const camY = pos.y + camMountY + leanDrop + bobY + landingDip + camSkewY;
+      const camY = pos.y + camMountY + leanDrop + bobY + totalHarnessDip + camSkewY;
 
       camera.position.set(camX, camY, camZ);
       camera.rotation.set(
@@ -1561,15 +1749,18 @@ export function createPlayerController(
           stepJoltPitch +
           bobPitch +
           harnessSwayPitch +
+          bodyMomentumPitch +
+          smoothTurnPitchDip +
           sprintPitchTilt +
           deadPitchTilt -
-          landingDip * 0.25,
+          totalHarnessDip * 0.28,
         smoothYaw + recoilYaw + camSkewYaw + shotJitterYaw + walkBobYaw + harnessSwayYaw,
         bobRoll +
           stepJoltRoll +
           harnessSwayRoll +
           smoothTurnRoll +
           strafeCamRoll +
+          bodyMomentumRoll +
           leanRoll +
           slideRoll +
           deathFallRoll +
@@ -1668,7 +1859,11 @@ export function createPlayerController(
         freeAimPitch: smoothFreePitch,
         yawRate: latestYawRate,
         pitchRate: latestPitchRate,
+        fwdSpeed: latestFwdSpeed,
         strafeSpeed: latestStrafeSpeed,
+        velY: vel.y,
+        accelFwd: smoothAccelFwd,
+        accelStrafe: smoothAccelStrafe,
         speedMs: Math.hypot(vel.x, vel.z),
         stridePhase,
         isCrouching: effectiveCrouching,
@@ -1679,6 +1874,8 @@ export function createPlayerController(
         flashlightOn,
         isDead,
         suppression,
+        exertion,
+        landingImpulse: landingDipVel,
       };
     },
     dispose() {
