@@ -522,6 +522,7 @@ export function createPlayerController(
     let ceilingY = 999;
 
     for (const box of world.colliders) {
+      if (box.disabled) continue;
       if (!overlapsXZ(x, z, PLAYER_RADIUS, box)) continue;
       if (box.maxY <= feetY + 0.42 && box.maxY > floorY) {
         floorY = box.maxY;
@@ -555,6 +556,7 @@ export function createPlayerController(
 
     // Resolve X axis box colliders
     for (const box of world.colliders) {
+      if (box.disabled) continue;
       if (feetY + 0.35 >= box.maxY || feetY + height <= box.minY) continue;
       if (
         rx + PLAYER_RADIUS > box.minX &&
@@ -590,6 +592,7 @@ export function createPlayerController(
 
     // Resolve Z axis box colliders
     for (const box of world.colliders) {
+      if (box.disabled) continue;
       if (feetY + 0.35 >= box.maxY || feetY + height <= box.minY) continue;
       if (
         rx + PLAYER_RADIUS > box.minX &&
@@ -1358,6 +1361,7 @@ export function createPlayerController(
           const testX = pos.x + leanRightX * latDist + leanFwdX * fwdDist;
           const testZ = pos.z + leanRightZ * latDist + leanFwdZ * fwdDist;
           for (const box of world.colliders) {
+            if (box.disabled) continue;
             if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
             if (overlapsXZ(testX, testZ, 0.24, box)) return true;
           }

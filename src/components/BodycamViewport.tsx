@@ -412,7 +412,7 @@ export function BodycamViewport({
         currentOptics
       );
 
-      world.update(elapsedSec);
+      world.update(elapsedSec, dt);
 
       const bodyState = controller.getBodyState();
       const faceBlurs = soldiers.update(
@@ -560,6 +560,7 @@ export function BodycamViewport({
     if (resetSignal === lastResetSignalRef.current) return;
     lastResetSignalRef.current = resetSignal;
     controllerRef.current?.resetPosition();
+    worldRef.current?.resetDestructibles();
     soldiersRef.current?.resetCombat();
   }, [resetSignal, controllerRef]);
 

@@ -1114,7 +1114,7 @@ export class ProceduralAudio {
   }
 
   public playShellCasingBounce(
-    surface: 'mud' | 'wood' | 'metal' | 'brick' | 'puddle',
+    surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
     impactSpeed: number,
     distanceM = 0
   ): void {
@@ -1129,7 +1129,7 @@ export class ProceduralAudio {
     const speedAmp = Math.min(1.0, Math.max(0.2, (impactSpeed - 0.3) / 2.6));
     const amp = atten * speedAmp;
 
-    if (surface === 'mud' || surface === 'puddle') {
+    if (surface === 'mud' || surface === 'sandbag' || surface === 'puddle') {
       const n = this.ctx.createBufferSource();
       n.buffer = this.noiseBuffer;
       const bp = this.ctx.createBiquadFilter();
@@ -1150,14 +1150,15 @@ export class ProceduralAudio {
       return;
     }
 
+    const isStone = surface === 'brick' || surface === 'concrete';
     const baseFreq =
       surface === 'metal'
         ? 4400 + Math.random() * 900
-        : surface === 'brick'
+        : isStone
           ? 3700 + Math.random() * 850
           : 2550 + Math.random() * 650;
-    const ringDur = surface === 'metal' ? 0.085 : surface === 'brick' ? 0.068 : 0.045;
-    const ringGainPeak = (surface === 'metal' ? 0.055 : surface === 'brick' ? 0.042 : 0.034) * amp;
+    const ringDur = surface === 'metal' ? 0.085 : isStone ? 0.068 : 0.045;
+    const ringGainPeak = (surface === 'metal' ? 0.055 : isStone ? 0.042 : 0.034) * amp;
 
     [1.0, 1.47].forEach((mult, idx) => {
       if (!this.ctx) return;
@@ -1216,6 +1217,227 @@ export class ProceduralAudio {
     const wetSend = isFlesh ? 0.18 : Math.min(0.45, 0.22 + distanceM * 0.01);
     this.routeToAcousticBus(gain, 0.92, wetSend);
     noise.start(now, Math.random() * 0.4, 0.1);
+  }
+
+  public playMaterialImpact(
+    surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
+    distanceM: number
+  ): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.06, 1.0 / (1.0 + distanceM * 0.085));
+    const wetSend = Math.min(0.48, 0.22 + distanceM * 0.012);
+
+    if (surface === 'metal') {
+      // Sharp steel puncture / ricochet twang + spark hiss
+      const ping = this.ctx.createOscillator();
+      const pGain = this.ctx.createGain();
+      ping.type = 'triangle';
+      const f0 = 2150 + Math.random() * 950;
+      ping.frequency.setValueAtTime(f0, now);
+      ping.frequency.exponentialRampToValueAtTime(f0 * 0.62, now + 0.16);
+      pGain.gain.setValueAtTime(0.001, now);
+      pGain.gain.linearRampToValueAtTime(0.18 * atten, now + 0.002);
+      pGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.17);
+      ping.connect(pGain);
+      this.routeToAcousticBus(pGain, 0.9, wetSend + 0.14);
+      ping.start(now);
+      ping.stop(now + 0.19);
+
+      const hiss = this.ctx.createBufferSource();
+      hiss.buffer = this.noiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(3800 + Math.random() * 900, now);
+      hp.Q.setValueAtTime(1.6, now);
+      const hGain = this.ctx.createGain();
+      hGain.gain.setValueAtTime(0.001, now);
+      hGain.gain.linearRampToValueAtTime(0.20 * atten, now + 0.002);
+      hGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.065);
+      hiss.connect(hp);
+      hp.connect(hGain);
+      this.routeToAcousticBus(hGain, 0.92, wetSend);
+      hiss.start(now, Math.random() * 0.4, 0.08);
+      return;
+    }
+
+    if (surface === 'wood' || surface === 'tree') {
+      // Fibrous timber crack + dry hollow knock
+      const knock = this.ctx.createOscillator();
+      const kGain = this.ctx.createGain();
+      knock.type = 'triangle';
+      knock.frequency.setValueAtTime((surface === 'tree' ? 235 : 310) + Math.random() * 65, now);
+      knock.frequency.exponentialRampToValueAtTime(78, now + 0.065);
+      kGain.gain.setValueAtTime(0.001, now);
+      kGain.gain.linearRampToValueAtTime(0.21 * atten, now + 0.003);
+      kGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.075);
+      knock.connect(kGain);
+      this.routeToAcousticBus(kGain, 0.93, wetSend);
+      knock.start(now);
+      knock.stop(now + 0.085);
+
+      const crack = this.ctx.createBufferSource();
+      crack.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1750 + Math.random() * 480, now);
+      bp.Q.setValueAtTime(1.9, now);
+      const cGain = this.ctx.createGain();
+      cGain.gain.setValueAtTime(0.001, now);
+      cGain.gain.linearRampToValueAtTime(0.19 * atten, now + 0.002);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.092);
+      crack.connect(bp);
+      bp.connect(cGain);
+      this.routeToAcousticBus(cGain, 0.93, wetSend);
+      crack.start(now, Math.random() * 0.5, 0.11);
+      return;
+    }
+
+    if (surface === 'concrete' || surface === 'brick') {
+      // Hard masonry snap + falling stone chip grit
+      const snap = this.ctx.createBufferSource();
+      snap.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(surface === 'concrete' ? 2600 + Math.random() * 650 : 2100 + Math.random() * 550, now);
+      bp.Q.setValueAtTime(1.7, now);
+      const sGain = this.ctx.createGain();
+      sGain.gain.setValueAtTime(0.001, now);
+      sGain.gain.linearRampToValueAtTime(0.24 * atten, now + 0.002);
+      sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.085);
+      snap.connect(bp);
+      bp.connect(sGain);
+      this.routeToAcousticBus(sGain, 0.92, wetSend + 0.08);
+      snap.start(now, Math.random() * 0.4, 0.1);
+
+      const grit = this.ctx.createBufferSource();
+      grit.buffer = this.noiseBuffer;
+      const hp = this.ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(3400, now + 0.045);
+      hp.Q.setValueAtTime(1.2, now + 0.045);
+      const gGain = this.ctx.createGain();
+      gGain.gain.setValueAtTime(0.0005, now + 0.045);
+      gGain.gain.linearRampToValueAtTime(0.075 * atten, now + 0.065);
+      gGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.22);
+      grit.connect(hp);
+      hp.connect(gGain);
+      this.routeToAcousticBus(gGain, 0.9, wetSend);
+      grit.start(now + 0.045, Math.random() * 0.5, 0.2);
+      return;
+    }
+
+    // Mud / Sandbag / Puddle: earthy heavy thud + dirt/sand spray
+    const thud = this.ctx.createOscillator();
+    const tGain = this.ctx.createGain();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(surface === 'sandbag' ? 128 : 96, now);
+    thud.frequency.exponentialRampToValueAtTime(32, now + 0.075);
+    tGain.gain.setValueAtTime(0.001, now);
+    tGain.gain.linearRampToValueAtTime(0.18 * atten, now + 0.004);
+    tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.088);
+    thud.connect(tGain);
+    this.routeToAcousticBus(tGain, 0.94, wetSend * 0.7);
+    thud.start(now);
+    thud.stop(now + 0.095);
+
+    const spray = this.ctx.createBufferSource();
+    spray.buffer = this.noiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'bandpass';
+    lp.frequency.setValueAtTime(surface === 'puddle' ? 1900 : surface === 'sandbag' ? 1450 : 880, now);
+    lp.Q.setValueAtTime(surface === 'puddle' ? 1.1 : 1.5, now);
+    const spGain = this.ctx.createGain();
+    spGain.gain.setValueAtTime(0.001, now);
+    spGain.gain.linearRampToValueAtTime(0.16 * atten, now + 0.006);
+    spGain.gain.exponentialRampToValueAtTime(0.0008, now + (surface === 'puddle' ? 0.17 : 0.12));
+    spray.connect(lp);
+    lp.connect(spGain);
+    this.routeToAcousticBus(spGain, 0.92, wetSend);
+    spray.start(now, Math.random() * 0.4, 0.19);
+  }
+
+  public playTreeCreakCrack(distanceM: number): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.045));
+
+    // Splintering timber groan + sharp wood fiber snap
+    const groan = this.ctx.createOscillator();
+    groan.type = 'sawtooth';
+    groan.frequency.setValueAtTime(148 + Math.random() * 24, now);
+    groan.frequency.linearRampToValueAtTime(112, now + 0.36);
+    groan.frequency.exponentialRampToValueAtTime(64, now + 0.72);
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'bandpass';
+    lp.frequency.setValueAtTime(420, now);
+    lp.frequency.exponentialRampToValueAtTime(240, now + 0.7);
+    lp.Q.setValueAtTime(3.2, now);
+    const gGain = this.ctx.createGain();
+    gGain.gain.setValueAtTime(0.001, now);
+    gGain.gain.linearRampToValueAtTime(0.22 * atten, now + 0.08);
+    gGain.gain.exponentialRampToValueAtTime(0.001, now + 0.76);
+    groan.connect(lp);
+    lp.connect(gGain);
+    this.routeToAcousticBus(gGain, 0.88, 0.42);
+    groan.start(now);
+    groan.stop(now + 0.8);
+
+    // 2 rapid dry wood cracks
+    [0.02, 0.19].forEach((offset, idx) => {
+      if (!this.ctx || !this.noiseBuffer) return;
+      const t = now + offset;
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(idx === 0 ? 1550 : 1950, t);
+      bp.Q.setValueAtTime(2.4, t);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.001, t);
+      ng.gain.linearRampToValueAtTime((idx === 0 ? 0.34 : 0.28) * atten, t + 0.005);
+      ng.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+      n.connect(bp);
+      bp.connect(ng);
+      this.routeToAcousticBus(ng, 0.88, 0.45);
+      n.start(t, Math.random() * 0.4, 0.18);
+    });
+  }
+
+  public playTreeCrash(distanceM: number): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.038));
+
+    // Heavy earth-shaking trunk impact sub thump
+    const thud = this.ctx.createOscillator();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(76, now);
+    thud.frequency.exponentialRampToValueAtTime(22, now + 0.38);
+    const tGain = this.ctx.createGain();
+    tGain.gain.setValueAtTime(0.001, now);
+    tGain.gain.linearRampToValueAtTime(0.55 * atten, now + 0.015);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
+    thud.connect(tGain);
+    this.routeToAcousticBus(tGain, 0.9, 0.44);
+    thud.start(now);
+    thud.stop(now + 0.5);
+
+    // Secondary branch-smash & mud scatter burst
+    const smash = this.ctx.createBufferSource();
+    smash.buffer = this.noiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(1600, now);
+    lp.frequency.exponentialRampToValueAtTime(240, now + 0.65);
+    const sGain = this.ctx.createGain();
+    sGain.gain.setValueAtTime(0.001, now);
+    sGain.gain.linearRampToValueAtTime(0.42 * atten, now + 0.018);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
+    smash.connect(lp);
+    lp.connect(sGain);
+    this.routeToAcousticBus(sGain, 0.86, 0.52);
+    smash.start(now, Math.random() * 0.5, 0.75);
   }
 
   public playHeadshot(): void {

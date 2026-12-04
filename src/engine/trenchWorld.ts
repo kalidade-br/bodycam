@@ -14,6 +14,7 @@ import {
   ParticleSystem,
   PBRMaterial,
   PointLight,
+  Quaternion,
   RawCubeTexture,
   RenderTargetTexture,
   Scene,
@@ -21,6 +22,7 @@ import {
   SpotLight,
   StandardMaterial,
   Texture,
+  TransformNode,
   Vector3,
   VertexData,
 } from '@babylonjs/core';
@@ -39,20 +41,40 @@ export interface ColliderBox {
   maxY: number;
   minZ: number;
   maxZ: number;
+  disabled?: boolean;
 }
 
-export type DebrisSurfaceKind = 'mud' | 'wood' | 'metal' | 'brick' | 'puddle';
+export type DebrisSurfaceKind =
+  | 'mud'
+  | 'wood'
+  | 'tree'
+  | 'metal'
+  | 'brick'
+  | 'concrete'
+  | 'sandbag'
+  | 'puddle';
 
 export interface DebrisHit {
   dist: number;
   normal: Vector3;
   surface: DebrisSurfaceKind;
+  treeId?: number;
 }
 
 export interface DebrisFloorSample {
   y: number;
   normal: Vector3;
   surface: DebrisSurfaceKind;
+}
+
+export interface TreeCrashEvent {
+  kind: 'creak' | 'crash';
+  x: number;
+  y: number;
+  z: number;
+  dirX: number;
+  dirZ: number;
+  length: number;
 }
 
 export interface TrenchWorld {
@@ -66,7 +88,16 @@ export interface TrenchWorld {
   setOutdoorLightsExcluded: (meshes: AbstractMesh[], excluded: boolean) => void;
   addShadowCaster: (mesh: AbstractMesh) => void;
   removeShadowCaster: (mesh: AbstractMesh) => void;
-  update: (elapsedSec: number) => void;
+  update: (elapsedSec: number, dt?: number) => void;
+  applyTreeBulletDamage: (
+    treeId: number,
+    impactPoint: Vector3,
+    shotDir: Vector3,
+    damage: number
+  ) => { felledNow: boolean; cutY: number };
+  getTreeAttachNode: (treeId: number, worldY?: number) => TransformNode | null;
+  consumeTreeEvents: () => TreeCrashEvent[];
+  resetDestructibles: () => void;
   applyLightingPreset: (preset: LightingPreset) => void;
   applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
   whenReady: () => Promise<void>;
@@ -567,6 +598,234 @@ function buildDeadTreeArchetype(
   return merged;
 }
 
+function createConcreteTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('concreteTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#6f6d67';
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Subtle aggregate speckles & poured formwork seams
+  for (let i = 0; i < 1600; i++) {
+    const shade = 78 + Math.floor(Math.random() * 54);
+    ctx.fillStyle = `rgba(${shade}, ${shade - 1}, ${shade - 4}, 0.34)`;
+    const sz = 1 + Math.random() * 2.5;
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, sz, sz);
+  }
+  ctx.strokeStyle = 'rgba(42, 40, 38, 0.35)';
+  ctx.lineWidth = 1.5;
+  for (let y = 32; y < 256; y += 64) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(256, y);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 18; i++) {
+    ctx.strokeStyle = 'rgba(35, 34, 32, 0.4)';
+    ctx.lineWidth = 1;
+    let cx = Math.random() * 256;
+    let cy = Math.random() * 256;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    for (let s = 0; s < 5; s++) {
+      cx += (Math.random() - 0.5) * 28;
+      cy += (Math.random() - 0.5) * 28;
+      ctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+  }
+  tex.update();
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  return tex;
+}
+
+function createInnerWoodFiberTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('innerWoodFiberTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#c49b63';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let x = 0; x < 256; x += 2) {
+    const tone = 148 + Math.floor(Math.random() * 58);
+    ctx.fillStyle = `rgba(${tone + 18}, ${tone - 12}, ${tone - 56}, 0.52)`;
+    ctx.fillRect(x, 0, 2, 256);
+  }
+  for (let i = 0; i < 480; i++) {
+    ctx.fillStyle = i % 3 === 0 ? 'rgba(235, 206, 152, 0.36)' : 'rgba(96, 64, 32, 0.30)';
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 1.5, 10 + Math.random() * 24);
+  }
+  tex.update();
+  return tex;
+}
+
+function createArmorSteelTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('armorSteelTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#3c403a';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 650; i++) {
+    ctx.fillStyle = i % 4 === 0 ? 'rgba(92, 56, 34, 0.28)' : 'rgba(98, 104, 108, 0.16)';
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 4 + Math.random() * 14, 2 + Math.random() * 6);
+  }
+  // Rivets along plate perimeter bands
+  for (let x = 14; x < 256; x += 28) {
+    for (const ry of [14, 242]) {
+      ctx.fillStyle = 'rgba(24, 24, 22, 0.65)';
+      ctx.beginPath();
+      ctx.arc(x, ry, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(130, 136, 138, 0.45)';
+      ctx.beginPath();
+      ctx.arc(x - 1, ry - 1, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  tex.update();
+  return tex;
+}
+
+function createAmmoCrateTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('ammoCrateTex', { width: 256, height: 256 }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.fillStyle = '#3d422d';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 3) {
+    const shade = 44 + Math.floor(Math.random() * 24);
+    ctx.fillStyle = `rgba(${shade + 8}, ${shade + 12}, ${shade - 8}, 0.42)`;
+    ctx.fillRect(0, y, 256, 2);
+  }
+  // Plank gaps + dark corner battens
+  ctx.fillStyle = 'rgba(22, 24, 18, 0.55)';
+  ctx.fillRect(0, 62, 256, 4);
+  ctx.fillRect(0, 126, 256, 4);
+  ctx.fillRect(0, 190, 256, 4);
+  ctx.fillStyle = '#2d3025';
+  ctx.fillRect(0, 0, 22, 256);
+  ctx.fillRect(234, 0, 22, 256);
+  // Stenciled yellow/cream ordinance stripe
+  ctx.fillStyle = 'rgba(196, 174, 92, 0.48)';
+  ctx.fillRect(42, 82, 172, 10);
+  ctx.fillRect(58, 104, 140, 7);
+  tex.update();
+  return tex;
+}
+
+/**
+ * Builds splintered stump & cut upper trunk meshes with raw inner-wood fibers at the fracture zone.
+ */
+function buildCutTreeArchetype(
+  name: string,
+  height: number,
+  baseRadius: number,
+  seedOffset: number,
+  barkMat: PBRMaterial,
+  innerWoodMat: PBRMaterial,
+  scene: Scene
+): {
+  stumpBark: Mesh;
+  stumpCore: Mesh;
+  upperBark: Mesh;
+  upperCore: Mesh;
+} {
+  // Stump bark cylinder extending downward from y = 0 to y = -2.4
+  const stumpParts: Mesh[] = [];
+  const stTrunk = MeshBuilder.CreateCylinder(
+    `${name}_stBark`,
+    { diameterTop: baseRadius * 1.72, diameterBottom: baseRadius * 2.18, height: 2.4, tessellation: 8 },
+    scene
+  );
+  stTrunk.position.y = -1.2;
+  stumpParts.push(stTrunk);
+  const stumpBark = Mesh.MergeMeshes(stumpParts, true, true, undefined, false, false)!;
+  stumpBark.material = barkMat;
+  stumpBark.isVisible = false;
+
+  // Stump top splintered inner-wood spikes at y = 0
+  const stCoreParts: Mesh[] = [];
+  const stCap = MeshBuilder.CreateCylinder(
+    `${name}_stCap`,
+    { diameterTop: baseRadius * 1.56, diameterBottom: baseRadius * 1.66, height: 0.08, tessellation: 8 },
+    scene
+  );
+  stCap.position.y = -0.02;
+  stCoreParts.push(stCap);
+  for (let s = 0; s < 6; s++) {
+    const ang = (s / 6) * Math.PI * 2 + seedOffset;
+    const rad = baseRadius * (0.28 + (s % 2) * 0.24);
+    const spH = 0.14 + ((s * 7) % 5) * 0.045;
+    const sp = MeshBuilder.CreateCylinder(
+      `${name}_stSp_${s}`,
+      { diameterTop: 0.008, diameterBottom: baseRadius * 0.34, height: spH, tessellation: 4 },
+      scene
+    );
+    sp.position.set(Math.cos(ang) * rad, spH * 0.42, Math.sin(ang) * rad);
+    sp.rotation.set((Math.sin(ang) - 0.3) * 0.18, ang, (Math.cos(ang) + 0.2) * 0.16);
+    stCoreParts.push(sp);
+  }
+  const stumpCore = Mesh.MergeMeshes(stCoreParts, true, true, undefined, false, false)!;
+  stumpCore.material = innerWoodMat;
+  stumpCore.isVisible = false;
+
+  // Upper cut trunk (starts at y = 0 fracture butt, rises upward)
+  const upHeight = Math.max(6.5, height - 2.0);
+  const upParts: Mesh[] = [];
+  const upTrunk = MeshBuilder.CreateCylinder(
+    `${name}_upTrunk`,
+    { diameterTop: baseRadius * 0.26, diameterBottom: baseRadius * 1.72, height: upHeight, tessellation: 7 },
+    scene
+  );
+  upTrunk.position.y = upHeight * 0.5;
+  upParts.push(upTrunk);
+
+  for (let b = 0; b < 4; b++) {
+    const frac = 0.32 + b * 0.17;
+    const by = upHeight * frac;
+    const bLen = 1.35 + ((b + seedOffset) % 2) * 0.65;
+    const bYaw = b * 1.9 + seedOffset * 2.1;
+    const br = MeshBuilder.CreateCylinder(
+      `${name}_upBr_${b}`,
+      { diameterTop: 0.025, diameterBottom: 0.085, height: bLen, tessellation: 5 },
+      scene
+    );
+    const tilt = 0.88 + (b % 2) * 0.25;
+    const dx = Math.sin(tilt) * (bLen * 0.42);
+    const dy = Math.cos(tilt) * (bLen * 0.42);
+    br.position.set(Math.cos(bYaw) * dx, by + dy, Math.sin(bYaw) * dx);
+    br.rotation.set(0, -bYaw, -tilt);
+    upParts.push(br);
+  }
+  const upperBark = Mesh.MergeMeshes(upParts, true, true, undefined, false, false)!;
+  upperBark.material = barkMat;
+  upperBark.isVisible = false;
+
+  // Splintered raw inner wood butt on the bottom of the falling upper trunk
+  const upCoreParts: Mesh[] = [];
+  const upCap = MeshBuilder.CreateCylinder(
+    `${name}_upCap`,
+    { diameterTop: baseRadius * 1.66, diameterBottom: baseRadius * 1.54, height: 0.09, tessellation: 8 },
+    scene
+  );
+  upCap.position.y = 0.02;
+  upCoreParts.push(upCap);
+  for (let s = 0; s < 6; s++) {
+    const ang = (s / 6) * Math.PI * 2 + seedOffset + 0.5;
+    const rad = baseRadius * (0.26 + (s % 2) * 0.26);
+    const spH = 0.16 + ((s * 5) % 4) * 0.05;
+    const sp = MeshBuilder.CreateCylinder(
+      `${name}_upSp_${s}`,
+      { diameterTop: baseRadius * 0.32, diameterBottom: 0.008, height: spH, tessellation: 4 },
+      scene
+    );
+    sp.position.set(Math.cos(ang) * rad, -spH * 0.38, Math.sin(ang) * rad);
+    sp.rotation.set(Math.sin(ang) * 0.18, ang, Math.cos(ang) * 0.18);
+    upCoreParts.push(sp);
+  }
+  const upperCore = Mesh.MergeMeshes(upCoreParts, true, true, undefined, false, false)!;
+  upperCore.material = innerWoodMat;
+  upperCore.isVisible = false;
+
+  return { stumpBark, stumpCore, upperBark, upperCore };
+}
+
 /**
  * Builds a single unified barbed-wire entanglement unit (2 crossed stakes + 3 twisted steel coils)
  * extending -0.35m below y=0 so it anchors cleanly into uneven mud.
@@ -637,15 +896,78 @@ interface OrientedDebrisBox {
   pitch?: number;
 }
 
+interface TrunkCapsule {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  radius: number;
+  treeId?: number;
+}
+
+interface DestructibleTreeState {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  scaleW: number;
+  scaleH: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  baseRadius: number;
+  trunkHeight: number;
+  hp: number;
+  maxHp: number;
+  cutY: number;
+  cutYLocked: boolean;
+  colliderIdx: number;
+  stumpColliderIdx: number;
+  fallenColliderIdxs: number[];
+  standingMesh: AbstractMesh;
+  pivotNode: TransformNode | null;
+  woundsGroup: TransformNode | null;
+  upperWoundsGroup: TransformNode | null;
+  stumpBarkMesh: AbstractMesh | null;
+  stumpCoreMesh: AbstractMesh | null;
+  upperBarkMesh: AbstractMesh | null;
+  upperCoreMesh: AbstractMesh | null;
+  fallState: 'standing' | 'falling' | 'fallen';
+  fallDirX: number;
+  fallDirZ: number;
+  fallAngle: number;
+  fallAngVel: number;
+  targetFallAngle: number;
+  bouncedOnce: boolean;
+  shudderAmp: number;
+  shudderPhase: number;
+  castsShadow: boolean;
+}
+
 export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const colliders: ColliderBox[] = [];
-  const colliderMeta: Array<{ surface: DebrisSurfaceKind; skipDebris?: boolean }> = [];
+  const colliderMeta: Array<{
+    surface: DebrisSurfaceKind;
+    skipDebris?: boolean;
+    isTreeTrunkCollider?: boolean;
+  }> = [];
   const debrisObbs: OrientedDebrisBox[] = [];
-  const pushCollider = (box: ColliderBox, surface: DebrisSurfaceKind, skipDebris = false) => {
+  const trunkCapsules: TrunkCapsule[] = [];
+  const trees: DestructibleTreeState[] = [];
+  const pendingTreeEvents: TreeCrashEvent[] = [];
+  const pushCollider = (
+    box: ColliderBox,
+    surface: DebrisSurfaceKind,
+    skipDebris = false,
+    isTreeTrunkCollider = false
+  ): number => {
     colliders.push(box);
-    colliderMeta.push({ surface, skipDebris });
+    colliderMeta.push({ surface, skipDebris, isTreeTrunkCollider });
+    return colliders.length - 1;
   };
-  const disposableNodes: Mesh[] = [];
+  const disposableNodes: Array<AbstractMesh | TransformNode> = [];
   let baseBunkerIntensity = 5;
   let worldDisposed = false;
 
@@ -1139,6 +1461,28 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   crateMat.metallic = 0.08;
   crateMat.roughness = 0.78;
 
+  const concreteMat = new PBRMaterial('concreteBarrierMat', scene);
+  concreteMat.albedoTexture = createConcreteTexture(scene);
+  concreteMat.bumpTexture = mudBump;
+  concreteMat.bumpTexture.level = 0.42;
+  concreteMat.metallic = 0.02;
+  concreteMat.roughness = 0.89;
+
+  const innerWoodMat = new PBRMaterial('innerWoodFiberMat', scene);
+  innerWoodMat.albedoTexture = createInnerWoodFiberTexture(scene);
+  innerWoodMat.metallic = 0.0;
+  innerWoodMat.roughness = 0.90;
+
+  const armorSteelMat = new PBRMaterial('armorSteelMat', scene);
+  armorSteelMat.albedoTexture = createArmorSteelTexture(scene);
+  armorSteelMat.metallic = 0.68;
+  armorSteelMat.roughness = 0.56;
+
+  const ammoWoodMat = new PBRMaterial('ammoCrateWoodMat', scene);
+  ammoWoodMat.albedoTexture = createAmmoCrateTexture(scene);
+  ammoWoodMat.metallic = 0.04;
+  ammoWoodMat.roughness = 0.82;
+
   const puddleMat = new PBRMaterial('mudPuddleMat', scene);
   puddleMat.albedoColor = new Color3(0.12, 0.11, 0.09);
   puddleMat.metallic = 0.16;
@@ -1171,13 +1515,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const box = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
     box.position.set(x, yCenter, z);
     const surf: DebrisSurfaceKind =
-      mat === brickMat
-        ? 'brick'
-        : mat === woodMat
-          ? 'wood'
-          : mat === corrugatedMat || mat === rustySteelMat
-            ? 'metal'
-            : 'mud';
+      mat === concreteMat
+        ? 'concrete'
+        : mat === brickMat
+          ? 'brick'
+          : mat === sandbagMat
+            ? 'sandbag'
+            : mat === woodMat || mat === ammoWoodMat || mat === innerWoodMat
+              ? 'wood'
+              : mat === corrugatedMat || mat === rustySteelMat || mat === armorSteelMat
+                ? 'metal'
+                : 'mud';
     pushCollider(
       {
         minX: x - w / 2,
@@ -1773,7 +2121,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         minZ: cl.z - 0.45,
         maxZ: cl.z + 0.45,
       },
-      'mud'
+      'sandbag'
     );
   });
   if (sandbagParts.length > 0) {
@@ -1936,9 +2284,23 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   shadowGen.addShadowCaster(pylonTower, false);
   disposableNodes.push(pylonTower);
 
-  // 10. Grounded Shattered Dead Pine Forest (Root-Anchored Unified Archetypes)
+  // 10. Grounded Shattered Dead Pine Forest (Destructible Standing Trees with Falling Physics!)
   const treeArchA = buildDeadTreeArchetype('deadTreeA', 13.5, 0.22, 0.2, barkMat, scene);
   const treeArchB = buildDeadTreeArchetype('deadTreeB', 11.0, 0.19, 1.4, barkMat, scene);
+  const cutArchA = buildCutTreeArchetype('cutTreeA', 13.5, 0.22, 0.2, barkMat, innerWoodMat, scene);
+  const cutArchB = buildCutTreeArchetype('cutTreeB', 11.0, 0.19, 1.4, barkMat, innerWoodMat, scene);
+  disposableNodes.push(
+    treeArchA,
+    treeArchB,
+    cutArchA.stumpBark,
+    cutArchA.stumpCore,
+    cutArchA.upperBark,
+    cutArchA.upperCore,
+    cutArchB.stumpBark,
+    cutArchB.stumpCore,
+    cutArchB.upperBark,
+    cutArchB.upperCore
+  );
 
   const isNearTrenchOrRuins = (tx: number, tz: number): boolean => {
     if (tx > 3.5 && tx < 16 && tz > 24 && tz < 36) return true;
@@ -1974,12 +2336,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const ty = minGroundInRadius(tx, tz, 0.45);
     const scaleH = 0.65 + rand() * 0.72;
     const scaleW = 0.72 + rand() * 0.55;
+    const isArchA = placedTrees % 2 === 0;
+    const master = isArchA ? treeArchA : treeArchB;
+    const baseR = isArchA ? 0.22 : 0.19;
+    const baseH = isArchA ? 13.5 : 11.0;
 
-    const master = placedTrees % 2 === 0 ? treeArchA : treeArchB;
     const tree = master.createInstance(`tree_${placedTrees}`);
+    const rotX = (rand() - 0.5) * 0.03;
+    const rotY = rand() * Math.PI * 2;
+    const rotZ = (rand() - 0.5) * 0.03;
     tree.position.set(tx, ty + 0.1, tz);
     tree.scaling.set(scaleW, scaleH, scaleW);
-    tree.rotation.set((rand() - 0.5) * 0.10, rand() * Math.PI * 2, (rand() - 0.5) * 0.10);
+    tree.rotation.set(rotX, rotY, rotZ);
     tree.isPickable = false;
     tree.receiveShadows = true;
     tree.doNotSyncBoundingInfo = true;
@@ -1987,13 +2355,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const shadowLimX = IS_MOBILE ? 24 : 34;
     const shadowMinZ = IS_MOBILE ? -16 : -28;
     const shadowMaxZ = IS_MOBILE ? 38 : 46;
-    if (Math.abs(tx) < shadowLimX && tz > shadowMinZ && tz < shadowMaxZ) {
+    const castsShadow = Math.abs(tx) < shadowLimX && tz > shadowMinZ && tz < shadowMaxZ;
+    if (castsShadow) {
       setShadowCaster(tree, true);
     } else {
       outerTreeCasters.push(tree);
     }
 
-    pushCollider(
+    const colliderIdx = pushCollider(
       {
         minX: tx - 0.24 * scaleW,
         maxX: tx + 0.24 * scaleW,
@@ -2002,10 +2371,510 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         minZ: tz - 0.24 * scaleW,
         maxZ: tz + 0.24 * scaleW,
       },
-      'wood'
+      'tree',
+      false,
+      true
     );
+    const maxHp = Math.round(105 * scaleW);
+    trees.push({
+      id: placedTrees,
+      x: tx,
+      y: ty,
+      z: tz,
+      scaleW,
+      scaleH,
+      rotX,
+      rotY,
+      rotZ,
+      baseRadius: baseR * scaleW,
+      trunkHeight: (baseH - 0.8) * scaleH,
+      hp: maxHp,
+      maxHp,
+      cutY: ty + 1.05,
+      cutYLocked: false,
+      colliderIdx,
+      stumpColliderIdx: -1,
+      fallenColliderIdxs: [],
+      standingMesh: tree,
+      pivotNode: null,
+      woundsGroup: null,
+      upperWoundsGroup: null,
+      stumpBarkMesh: null,
+      stumpCoreMesh: null,
+      upperBarkMesh: null,
+      upperCoreMesh: null,
+      fallState: 'standing',
+      fallDirX: Math.cos(rotY),
+      fallDirZ: Math.sin(rotY),
+      fallAngle: 0,
+      fallAngVel: 0,
+      targetFallAngle: Math.PI * 0.5,
+      bouncedOnce: false,
+      shudderAmp: 0,
+      shudderPhase: 0,
+      castsShadow,
+    });
     placedTrees++;
   }
+
+  // 10B. Fallen Trees Bridging Over Trenches, Crater Cover Logs & Tactical War Assets
+  const fallenBarkParts: Mesh[] = [];
+  const fallenInnerParts: Mesh[] = [];
+  const fallenChockParts: Mesh[] = [];
+  let ftSeq = 0;
+
+  const addFallenTreeCover = (
+    cx: number,
+    cz: number,
+    yaw: number,
+    length: number,
+    radius: number,
+    isTrenchBridge: boolean
+  ) => {
+    const dirX = Math.sin(yaw);
+    const dirZ = Math.cos(yaw);
+    const nx = dirZ;
+    const nz = -dirX;
+    const halfL = length * 0.5;
+    const ax = cx - dirX * halfL;
+    const az = cz - dirZ * halfL;
+    const bx = cx + dirX * halfL;
+    const bz = cz + dirZ * halfL;
+
+    const endGroundA = getGroundHeight(ax, az);
+    const endGroundB = getGroundHeight(bx, bz);
+    let cy: number;
+    let pitch = 0;
+    if (isTrenchBridge) {
+      // Rest securely on parapet mounds above the trench walkway (underside >= 0.28m so standing players pass freely)
+      const bankTop = Math.max(endGroundA, endGroundB, 0.06);
+      cy = bankTop + radius + 0.24;
+      pitch = 0;
+    } else {
+      const midG = getGroundHeight(cx, cz);
+      const ayG = endGroundA + radius * 0.72;
+      const byG = endGroundB + radius * 0.72;
+      cy = Math.max(midG + radius * 0.72, (ayG + byG) * 0.5);
+      pitch = Math.atan2(ayG - byG, length);
+    }
+
+    const ay = cy + Math.sin(pitch) * halfL;
+    const by = cy - Math.sin(pitch) * halfL;
+
+    // Main tapered bark trunk oriented horizontally along (dirX, dirZ)
+    const trunk = MeshBuilder.CreateCylinder(
+      `fallenTrunk_${ftSeq++}`,
+      { diameterTop: radius * 1.45, diameterBottom: radius * 2.15, height: length, tessellation: 8 },
+      scene
+    );
+    trunk.position.set(cx, cy, cz);
+    trunk.rotation.set(Math.PI * 0.5 + pitch, yaw, 0);
+    trunk.computeWorldMatrix(true);
+    fallenBarkParts.push(trunk);
+
+    // Jagged inner-wood snapped ends (visible golden fibers where shell blast snapped the tree!)
+    for (const endSign of [-1, 1]) {
+      const endPosX = endSign < 0 ? ax : bx;
+      const endPosY = endSign < 0 ? ay : by;
+      const endPosZ = endSign < 0 ? az : bz;
+      const endR = endSign < 0 ? radius * 1.04 : radius * 0.72;
+      const cap = MeshBuilder.CreateCylinder(
+        `fallenCap_${ftSeq++}`,
+        { diameterTop: endR * 1.85, diameterBottom: endR * 1.65, height: 0.08, tessellation: 8 },
+        scene
+      );
+      cap.position.set(endPosX, endPosY, endPosZ);
+      cap.rotation.set(Math.PI * 0.5 + pitch, yaw, 0);
+      cap.computeWorldMatrix(true);
+      fallenInnerParts.push(cap);
+
+      for (let spIdx = 0; spIdx < 4; spIdx++) {
+        const ang = (spIdx / 4) * Math.PI * 2 + ftSeq * 0.7;
+        const sp = MeshBuilder.CreateCylinder(
+          `fallenSp_${ftSeq++}`,
+          { diameterTop: 0.01, diameterBottom: endR * 0.42, height: 0.22 + (spIdx % 2) * 0.1, tessellation: 4 },
+          scene
+        );
+        const radOff = endR * 0.45;
+        sp.position.set(
+          endPosX + nx * Math.cos(ang) * radOff + dirX * endSign * 0.08,
+          endPosY + Math.sin(ang) * radOff,
+          endPosZ + nz * Math.cos(ang) * radOff + dirZ * endSign * 0.08
+        );
+        sp.rotation.set(Math.PI * 0.5 + pitch + (spIdx % 2 === 0 ? 0.16 : -0.14), yaw + endSign * 0.12, 0);
+        sp.computeWorldMatrix(true);
+        fallenInnerParts.push(sp);
+      }
+
+      // Ground-anchored earth/mud berm chocks under ends so bridges & logs sit grounded cleanly
+      if (isTrenchBridge) {
+        const chockX = cx + dirX * endSign * (halfL * 0.62);
+        const chockZ = cz + dirZ * endSign * (halfL * 0.62);
+        const gChock = getGroundHeight(chockX, chockZ);
+        if (gChock > -0.45) {
+          const chock = MeshBuilder.CreateBox(
+            `fallenChock_${ftSeq++}`,
+            { width: radius * 2.6, height: Math.max(0.28, cy - gChock + 0.12), depth: 0.85 },
+            scene
+          );
+          chock.position.set(chockX, (gChock + cy - radius * 0.4) * 0.5, chockZ);
+          chock.rotation.y = yaw;
+          chock.computeWorldMatrix(true);
+          fallenChockParts.push(chock);
+        }
+      }
+    }
+
+    // Broken side branch stubs sticking off the fallen trunk (keeps overhead area clear above walkways)
+    for (let b = 0; b < 3; b++) {
+      const frac = -0.32 + b * 0.34;
+      const bPosX = cx + dirX * (length * frac);
+      const bPosY = cy - Math.sin(pitch) * (length * frac);
+      const bPosZ = cz + dirZ * (length * frac);
+      const side = b % 2 === 0 ? 1 : -1;
+      const bLen = 0.72 + (b % 2) * 0.35;
+      const br = MeshBuilder.CreateCylinder(
+        `fallenBr_${ftSeq++}`,
+        { diameterTop: 0.025, diameterBottom: 0.075, height: bLen, tessellation: 5 },
+        scene
+      );
+      br.position.set(bPosX + nx * side * bLen * 0.36, bPosY + bLen * 0.25, bPosZ + nz * side * bLen * 0.36);
+      br.rotation.set(0.55, yaw + side * 0.85, side * 0.75);
+      br.computeWorldMatrix(true);
+      fallenBarkParts.push(br);
+    }
+
+    // Shootable cylinder capsule ('tree') + walk/cover colliders along the trunk
+    trunkCapsules.push({ ax, ay, az, bx, by, bz, radius });
+    const segCount = isTrenchBridge ? 4 : 5;
+    for (let s = 0; s < segCount; s++) {
+      const u = (s + 0.5) / segCount;
+      // Skip center collider right over trench walkway on overhead bridges so players walk under freely
+      if (isTrenchBridge && s > 0 && s < segCount - 1) {
+        const px = ax + (bx - ax) * u;
+        const py = ay + (by - ay) * u;
+        const pz = az + (bz - az) * u;
+        pushCollider(
+          {
+            minX: px - radius * 1.15,
+            maxX: px + radius * 1.15,
+            minY: py - radius * 0.92,
+            maxY: py + radius * 0.92,
+            minZ: pz - radius * 1.15,
+            maxZ: pz + radius * 1.15,
+          },
+          'tree',
+          true
+        );
+      } else {
+        const px = ax + (bx - ax) * u;
+        const py = ay + (by - ay) * u;
+        const pz = az + (bz - az) * u;
+        pushCollider(
+          {
+            minX: px - radius * 1.15,
+            maxX: px + radius * 1.15,
+            minY: py - radius * 1.3,
+            maxY: py + radius * 0.95,
+            minZ: pz - radius * 1.15,
+            maxZ: pz + radius * 1.15,
+          },
+          'tree',
+          true
+        );
+      }
+    }
+  };
+
+  // 6 Fallen trees spanning overhead across trench sections (great cover & atmosphere!)
+  addFallenTreeCover(0.0, -3.1, Math.PI * 0.5 + 0.14, 6.8, 0.21, true);
+  addFallenTreeCover(-13.5, 2.0, 0.22, 7.2, 0.22, true);
+  addFallenTreeCover(14.0, 1.5, -0.30, 7.0, 0.21, true);
+  addFallenTreeCover(0.85, 6.2, Math.PI * 0.5 - 0.18, 6.6, 0.20, true);
+  addFallenTreeCover(20.1, 8.8, Math.PI * 0.5 + 0.16, 6.8, 0.21, true);
+  addFallenTreeCover(-11.8, 38.4, 0.12, 7.4, 0.22, true);
+
+  // 4 Grounded fallen cover logs in craters / No Man's Land
+  addFallenTreeCover(-7.6, 17.6, 1.24, 5.6, 0.23, false);
+  addFallenTreeCover(7.4, 16.4, -1.12, 5.4, 0.22, false);
+  addFallenTreeCover(-15.2, 29.0, 0.65, 5.8, 0.23, false);
+  addFallenTreeCover(16.6, 11.4, -0.78, 5.2, 0.21, false);
+
+  if (fallenBarkParts.length > 0) {
+    const fallenTreesMerged = Mesh.MergeMeshes(fallenBarkParts, true, true, undefined, false, false)!;
+    fallenTreesMerged.name = 'fallenTrenchTreesMerged';
+    fallenTreesMerged.material = barkMat;
+    fallenTreesMerged.isPickable = false;
+    fallenTreesMerged.receiveShadows = true;
+    fallenTreesMerged.doNotSyncBoundingInfo = true;
+    fallenTreesMerged.freezeWorldMatrix();
+    shadowGen.addShadowCaster(fallenTreesMerged, false);
+    disposableNodes.push(fallenTreesMerged);
+  }
+  if (fallenInnerParts.length > 0) {
+    const fallenFibersMerged = Mesh.MergeMeshes(fallenInnerParts, true, true, undefined, false, false)!;
+    fallenFibersMerged.name = 'fallenTreeFibersMerged';
+    fallenFibersMerged.material = innerWoodMat;
+    fallenFibersMerged.isPickable = false;
+    fallenFibersMerged.receiveShadows = true;
+    fallenFibersMerged.doNotSyncBoundingInfo = true;
+    fallenFibersMerged.freezeWorldMatrix();
+    disposableNodes.push(fallenFibersMerged);
+  }
+  if (fallenChockParts.length > 0) {
+    const fallenChocksMerged = Mesh.MergeMeshes(fallenChockParts, true, true, undefined, false, false)!;
+    fallenChocksMerged.name = 'fallenTreeChocksMerged';
+    fallenChocksMerged.material = sandbagMat;
+    fallenChocksMerged.isPickable = false;
+    fallenChocksMerged.receiveShadows = true;
+    fallenChocksMerged.doNotSyncBoundingInfo = true;
+    fallenChocksMerged.freezeWorldMatrix();
+    disposableNodes.push(fallenChocksMerged);
+  }
+
+  // 10C. New War Assets: Concrete Jersey Barriers, Armored Gun-Shields, Czech Hedgehogs, Ammo Crates, Fuel Drums & Artillery/Armor Wrecks
+  const concreteParts: Mesh[] = [];
+  const armorParts: Mesh[] = [];
+  const ammoCrateParts: Mesh[] = [];
+  const steelPropParts: Mesh[] = [];
+  let warSeq = 0;
+
+  const pushOrientedBox = (
+    collector: Mesh[],
+    w: number,
+    h: number,
+    d: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    yaw: number,
+    surface: DebrisSurfaceKind,
+    addCollider = true,
+    pitch = 0
+  ) => {
+    const box = MeshBuilder.CreateBox(`warBox_${warSeq++}`, { width: w, height: h, depth: d }, scene);
+    box.position.set(cx, cy, cz);
+    box.rotation.set(pitch, yaw, 0);
+    box.computeWorldMatrix(true);
+    collector.push(box);
+
+    const dirX = Math.sin(yaw);
+    const dirZ = Math.cos(yaw);
+    const nx = dirZ;
+    const nz = -dirX;
+    debrisObbs.push({
+      cx,
+      cy,
+      cz,
+      halfW: w * 0.5,
+      halfH: h * 0.5,
+      halfD: d * 0.5,
+      nx,
+      nz,
+      dirX,
+      dirZ,
+      surface,
+    });
+    if (addCollider) {
+      const rx = Math.abs(nx) * (w * 0.5) + Math.abs(dirX) * (d * 0.5);
+      const rz = Math.abs(nz) * (w * 0.5) + Math.abs(dirZ) * (d * 0.5);
+      pushCollider(
+        {
+          minX: cx - rx,
+          maxX: cx + rx,
+          minY: cy - h * 0.5,
+          maxY: cy + h * 0.5,
+          minZ: cz - rz,
+          maxZ: cz + rz,
+        },
+        surface,
+        true
+      );
+    }
+  };
+
+  // Reinforced Concrete Jersey Barriers (stepped wide base + upper deflector wall)
+  const jerseyBarriers: Array<[number, number, number]> = [
+    [-2.8, 23.0, 0.14],
+    [1.9, 19.8, -0.25],
+    [14.8, 25.8, -0.18],
+    [-9.5, 21.2, 0.30],
+    [-22.2, 10.6, 0.22],
+    [5.8, 14.5, -0.15],
+    [-0.4, 34.5, 0.08],
+    [11.8, 35.2, -0.26],
+    [-15.5, -16.2, 0.10],
+    [11.0, -16.2, -0.10],
+  ];
+  jerseyBarriers.forEach(([bx, bz, yaw]) => {
+    const baseY = minGroundInRadius(bx, bz, 1.0);
+    pushOrientedBox(concreteParts, 2.35, 0.38, 0.68, bx, baseY + 0.09, bz, yaw, 'concrete', true);
+    pushOrientedBox(concreteParts, 2.25, 0.72, 0.38, bx, baseY + 0.58, bz, yaw, 'concrete', true);
+  });
+
+  // 2 Concrete Firing Pillbox Parapets with wide firing slots
+  [
+    [-5.2, 1.35, 0.16],
+    [16.2, 2.75, -0.24],
+  ].forEach(([px, pz, yaw]) => {
+    const baseY = minGroundInRadius(px, pz, 1.1);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    pushOrientedBox(concreteParts, 2.2, 0.68, 0.48, px, baseY + 0.22, pz, yaw, 'concrete', true);
+    pushOrientedBox(concreteParts, 0.65, 0.62, 0.46, px - rx * 0.78, baseY + 0.84, pz - rz * 0.78, yaw, 'concrete', true);
+    pushOrientedBox(concreteParts, 0.65, 0.62, 0.46, px + rx * 0.78, baseY + 0.84, pz + rz * 0.78, yaw, 'concrete', true);
+    pushOrientedBox(concreteParts, 2.35, 0.24, 0.62, px, baseY + 1.24, pz, yaw, 'concrete', true);
+  });
+
+  // Armored Steel Trench Gun-Shields (left & right armor wings + top brow leaving observation slit!)
+  [
+    [-15.2, 3.15, 0.28],
+    [-6.2, 0.72, -0.15],
+    [3.2, 1.12, 0.18],
+    [12.4, 0.22, -0.22],
+    [2.5, 39.2, 0.12],
+  ].forEach(([sx, sz, yaw]) => {
+    const baseY = minGroundInRadius(sx, sz, 0.7);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    pushOrientedBox(armorParts, 1.48, 0.66, 0.08, sx, baseY + 0.26, sz, yaw, 'metal', true);
+    pushOrientedBox(armorParts, 0.50, 0.56, 0.08, sx - rx * 0.49, baseY + 0.85, sz - rz * 0.49, yaw, 'metal', true);
+    pushOrientedBox(armorParts, 0.50, 0.56, 0.08, sx + rx * 0.49, baseY + 0.85, sz + rz * 0.49, yaw, 'metal', true);
+    pushOrientedBox(armorParts, 1.54, 0.18, 0.16, sx, baseY + 1.18, sz, yaw, 'metal', true);
+  });
+
+  // 6 Czech Anti-Tank Steel Hedgehogs in No Man's Land
+  [
+    [-6.2, 14.8, 0.3],
+    [-3.2, 14.6, 0.9],
+    [3.6, 20.6, 0.5],
+    [-13.8, 25.5, 1.1],
+    [17.4, 29.8, 0.4],
+    [2.2, 43.2, 0.8],
+  ].forEach(([hx, hz, yaw]) => {
+    const baseY = minGroundInRadius(hx, hz, 0.65);
+    const cy = baseY + 0.52;
+    for (let beam = 0; beam < 3; beam++) {
+      const b = MeshBuilder.CreateBox(`hog_${warSeq++}`, { width: 0.12, height: 1.55, depth: 0.12 }, scene);
+      b.position.set(hx, cy, hz);
+      b.rotation.set(0.78, yaw + (beam * Math.PI * 2) / 3, 0.42);
+      b.computeWorldMatrix(true);
+      steelPropParts.push(b);
+    }
+    pushCollider(
+      {
+        minX: hx - 0.58,
+        maxX: hx + 0.58,
+        minY: baseY - 0.2,
+        maxY: baseY + 1.1,
+        minZ: hz - 0.58,
+        maxZ: hz + 0.58,
+      },
+      'metal'
+    );
+  });
+
+  // Military Wooden Ammo Crates & Mortar Shell Boxes
+  const crateStacks: Array<[number, number, number, number]> = [
+    [-9.4, -17.6, 0.22, 2],
+    [1.3, -15.6, -0.12, 2],
+    [-11.0, 2.8, 0.34, 2],
+    [12.6, 1.8, -0.28, 2],
+    [7.4, 29.8, 0.45, 2],
+    [-5.4, 37.8, -0.18, 2],
+    [1.4, 20.3, 0.4, 1],
+    [-2.1, 22.7, -0.2, 1],
+  ];
+  crateStacks.forEach(([cx, cz, yaw, levels]) => {
+    const baseY = getGroundHeight(cx, cz);
+    pushOrientedBox(ammoCrateParts, 0.96, 0.46, 0.58, cx, baseY + 0.21, cz, yaw, 'wood', true);
+    if (levels > 1) {
+      pushOrientedBox(ammoCrateParts, 0.72, 0.38, 0.46, cx + 0.06, baseY + 0.62, cz - 0.04, yaw + 0.22, 'wood', true);
+    }
+  });
+
+  // Ribbed 55-Gallon Steel Fuel Drums
+  const drumPlacements: Array<[number, number, boolean]> = [
+    [-4.3, -17.3, false],
+    [-1.4, 1.1, false],
+    [8.2, -0.8, true],
+    [13.4, 25.4, false],
+    [-10.2, 21.6, true],
+    [-0.9, 34.2, false],
+    [10.2, 14.4, false],
+    [-2.8, 28.4, true],
+  ];
+  drumPlacements.forEach(([dx, dz, tipped]) => {
+    const gy = minGroundInRadius(dx, dz, 0.35);
+    const drum = MeshBuilder.CreateCylinder(`drum_${warSeq++}`, { diameter: 0.60, height: 0.92, tessellation: 12 }, scene);
+    if (tipped) {
+      drum.position.set(dx, gy + 0.29, dz);
+      drum.rotation.set(Math.PI * 0.5, dx * 0.5, 0);
+      drum.computeWorldMatrix(true);
+      armorParts.push(drum);
+      pushCollider(
+        { minX: dx - 0.46, maxX: dx + 0.46, minY: gy - 0.1, maxY: gy + 0.60, minZ: dz - 0.46, maxZ: dz + 0.46 },
+        'metal'
+      );
+    } else {
+      drum.position.set(dx, gy + 0.44, dz);
+      drum.computeWorldMatrix(true);
+      armorParts.push(drum);
+      pushCollider(
+        { minX: dx - 0.32, maxX: dx + 0.32, minY: gy - 0.1, maxY: gy + 0.90, minZ: dz - 0.32, maxZ: dz + 0.32 },
+        'metal'
+      );
+    }
+  });
+
+  // Wrecked Armored Field Artillery Gun + Carriage at (-2.2, 28.8)
+  {
+    const gx = -2.2;
+    const gz = 28.8;
+    const gy = minGroundInRadius(gx, gz, 1.3);
+    const gunYaw = 0.26;
+    pushOrientedBox(armorParts, 1.85, 1.15, 0.14, gx, gy + 0.72, gz, gunYaw, 'metal', true);
+    pushOrientedBox(armorParts, 0.46, 0.44, 1.55, gx, gy + 0.62, gz - 0.35, gunYaw, 'metal', true);
+    const barrel = MeshBuilder.CreateCylinder('artilleryBarrel', { diameterTop: 0.13, diameterBottom: 0.21, height: 3.1, tessellation: 10 }, scene);
+    barrel.position.set(gx + Math.sin(gunYaw) * 0.85, gy + 1.05, gz + Math.cos(gunYaw) * 0.85);
+    barrel.rotation.set(Math.PI * 0.5 - 0.18, gunYaw, 0);
+    barrel.computeWorldMatrix(true);
+    steelPropParts.push(barrel);
+    for (const side of [-0.98, 0.98]) {
+      const wheel = MeshBuilder.CreateCylinder(`gunWheel_${side}`, { diameter: 1.02, height: 0.18, tessellation: 14 }, scene);
+      wheel.position.set(gx + Math.cos(gunYaw) * side, gy + 0.50, gz - Math.sin(gunYaw) * side);
+      wheel.rotation.set(0, gunYaw, Math.PI * 0.5);
+      wheel.computeWorldMatrix(true);
+      steelPropParts.push(wheel);
+    }
+  }
+
+  // Half-Buried Wrecked Armored Scout Hull at (11.4, 14.8)
+  {
+    const vx = 11.4;
+    const vz = 14.8;
+    const vy = minGroundInRadius(vx, vz, 1.6);
+    const vyaw = -0.42;
+    pushOrientedBox(armorParts, 2.15, 0.88, 3.35, vx, vy + 0.36, vz, vyaw, 'metal', true);
+    pushOrientedBox(armorParts, 1.55, 0.44, 1.65, vx + 0.12, vy + 0.98, vz - 0.15, vyaw + 0.35, 'metal', true);
+  }
+
+  const finalizeWarGroup = (parts: Mesh[], name: string, mat: PBRMaterial) => {
+    if (parts.length === 0) return;
+    const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
+    merged.name = name;
+    merged.material = mat;
+    merged.isPickable = false;
+    merged.receiveShadows = true;
+    merged.doNotSyncBoundingInfo = true;
+    merged.freezeWorldMatrix();
+    shadowGen.addShadowCaster(merged, false);
+    disposableNodes.push(merged);
+  };
+  finalizeWarGroup(concreteParts, 'warConcreteBarriersMerged', concreteMat);
+  finalizeWarGroup(armorParts, 'warArmorCoversMerged', armorSteelMat);
+  finalizeWarGroup(ammoCrateParts, 'warAmmoCratesMerged', ammoWoodMat);
+  finalizeWarGroup(steelPropParts, 'warSteelPropsMerged', rustySteelMat);
 
   // 11. Dry Dead Grass / Root Tufts along Trench Lips & Crater Rims (Merged single mesh, non-pickable)
   const grassParts: Mesh[] = [];
@@ -2210,6 +3079,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     corrugatedMat,
     rustySteelMat,
     crateMat,
+    concreteMat,
+    innerWoodMat,
+    armorSteelMat,
+    ammoWoodMat,
     puddleMat,
     dryGrassMat,
     tunnelDirtMat,
@@ -2322,6 +3195,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     barkMat.albedoTexture as Texture,
     brickMat.albedoTexture as Texture,
     corrugatedMat.albedoTexture as Texture,
+    concreteMat.albedoTexture as Texture,
+    innerWoodMat.albedoTexture as Texture,
+    armorSteelMat.albedoTexture as Texture,
+    ammoWoodMat.albedoTexture as Texture,
   ].filter(Boolean);
 
   const applyGraphicsQuality = (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => {
@@ -2445,95 +3322,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const isOnDuckboard = (_x: number, _z: number): boolean => false;
 
   const raycast = (origin: Vector3, dir: Vector3, maxDist: number): number | null => {
-    let bestT = maxDist;
-    let hitFound = false;
-    const ox = origin.x;
-    const oy = origin.y;
-    const oz = origin.z;
-    const dx = dir.x;
-    const dy = dir.y;
-    const dz = dir.z;
-    const invX = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
-    const invY = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
-    const invZ = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
-
-    // 1. Fast slab AABB check against all static colliders (bunker, ruins, sandbags, trees, wire)
-    for (let i = 0; i < colliders.length; i++) {
-      const b = colliders[i];
-      const tx1 = (b.minX - ox) * invX;
-      const tx2 = (b.maxX - ox) * invX;
-      const ty1 = (b.minY - oy) * invY;
-      const ty2 = (b.maxY - oy) * invY;
-      const tz1 = (b.minZ - oz) * invZ;
-      const tz2 = (b.maxZ - oz) * invZ;
-
-      const tmin = Math.max(Math.min(tx1, tx2), Math.min(ty1, ty2), Math.min(tz1, tz2));
-      const tmax = Math.min(Math.max(tx1, tx2), Math.max(ty1, ty2), Math.max(tz1, tz2));
-      if (tmax >= Math.max(0.02, tmin) && tmin > 0.02 && tmin < bestT) {
-        bestT = tmin;
-        hitFound = true;
-      }
+    const tmpHit: DebrisHit = { dist: maxDist, normal: Vector3.Up(), surface: 'mud' };
+    if (raycastSurface(origin, dir, maxDist, tmpHit)) {
+      return tmpHit.dist;
     }
-
-    // 2. Adaptive heightfield raymarch bounded strictly inside [-TERRAIN_HALF, TERRAIN_HALF] + O(1) outer ground plane
-    const txA = (-TERRAIN_HALF - ox) * invX;
-    const txB = (TERRAIN_HALF - ox) * invX;
-    const tzA = (-TERRAIN_HALF - oz) * invZ;
-    const tzB = (TERRAIN_HALF - oz) * invZ;
-    const tBoxEnter = Math.max(Math.min(txA, txB), Math.min(tzA, tzB));
-    const tBoxExit = Math.min(Math.max(txA, txB), Math.max(tzA, tzB));
-
-    let terrainHit = false;
-    if (tBoxExit >= 0.08 && tBoxEnter <= tBoxExit) {
-      let t = Math.max(0.08, tBoxEnter);
-      let prevT = t;
-      const marchLimit = Math.min(bestT, tBoxExit);
-      while (t < marchLimit) {
-        const px = ox + dx * t;
-        const py = oy + dy * t;
-        const pz = oz + dz * t;
-        if (py > 1.7 && dy >= 0) break;
-
-        const gy = getGroundHeight(px, pz);
-        const diff = py - gy;
-        if (diff <= 0) {
-          let lo = prevT;
-          let hi = t;
-          for (let iter = 0; iter < 5; iter++) {
-            const mid = (lo + hi) * 0.5;
-            const mx = ox + dx * mid;
-            const mz = oz + dz * mid;
-            if (oy + dy * mid <= getGroundHeight(mx, mz)) {
-              hi = mid;
-            } else {
-              lo = mid;
-            }
-          }
-          if (hi < bestT) {
-            bestT = hi;
-            hitFound = true;
-            terrainHit = true;
-          }
-          break;
-        }
-        prevT = t;
-        t += Math.max(0.28, Math.min(1.15, diff * 0.65));
-      }
-    }
-
-    if (!terrainHit && dy < -1e-5) {
-      const tSkirt = (-0.05 - oy) / dy;
-      if (tSkirt >= 0.08 && tSkirt < bestT) {
-        const sx = ox + dx * tSkirt;
-        const sz = oz + dz * tSkirt;
-        if (Math.abs(sx) > TERRAIN_HALF || Math.abs(sz) > TERRAIN_HALF) {
-          bestT = tSkirt;
-          hitFound = true;
-        }
-      }
-    }
-
-    return hitFound ? bestT : null;
+    return null;
   };
 
   const raycastSurface = (
@@ -2548,6 +3341,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     let hitNy = 1;
     let hitNz = 0;
     let hitSurface: DebrisSurfaceKind = 'mud';
+    let hitTreeId: number | undefined;
 
     const ox = origin.x;
     const oy = origin.y;
@@ -2557,11 +3351,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const dz = dir.z;
     const minT = 0.0002;
 
-    // 1. Static AABB colliders (ruins, sandbags, bunker, tunnel walls/ceilings, trees)
+    // 1. Static AABB colliders (ruins, sandbags, bunker, tunnel walls/ceilings, crates, drums)
     for (let i = 0; i < colliders.length; i++) {
-      const meta = colliderMeta[i];
-      if (meta?.skipDebris) continue;
       const b = colliders[i];
+      if (b.disabled) continue;
+      const meta = colliderMeta[i];
+      if (meta?.skipDebris || meta?.isTreeTrunkCollider) continue;
 
       let txMin: number;
       let txMax: number;
@@ -2620,6 +3415,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         bestT = tmin;
         hitFound = true;
         hitSurface = meta ? meta.surface : 'brick';
+        hitTreeId = undefined;
         if (hitAxis === 0) {
           hitNx = dx >= 0 ? -1 : 1;
           hitNy = 0;
@@ -2636,7 +3432,99 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
-    // 2. Oriented duckboards, trench shoring posts, corrugated revetments & tunnel floor slabs
+    // 1b. Tapered vertical cylinder raycast for standing destructible trees + stumps
+    const xzDirSq = dx * dx + dz * dz;
+    if (xzDirSq > 1e-8) {
+      for (let i = 0; i < trees.length; i++) {
+        const tr = trees[i];
+        const baseY = tr.y - 0.15;
+        const topY = tr.fallState === 'standing' ? tr.y + tr.trunkHeight * 0.86 : tr.cutY;
+        const rx = ox - tr.x;
+        const rz = oz - tr.z;
+        const bDot = rx * dx + rz * dz;
+        const maxR = tr.baseRadius * 1.05;
+        const cBroad = rx * rx + rz * rz - maxR * maxR;
+        const disc = bDot * bDot - xzDirSq * cBroad;
+        if (disc < 0) continue;
+        const tRough = (-bDot - Math.sqrt(disc)) / xzDirSq;
+        if (tRough < minT || tRough >= bestT) continue;
+        const hitY = oy + dy * tRough;
+        if (hitY < baseY || hitY > topY) continue;
+
+        const frac = Math.max(0, Math.min(1, (hitY - baseY) / Math.max(1, tr.trunkHeight)));
+        const rAtY = tr.baseRadius * (1 - 0.68 * frac);
+        const cExact = rx * rx + rz * rz - rAtY * rAtY;
+        const discExact = bDot * bDot - xzDirSq * cExact;
+        const tFinal = discExact >= 0 ? (-bDot - Math.sqrt(discExact)) / xzDirSq : tRough;
+        if (tFinal >= minT && tFinal < bestT) {
+          bestT = tFinal;
+          hitFound = true;
+          hitSurface = 'tree';
+          hitTreeId = tr.id;
+          const hx = ox + dx * tFinal - tr.x;
+          const hz = oz + dz * tFinal - tr.z;
+          const nLen = Math.hypot(hx, hz) || 1;
+          hitNx = hx / nLen;
+          hitNy = 0.04;
+          hitNz = hz / nLen;
+        }
+      }
+    }
+
+    // 1c. Exact cylinder-segment raycast for fallen trench-bridge trees, crater logs & felled trees
+    for (let i = 0; i < trunkCapsules.length; i++) {
+      const cap = trunkCapsules[i];
+      const ux = cap.bx - cap.ax;
+      const uy = cap.by - cap.ay;
+      const uz = cap.bz - cap.az;
+      const uLen = Math.hypot(ux, uy, uz);
+      if (uLen < 1e-4) continue;
+      const invU = 1 / uLen;
+      const hxU = ux * invU;
+      const hyU = uy * invU;
+      const hzU = uz * invU;
+
+      const wx = ox - cap.ax;
+      const wy = oy - cap.ay;
+      const wz = oz - cap.az;
+      const dDotU = dx * hxU + dy * hyU + dz * hzU;
+      const wDotU = wx * hxU + wy * hyU + wz * hzU;
+
+      const dpx = dx - dDotU * hxU;
+      const dpy = dy - dDotU * hyU;
+      const dpz = dz - dDotU * hzU;
+      const wpx = wx - wDotU * hxU;
+      const wpy = wy - wDotU * hyU;
+      const wpz = wz - wDotU * hzU;
+
+      const a = dpx * dpx + dpy * dpy + dpz * dpz;
+      if (a < 1e-8) continue;
+      const bCoef = wpx * dpx + wpy * dpy + wpz * dpz;
+      const cCoef = wpx * wpx + wpy * wpy + wpz * wpz - cap.radius * cap.radius;
+      const disc = bCoef * bCoef - a * cCoef;
+      if (disc < 0) continue;
+      const tHit = (-bCoef - Math.sqrt(disc)) / a;
+      if (tHit < minT || tHit >= bestT) continue;
+      const hitPx = ox + dx * tHit - cap.ax;
+      const hitPy = oy + dy * tHit - cap.ay;
+      const hitPz = oz + dz * tHit - cap.az;
+      const axial = hitPx * hxU + hitPy * hyU + hitPz * hzU;
+      if (axial < -0.05 || axial > uLen + 0.05) continue;
+
+      bestT = tHit;
+      hitFound = true;
+      hitSurface = 'tree';
+      hitTreeId = cap.treeId;
+      const nX = hitPx - axial * hxU;
+      const nY = hitPy - axial * hyU;
+      const nZ = hitPz - axial * hzU;
+      const nL = Math.hypot(nX, nY, nZ) || 1;
+      hitNx = nX / nL;
+      hitNy = nY / nL;
+      hitNz = nZ / nL;
+    }
+
+    // 2. Oriented duckboards, trench shoring posts, corrugated revetments, tunnel floor slabs & angled covers
     for (let i = 0; i < debrisObbs.length; i++) {
       const ob = debrisObbs[i];
       const rx = ox - ob.cx;
@@ -2708,6 +3596,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         bestT = tmin;
         hitFound = true;
         hitSurface = ob.surface;
+        hitTreeId = undefined;
         if (hitAxis === 0) {
           const lnx = ldx >= 0 ? -1 : 1;
           hitNx = lnx * ob.nx;
@@ -2741,6 +3630,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             hitNy = 1;
             hitNz = 0;
             hitSurface = 'puddle';
+            hitTreeId = undefined;
           }
         }
       }
@@ -2787,6 +3677,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             hitFound = true;
             terrainHit = true;
             hitSurface = 'mud';
+            hitTreeId = undefined;
             const hx = ox + dx * hi;
             const hz = oz + dz * hi;
             const eps = 0.06;
@@ -2821,6 +3712,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           hitNy = 1;
           hitNz = 0;
           hitSurface = 'mud';
+          hitTreeId = undefined;
         }
       }
     }
@@ -2829,6 +3721,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     outHit.dist = bestT;
     outHit.normal.set(hitNx, hitNy, hitNz);
     outHit.surface = hitSurface;
+    outHit.treeId = hitTreeId;
     return true;
   };
 
@@ -2849,9 +3742,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     let bestSurf: DebrisSurfaceKind = 'mud';
 
     for (let i = 0; i < colliders.length; i++) {
+      const b = colliders[i];
+      if (b.disabled) continue;
       const meta = colliderMeta[i];
       if (meta?.skipDebris) continue;
-      const b = colliders[i];
       if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) {
         if (b.maxY <= refY + 0.16 && b.maxY > bestY) {
           bestY = b.maxY;
@@ -2891,6 +3785,178 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     outFloor.surface = bestSurf;
   };
 
+  const ensureTreeWoundsGroup = (tr: DestructibleTreeState): TransformNode => {
+    if (!tr.woundsGroup) {
+      const wg = new TransformNode(`treeWounds_${tr.id}`, scene);
+      wg.position.set(tr.x, tr.y + 0.1, tr.z);
+      wg.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
+      wg.rotationQuaternion = Quaternion.FromEulerAngles(tr.rotX, tr.rotY, tr.rotZ);
+      tr.woundsGroup = wg;
+    }
+    return tr.woundsGroup;
+  };
+
+  const applyTreeBulletDamage = (
+    treeId: number,
+    impactPoint: Vector3,
+    shotDir: Vector3,
+    damage: number
+  ): { felledNow: boolean; cutY: number } => {
+    const tr = trees[treeId];
+    if (!tr) return { felledNow: false, cutY: impactPoint.y };
+
+    if (tr.fallState !== 'standing') {
+      return { felledNow: false, cutY: tr.cutY };
+    }
+
+    tr.shudderAmp = Math.min(0.032, tr.shudderAmp + 0.012);
+    tr.shudderPhase = 0;
+
+    if (!tr.cutYLocked) {
+      const clampedHitY = Math.max(tr.y + 0.42, Math.min(tr.y + 2.15, impactPoint.y));
+      tr.cutY = clampedHitY;
+    }
+
+    tr.hp -= damage;
+    if (tr.hp > 0) {
+      return { felledNow: false, cutY: tr.cutY };
+    }
+
+    // Fell the tree with physical torque!
+    tr.hp = 0;
+    tr.cutYLocked = true;
+    tr.fallState = 'falling';
+    colliders[tr.colliderIdx].disabled = true;
+
+    const hLen = Math.hypot(shotDir.x, shotDir.z);
+    if (hLen > 0.05) {
+      tr.fallDirX = shotDir.x / hLen + (Math.random() - 0.5) * 0.24;
+      tr.fallDirZ = shotDir.z / hLen + (Math.random() - 0.5) * 0.24;
+    } else {
+      const a = Math.random() * Math.PI * 2;
+      tr.fallDirX = Math.cos(a);
+      tr.fallDirZ = Math.sin(a);
+    }
+    const fNorm = Math.hypot(tr.fallDirX, tr.fallDirZ) || 1;
+    tr.fallDirX /= fNorm;
+    tr.fallDirZ /= fNorm;
+
+    // Sample terrain height along the fall path so the tree slams accurately onto ground / trench banks
+    const h3 = getGroundHeight(tr.x + tr.fallDirX * 3.5 * tr.scaleH, tr.z + tr.fallDirZ * 3.5 * tr.scaleH);
+    const h7 = getGroundHeight(tr.x + tr.fallDirX * 7.2 * tr.scaleH, tr.z + tr.fallDirZ * 7.2 * tr.scaleH);
+    const tipDist = 7.2 * tr.scaleH;
+    const dropDelta = tr.cutY - Math.max(h7, h3 * 0.65 + tr.y * 0.35) - tr.baseRadius * 0.62;
+    tr.targetFallAngle = Math.PI * 0.5 + Math.atan2(dropDelta, tipDist) * 0.72;
+    tr.targetFallAngle = Math.max(Math.PI * 0.40, Math.min(Math.PI * 0.62, tr.targetFallAngle));
+    tr.fallAngle = 0.04;
+    tr.fallAngVel = 0.28;
+    tr.bouncedOnce = false;
+
+    // Hide intact frozen tree mesh
+    tr.standingMesh.isVisible = false;
+    if (tr.castsShadow) setShadowCaster(tr.standingMesh, false);
+
+    // Spawn splintered stump & falling upper trunk
+    const isArchA = tr.id % 2 === 0;
+    const cutArch = isArchA ? cutArchA : cutArchB;
+
+    const stBark = cutArch.stumpBark.createInstance(`stumpBark_${tr.id}`);
+    stBark.position.set(tr.x, tr.cutY, tr.z);
+    stBark.scaling.set(tr.scaleW, 1.0, tr.scaleW);
+    stBark.rotation.set(0, tr.rotY, 0);
+    stBark.isPickable = false;
+    stBark.receiveShadows = true;
+    tr.stumpBarkMesh = stBark;
+
+    const stCore = cutArch.stumpCore.createInstance(`stumpCore_${tr.id}`);
+    stCore.position.set(tr.x, tr.cutY, tr.z);
+    stCore.scaling.set(tr.scaleW, 1.0, tr.scaleW);
+    stCore.rotation.set(0, tr.rotY, 0);
+    stCore.isPickable = false;
+    stCore.receiveShadows = true;
+    tr.stumpCoreMesh = stCore;
+
+    tr.stumpColliderIdx = pushCollider(
+      {
+        minX: tr.x - tr.baseRadius * 1.15,
+        maxX: tr.x + tr.baseRadius * 1.15,
+        minY: tr.y - 0.3,
+        maxY: tr.cutY,
+        minZ: tr.z - tr.baseRadius * 1.15,
+        maxZ: tr.z + tr.baseRadius * 1.15,
+      },
+      'tree',
+      true
+    );
+
+    const pivot = new TransformNode(`treeFallPivot_${tr.id}`, scene);
+    pivot.position.set(tr.x, tr.cutY, tr.z);
+    pivot.rotationQuaternion = Quaternion.Identity();
+    tr.pivotNode = pivot;
+
+    const upBark = cutArch.upperBark.createInstance(`upBark_${tr.id}`);
+    upBark.parent = pivot;
+    upBark.position.set(0, 0, 0);
+    upBark.scaling.set(tr.scaleW, tr.scaleH, tr.scaleW);
+    upBark.rotation.set(0, tr.rotY, 0);
+    upBark.isPickable = false;
+    upBark.receiveShadows = true;
+    if (tr.castsShadow) setShadowCaster(upBark, true);
+    tr.upperBarkMesh = upBark;
+
+    const upCore = cutArch.upperCore.createInstance(`upCore_${tr.id}`);
+    upCore.parent = pivot;
+    upCore.position.set(0, 0, 0);
+    upCore.scaling.set(tr.scaleW, 1.0, tr.scaleW);
+    upCore.rotation.set(0, tr.rotY, 0);
+    upCore.isPickable = false;
+    upCore.receiveShadows = true;
+    tr.upperCoreMesh = upCore;
+
+    // Transfer any bullet wounds above cutY onto the falling trunk!
+    if (tr.upperWoundsGroup) {
+      pivot.computeWorldMatrix(true);
+      tr.upperWoundsGroup.computeWorldMatrix(true);
+      tr.upperWoundsGroup.setParent(pivot);
+    }
+
+    pendingTreeEvents.push({
+      kind: 'creak',
+      x: tr.x,
+      y: tr.cutY,
+      z: tr.z,
+      dirX: tr.fallDirX,
+      dirZ: tr.fallDirZ,
+      length: tr.trunkHeight,
+    });
+
+    return { felledNow: true, cutY: tr.cutY };
+  };
+
+  const getTreeAttachNode = (treeId: number, worldY?: number): TransformNode | null => {
+    const tr = trees[treeId];
+    if (!tr) return null;
+    if (tr.fallState !== 'standing') {
+      const target = worldY !== undefined && worldY < tr.cutY ? ensureTreeWoundsGroup(tr) : tr.pivotNode;
+      target?.computeWorldMatrix(true);
+      return target;
+    }
+    if (worldY !== undefined && worldY >= tr.cutY - 0.12) {
+      if (!tr.upperWoundsGroup) {
+        const uw = new TransformNode(`treeUpWounds_${tr.id}`, scene);
+        uw.position.set(tr.x, tr.y + 0.1, tr.z);
+        uw.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
+        uw.rotationQuaternion = Quaternion.FromEulerAngles(tr.rotX, tr.rotY, tr.rotZ);
+        tr.upperWoundsGroup = uw;
+      }
+      tr.upperWoundsGroup.computeWorldMatrix(true);
+      return tr.upperWoundsGroup;
+    }
+    const wg = ensureTreeWoundsGroup(tr);
+    wg.computeWorldMatrix(true);
+    return wg;
+  };
+
   const getTunnelDarkness = (x: number, z: number, y?: number): number => {
     if (y !== undefined && y > -0.75) return 0;
     // Deep pitch-black doglegs & central chamber
@@ -2920,7 +3986,161 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     removeShadowCaster(mesh: AbstractMesh) {
       shadowGen.removeShadowCaster(mesh, false);
     },
-    update(elapsedSec: number) {
+    applyTreeBulletDamage,
+    getTreeAttachNode,
+    consumeTreeEvents(): TreeCrashEvent[] {
+      if (pendingTreeEvents.length === 0) return [];
+      return pendingTreeEvents.splice(0, pendingTreeEvents.length);
+    },
+    resetDestructibles() {
+      pendingTreeEvents.length = 0;
+      for (let i = trunkCapsules.length - 1; i >= 0; i--) {
+        if (trunkCapsules[i].treeId !== undefined) {
+          trunkCapsules.splice(i, 1);
+        }
+      }
+      for (let i = 0; i < trees.length; i++) {
+        const tr = trees[i];
+        colliders[tr.colliderIdx].disabled = false;
+        if (tr.stumpColliderIdx >= 0) {
+          colliders[tr.stumpColliderIdx].disabled = true;
+        }
+        for (const fcIdx of tr.fallenColliderIdxs) {
+          colliders[fcIdx].disabled = true;
+        }
+        tr.fallenColliderIdxs.length = 0;
+        tr.hp = tr.maxHp;
+        tr.cutY = tr.y + 1.05;
+        tr.cutYLocked = false;
+        tr.fallState = 'standing';
+        tr.fallAngle = 0;
+        tr.fallAngVel = 0;
+        tr.bouncedOnce = false;
+        tr.shudderAmp = 0;
+
+        tr.standingMesh.isVisible = true;
+        tr.standingMesh.unfreezeWorldMatrix();
+        tr.standingMesh.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
+        tr.standingMesh.freezeWorldMatrix();
+        if (tr.castsShadow) setShadowCaster(tr.standingMesh, true);
+
+        tr.stumpBarkMesh?.dispose();
+        tr.stumpCoreMesh?.dispose();
+        tr.upperBarkMesh?.dispose();
+        tr.upperCoreMesh?.dispose();
+        tr.pivotNode?.dispose();
+        tr.woundsGroup?.dispose();
+        tr.upperWoundsGroup?.dispose();
+        tr.stumpBarkMesh = null;
+        tr.stumpCoreMesh = null;
+        tr.upperBarkMesh = null;
+        tr.upperCoreMesh = null;
+        tr.pivotNode = null;
+        tr.woundsGroup = null;
+        tr.upperWoundsGroup = null;
+      }
+    },
+    update(elapsedSec: number, dt = 0.016) {
+      const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+
+      // Update standing trunk shudder & physics-driven falling trees
+      for (let i = 0; i < trees.length; i++) {
+        const tr = trees[i];
+        if (tr.fallState === 'standing') {
+          if (tr.shudderAmp > 0.0005) {
+            tr.shudderPhase += clampedDt * 42;
+            tr.shudderAmp *= Math.exp(-9.5 * clampedDt);
+            const sway = Math.sin(tr.shudderPhase) * tr.shudderAmp;
+            tr.standingMesh.unfreezeWorldMatrix();
+            tr.standingMesh.rotation.set(tr.rotX + sway, tr.rotY, tr.rotZ + sway * 0.7);
+            if (tr.shudderAmp <= 0.0005) {
+              tr.shudderAmp = 0;
+              tr.standingMesh.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
+              tr.standingMesh.freezeWorldMatrix();
+            }
+          }
+          continue;
+        }
+
+        if (tr.fallState === 'falling' && tr.pivotNode) {
+          // Physical pendulum gravity acceleration: alpha = (1.5 * g / L) * sin(theta)
+          const effLen = Math.max(4.5, tr.trunkHeight * 0.65);
+          const angAccel = ((1.5 * 9.81) / effLen) * Math.sin(tr.fallAngle + 0.10);
+          tr.fallAngVel += angAccel * clampedDt;
+          tr.fallAngle += tr.fallAngVel * clampedDt;
+
+          if (tr.fallAngle >= tr.targetFallAngle) {
+            tr.fallAngle = tr.targetFallAngle;
+            if (!tr.bouncedOnce && tr.fallAngVel > 0.55) {
+              tr.bouncedOnce = true;
+              tr.fallAngVel = -tr.fallAngVel * 0.22;
+              pendingTreeEvents.push({
+                kind: 'crash',
+                x: tr.x,
+                y: tr.cutY,
+                z: tr.z,
+                dirX: tr.fallDirX,
+                dirZ: tr.fallDirZ,
+                length: tr.trunkHeight * 0.72,
+              });
+            } else {
+              tr.fallAngVel = 0;
+              tr.fallState = 'fallen';
+              // Register fallen trunk cover colliders + cylinder hitbox along resting orientation
+              const trunkLen = Math.max(5.5, tr.trunkHeight * 0.78);
+              const sinA = Math.sin(tr.fallAngle);
+              const cosA = Math.cos(tr.fallAngle);
+              const ax = tr.x + tr.fallDirX * 0.45 * sinA;
+              const ay = tr.cutY + 0.45 * cosA;
+              const az = tr.z + tr.fallDirZ * 0.45 * sinA;
+              const bx = tr.x + tr.fallDirX * trunkLen * sinA;
+              const by = tr.cutY + trunkLen * cosA;
+              const bz = tr.z + tr.fallDirZ * trunkLen * sinA;
+              trunkCapsules.push({
+                ax,
+                ay,
+                az,
+                bx,
+                by,
+                bz,
+                radius: tr.baseRadius * 0.76,
+                treeId: tr.id,
+              });
+              for (let s = 1; s <= 4; s++) {
+                const u = s / 4.5;
+                const px = ax + (bx - ax) * u;
+                const py = ay + (by - ay) * u;
+                const pz = az + (bz - az) * u;
+                const rSeg = tr.baseRadius * (0.95 - u * 0.35);
+                const cIdx = pushCollider(
+                  {
+                    minX: px - rSeg,
+                    maxX: px + rSeg,
+                    minY: py - rSeg * 1.15,
+                    maxY: py + rSeg * 0.9,
+                    minZ: pz - rSeg,
+                    maxZ: pz + rSeg,
+                  },
+                  'tree',
+                  true
+                );
+                tr.fallenColliderIdxs.push(cIdx);
+              }
+            }
+          }
+
+          // Rotate around horizontal axis perpendicular to fallDirXZ
+          const axisX = tr.fallDirZ;
+          const axisZ = -tr.fallDirX;
+          if (!tr.pivotNode.rotationQuaternion) tr.pivotNode.rotationQuaternion = Quaternion.Identity();
+          Quaternion.RotationAxisToRef(
+            new Vector3(axisX, 0, axisZ),
+            tr.fallAngle,
+            tr.pivotNode.rotationQuaternion
+          );
+        }
+      }
+
       if (!bunkerLight.isEnabled()) return;
       // Subtle eerie electrical bulb flicker inside the timber dugout bunker
       const flicker =
@@ -2947,6 +4167,15 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       moonMat.dispose();
       moonHaloTex.dispose();
       moonHaloMat.dispose();
+      trees.forEach((tr) => {
+        tr.stumpBarkMesh?.dispose();
+        tr.stumpCoreMesh?.dispose();
+        tr.upperBarkMesh?.dispose();
+        tr.upperCoreMesh?.dispose();
+        tr.pivotNode?.dispose();
+        tr.woundsGroup?.dispose();
+        tr.upperWoundsGroup?.dispose();
+      });
       disposableNodes.forEach((m) => m.dispose());
     },
   };

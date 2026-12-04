@@ -47,7 +47,7 @@ import {
   type WeaponId,
 } from '../types/bodycam';
 import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './playerController';
-import type { DebrisFloorSample, DebrisHit, TrenchWorld } from './trenchWorld';
+import type { DebrisFloorSample, DebrisHit, DebrisSurfaceKind, TreeCrashEvent, TrenchWorld } from './trenchWorld';
 
 const IS_MOBILE = detectTouchDevice();
 
@@ -6128,6 +6128,7 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld, elapsedSec: n
   const pushHandOutOfWalls = (pos: Vector3) => {
     for (let bi = 0; bi < world.colliders.length; bi++) {
       const box = world.colliders[bi];
+      if (box.disabled) continue;
       if (pos.y >= box.maxY + 0.05 || pos.y + 0.16 <= box.minY) continue;
       const pad = 0.06;
       if (
@@ -6643,6 +6644,7 @@ function getNpcFloorY(world: TrenchWorld, x: number, z: number, feetY: number, r
   let floorY = world.getGroundHeight(x, z);
   for (let i = 0; i < world.colliders.length; i++) {
     const box = world.colliders[i];
+    if (box.disabled) continue;
     if (
       x + radius > box.minX &&
       x - radius < box.maxX &&
@@ -6756,6 +6758,7 @@ function resolveNpcWorldCollision(
 
   for (let bi = 0; bi < world.colliders.length; bi++) {
     const box = world.colliders[bi];
+    if (box.disabled) continue;
     if (feetY + 0.34 >= box.maxY || feetY + bodyHeight <= box.minY) continue;
     if (
       rx + radius > box.minX &&
@@ -6906,6 +6909,7 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
     if (isWallSlump) {
       const probeRad = 0.17;
       for (const box of world.colliders) {
+        if (box.disabled) continue;
         if (npc.y + 0.08 >= box.maxY || npc.y + 1.25 <= box.minY) continue;
         if (
           npc.x + probeRad > box.minX &&
@@ -6939,6 +6943,7 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
           }
         }
         for (const box of world.colliders) {
+          if (box.disabled) continue;
           if (bp.y >= box.maxY || bp.y + 0.18 <= box.minY) continue;
           if (bp.x > box.minX - 0.06 && bp.x < box.maxX + 0.06 && bp.z > box.minZ - 0.06 && bp.z < box.maxZ + 0.06) {
             const nx = npc.x + npc.wallNormalX * 0.014;
@@ -6971,6 +6976,7 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
         if (isCoreBone) {
           const probeRad = 0.16;
           for (const box of world.colliders) {
+            if (box.disabled) continue;
             if (wp.y + 0.04 >= box.maxY || wp.y + 0.24 <= box.minY) continue;
             if (
               wp.x + probeRad > box.minX &&
@@ -7825,6 +7831,831 @@ export function createSoldierSystem(
     sparkMat.freeze();
     npcFlashLensMat.freeze();
   });
+
+  // ---------------------------------------------------------------------------
+  // Permanent 3D Material-Authentic World Bullet Damage & Physical Debris Pool
+  // Zero flat black decals: real 3D relief meshes + tangent-space normal maps
+  // ---------------------------------------------------------------------------
+  const worldDamageTextures: DynamicTexture[] = [];
+  const createBumpNormalFromHeight = (
+    name: string,
+    size: number,
+    heightGrid: Float32Array,
+    strength: number
+  ): DynamicTexture => {
+    const bumpTex = new DynamicTexture(name, { width: size, height: size }, scene, true);
+    const bCtx = bumpTex.getContext() as unknown as CanvasRenderingContext2D;
+    const img = bCtx.createImageData(size, size);
+    const data = img.data;
+    for (let y = 0; y < size; y++) {
+      const ym = Math.max(0, y - 1);
+      const yp = Math.min(size - 1, y + 1);
+      for (let x = 0; x < size; x++) {
+        const xm = Math.max(0, x - 1);
+        const xp = Math.min(size - 1, x + 1);
+        const dhdx = (heightGrid[y * size + xp] - heightGrid[y * size + xm]) * strength;
+        const dhdy = (heightGrid[yp * size + x] - heightGrid[ym * size + x]) * strength;
+        let nx = -dhdx;
+        let ny = dhdy;
+        let nz = 1.0;
+        const inv = 1.0 / Math.hypot(nx, ny, nz);
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+        const idx = (y * size + x) * 4;
+        data[idx] = Math.max(0, Math.min(255, Math.round((nx * 0.5 + 0.5) * 255)));
+        data[idx + 1] = Math.max(0, Math.min(255, Math.round((ny * 0.5 + 0.5) * 255)));
+        data[idx + 2] = Math.max(0, Math.min(255, Math.round((nz * 0.5 + 0.5) * 255)));
+        data[idx + 3] = 255;
+      }
+    }
+    bCtx.putImageData(img, 0, 0);
+    bumpTex.update(false);
+    worldDamageTextures.push(bumpTex);
+    return bumpTex;
+  };
+
+  const makeMaterialCraterTextures = (
+    key: string,
+    drawPixel: (
+      u: number,
+      v: number,
+      rNorm: number,
+      ang: number,
+      jag: number
+    ) => { r: number; g: number; b: number; a: number; h: number },
+    bumpStrength = 3.2
+  ): { albedo: DynamicTexture; bump: DynamicTexture } => {
+    const size = 128;
+    const albedo = new DynamicTexture(`dmgAlb_${key}`, { width: size, height: size }, scene, true);
+    albedo.hasAlpha = true;
+    const ctx = albedo.getContext() as unknown as CanvasRenderingContext2D;
+    const img = ctx.createImageData(size, size);
+    const data = img.data;
+    const hGrid = new Float32Array(size * size);
+
+    for (let y = 0; y < size; y++) {
+      const v = ((y + 0.5) / size) * 2 - 1;
+      for (let x = 0; x < size; x++) {
+        const u = ((x + 0.5) / size) * 2 - 1;
+        const rRaw = Math.hypot(u, v);
+        const ang = Math.atan2(v, u);
+        const jag =
+          Math.sin(ang * 5 + 0.7) * 0.08 +
+          Math.sin(ang * 11 - 1.3) * 0.05 +
+          Math.cos(ang * 17 + 0.4) * 0.03;
+        const rNorm = rRaw / (0.82 + jag);
+        const p = drawPixel(u, v, rNorm, ang, jag);
+        const idx = (y * size + x) * 4;
+        data[idx] = Math.max(0, Math.min(255, Math.round(p.r)));
+        data[idx + 1] = Math.max(0, Math.min(255, Math.round(p.g)));
+        data[idx + 2] = Math.max(0, Math.min(255, Math.round(p.b)));
+        data[idx + 3] = Math.max(0, Math.min(255, Math.round(p.a)));
+        hGrid[y * size + x] = p.h;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    albedo.update(false);
+    worldDamageTextures.push(albedo);
+    const bump = createBumpNormalFromHeight(`dmgBmp_${key}`, size, hGrid, bumpStrength);
+    return { albedo, bump };
+  };
+
+  // Sculpted 3D relief disc mesh facing +Y (recessed inner pit + jagged rim, curved option for tree trunks)
+  const buildSculptedCraterMaster = (
+    name: string,
+    mat: PBRMaterial,
+    radiusX: number,
+    radiusZ: number,
+    pitDepth: number,
+    rimLift: number,
+    trunkWrapCurvature = 0
+  ): Mesh => {
+    const rings = 5;
+    const segs = 20;
+    const positions: number[] = [0, -pitDepth, 0];
+    const uvs: number[] = [0.5, 0.5];
+    const indices: number[] = [];
+
+    for (let ri = 1; ri <= rings; ri++) {
+      const t = ri / rings;
+      for (let si = 0; si < segs; si++) {
+        const ang = (si / segs) * Math.PI * 2;
+        const jag =
+          1 +
+          Math.sin(ang * 5 + ri * 0.8) * 0.11 +
+          Math.cos(ang * 9 - ri * 0.5) * 0.07;
+        const rx = radiusX * t * jag;
+        const rz = radiusZ * t * jag;
+        const lx = Math.cos(ang) * rx;
+        const lz = Math.sin(ang) * rz;
+        // Center dips below surface (-pitDepth), rim rises cleanly (+rimLift), outer feather meets surface
+        let ly = 0.004;
+        if (t < 0.52) {
+          const inner = t / 0.52;
+          ly = -pitDepth * (1 - inner * inner) + 0.003 * inner;
+        } else if (t < 0.84) {
+          const rimT = Math.sin(((t - 0.52) / 0.32) * Math.PI);
+          ly = 0.003 + rimLift * rimT;
+        } else {
+          const fade = 1 - (t - 0.84) / 0.16;
+          ly = 0.002 + rimLift * 0.25 * fade;
+        }
+        if (trunkWrapCurvature > 0) {
+          ly -= lx * lx * trunkWrapCurvature;
+        }
+        positions.push(lx, ly, lz);
+        uvs.push(0.5 + lx / (radiusX * 2.25), 0.5 + lz / (radiusZ * 2.25));
+      }
+    }
+
+    for (let si = 0; si < segs; si++) {
+      const next = (si + 1) % segs;
+      indices.push(0, 1 + next, 1 + si);
+    }
+    for (let ri = 1; ri < rings; ri++) {
+      const rowA = 1 + (ri - 1) * segs;
+      const rowB = 1 + ri * segs;
+      for (let si = 0; si < segs; si++) {
+        const next = (si + 1) % segs;
+        const a0 = rowA + si;
+        const a1 = rowA + next;
+        const b0 = rowB + si;
+        const b1 = rowB + next;
+        indices.push(a0, a1, b1);
+        indices.push(a0, b1, b0);
+      }
+    }
+
+    const normals: number[] = [];
+    VertexData.ComputeNormals(positions, indices, normals);
+    const vd = new VertexData();
+    vd.positions = positions;
+    vd.normals = normals;
+    vd.uvs = uvs;
+    vd.indices = indices;
+
+    const mesh = new Mesh(name, scene);
+    vd.applyToMesh(mesh, false);
+    mesh.material = mat;
+    mesh.isPickable = false;
+    mesh.receiveShadows = true;
+    mesh.isVisible = false;
+    return mesh;
+  };
+
+  const makeWorldDmgPbr = (
+    name: string,
+    texPair: { albedo: DynamicTexture; bump: DynamicTexture },
+    roughness: number,
+    metallic = 0.02
+  ): PBRMaterial => {
+    const mat = new PBRMaterial(name, scene);
+    mat.albedoTexture = texPair.albedo;
+    mat.albedoTexture.hasAlpha = true;
+    mat.useAlphaFromAlbedoTexture = true;
+    mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHATESTANDBLEND;
+    mat.alphaCutOff = 0.14;
+    mat.bumpTexture = texPair.bump;
+    mat.roughness = roughness;
+    mat.metallic = metallic;
+    mat.backFaceCulling = false;
+    mat.maxSimultaneousLights = performanceMode ? 3 : 10;
+    return mat;
+  };
+
+  // 1) Tree bark tear + bright exposed raw sapwood & vertical wood fibers (NO black)
+  const treeWoundTex = makeMaterialCraterTextures(
+    'treeWound',
+    (u, v, rNorm) => {
+      if (rNorm > 1.06) return { r: 62, g: 46, b: 30, a: 0, h: 0.5 };
+      const fiberWave = Math.sin(u * 44 + Math.sin(v * 9) * 1.4) * 0.5 + 0.5;
+      const microGrain = Math.sin(u * 96 + v * 6) * 0.5 + 0.5;
+      const alpha = rNorm < 0.92 ? 255 : Math.max(0, (1.06 - rNorm) / 0.14) * 255;
+      if (rNorm < 0.68) {
+        // Exposed warm golden-amber sapwood + deeper golden-tan split fibers along center
+        const depth = Math.max(0, 1 - rNorm / 0.68);
+        const shade = 1 - depth * 0.26 + (fiberWave - 0.5) * 0.22 + (microGrain - 0.5) * 0.12;
+        return {
+          r: 214 * shade,
+          g: 170 * shade,
+          b: 102 * shade,
+          a: alpha,
+          h: 0.18 + fiberWave * 0.28 - depth * 0.14,
+        };
+      }
+      // Peeled dark reddish-brown outer bark collar
+      const barkNoise = Math.sin(u * 28 + v * 12) * 0.5 + 0.5;
+      return {
+        r: 72 + barkNoise * 26,
+        g: 53 + barkNoise * 19,
+        b: 36 + barkNoise * 14,
+        a: alpha,
+        h: 0.78 + barkNoise * 0.18,
+      };
+    },
+    3.6
+  );
+  const treeWoundMat = makeWorldDmgPbr('treeWoundMat', treeWoundTex, 0.88, 0.01);
+  const treeWoundMaster = buildSculptedCraterMaster('treeWoundMaster', treeWoundMat, 0.072, 0.128, 0.008, 0.013, 1.35);
+
+  // 2) Wood deep fibrous bore hole (recessed warm walnut/honey wood walls + frayed entry grain, NO black sticker)
+  const woodHoleTex = makeMaterialCraterTextures(
+    'woodHole',
+    (u, v, rNorm) => {
+      if (rNorm > 1.05) return { r: 140, g: 104, b: 64, a: 0, h: 0.5 };
+      const fiber = Math.sin(u * 52 + v * 5) * 0.5 + 0.5;
+      const radial = Math.sin(Math.atan2(v, u) * 16 + rNorm * 6) * 0.5 + 0.5;
+      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.05 - rNorm) / 0.15) * 255;
+      if (rNorm < 0.36) {
+        // Deep fibrous bore: rich dark chestnut/ochre fiber depth (never flat black)
+        const boreLight = 0.52 + (rNorm / 0.36) * 0.34 + fiber * 0.18;
+        return {
+          r: 104 * boreLight,
+          g: 68 * boreLight,
+          b: 34 * boreLight,
+          a: alpha,
+          h: 0.06 + fiber * 0.10,
+        };
+      }
+      if (rNorm < 0.72) {
+        // Fresh fractured warm honey/pine wood tunnel wall
+        const s = 0.78 + fiber * 0.22 + radial * 0.10;
+        return { r: 186 * s, g: 138 * s, b: 80 * s, a: alpha, h: 0.38 + fiber * 0.25 };
+      }
+      // Torn outer splinter rim
+      return {
+        r: 158 + radial * 36,
+        g: 118 + radial * 28,
+        b: 72 + radial * 18,
+        a: alpha,
+        h: 0.74 + radial * 0.22,
+      };
+    },
+    4.0
+  );
+  const woodHoleMat = makeWorldDmgPbr('woodHoleMat', woodHoleTex, 0.84, 0.01);
+  const woodHoleMaster = buildSculptedCraterMaster('woodHoleMaster', woodHoleMat, 0.056, 0.072, 0.022, 0.010, 0);
+
+  // 3) Concrete chipped spall crater (crushed pale-grey stone aggregate, missing chunk look, NO black disc)
+  const concreteSpallTex = makeMaterialCraterTextures(
+    'concreteSpall',
+    (u, v, rNorm, ang) => {
+      if (rNorm > 1.06) return { r: 155, g: 151, b: 142, a: 0, h: 0.5 };
+      const grit = Math.sin(u * 62 + v * 48) * Math.cos(u * 39 - v * 71) * 0.5 + 0.5;
+      const facet = Math.sin(ang * 7 + rNorm * 9) * 0.5 + 0.5;
+      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.06 - rNorm) / 0.16) * 255;
+      if (rNorm < 0.42) {
+        // Deep chipped concrete hollow showing cool shadowy stone + bright crushed aggregate specs
+        const base = 98 + grit * 42 + facet * 16;
+        return { r: base, g: base - 2, b: base - 6, a: alpha, h: 0.10 + grit * 0.16 };
+      }
+      if (rNorm < 0.78) {
+        // Chalky freshly fractured pale grey concrete wall
+        const dusty = 158 + grit * 34 + facet * 14;
+        return { r: dusty, g: dusty - 3, b: dusty - 8, a: alpha, h: 0.38 + facet * 0.26 };
+      }
+      // Powdered impact dust halo around spall lip
+      return { r: 178 + grit * 20, g: 174 + grit * 18, b: 166 + grit * 18, a: alpha * 0.85, h: 0.64 };
+    },
+    4.2
+  );
+  const concreteSpallMat = makeWorldDmgPbr('concreteSpallMat', concreteSpallTex, 0.93, 0.02);
+  const concreteSpallMaster = buildSculptedCraterMaster('concreteSpallMaster', concreteSpallMat, 0.095, 0.088, 0.018, 0.008, 0);
+
+  // 4) Brick chipped masonry crater (terracotta crushed brick + pale lime mortar, NO black disc)
+  const brickSpallTex = makeMaterialCraterTextures(
+    'brickSpall',
+    (u, v, rNorm, ang) => {
+      if (rNorm > 1.06) return { r: 160, g: 88, b: 64, a: 0, h: 0.5 };
+      const grit = Math.sin(u * 58 + v * 41) * Math.cos(u * 44 - v * 65) * 0.5 + 0.5;
+      const facet = Math.sin(ang * 8 + rNorm * 7) * 0.5 + 0.5;
+      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.06 - rNorm) / 0.16) * 255;
+      if (rNorm < 0.42) {
+        return {
+          r: 122 + grit * 34,
+          g: 56 + grit * 20,
+          b: 40 + grit * 14,
+          a: alpha,
+          h: 0.12 + grit * 0.16,
+        };
+      }
+      // Bright orange-red freshly chipped brick + pale mortar powder
+      const mortarMask = facet > 0.82 ? 0.45 : 0;
+      return {
+        r: (172 + grit * 28) * (1 - mortarMask) + 195 * mortarMask,
+        g: (88 + grit * 22) * (1 - mortarMask) + 186 * mortarMask,
+        b: (62 + grit * 16) * (1 - mortarMask) + 174 * mortarMask,
+        a: alpha,
+        h: 0.42 + facet * 0.25,
+      };
+    },
+    3.8
+  );
+  const brickSpallMat = makeWorldDmgPbr('brickSpallMat', brickSpallTex, 0.90, 0.02);
+  const brickSpallMaster = buildSculptedCraterMaster('brickSpallMaster', brickSpallMat, 0.085, 0.078, 0.015, 0.007, 0);
+
+  // 5) Metal torn puncture (bright sheared raw silver steel rim + bent gunmetal recess)
+  const metalPunctureTex = makeMaterialCraterTextures(
+    'metalPuncture',
+    (u, v, rNorm, ang) => {
+      if (rNorm > 1.05) return { r: 160, g: 168, b: 176, a: 0, h: 0.5 };
+      const tear = Math.sin(ang * 9 + rNorm * 4) * 0.5 + 0.5;
+      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.05 - rNorm) / 0.15) * 255;
+      if (rNorm < 0.36) {
+        return { r: 58 + tear * 18, g: 62 + tear * 18, b: 68 + tear * 20, a: alpha, h: 0.08 };
+      }
+      if (rNorm < 0.68) {
+        return { r: 212 + tear * 28, g: 218 + tear * 28, b: 226 + tear * 26, a: alpha, h: 0.86 + tear * 0.14 };
+      }
+      return { r: 92 + tear * 24, g: 94 + tear * 24, b: 96 + tear * 24, a: alpha * 0.82, h: 0.55 };
+    },
+    3.6
+  );
+  const metalPunctureMat = makeWorldDmgPbr('metalPunctureMat', metalPunctureTex, 0.28, 0.86);
+  const metalPunctureMaster = buildSculptedCraterMaster('metalPunctureMaster', metalPunctureMat, 0.046, 0.046, 0.012, 0.011, 0);
+
+  // 6) Mud / Dirt overturned clod crater (moist brown soil pit + raised earthy lip)
+  const mudCraterTex = makeMaterialCraterTextures(
+    'mudCrater',
+    (u, v, rNorm) => {
+      if (rNorm > 1.06) return { r: 90, g: 70, b: 48, a: 0, h: 0.5 };
+      const clump = Math.sin(u * 34 + v * 28) * Math.cos(u * 23 - v * 39) * 0.5 + 0.5;
+      const alpha = rNorm < 0.88 ? 255 : Math.max(0, (1.06 - rNorm) / 0.18) * 255;
+      if (rNorm < 0.48) {
+        return { r: 64 + clump * 22, g: 49 + clump * 16, b: 33 + clump * 12, a: alpha, h: 0.14 + clump * 0.14 };
+      }
+      return { r: 102 + clump * 26, g: 80 + clump * 20, b: 54 + clump * 14, a: alpha * 0.92, h: 0.72 + clump * 0.24 };
+    },
+    3.4
+  );
+  const mudCraterMat = makeWorldDmgPbr('mudCraterMat', mudCraterTex, 0.94, 0.01);
+  const mudCraterMaster = buildSculptedCraterMaster('mudCraterMaster', mudCraterMat, 0.105, 0.105, 0.014, 0.014, 0);
+
+  // 7) Sandbag torn burlap + spilled bright dry quartz sand
+  const sandbagTearTex = makeMaterialCraterTextures(
+    'sandbagTear',
+    (u, v, rNorm) => {
+      if (rNorm > 1.06) return { r: 175, g: 158, b: 120, a: 0, h: 0.5 };
+      const weave = Math.sin(u * 66) * Math.sin(v * 66) * 0.5 + 0.5;
+      const alpha = rNorm < 0.88 ? 255 : Math.max(0, (1.06 - rNorm) / 0.18) * 255;
+      if (rNorm < 0.58) {
+        return { r: 204 + weave * 22, g: 189 + weave * 20, b: 146 + weave * 18, a: alpha, h: 0.24 + weave * 0.2 };
+      }
+      return { r: 136 + weave * 28, g: 118 + weave * 24, b: 88 + weave * 18, a: alpha, h: 0.74 + weave * 0.18 };
+    },
+    3.0
+  );
+  const sandbagTearMat = makeWorldDmgPbr('sandbagTearMat', sandbagTearTex, 0.92, 0.01);
+  const sandbagTearMaster = buildSculptedCraterMaster('sandbagTearMaster', sandbagTearMat, 0.088, 0.082, 0.012, 0.010, 0);
+
+  // 8) 3D protruding fractured wood splinters & exposed concrete rebar + flying physical debris materials
+  const rawSplinterMat = new PBRMaterial('rawWoodSplinterMat', scene);
+  rawSplinterMat.albedoColor = new Color3(0.84, 0.67, 0.40);
+  rawSplinterMat.roughness = 0.78;
+  rawSplinterMat.metallic = 0.01;
+  rawSplinterMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const rawBarkFlakeMat = new PBRMaterial('rawBarkFlakeMat', scene);
+  rawBarkFlakeMat.albedoColor = new Color3(0.28, 0.21, 0.15);
+  rawBarkFlakeMat.roughness = 0.92;
+  rawBarkFlakeMat.metallic = 0.01;
+  rawBarkFlakeMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const rawConcreteChunkMat = new PBRMaterial('rawConcreteChunkMat', scene);
+  rawConcreteChunkMat.albedoColor = new Color3(0.64, 0.62, 0.58);
+  rawConcreteChunkMat.roughness = 0.91;
+  rawConcreteChunkMat.metallic = 0.02;
+  rawConcreteChunkMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const rawBrickChipMat = new PBRMaterial('rawBrickChipMat', scene);
+  rawBrickChipMat.albedoColor = new Color3(0.62, 0.30, 0.21);
+  rawBrickChipMat.roughness = 0.89;
+  rawBrickChipMat.metallic = 0.02;
+  rawBrickChipMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const rawDirtClodMat = new PBRMaterial('rawDirtClodMat', scene);
+  rawDirtClodMat.albedoColor = new Color3(0.36, 0.27, 0.19);
+  rawDirtClodMat.roughness = 0.95;
+  rawDirtClodMat.metallic = 0.01;
+  rawDirtClodMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const rawRebarMat = new PBRMaterial('rawRebarMat', scene);
+  rawRebarMat.albedoColor = new Color3(0.54, 0.50, 0.47);
+  rawRebarMat.roughness = 0.42;
+  rawRebarMat.metallic = 0.78;
+  rawRebarMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+
+  const treeFiberTuftMaster = MeshBuilder.CreateCylinder(
+    'treeFiberTuftMaster',
+    { diameterBottom: 0.018, diameterTop: 0.002, height: 0.068, tessellation: 5 },
+    scene
+  );
+  treeFiberTuftMaster.material = rawSplinterMat;
+  treeFiberTuftMaster.isPickable = false;
+  treeFiberTuftMaster.isVisible = false;
+
+  const concreteRebarMaster = MeshBuilder.CreateCylinder(
+    'concreteRebarMaster',
+    { diameter: 0.012, height: 0.088, tessellation: 6 },
+    scene
+  );
+  concreteRebarMaster.material = rawRebarMat;
+  concreteRebarMaster.isPickable = false;
+  concreteRebarMaster.isVisible = false;
+
+  const dirtClodMaster = MeshBuilder.CreatePolyhedron('dirtClodMaster', { type: 1, size: 0.032 }, scene);
+  dirtClodMaster.scaling.set(1.25, 0.78, 1.05);
+  dirtClodMaster.material = rawDirtClodMat;
+  dirtClodMaster.isPickable = false;
+  dirtClodMaster.isVisible = false;
+
+  const concreteChunkMaster = MeshBuilder.CreatePolyhedron('concreteChunkMaster', { type: 2, size: 0.030 }, scene);
+  concreteChunkMaster.scaling.set(1.3, 0.68, 0.95);
+  concreteChunkMaster.material = rawConcreteChunkMat;
+  concreteChunkMaster.isPickable = false;
+  concreteChunkMaster.isVisible = false;
+
+  const brickChipMaster = MeshBuilder.CreatePolyhedron('brickChipMaster', { type: 2, size: 0.028 }, scene);
+  brickChipMaster.scaling.set(1.35, 0.62, 0.92);
+  brickChipMaster.material = rawBrickChipMat;
+  brickChipMaster.isPickable = false;
+  brickChipMaster.isVisible = false;
+
+  const woodSplinterMaster = MeshBuilder.CreateBox(
+    'woodSplinterMaster',
+    { width: 0.012, height: 0.007, depth: 0.072 },
+    scene
+  );
+  woodSplinterMaster.material = rawSplinterMat;
+  woodSplinterMaster.isPickable = false;
+  woodSplinterMaster.isVisible = false;
+
+  const barkFlakeMaster = MeshBuilder.CreateBox(
+    'barkFlakeMaster',
+    { width: 0.036, height: 0.009, depth: 0.056 },
+    scene
+  );
+  barkFlakeMaster.material = rawBarkFlakeMat;
+  barkFlakeMaster.isPickable = false;
+  barkFlakeMaster.isVisible = false;
+
+  interface WorldDamageEntry {
+    meshes: InstancedMesh[];
+    inTunnel: boolean;
+  }
+  const worldDamages: WorldDamageEntry[] = [];
+  const MAX_WORLD_DAMAGES = IS_MOBILE ? 140 : 280;
+  const hitClusterSpots: Array<{ pos: Vector3; surface: DebrisSurfaceKind; treeId?: number; count: number }> = [];
+
+  interface ActiveWorldDebris {
+    mesh: InstancedMesh;
+    pos: Vector3;
+    vel: Vector3;
+    angVel: Vector3;
+    radius: number;
+    restitution: number;
+    age: number;
+    bounces: number;
+    settled: boolean;
+    inTunnel: boolean;
+  }
+  const activeWorldDebris: ActiveWorldDebris[] = [];
+  const MAX_WORLD_DEBRIS = IS_MOBILE ? 100 : 220;
+  const _dmgAltRight = new Vector3(1, 0, 0);
+  const _dmgAltFwd = new Vector3(0, 0, 1);
+  const _dmgInvMat = new Matrix();
+  const _dmgBasisMat = new Matrix();
+  const _dmgLocalPos = new Vector3();
+  const _dmgLocalNorm = new Vector3();
+  const _dmgGrain = new Vector3();
+  const _dmgBasisX = new Vector3();
+  const _dmgBasisZ = new Vector3();
+  const _dmgDebrisStepVec = new Vector3();
+  const _dmgDebrisStepDir = new Vector3();
+  const _dmgDebrisDeltaQ = new Quaternion();
+
+  const buildAlignQuatFromYAndGrain = (yNormal: Vector3, grainHint: Vector3, outQuat: Quaternion) => {
+    const yn = yNormal.clone();
+    if (yn.lengthSquared() < 1e-6) yn.set(0, 1, 0);
+    else yn.normalize();
+    let gx = Vector3.CrossToRef(yn, grainHint, _dmgBasisX);
+    if (gx.lengthSquared() < 1e-4) {
+      const alt = Math.abs(yn.x) < 0.85 ? _dmgAltRight : _dmgAltFwd;
+      gx = Vector3.CrossToRef(yn, alt, _dmgBasisX);
+    }
+    gx.normalize();
+    const gz = Vector3.CrossToRef(gx, yn, _dmgBasisZ).normalize();
+    Matrix.FromXYZAxesToRef(gx, yn, gz, _dmgBasisMat);
+    Quaternion.FromRotationMatrixToRef(_dmgBasisMat, outQuat);
+  };
+
+  const spawnFlyingSurfaceDebris = (
+    origin: Vector3,
+    normal: Vector3,
+    surface: DebrisSurfaceKind,
+    count: number,
+    speedMul = 1.0
+  ) => {
+    if (surface === 'puddle' || surface === 'metal') return;
+    const actualCount = performanceMode ? Math.max(1, Math.ceil(count * 0.5)) : count;
+    const maxDebris = performanceMode ? 48 : MAX_WORLD_DEBRIS;
+
+    for (let k = 0; k < actualCount; k++) {
+      while (activeWorldDebris.length >= maxDebris) {
+        let evictIdx = activeWorldDebris.findIndex((d) => d.settled);
+        if (evictIdx < 0) evictIdx = 0;
+        const evicted = activeWorldDebris.splice(evictIdx, 1)[0];
+        if (evicted && !evicted.mesh.isDisposed()) {
+          if (evicted.inTunnel) world.setOutdoorLightsExcluded([evicted.mesh], false);
+          evicted.mesh.dispose();
+        }
+      }
+
+      let master: Mesh;
+      let restitution = 0.22;
+      let radius = 0.022;
+      let scaleX = 0.8 + Math.random() * 0.6;
+      let scaleY = 0.8 + Math.random() * 0.6;
+      let scaleZ = 0.8 + Math.random() * 0.6;
+
+      if (surface === 'concrete') {
+        master = concreteChunkMaster;
+        restitution = 0.34;
+        radius = 0.020;
+      } else if (surface === 'brick') {
+        master = brickChipMaster;
+        restitution = 0.32;
+        radius = 0.018;
+      } else if (surface === 'tree') {
+        const isBark = k % 2 === 0;
+        master = isBark ? barkFlakeMaster : woodSplinterMaster;
+        restitution = 0.24;
+        radius = 0.016;
+        if (!isBark) {
+          scaleX = 0.85 + Math.random() * 0.55;
+          scaleY = 0.85 + Math.random() * 0.55;
+          scaleZ = 0.8 + Math.random() * 0.9;
+        }
+      } else if (surface === 'wood') {
+        master = woodSplinterMaster;
+        restitution = 0.25;
+        radius = 0.015;
+        scaleZ = 0.75 + Math.random() * 0.85;
+      } else {
+        master = dirtClodMaster;
+        restitution = 0.12;
+        radius = 0.024;
+      }
+
+      const inst = master.createInstance(`wDeb_${vfxSeq++}`);
+      inst.isPickable = false;
+      inst.receiveShadows = true;
+      const startPos = origin
+        .add(normal.scale(0.035))
+        .addInPlaceFromFloats(
+          (Math.random() - 0.5) * 0.05,
+          (Math.random() - 0.5) * 0.05,
+          (Math.random() - 0.5) * 0.05
+        );
+      inst.position.copyFrom(startPos);
+      inst.scaling.set(scaleX, scaleY, scaleZ);
+      inst.rotationQuaternion = Quaternion.FromEulerAngles(
+        Math.random() * Math.PI * 2,
+        Math.random() * Math.PI * 2,
+        Math.random() * Math.PI * 2
+      );
+
+      const spraySpd = (1.9 + Math.random() * 3.4) * speedMul;
+      const vel = normal
+        .scale(spraySpd)
+        .addInPlaceFromFloats(
+          (Math.random() - 0.5) * 2.8 * speedMul,
+          1.2 + Math.random() * 2.6 * speedMul,
+          (Math.random() - 0.5) * 2.8 * speedMul
+        );
+      const inTun = world.getTunnelDarkness(startPos.x, startPos.z, startPos.y) > 0.35;
+      if (inTun) world.setOutdoorLightsExcluded([inst], true);
+
+      activeWorldDebris.push({
+        mesh: inst,
+        pos: startPos,
+        vel,
+        angVel: new Vector3(
+          (Math.random() - 0.5) * 22,
+          (Math.random() - 0.5) * 22,
+          (Math.random() - 0.5) * 22
+        ),
+        radius,
+        restitution,
+        age: 0,
+        bounces: 0,
+        settled: false,
+        inTunnel: inTun,
+      });
+    }
+  };
+
+  const spawnPermanentWorldDamage = (
+    impactPoint: Vector3,
+    normal: Vector3,
+    surface: DebrisSurfaceKind,
+    shotDir: Vector3,
+    treeId: number | undefined,
+    hitPower = 1.0
+  ) => {
+    let clusterCount = 0;
+    const matchRadius = surface === 'tree' ? 0.25 : 0.19;
+    for (let i = hitClusterSpots.length - 1; i >= 0; i--) {
+      const sp = hitClusterSpots[i];
+      if (sp.surface === surface && sp.treeId === treeId) {
+        if (Vector3.DistanceSquared(sp.pos, impactPoint) < matchRadius * matchRadius) {
+          sp.count = Math.min(8, sp.count + 1);
+          clusterCount = sp.count;
+          break;
+        }
+      }
+    }
+    if (clusterCount === 0) {
+      if (hitClusterSpots.length >= 90) hitClusterSpots.shift();
+      hitClusterSpots.push({ pos: impactPoint.clone(), surface, treeId, count: 0 });
+    }
+
+    const cumulativeScale = Math.min(1.85, (0.92 + Math.random() * 0.26) * hitPower * (1 + clusterCount * 0.18));
+
+    if (surface === 'metal') {
+      spawnHelmetSparks(impactPoint, normal);
+    } else if (surface === 'puddle') {
+      spawnImpactBurst(impactPoint, false, 1.3);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 2, 0.85);
+      return;
+    } else if (surface === 'mud') {
+      spawnImpactBurst(impactPoint, false, 1.45);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 4 + Math.min(3, clusterCount), 1.08);
+    } else if (surface === 'sandbag') {
+      spawnImpactBurst(impactPoint, false, 1.2);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'sandbag', 3, 0.85);
+    } else if (surface === 'concrete') {
+      spawnImpactBurst(impactPoint, false, 1.35);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'concrete', 4 + Math.min(3, clusterCount), 1.05);
+    } else if (surface === 'brick') {
+      spawnImpactBurst(impactPoint, false, 1.25);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'brick', 4 + Math.min(3, clusterCount), 1.0);
+    } else if (surface === 'tree') {
+      spawnImpactBurst(impactPoint, false, 0.75);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'tree', 4 + Math.min(3, clusterCount), 0.95);
+    } else if (surface === 'wood') {
+      spawnImpactBurst(impactPoint, false, 0.8);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'wood', 3 + Math.min(2, clusterCount), 0.95);
+    }
+
+    while (worldDamages.length >= MAX_WORLD_DAMAGES) {
+      const oldest = worldDamages.shift();
+      if (oldest) {
+        const live = oldest.meshes.filter((m) => !m.isDisposed());
+        if (oldest.inTunnel && live.length > 0) world.setOutdoorLightsExcluded(live, false);
+        live.forEach((m) => m.dispose());
+      }
+    }
+
+    const spawnedMeshes: InstancedMesh[] = [];
+    const attachNode =
+      surface === 'tree' && treeId !== undefined ? world.getTreeAttachNode(treeId, impactPoint.y) : null;
+    const inTun = world.getTunnelDarkness(impactPoint.x, impactPoint.z, impactPoint.y) > 0.35;
+
+    const placePos = _dmgLocalPos.copyFrom(impactPoint);
+    const placeNorm = _dmgLocalNorm.copyFrom(normal).normalize();
+    _dmgGrain.copyFrom(_UNIT_UP);
+
+    if (attachNode) {
+      attachNode.computeWorldMatrix(true);
+      attachNode.getWorldMatrix().invertToRef(_dmgInvMat);
+      Vector3.TransformCoordinatesToRef(impactPoint, _dmgInvMat, placePos);
+      Vector3.TransformNormalToRef(normal, _dmgInvMat, placeNorm);
+      if (placeNorm.lengthSquared() > 1e-6) placeNorm.normalize();
+      else placeNorm.set(0, 0, 1);
+      _dmgGrain.set(0, 1, 0);
+    } else if (Math.abs(placeNorm.y) > 0.86) {
+      const spin = Math.random() * Math.PI * 2;
+      _dmgGrain.set(Math.cos(spin), 0, Math.sin(spin));
+    } else {
+      const refl = shotDir.subtract(placeNorm.scale(Vector3.Dot(shotDir, placeNorm)));
+      if (refl.lengthSquared() > 0.04 && surface !== 'tree' && surface !== 'wood') {
+        _dmgGrain.copyFrom(refl).normalize();
+      } else {
+        _dmgGrain.set(0, 1, 0);
+      }
+    }
+
+    const baseQuat = new Quaternion();
+    buildAlignQuatFromYAndGrain(placeNorm, _dmgGrain, baseQuat);
+    const rotJitter =
+      surface === 'tree' ? (Math.random() - 0.5) * 0.24 : (Math.random() - 0.5) * 0.42;
+    baseQuat.multiplyInPlace(Quaternion.RotationAxis(_UNIT_UP, rotJitter));
+
+    let mainMaster: Mesh;
+    let mainOffset = 0.004;
+    if (surface === 'tree') {
+      mainMaster = treeWoundMaster;
+      mainOffset = 0.007;
+    } else if (surface === 'wood') {
+      mainMaster = woodHoleMaster;
+      mainOffset = 0.005;
+    } else if (surface === 'concrete') {
+      mainMaster = concreteSpallMaster;
+      mainOffset = 0.004;
+    } else if (surface === 'brick') {
+      mainMaster = brickSpallMaster;
+      mainOffset = 0.004;
+    } else if (surface === 'metal') {
+      mainMaster = metalPunctureMaster;
+      mainOffset = 0.005;
+    } else if (surface === 'sandbag') {
+      mainMaster = sandbagTearMaster;
+      mainOffset = 0.004;
+    } else {
+      mainMaster = mudCraterMaster;
+      mainOffset = 0.005;
+    }
+
+    const mainMesh = mainMaster.createInstance(`wd_${vfxSeq++}`);
+    mainMesh.isPickable = false;
+    mainMesh.receiveShadows = true;
+    mainMesh.position.copyFrom(placePos).addInPlace(placeNorm.scale(mainOffset));
+    mainMesh.rotationQuaternion = baseQuat.clone();
+    if (surface === 'tree') {
+      mainMesh.scaling.set(
+        cumulativeScale * (1.0 + clusterCount * 0.10),
+        1.0 + clusterCount * 0.14,
+        cumulativeScale * (0.95 + Math.random() * 0.30)
+      );
+    } else {
+      mainMesh.scaling.set(
+        cumulativeScale * (0.92 + Math.random() * 0.18),
+        1.0 + clusterCount * 0.12,
+        cumulativeScale * (0.92 + Math.random() * 0.18)
+      );
+    }
+    if (attachNode) mainMesh.parent = attachNode;
+    if (inTun) world.setOutdoorLightsExcluded([mainMesh], true);
+    spawnedMeshes.push(mainMesh);
+
+    if (surface === 'tree' || surface === 'wood') {
+      const tuftCount = surface === 'tree' ? 3 + Math.min(2, clusterCount) : 2;
+      const spreadX = surface === 'tree' ? 0.032 * cumulativeScale : 0.028 * cumulativeScale;
+      const spreadZ = surface === 'tree' ? 0.068 * cumulativeScale : 0.036 * cumulativeScale;
+      for (let ti = 0; ti < tuftCount; ti++) {
+        const tuft = treeFiberTuftMaster.createInstance(`wdF_${vfxSeq++}`);
+        tuft.isPickable = false;
+        tuft.receiveShadows = true;
+        const sideSign = ti % 2 === 0 ? 1 : -1;
+        const localOff = new Vector3(
+          (Math.random() - 0.5) * spreadX,
+          0.012,
+          sideSign * (0.35 + Math.random() * 0.65) * spreadZ
+        );
+        const worldOff = new Vector3();
+        localOff.rotateByQuaternionToRef(baseQuat, worldOff);
+        tuft.position.copyFrom(placePos).addInPlace(worldOff);
+
+        const tuftTilt = Quaternion.RotationYawPitchRoll(
+          (Math.random() - 0.5) * 0.4,
+          sideSign * (0.55 + Math.random() * 0.45),
+          (Math.random() - 0.5) * 0.5
+        );
+        tuft.rotationQuaternion = baseQuat.multiply(tuftTilt);
+        tuft.scaling.set(
+          0.85 + Math.random() * 0.5,
+          (0.75 + Math.random() * 0.65) * Math.min(1.5, cumulativeScale),
+          0.85 + Math.random() * 0.5
+        );
+        if (attachNode) tuft.parent = attachNode;
+        if (inTun) world.setOutdoorLightsExcluded([tuft], true);
+        spawnedMeshes.push(tuft);
+      }
+    }
+
+    if (surface === 'concrete' && (clusterCount >= 1 || hitPower >= 1.1) && Math.random() < 0.55) {
+      const rebar = concreteRebarMaster.createInstance(`wdR_${vfxSeq++}`);
+      rebar.isPickable = false;
+      rebar.receiveShadows = true;
+      rebar.position.copyFrom(placePos).addInPlace(placeNorm.scale(0.003));
+      const tilt = Quaternion.RotationYawPitchRoll(
+        Math.random() * Math.PI,
+        Math.PI * 0.5 + (Math.random() - 0.5) * 0.25,
+        (Math.random() - 0.5) * 0.4
+      );
+      rebar.rotationQuaternion = baseQuat.multiply(tilt);
+      rebar.scaling.setAll(Math.min(1.4, cumulativeScale));
+      if (inTun) world.setOutdoorLightsExcluded([rebar], true);
+      spawnedMeshes.push(rebar);
+    }
+
+    worldDamages.push({
+      meshes: spawnedMeshes,
+      inTunnel: inTun,
+    });
+  };
 
   let vfxSeq = 0;
   const activeTracers: ActiveTracer[] = [];
@@ -9183,6 +10014,20 @@ export function createSoldierSystem(
       c.mesh.dispose();
     }
     physicalCasings.length = 0;
+    for (const wd of worldDamages) {
+      const live = wd.meshes.filter((m) => !m.isDisposed());
+      if (wd.inTunnel && live.length > 0) world.setOutdoorLightsExcluded(live, false);
+      live.forEach((m) => m.dispose());
+    }
+    worldDamages.length = 0;
+    hitClusterSpots.length = 0;
+    for (const d of activeWorldDebris) {
+      if (!d.mesh.isDisposed()) {
+        if (d.inTunnel) world.setOutdoorLightsExcluded([d.mesh], false);
+        d.mesh.dispose();
+      }
+    }
+    activeWorldDebris.length = 0;
     severedLimbNodes.length = 0;
     goreGroundSpots.length = 0;
     activeGoreChunks.length = 0;
@@ -9880,6 +10725,7 @@ export function createSoldierSystem(
     let bestWall: { nx: number; nz: number } | null = null;
 
     for (const box of world.colliders) {
+      if (box.disabled) continue;
       if (npc.y + 0.24 >= box.maxY || npc.y + 1.35 <= box.minY) continue;
       const cx = Math.max(box.minX, Math.min(npc.x, box.maxX));
       const cz = Math.max(box.minZ, Math.min(npc.z, box.maxZ));
@@ -10332,7 +11178,9 @@ export function createSoldierSystem(
         : muzzleWorldPos.clone();
 
     const maxRange = 20000;
-    const worldHitDist = world.raycast(rayOrigin, shotDir, maxRange);
+    const playerWorldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
+    const hasWorldHit = world.raycastSurface(rayOrigin, shotDir, maxRange, playerWorldHit);
+    const worldHitDist = hasWorldHit ? playerWorldHit.dist : null;
     let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
     let hitNpc: NpcSoldier | null = null;
     let hitZone: HitZone = 'torso';
@@ -10596,8 +11444,18 @@ export function createSoldierSystem(
       hd.settled = false;
       hitDroppedHelmetNpc.settledDead = false;
     } else if (worldHitDist !== null) {
-      spawnImpactBurst(impactPoint, false);
-      audio.playBulletImpact(false, false, closestDist);
+      spawnPermanentWorldDamage(
+        impactPoint,
+        playerWorldHit.normal,
+        playerWorldHit.surface,
+        shotDir,
+        playerWorldHit.treeId,
+        isAk ? 1.15 : 0.88
+      );
+      if (playerWorldHit.surface === 'tree' && playerWorldHit.treeId !== undefined) {
+        world.applyTreeBulletDamage(playerWorldHit.treeId, impactPoint, shotDir, isAk ? 22 : 13);
+      }
+      audio.playMaterialImpact(playerWorldHit.surface, closestDist);
     }
   };
 
@@ -10647,7 +11505,9 @@ export function createSoldierSystem(
     ).normalize();
 
     const maxRange = 2000;
-    const worldHitDist = world.raycast(muzzlePos, shotDir, maxRange);
+    const npcWorldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
+    const hasNpcWorldHit = world.raycastSurface(muzzlePos, shotDir, maxRange, npcWorldHit);
+    const worldHitDist = hasNpcWorldHit ? npcWorldHit.dist : null;
     let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
 
     let hitNpc: NpcSoldier | null = null;
@@ -10702,7 +11562,25 @@ export function createSoldierSystem(
     if (hitNpc) {
       applyBulletDamageToNpc(hitNpc, 'torso', npcDmg, impactPoint, shooter.x, shooter.z, false);
     } else if (worldHitDist !== null) {
-      spawnImpactBurst(impactPoint, false);
+      spawnPermanentWorldDamage(
+        impactPoint,
+        npcWorldHit.normal,
+        npcWorldHit.surface,
+        shotDir,
+        npcWorldHit.treeId,
+        isAk ? 1.0 : 0.78
+      );
+      if (npcWorldHit.surface === 'tree' && npcWorldHit.treeId !== undefined) {
+        world.applyTreeBulletDamage(npcWorldHit.treeId, impactPoint, shotDir, isAk ? 16 : 10);
+      }
+      const impactDist = Math.hypot(
+        impactPoint.x - playerState.x,
+        impactPoint.y - (playerState.y + 1.15),
+        impactPoint.z - playerState.z
+      );
+      if (impactDist < 35) {
+        audio.playMaterialImpact(npcWorldHit.surface, impactDist);
+      }
     }
   };
 
@@ -10741,6 +11619,19 @@ export function createSoldierSystem(
         goreGloveMat,
         goreBootMat,
         brassMat,
+        treeWoundMat,
+        woodHoleMat,
+        concreteSpallMat,
+        brickSpallMat,
+        metalPunctureMat,
+        mudCraterMat,
+        sandbagTearMat,
+        rawSplinterMat,
+        rawBarkFlakeMat,
+        rawConcreteChunkMat,
+        rawBrickChipMat,
+        rawDirtClodMat,
+        rawRebarMat,
       ].forEach((mat) => {
         mat.maxSimultaneousLights = targetLights;
       });
@@ -11239,6 +12130,96 @@ export function createSoldierSystem(
         if (inTun !== c.inTunnel) {
           c.inTunnel = inTun;
           world.setOutdoorLightsExcluded([c.mesh], inTun);
+        }
+      }
+
+      // Physical gravity + floor/wall bounce + ground settling for chipped concrete, bricks, wood splinters, bark & dirt clods
+      for (let i = 0; i < activeWorldDebris.length; i++) {
+        const d = activeWorldDebris[i];
+        if (d.settled) continue;
+        d.age += clampedDt;
+        d.vel.y -= 9.81 * clampedDt;
+        _dmgDebrisStepVec.copyFrom(d.vel).scaleInPlace(clampedDt);
+        const stepLen = _dmgDebrisStepVec.length();
+        if (stepLen > 1e-5) {
+          _dmgDebrisStepVec.scaleToRef(1 / stepLen, _dmgDebrisStepDir);
+          if (world.raycastSurface(d.pos, _dmgDebrisStepDir, stepLen + d.radius, _debrisHit)) {
+            const travel = Math.max(0, _debrisHit.dist - d.radius);
+            d.pos.addInPlace(_dmgDebrisStepDir.scale(travel));
+            d.pos.addInPlace(_debrisHit.normal.scale(0.002));
+            const vn = Vector3.Dot(d.vel, _debrisHit.normal);
+            if (vn < 0) {
+              const nScale = (1 + d.restitution) * vn;
+              d.vel.x = d.vel.x * 0.56 - _debrisHit.normal.x * (nScale - vn * 0.44);
+              d.vel.y = d.vel.y * 0.56 - _debrisHit.normal.y * (nScale - vn * 0.44);
+              d.vel.z = d.vel.z * 0.56 - _debrisHit.normal.z * (nScale - vn * 0.44);
+              d.angVel.scaleInPlace(0.5);
+              d.bounces += 1;
+            }
+          } else {
+            d.pos.addInPlace(_dmgDebrisStepVec);
+          }
+        }
+        world.getFloorSurface(d.pos.x, d.pos.z, d.pos.y + 0.04, _debrisFloor);
+        const minY = _debrisFloor.y + d.radius * 0.65;
+        if (d.pos.y <= minY + 0.002) {
+          d.pos.y = minY;
+          if (d.vel.y < -0.55 && d.bounces < 3) {
+            d.vel.y = -d.vel.y * d.restitution;
+            d.vel.x *= 0.52;
+            d.vel.z *= 0.52;
+            d.angVel.scaleInPlace(0.5);
+            d.bounces += 1;
+          } else {
+            d.vel.scaleInPlace(Math.exp(-14 * clampedDt));
+            d.vel.y = 0;
+            d.angVel.scaleInPlace(Math.exp(-12 * clampedDt));
+            if (d.vel.lengthSquared() < 0.015 || d.age > 3.5) {
+              d.settled = true;
+            }
+          }
+        } else if (d.age > 5.0) {
+          d.settled = true;
+        }
+        if (d.mesh.rotationQuaternion) {
+          Quaternion.RotationYawPitchRollToRef(
+            d.angVel.y * clampedDt,
+            d.angVel.x * clampedDt,
+            d.angVel.z * clampedDt,
+            _dmgDebrisDeltaQ
+          );
+          d.mesh.rotationQuaternion.multiplyInPlace(_dmgDebrisDeltaQ);
+        }
+        d.mesh.position.copyFrom(d.pos);
+        const inTun = world.getTunnelDarkness(d.pos.x, d.pos.z, d.pos.y) > 0.35;
+        if (inTun !== d.inTunnel) {
+          d.inTunnel = inTun;
+          world.setOutdoorLightsExcluded([d.mesh], inTun);
+        }
+      }
+
+      // Consume tree creak & earth-slam events from TrenchWorld to play spatial audio & spawn splinter/mud shockwaves
+      const treeEvents: TreeCrashEvent[] = world.consumeTreeEvents();
+      for (let ei = 0; ei < treeEvents.length; ei++) {
+        const ev = treeEvents[ei];
+        const eventOrigin = new Vector3(ev.x, ev.y, ev.z);
+        const distM = Vector3.Distance(camera.position, eventOrigin);
+        if (ev.kind === 'creak') {
+          audio.playTreeCreakCrack(distM);
+          spawnFlyingSurfaceDebris(eventOrigin, _UNIT_UP, 'tree', 6, 0.85);
+        } else {
+          audio.playTreeCrash(distM);
+          const impactNorm = new Vector3(0, 1, 0);
+          const steps = 3;
+          for (let s = 1; s <= steps; s++) {
+            const distAlong = (s / (steps + 0.3)) * Math.max(2.5, ev.length);
+            const sx = ev.x + ev.dirX * distAlong;
+            const sz = ev.z + ev.dirZ * distAlong;
+            const sy = world.getGroundHeight(sx, sz) + 0.14;
+            const pt = new Vector3(sx, sy, sz);
+            spawnImpactBurst(pt, false, 1.5);
+            spawnFlyingSurfaceDebris(pt, impactNorm, s === 1 ? 'tree' : 'mud', 3, 1.05);
+          }
         }
       }
 
@@ -13962,6 +14943,37 @@ export function createSoldierSystem(
         c.mesh.dispose();
       }
       physicalCasings.length = 0;
+      treeWoundMaster.dispose();
+      woodHoleMaster.dispose();
+      concreteSpallMaster.dispose();
+      brickSpallMaster.dispose();
+      metalPunctureMaster.dispose();
+      mudCraterMaster.dispose();
+      sandbagTearMaster.dispose();
+      treeFiberTuftMaster.dispose();
+      concreteRebarMaster.dispose();
+      dirtClodMaster.dispose();
+      concreteChunkMaster.dispose();
+      brickChipMaster.dispose();
+      woodSplinterMaster.dispose();
+      barkFlakeMaster.dispose();
+      treeWoundMat.dispose();
+      woodHoleMat.dispose();
+      concreteSpallMat.dispose();
+      brickSpallMat.dispose();
+      metalPunctureMat.dispose();
+      mudCraterMat.dispose();
+      sandbagTearMat.dispose();
+      rawSplinterMat.dispose();
+      rawBarkFlakeMat.dispose();
+      rawConcreteChunkMat.dispose();
+      rawBrickChipMat.dispose();
+      rawDirtClodMat.dispose();
+      rawRebarMat.dispose();
+      for (const tex of worldDamageTextures) {
+        tex.dispose();
+      }
+      worldDamageTextures.length = 0;
       droppedMagMats.forEach((mat) => mat.dispose());
       droppedMagMats.clear();
       microTex.fabricBump.dispose();
