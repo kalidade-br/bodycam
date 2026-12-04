@@ -23,6 +23,8 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uCamMaxZ;
   uniform float uQualityLevel;
   uniform vec2 uTexelSize;
+  uniform float uMenuBlur;
+  uniform vec4 uTabletBounds;
 
   // Up to 8 oriented rectangular eye-censor bars:
   // uBlurSegK  = vec4(u1, v1, u2, v2) endpoints across enemy eye line
@@ -192,6 +194,41 @@ const BODYCAM_FRAGMENT_SHADER = `
     float b = texture2D(textureSampler, uvB).b;
     vec3 color = vec3(r, g, b);
 
+    // 1b. Optical Focus Bokeh when operator raises tactical tablet menu in front of bodycam
+    if (uMenuBlur > 0.01) {
+      float bgMask = uMenuBlur;
+      #ifdef HAS_DEPTH
+        bgMask *= smoothstep(0.44, 0.96, depthM);
+      #else
+        vec2 boxCenter = (uTabletBounds.xy + uTabletBounds.zw) * 0.5;
+        vec2 boxHalf = max(vec2(0.05), (uTabletBounds.zw - uTabletBounds.xy) * 0.5 + vec2(0.06, 0.08));
+        vec2 rel = abs(vUV - boxCenter) - boxHalf;
+        float outsideDist = length(max(rel, vec2(0.0)));
+        bgMask *= smoothstep(0.0, 0.08, outsideDist);
+      #endif
+      if (bgMask > 0.01) {
+        vec2 blurRad = vec2(uTexelSize.x * 13.5, uTexelSize.y * 13.5) * bgMask;
+        vec3 bokehSum = color;
+        float wSum = 1.0;
+        for (int i = 0; i < 12; i++) {
+          float fi = float(i);
+          float ang = fi * 2.3999632;
+          float rad = sqrt((fi + 0.5) / 12.0);
+          vec2 tapOffset = vec2(cos(ang), sin(ang)) * rad * blurRad;
+          vec2 tapUV = clamp(baseUV + tapOffset, 0.002, 0.998);
+          float tapWeight = 1.0;
+          #ifdef HAS_DEPTH
+            float tapDepth = clamp(texture2D(uDepthSampler, tapUV).r, 0.0, 1.0) * uCamMaxZ;
+            tapWeight = smoothstep(0.42, 0.72, tapDepth);
+          #endif
+          bokehSum += texture2D(textureSampler, tapUV).rgb * tapWeight;
+          wSum += tapWeight;
+        }
+        color = bokehSum / max(1.0, wSum);
+        color *= 1.0 - 0.24 * bgMask;
+      }
+    }
+
     // 2. Graphics Quality & DLSS 5 Neural-style RCAS Edge Reconstruction + Filmic Bloom
     vec2 step1 = uTexelSize * 1.05;
     vec2 step2 = uTexelSize * 5.2;
@@ -354,7 +391,9 @@ export interface BodycamPostProcessHandle {
     config: OpticsConfig,
     faceBlurs?: FaceBlurBox[],
     damageAmount?: number,
-    suppressionAmount?: number
+    suppressionAmount?: number,
+    menuBlurAmount?: number,
+    tabletBounds?: [number, number, number, number]
   ) => void;
   dispose: () => void;
 }
@@ -375,6 +414,8 @@ export function createBodycamPostProcess(
   let currentImpact = 0;
   let currentDamage = 0;
   let currentSuppression = 0;
+  let currentMenuBlur = 0;
+  let currentTabletBounds: [number, number, number, number] = [0.28, 0.20, 0.72, 0.80];
   let activeConfig = initialConfig;
   let activeBlurs: FaceBlurBox[] = [];
 
@@ -432,6 +473,8 @@ export function createBodycamPostProcess(
       'uCamMaxZ',
       'uQualityLevel',
       'uTexelSize',
+      'uMenuBlur',
+      'uTabletBounds',
       ...BLUR_SEG_UNIFORMS,
       ...BLUR_META_UNIFORMS,
     ],
@@ -470,6 +513,14 @@ export function createBodycamPostProcess(
     effect.setFloat('uCamMaxZ', Math.max(10, camera.maxZ || 320));
     effect.setFloat('uQualityLevel', qualityToNum(activeConfig.graphicsQuality));
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
+    effect.setFloat('uMenuBlur', currentMenuBlur);
+    effect.setFloat4(
+      'uTabletBounds',
+      currentTabletBounds[0],
+      currentTabletBounds[1],
+      currentTabletBounds[2],
+      currentTabletBounds[3]
+    );
 
     for (let i = 0; i < uploadLimit; i++) {
       const b = activeBlurs[i] ?? EMPTY_BLUR;
@@ -490,12 +541,18 @@ export function createBodycamPostProcess(
       config: OpticsConfig,
       faceBlurs?: FaceBlurBox[],
       damageAmount = 0,
-      suppressionAmount = 0
+      suppressionAmount = 0,
+      menuBlurAmount = 0,
+      tabletBounds?: [number, number, number, number]
     ) {
       currentTime = timeSec;
       currentImpact = impactAmount;
       currentDamage = damageAmount;
       currentSuppression = suppressionAmount;
+      currentMenuBlur = Math.max(0, Math.min(1, menuBlurAmount));
+      if (tabletBounds) {
+        currentTabletBounds = tabletBounds;
+      }
       activeConfig = config;
       const desiredSamples = targetSamples(config.graphicsQuality);
       if (desiredSamples !== lastSamples) {

@@ -4,6 +4,9 @@ export type WeaponId = 'ak' | 'glock';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
+export const TABLET_MODEL_URL = '/soldado/tablet.glb';
+export const TABLET_REMOTE_FALLBACK_URL = 'https://kalidade-br.github.io/bodycam/soldado/tablet.glb';
+
 export function resolvePublicAssetUrl(assetPath: string): string {
   const cleanRel = assetPath.replace(/^\/+/, '');
   const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '/');
@@ -73,6 +76,10 @@ export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra' | 'dlss5';
 
 export type ShadowQuality = 'off' | 'low' | 'high' | 'ultra';
 
+export type ScreenDisplayMode = 'normal' | 'square' | 'fullscreen';
+
+export type TacticalDeviceMode = 'flashlight' | 'laser';
+
 export interface OpticsConfig {
   fovDegrees: number;
   lensDistortion: number; // 0.0 to 0.55
@@ -88,6 +95,7 @@ export interface OpticsConfig {
   irNightMode: boolean;
   touchControls: boolean;
   selectedWeapon: WeaponId;
+  tacticalDevice: TacticalDeviceMode;
 }
 
 export const LOADING_SCREEN_IMAGE_URL =
@@ -106,8 +114,26 @@ export interface BootLoadProgress {
     enemies: AssetStageStatus;
     ak: AssetStageStatus;
     glock: AssetStageStatus;
+    tablet: AssetStageStatus;
     shaders: 'loading' | 'ready';
   };
+}
+
+export interface TabletScreenPoint {
+  x: number; // normalized 0..1 viewport X
+  y: number; // normalized 0..1 viewport Y
+}
+
+export interface TabletScreenProjection {
+  visible: boolean;
+  blend: number; // 0..1 raise progress
+  tl: TabletScreenPoint;
+  tr: TabletScreenPoint;
+  bl: TabletScreenPoint;
+  br: TabletScreenPoint;
+  fingerU: number;
+  fingerV: number;
+  fingerPress: number; // 0..1
 }
 
 export interface FaceBlurBox {
@@ -176,6 +202,7 @@ export type KeyAction =
   | 'leanRight'
   | 'reload'
   | 'flashlight'
+  | 'switchTacticalMode'
   | 'weaponPrimary'
   | 'weaponSecondary'
   | 'fire'
@@ -286,6 +313,7 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     leanRight: 'KeyE',
     reload: 'KeyR',
     flashlight: 'KeyF',
+    switchTacticalMode: 'KeyL',
     weaponPrimary: 'Digit1',
     weaponSecondary: 'Digit2',
     fire: 'Mouse0',
@@ -696,6 +724,7 @@ export function createDefaultOpticsConfig(): OpticsConfig {
     irNightMode: false,
     touchControls: isTouch,
     selectedWeapon: 'ak',
+    tacticalDevice: 'flashlight',
   };
 }
 

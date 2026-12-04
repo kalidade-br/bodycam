@@ -6,6 +6,8 @@ import {
   Crosshair,
   Flame,
   Flashlight,
+  Maximize,
+  Minimize,
   RotateCw,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -15,6 +17,8 @@ import {
   createDefaultHudLayout,
   type HudElementTransform,
   type HudLayoutConfig,
+  type ScreenDisplayMode,
+  type TacticalDeviceMode,
   type WeaponId,
 } from '../types/bodycam';
 
@@ -22,12 +26,16 @@ interface MobileControlsProps {
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
   isAiming: boolean;
   flashlightOn: boolean;
+  tacticalDevice: TacticalDeviceMode;
   isCrouching: boolean;
   isSprinting: boolean;
   selectedWeapon: WeaponId;
+  screenMode: ScreenDisplayMode;
   hudLayout?: HudLayoutConfig;
   onToggleWeapon: () => void;
+  onToggleTacticalDevice: () => void;
   onOpenMenu: () => void;
+  onToggleFullscreen: () => void;
 }
 
 const DEFAULT_LAYOUT = createDefaultHudLayout();
@@ -48,12 +56,16 @@ export const MobileControls = memo(function MobileControls({
   controllerRef,
   isAiming,
   flashlightOn,
+  tacticalDevice,
   isCrouching,
   isSprinting,
   selectedWeapon,
+  screenMode,
   hudLayout = DEFAULT_LAYOUT,
   onToggleWeapon,
+  onToggleTacticalDevice,
   onOpenMenu,
+  onToggleFullscreen,
 }: MobileControlsProps) {
   const stickRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
@@ -250,7 +262,7 @@ export const MobileControls = memo(function MobileControls({
         aria-label="Touch camera look area"
       />
 
-      {/* Top-Center Optics & Quick Weapon Switch Buttons */}
+      {/* Top-Center Optics, Fullscreen & Quick Weapon Switch Buttons */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
         className="pointer-events-auto fixed top-3 left-1/2 z-20 flex items-center gap-2 touch-none will-change-transform"
@@ -268,6 +280,24 @@ export const MobileControls = memo(function MobileControls({
         >
           <SlidersHorizontal className="w-4 h-4 text-amber-400" />
           <span className="hidden xs:inline">MENU</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleFullscreen}
+          aria-label={screenMode === 'fullscreen' ? 'Sair da Tela Cheia' : 'Abrir Tela Cheia'}
+          title={screenMode === 'fullscreen' ? 'Deixar Normal' : 'Abrir Tela Cheia'}
+          className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center rounded-lg border active:scale-95 transition-transform cursor-pointer ${
+            screenMode === 'fullscreen'
+              ? 'bg-amber-400/25 border-amber-400/60 text-amber-300'
+              : 'bg-black/72 border-white/15 text-zinc-100'
+          }`}
+        >
+          {screenMode === 'fullscreen' ? (
+            <Minimize className="w-4 h-4" />
+          ) : (
+            <Maximize className="w-4 h-4" />
+          )}
         </button>
 
         <button
@@ -355,23 +385,65 @@ export const MobileControls = memo(function MobileControls({
         <span className="text-[10px] font-mono font-bold tracking-wider">FIRE</span>
       </button>
 
-      {/* FLASHLIGHT */}
-      <button
-        type="button"
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          controllerRef.current?.toggleFlashlight();
-        }}
-        style={touchTransformStyle(hudLayout.touchFlashlight)}
-        aria-label="Toggle Flashlight"
-        className={`pointer-events-auto fixed bottom-[82px] sm:bottom-[94px] right-[164px] sm:right-[176px] z-20 min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center active:scale-95 transition-transform cursor-pointer touch-none will-change-transform ${
-          flashlightOn
-            ? 'bg-amber-400/32 border-amber-400 text-amber-300'
-            : 'bg-black/70 border-white/15 text-zinc-200'
-        }`}
+      {/* FLASHLIGHT / RED LASER CLUSTER */}
+      <div
+        style={touchTransformStyle(hudLayout.touchFlashlight, 'right center')}
+        className="pointer-events-auto fixed bottom-[82px] sm:bottom-[94px] right-[164px] sm:right-[176px] z-20 flex items-center gap-1.5 touch-none will-change-transform"
       >
-        <Flashlight className="w-4 h-4" />
-      </button>
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onToggleTacticalDevice();
+          }}
+          aria-label="Alternar entre Lanterna e Laser Vermelho"
+          className={`min-w-[48px] min-h-[44px] px-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none ${
+            tacticalDevice === 'laser'
+              ? 'bg-red-500/24 border-red-400/75 text-red-300'
+              : 'bg-amber-400/18 border-amber-400/60 text-amber-200'
+          }`}
+        >
+          {tacticalDevice === 'laser' ? (
+            <span className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.95)]" />
+          ) : (
+            <Flashlight className="w-3.5 h-3.5 text-amber-300" />
+          )}
+          <span className="text-[8px] font-mono font-bold tracking-wider">
+            {tacticalDevice === 'laser' ? 'LASER' : 'LUZ'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            controllerRef.current?.toggleFlashlight();
+          }}
+          aria-label={tacticalDevice === 'laser' ? 'Ligar ou Desligar Laser' : 'Ligar ou Desligar Lanterna'}
+          className={`min-w-[44px] min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none ${
+            flashlightOn
+              ? tacticalDevice === 'laser'
+                ? 'bg-red-500/35 border-red-400 text-red-200 shadow-[0_0_12px_rgba(239,68,68,0.35)]'
+                : 'bg-amber-400/32 border-amber-400 text-amber-300'
+              : 'bg-black/70 border-white/15 text-zinc-300'
+          }`}
+        >
+          {tacticalDevice === 'laser' ? (
+            <span
+              className={`w-3 h-3 rounded-full border ${
+                flashlightOn
+                  ? 'bg-red-500 border-red-200 shadow-[0_0_10px_#ef4444]'
+                  : 'bg-red-950/80 border-red-400/50'
+              }`}
+            />
+          ) : (
+            <Flashlight className="w-4 h-4" />
+          )}
+          <span className="text-[8px] font-mono font-semibold">
+            {flashlightOn ? 'ON' : 'OFF'}
+          </span>
+        </button>
+      </div>
 
       {/* ANALOG LEAN SLIDER */}
       <div

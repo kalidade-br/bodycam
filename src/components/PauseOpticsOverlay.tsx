@@ -4,6 +4,8 @@ import {
   Gamepad2,
   Keyboard,
   LayoutGrid,
+  Maximize,
+  Minimize,
   Monitor,
   Mouse,
   Move,
@@ -12,11 +14,12 @@ import {
   Sliders,
   Smartphone,
   Sparkles,
+  Square,
   Sun,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   createDefaultGamepadBindings,
   createDefaultHudLayout,
@@ -37,9 +40,15 @@ import {
   type LightingPreset,
   type OpticsConfig,
   type ResolutionPreset,
+  type ScreenDisplayMode,
   type SensitivityConfig,
   type ShadowQuality,
+  type TabletScreenProjection,
+  type TelemetryState,
 } from '../types/bodycam';
+
+const TABLET_LOGICAL_WIDTH = 720;
+const TABLET_LOGICAL_HEIGHT = 480;
 
 const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string; shortPx?: number }> = [
   { id: '240p', label: '240p', shortPx: 240 },
@@ -89,7 +98,8 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'leanLeft', label: 'Inclinar Esquerda' },
   { action: 'leanRight', label: 'Inclinar Direita' },
   { action: 'reload', label: 'Recarregar Arma' },
-  { action: 'flashlight', label: 'Lanterna Tática' },
+  { action: 'flashlight', label: 'Ligar Lanterna / Laser' },
+  { action: 'switchTacticalMode', label: 'Trocar Lanterna / Laser' },
   { action: 'weaponPrimary', label: 'Arma Primária (AK-74)' },
   { action: 'weaponSecondary', label: 'Arma Secundária (Glock)' },
 ];
@@ -143,7 +153,14 @@ type PauseTab = 'optics' | 'kbm' | 'gamepad' | 'hud';
 interface PauseOpticsOverlayProps {
   optics: OpticsConfig;
   controls: ControlSettings;
+  telemetry: TelemetryState;
   soldierLoadState: 'loading' | 'ready' | 'error';
+  screenMode: ScreenDisplayMode;
+  registerProjectionHandler: (handler: ((proj: TabletScreenProjection | null) => void) | null) => void;
+  onPointerTablet: (u: number, v: number, active: boolean) => void;
+  onTapTablet: (u: number, v: number, isAction?: boolean) => void;
+  onChangeScreenMode: (mode: ScreenDisplayMode) => void;
+  onToggleFullscreen: () => void;
   onChangeOptics: (next: OpticsConfig) => void;
   onChangeControls: (next: ControlSettings) => void;
   onOpenHudCustomizer: () => void;
@@ -158,6 +175,7 @@ const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
   { keys: 'Tela Dir.', action: 'Arraste para Olhar' },
   { keys: 'Crouch', action: 'Agachar / Deslizar' },
   { keys: '< LEAN >', action: 'Inclinar Analógico' },
+  { keys: 'LUZ / LASER', action: 'Trocar Lanterna / Laser' },
   { keys: 'AK / GLOCK', action: 'Trocar Arma' },
   { keys: 'Reload', action: 'Recarregar' },
   { keys: 'Jump', action: 'Pular / Escalar' },
@@ -173,10 +191,81 @@ interface LiveGamepadStatus {
   activeActions: Partial<Record<GamepadAction, boolean>>;
 }
 
+interface HomographyResult {
+  cssMatrix3d: string;
+  // Row-major inverse of the unit-square homography [u*w, v*w, w]^T = inv * [px, py, 1]^T
+  inv: [number, number, number, number, number, number, number, number, number];
+}
+
+function solveQuadHomography(
+  srcW: number,
+  srcH: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  x3: number,
+  y3: number
+): HomographyResult | null {
+  const dx1 = x1 - x3;
+  const dy1 = y1 - y3;
+  const dx2 = x2 - x3;
+  const dy2 = y2 - y3;
+  const sx = x0 - x1 + x3 - x2;
+  const sy = y0 - y1 + y3 - y2;
+  const det = dx1 * dy2 - dx2 * dy1;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-4) return null;
+
+  const g = (sx * dy2 - sy * dx2) / det;
+  const h = (dx1 * sy - dy1 * sx) / det;
+  const c = x0;
+  const f = y0;
+  const a = x1 - x0 + g * x1;
+  const b = x2 - x0 + h * x2;
+  const d = y1 - y0 + g * y1;
+  const e = y2 - y0 + h * y2;
+
+  const detM = a * (e - f * h) - b * (d - f * g) + c * (d * h - e * g);
+  if (!Number.isFinite(detM) || Math.abs(detM) < 1e-6) return null;
+
+  const invDet = 1 / detM;
+  const inv: [number, number, number, number, number, number, number, number, number] = [
+    (e - f * h) * invDet,
+    (c * h - b) * invDet,
+    (b * f - c * e) * invDet,
+    (f * g - d) * invDet,
+    (a - c * g) * invDet,
+    (c * d - a * f) * invDet,
+    (d * h - e * g) * invDet,
+    (b * g - a * h) * invDet,
+    (a * e - b * d) * invDet,
+  ];
+
+  const m11 = a / srcW;
+  const m12 = d / srcW;
+  const m14 = g / srcW;
+  const m21 = b / srcH;
+  const m22 = e / srcH;
+  const m24 = h / srcH;
+
+  const cssMatrix3d = `matrix3d(${m11.toFixed(6)}, ${m12.toFixed(6)}, 0, ${m14.toFixed(8)}, ${m21.toFixed(6)}, ${m22.toFixed(6)}, 0, ${m24.toFixed(8)}, 0, 0, 1, 0, ${c.toFixed(3)}, ${f.toFixed(3)}, 0, 1)`;
+
+  return { cssMatrix3d, inv };
+}
+
 export function PauseOpticsOverlay({
   optics,
   controls,
+  telemetry,
   soldierLoadState,
+  screenMode,
+  registerProjectionHandler,
+  onPointerTablet,
+  onTapTablet,
+  onChangeScreenMode,
+  onToggleFullscreen,
   onChangeOptics,
   onChangeControls,
   onOpenHudCustomizer,
@@ -199,6 +288,125 @@ export function PauseOpticsOverlay({
   const prevButtonsByPadRef = useRef<Record<number, boolean[]>>({});
   const baselineAxesByPadRef = useRef<Record<number, number[]>>({});
   const lastActivePadIdxRef = useRef<number>(0);
+
+  const stageHostRef = useRef<HTMLDivElement | null>(null);
+  const tabletScreenRef = useRef<HTMLDivElement | null>(null);
+  const fingerDotRef = useRef<HTMLDivElement | null>(null);
+  const fingerRippleRef = useRef<HTMLDivElement | null>(null);
+  const latestInvHomographyRef = useRef<HomographyResult['inv'] | null>(null);
+  const lastFingerUvRef = useRef<{ u: number; v: number }>({ u: 0.5, v: 0.5 });
+
+  const clientToTabletUv = useCallback((clientX: number, clientY: number): { u: number; v: number } => {
+    const host = stageHostRef.current;
+    const inv = latestInvHomographyRef.current;
+    if (host && inv) {
+      const rect = host.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const py = clientY - rect.top;
+      const uw = inv[0] * px + inv[1] * py + inv[2];
+      const vw = inv[3] * px + inv[4] * py + inv[5];
+      const ww = inv[6] * px + inv[7] * py + inv[8];
+      if (Math.abs(ww) > 1e-4) {
+        const u = Math.max(0, Math.min(1, uw / ww));
+        const v = Math.max(0, Math.min(1, vw / ww));
+        lastFingerUvRef.current = { u, v };
+        return { u, v };
+      }
+    }
+    return lastFingerUvRef.current;
+  }, []);
+
+  useEffect(() => {
+    const applyProjection = (proj: TabletScreenProjection | null) => {
+      const screenEl = tabletScreenRef.current;
+      const hostEl = stageHostRef.current;
+      if (!screenEl || !hostEl) return;
+
+      if (!proj || !proj.visible || proj.blend < 0.08) {
+        screenEl.style.opacity = '0';
+        screenEl.style.pointerEvents = 'none';
+        latestInvHomographyRef.current = null;
+        return;
+      }
+
+      const w = hostEl.clientWidth;
+      const h = hostEl.clientHeight;
+      if (w < 10 || h < 10) return;
+
+      const x0 = proj.tl.x * w;
+      const y0 = proj.tl.y * h;
+      const x1 = proj.tr.x * w;
+      const y1 = proj.tr.y * h;
+      const x2 = proj.bl.x * w;
+      const y2 = proj.bl.y * h;
+      const x3 = proj.br.x * w;
+      const y3 = proj.br.y * h;
+
+      const solved = solveQuadHomography(
+        TABLET_LOGICAL_WIDTH,
+        TABLET_LOGICAL_HEIGHT,
+        x0,
+        y0,
+        x1,
+        y1,
+        x2,
+        y2,
+        x3,
+        y3
+      );
+      if (!solved) {
+        screenEl.style.opacity = '0';
+        screenEl.style.pointerEvents = 'none';
+        return;
+      }
+
+      latestInvHomographyRef.current = solved.inv;
+      screenEl.style.transform = solved.cssMatrix3d;
+      const fadeOpacity = Math.max(0, Math.min(1, (proj.blend - 0.14) / 0.52));
+      screenEl.style.opacity = fadeOpacity.toFixed(3);
+      screenEl.style.pointerEvents = proj.blend > 0.42 ? 'auto' : 'none';
+
+      if (fingerDotRef.current) {
+        fingerDotRef.current.style.left = `${(proj.fingerU * 100).toFixed(2)}%`;
+        fingerDotRef.current.style.top = `${(proj.fingerV * 100).toFixed(2)}%`;
+        const press = proj.fingerPress;
+        const dotScale = 1 - press * 0.28;
+        fingerDotRef.current.style.transform = `translate(-50%, -50%) scale(${dotScale.toFixed(3)})`;
+        fingerDotRef.current.style.opacity = (0.35 + press * 0.55).toFixed(2);
+      }
+
+      if (fingerRippleRef.current) {
+        fingerRippleRef.current.style.left = `${(proj.fingerU * 100).toFixed(2)}%`;
+        fingerRippleRef.current.style.top = `${(proj.fingerV * 100).toFixed(2)}%`;
+        const press = proj.fingerPress;
+        const ringScale = 0.7 + (1 - press) * 1.45;
+        fingerRippleRef.current.style.transform = `translate(-50%, -50%) scale(${ringScale.toFixed(3)})`;
+        fingerRippleRef.current.style.opacity = press > 0.06 ? (press * 0.85).toFixed(2) : '0';
+      }
+    };
+
+    registerProjectionHandler(applyProjection);
+    return () => {
+      registerProjectionHandler(null);
+      latestInvHomographyRef.current = null;
+    };
+  }, [registerProjectionHandler]);
+
+  const handleTabletPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const { u, v } = clientToTabletUv(e.clientX, e.clientY);
+    onPointerTablet(u, v, true);
+  };
+
+  const handleTabletPointerDownCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const { u, v } = clientToTabletUv(e.clientX, e.clientY);
+    const target = e.target as HTMLElement | null;
+    const isAction = Boolean(target?.closest('button, select, input'));
+    onTapTablet(u, v, isAction);
+  };
+
+  const handleTabletPointerLeave = () => {
+    onPointerTablet(lastFingerUvRef.current.u, lastFingerUvRef.current.v, false);
+  };
 
   const updateField = <K extends keyof OpticsConfig>(key: K, value: OpticsConfig[K]) => {
     onChangeOptics({ ...optics, [key]: value });
@@ -355,7 +563,6 @@ export function PauseOpticsOverlay({
         }
 
         if (listeningGamepadAction && !capturedBinding) {
-          // 1. Check newly pressed button
           let justPressedBtn = -1;
           for (let b = 0; b < pressedMask.length; b++) {
             if (pressedMask[b] && !prevMask[b]) {
@@ -366,7 +573,6 @@ export function PauseOpticsOverlay({
           if (justPressedBtn !== -1) {
             capturedBinding = { kind: 'button', index: justPressedBtn };
           } else {
-            // 2. Check POV-Hat D-Pad axes (rest outside [-1.1, 1.1], e.g. ~3.29) OR normal/trigger axes
             const restAxes = baselineAxesByPadRef.current[pad.index] ?? axes;
             let hatAxis = -1;
             let hatValue = 0;
@@ -501,8 +707,9 @@ export function PauseOpticsOverlay({
       action: 'AK-74 / Glock 19 / Recarregar',
     },
     { keys: formatInputCode(kb.jump), action: 'Pular' },
-    { keys: formatInputCode(kb.flashlight), action: 'Lanterna Tática' },
-    { keys: 'Esc', action: 'Abrir Menu' },
+    { keys: formatInputCode(kb.flashlight), action: 'Ligar Lanterna / Laser' },
+    { keys: formatInputCode(kb.switchTacticalMode), action: 'Trocar Lanterna / Laser' },
+    { keys: 'Esc', action: 'Abrir Tablet' },
   ];
 
   const bindings = optics.touchControls ? TOUCH_BINDINGS : dynamicKeySummary;
@@ -529,252 +736,751 @@ export function PauseOpticsOverlay({
     onChangeControls({ ...controls, hudLayout: next });
   };
 
+  const hpPct = Math.max(0, Math.min(100, Math.round(telemetry.playerHp)));
+  const weaponLabel = optics.selectedWeapon === 'ak' ? 'AK-74' : 'GLOCK 19';
+  const headingStr = String(Math.round(((telemetry.headingDeg % 360) + 360) % 360)).padStart(3, '0');
+
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/45 backdrop-blur-xs p-3 sm:p-6">
-      <div className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto bg-zinc-950/92 border border-white/12 rounded-xl shadow-2xl text-zinc-100">
-        {/* Top Action Header + Tab Switcher */}
-        <div className="sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-md border-b border-white/10">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6 sm:py-4">
-            <div>
-              <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-white">
-                Frontline Trenches — Sector 09
-              </h1>
-              <p className="mt-0.5 text-xs sm:text-sm text-zinc-400">
-                12 hostis posicionados em trincheiras, cráteres, túneis e ruínas avançadas.
-              </p>
+    <div
+      ref={stageHostRef}
+      className="pointer-events-none absolute inset-0 z-20 overflow-hidden select-none"
+    >
+      <div
+        ref={tabletScreenRef}
+        onPointerMove={handleTabletPointerMove}
+        onPointerDownCapture={handleTabletPointerDownCapture}
+        onPointerLeave={handleTabletPointerLeave}
+        style={{
+          width: TABLET_LOGICAL_WIDTH,
+          height: TABLET_LOGICAL_HEIGHT,
+          transformOrigin: '0 0',
+          opacity: 0,
+          pointerEvents: 'none',
+        }}
+        className="absolute top-0 left-0 flex flex-col overflow-hidden rounded-[8px] bg-[#070a0f]/95 border border-cyan-300/20 text-zinc-100 shadow-[inset_0_0_26px_rgba(34,211,238,0.08)]"
+      >
+        {/* Rugged Tactical Tablet Top Mini-HUD ("hudzinho") + Quick Controls + Tabs */}
+        <div className="shrink-0 bg-[#0b1018]/96 border-b border-white/10">
+          {/* Compact Integrated Tactical Status Strip */}
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-white/8 bg-black/45">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-zinc-100 whitespace-nowrap">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+                TAC-TAB // S09
+              </span>
+
+              {/* Integrated Live Operator Mini-HUD */}
+              <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                <div className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-white/5 border border-white/10">
+                  <span className={hpPct <= 35 ? 'text-red-400 font-semibold' : 'text-emerald-300 font-semibold'}>
+                    HP {hpPct}
+                  </span>
+                  <div className="w-8 h-1 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full ${hpPct <= 35 ? 'bg-red-500' : 'bg-emerald-400'}`}
+                      style={{ width: `${hpPct}%` }}
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateField('selectedWeapon', optics.selectedWeapon === 'ak' ? 'glock' : 'ak')
+                  }
+                  title="Trocar Arma"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-zinc-100 cursor-pointer whitespace-nowrap"
+                >
+                  <span className="text-amber-300 font-semibold">{weaponLabel}</span>
+                  <span className="text-zinc-300 tabular-nums">
+                    {telemetry.ammo}/{telemetry.maxAmmo}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateField(
+                      'tacticalDevice',
+                      optics.tacticalDevice === 'flashlight' ? 'laser' : 'flashlight'
+                    )
+                  }
+                  title="Alternar Lanterna / Laser"
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer whitespace-nowrap ${
+                    optics.tacticalDevice === 'laser'
+                      ? 'bg-red-500/20 border-red-400/50 text-red-300'
+                      : 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      optics.tacticalDevice === 'laser' ? 'bg-red-500' : 'bg-amber-300'
+                    }`}
+                  />
+                  {optics.tacticalDevice === 'laser' ? 'LASER' : 'LUZ'}
+                </button>
+
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-zinc-300 tabular-nums whitespace-nowrap">
+                  {headingStr}° · {telemetry.enemiesRemaining} HOSTIS
+                </span>
+              </div>
             </div>
 
-            <div className="flex items-center gap-2.5 shrink-0 w-full sm:w-auto">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onToggleFullscreen}
+                aria-label={screenMode === 'fullscreen' ? 'Sair da Tela Cheia' : 'Abrir Tela Cheia'}
+                title={screenMode === 'fullscreen' ? 'Normal' : 'Tela Cheia'}
+                className={`inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                  screenMode === 'fullscreen'
+                    ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
+                    : 'text-zinc-200 bg-white/6 hover:bg-white/12 border-white/10'
+                }`}
+              >
+                {screenMode === 'fullscreen' ? (
+                  <Minimize className="w-3 h-3" />
+                ) : (
+                  <Maximize className="w-3 h-3" />
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={onResetPosition}
-                className="inline-flex items-center justify-center gap-2 px-3.5 py-2.5 min-h-[42px] text-xs sm:text-sm font-medium text-zinc-200 bg-white/6 hover:bg-white/12 border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                title="Reiniciar Missão"
+                className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium text-zinc-200 bg-white/6 hover:bg-white/12 border border-white/10 rounded transition-colors cursor-pointer whitespace-nowrap"
               >
-                <RotateCcw className="w-4 h-4" />
+                <RotateCcw className="w-3 h-3" />
                 Reset
               </button>
+
               <button
                 type="button"
                 onClick={onEnterView}
-                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[42px] text-xs sm:text-sm font-semibold text-zinc-950 bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1 px-2.5 py-1 text-[10px] font-bold tracking-wide text-zinc-950 bg-amber-400 hover:bg-amber-300 rounded transition-colors cursor-pointer whitespace-nowrap"
               >
-                Enter Bodycam View
+                ENTRAR BODYCAM
               </button>
             </div>
           </div>
 
           {/* Navigation Tabs */}
-          <div className="px-4 sm:px-6 pb-3 flex items-center gap-1.5 overflow-x-auto">
+          <div className="px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto">
             <button
               type="button"
               onClick={() => setActiveTab('optics')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'optics'
                   ? 'bg-amber-400 text-zinc-950 font-semibold'
                   : 'bg-white/5 text-zinc-300 hover:bg-white/10'
               }`}
             >
-              <Sliders className="w-3.5 h-3.5" />
+              <Sliders className="w-3 h-3" />
               Geral &amp; Gráficos
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('kbm')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'kbm'
                   ? 'bg-amber-400 text-zinc-950 font-semibold'
                   : 'bg-white/5 text-zinc-300 hover:bg-white/10'
               }`}
             >
-              <Keyboard className="w-3.5 h-3.5" />
+              <Keyboard className="w-3 h-3" />
               Teclado, Mouse &amp; Sensibilidade
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('gamepad')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'gamepad'
                   ? 'bg-amber-400 text-zinc-950 font-semibold'
                   : 'bg-white/5 text-zinc-300 hover:bg-white/10'
               }`}
             >
-              <Gamepad2 className="w-3.5 h-3.5" />
-              Controle USB (Gamepad)
+              <Gamepad2 className="w-3 h-3" />
+              Controle USB
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('hud')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 activeTab === 'hud'
                   ? 'bg-amber-400 text-zinc-950 font-semibold'
                   : 'bg-white/5 text-zinc-300 hover:bg-white/10'
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              Customizar HUD
+              <LayoutGrid className="w-3 h-3" />
+              HUD
             </button>
           </div>
         </div>
 
-        {/* TAB 1: OPTICS & WORLD */}
-        {activeTab === 'optics' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
-            {/* Left Column: Weapon Selector, Controls & Environment */}
-            <div className="lg:col-span-5 p-4 sm:p-6 flex flex-col justify-between gap-4">
-              <div>
-                <div className="flex items-center justify-between gap-2 mb-2.5">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-                    <Shield className="w-4 h-4 text-amber-400" />
-                    <span>Arma Principal</span>
+        {/* Scrollable Tablet Viewport */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-pan-y">
+          {/* TAB 1: OPTICS & WORLD */}
+          {activeTab === 'optics' && (
+            <div className="grid grid-cols-12 divide-x divide-white/10">
+              {/* Left Column: Weapon Selector, Tactical Device, Bindings & Lighting */}
+              <div className="col-span-5 p-3 flex flex-col justify-between gap-3">
+                <div>
+                  <div className="flex items-center justify-between gap-1.5 mb-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                      <Shield className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Arma Principal</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+                      <span>
+                        {soldierLoadState === 'loading'
+                          ? 'Carregando...'
+                          : soldierLoadState === 'ready'
+                            ? '3D OK'
+                            : 'Erro'}
+                      </span>
+                      {soldierLoadState === 'error' && onRetryModels && (
+                        <button
+                          type="button"
+                          onClick={onRetryModels}
+                          className="px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-300 hover:bg-amber-400/30 cursor-pointer"
+                        >
+                          Recarregar
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
-                    <span>
-                      {soldierLoadState === 'loading'
-                        ? 'Carregando 3D...'
-                        : soldierLoadState === 'ready'
-                          ? 'Modelos prontos'
-                          : 'Erro ao carregar'}
-                    </span>
-                    {soldierLoadState === 'error' && onRetryModels && (
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {WEAPON_PROFILES.map((wp) => {
+                      const active = optics.selectedWeapon === wp.id;
+                      return (
+                        <button
+                          key={wp.id}
+                          type="button"
+                          onClick={() => updateField('selectedWeapon', wp.id)}
+                          className={`min-h-[38px] px-2 py-1.5 rounded-md border text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                              : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          {wp.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="mt-2.5 pt-2.5 border-t border-white/10">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300 mb-1.5">
+                      <span>Acessório Tático</span>
+                      <span className="font-mono text-[10px] text-zinc-400">
+                        {optics.tacticalDevice === 'laser' ? 'Laser Vermelho' : 'Lanterna Tática'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
                       <button
                         type="button"
-                        onClick={onRetryModels}
-                        className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-300 hover:bg-amber-400/30 cursor-pointer transition-colors"
-                      >
-                        Recarregar
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {WEAPON_PROFILES.map((wp) => {
-                    const active = optics.selectedWeapon === wp.id;
-                    return (
-                      <button
-                        key={wp.id}
-                        type="button"
-                        onClick={() => updateField('selectedWeapon', wp.id)}
-                        className={`min-h-[48px] px-3 py-2.5 rounded-lg border text-xs font-mono font-semibold transition-colors cursor-pointer ${
-                          active
+                        onClick={() => updateField('tacticalDevice', 'flashlight')}
+                        className={`min-h-[34px] px-2 py-1.5 rounded-md border text-[11px] font-mono font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                          optics.tacticalDevice === 'flashlight'
                             ? 'bg-amber-400 text-zinc-950 border-amber-300'
                             : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
                         }`}
                       >
-                        {wp.name}
+                        <Flashlight className="w-3 h-3" />
+                        Lanterna
                       </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-3.5 border-t border-white/10">
-                <div className="flex items-center justify-between mb-2.5">
-                  <h2 className="text-sm font-semibold text-zinc-200">
-                    {optics.touchControls ? 'Controles Touch' : 'Teclas Configuradas'}
-                  </h2>
-                  {!optics.touchControls && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('kbm')}
-                      className="text-[11px] text-amber-400 hover:text-amber-300 cursor-pointer"
-                    >
-                      Editar teclas
-                    </button>
-                  )}
-                </div>
-                <dl className="space-y-2 text-xs sm:text-sm">
-                  {bindings.map((item) => (
-                    <div key={item.action} className="flex items-center justify-between gap-3">
-                      <dt className="text-zinc-400">{item.action}</dt>
-                      <dd className="font-mono text-[11px] sm:text-xs text-zinc-100 bg-white/6 border border-white/10 px-2.5 py-1 rounded whitespace-nowrap">
-                        {item.keys}
-                      </dd>
+                      <button
+                        type="button"
+                        onClick={() => updateField('tacticalDevice', 'laser')}
+                        className={`min-h-[34px] px-2 py-1.5 rounded-md border text-[11px] font-mono font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                          optics.tacticalDevice === 'laser'
+                            ? 'bg-red-500 text-white border-red-400'
+                            : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            optics.tacticalDevice === 'laser'
+                              ? 'bg-white shadow-[0_0_6px_#fff]'
+                              : 'bg-red-500'
+                          }`}
+                        />
+                        Laser
+                      </button>
                     </div>
-                  ))}
-                </dl>
+                  </div>
+                </div>
+
+                <div className="pt-2.5 border-t border-white/10">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <h2 className="text-[11px] font-semibold text-zinc-200">
+                      {optics.touchControls ? 'Controles Touch' : 'Teclas Configuradas'}
+                    </h2>
+                    {!optics.touchControls && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('kbm')}
+                        className="text-[10px] text-amber-400 hover:text-amber-300 cursor-pointer"
+                      >
+                        Editar teclas
+                      </button>
+                    )}
+                  </div>
+                  <dl className="space-y-1 text-[10px]">
+                    {bindings.map((item) => (
+                      <div key={item.action} className="flex items-center justify-between gap-2">
+                        <dt className="text-zinc-400 truncate">{item.action}</dt>
+                        <dd className="font-mono text-[10px] text-zinc-100 bg-white/6 border border-white/10 px-1.5 py-0.5 rounded whitespace-nowrap shrink-0">
+                          {item.keys}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+
+                <div className="pt-2.5 border-t border-white/10">
+                  <div className="text-[11px] font-semibold text-zinc-200 mb-1.5">
+                    Iluminação do Campo
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                    {(
+                      [
+                        { id: 'overcast', label: 'Overcast' },
+                        { id: 'dusk', label: 'Dusk' },
+                        { id: 'night', label: 'Night Ops' },
+                      ] as Array<{ id: LightingPreset; label: string }>
+                    ).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => updateField('lightingPreset', preset.id)}
+                        className={`min-h-[32px] py-1 px-1 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                          optics.lightingPreset === preset.id
+                            ? 'bg-amber-400 text-zinc-950 font-semibold'
+                            : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
 
-              <div className="pt-4 border-t border-white/10">
-                <div className="text-sm font-semibold text-zinc-200 mb-2.5">
-                  Yard Lighting
-                </div>
-                <div className="grid grid-cols-3 gap-1.5 p-1 bg-white/5 rounded-lg border border-white/8">
-                  {(
-                    [
-                      { id: 'overcast', label: 'Overcast' },
-                      { id: 'dusk', label: 'Dusk' },
-                      { id: 'night', label: 'Night Ops' },
-                    ] as Array<{ id: LightingPreset; label: string }>
-                  ).map((preset) => (
+              {/* Right Column: Mobile Touch Sensitivity & Graphics / Screen Mode */}
+              <div className="col-span-7 p-3 space-y-3.5">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                      <Smartphone className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Sensibilidade Mobile (Touch)</span>
+                    </div>
                     <button
-                      key={preset.id}
                       type="button"
-                      onClick={() => updateField('lightingPreset', preset.id)}
-                      className={`min-h-[40px] py-2 px-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                        optics.lightingPreset === preset.id
-                          ? 'bg-amber-400 text-zinc-950 font-semibold'
-                          : 'text-zinc-300 hover:text-white hover:bg-white/5'
-                      }`}
+                      onClick={() => {
+                        const def = createDefaultSensitivityConfig();
+                        onChangeControls({
+                          ...controls,
+                          sensitivity: {
+                            ...controls.sensitivity,
+                            touchNormal: def.touchNormal,
+                            touchAds: def.touchAds,
+                          },
+                        });
+                      }}
+                      className="px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 hover:text-amber-400 transition-colors cursor-pointer"
                     >
-                      {preset.label}
+                      Padrão
                     </button>
-                  ))}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 bg-white/[0.03] border border-white/10 rounded-lg p-2.5">
+                    <div>
+                      <div className="flex justify-between text-[10px] mb-1.5">
+                        <span className="text-zinc-200 font-medium">Mobile — Normal</span>
+                        <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                          {controls.sensitivity.touchNormal.toFixed(2)}×
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label="Diminuir sensibilidade mobile normal"
+                          onClick={() =>
+                            updateSensitivity(
+                              'touchNormal',
+                              Number(Math.max(0.15, controls.sensitivity.touchNormal - 0.1).toFixed(2))
+                            )
+                          }
+                          className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
+                        >
+                          −
+                        </button>
+                        <input
+                          type="range"
+                          min={0.15}
+                          max={4.0}
+                          step={0.05}
+                          value={controls.sensitivity.touchNormal}
+                          onChange={(e) => updateSensitivity('touchNormal', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Aumentar sensibilidade mobile normal"
+                          onClick={() =>
+                            updateSensitivity(
+                              'touchNormal',
+                              Number(Math.min(4.0, controls.sensitivity.touchNormal + 0.1).toFixed(2))
+                            )
+                          }
+                          className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-[10px] mb-1.5">
+                        <span className="inline-flex items-center gap-1 text-zinc-200 font-medium">
+                          <Crosshair className="w-3 h-3 text-amber-400" />
+                          Mobile — Mira (ADS)
+                        </span>
+                        <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                          {controls.sensitivity.touchAds.toFixed(2)}×
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          aria-label="Diminuir sensibilidade mobile mira aberta"
+                          onClick={() =>
+                            updateSensitivity(
+                              'touchAds',
+                              Number(Math.max(0.1, controls.sensitivity.touchAds - 0.1).toFixed(2))
+                            )
+                          }
+                          className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
+                        >
+                          −
+                        </button>
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={4.0}
+                          step={0.05}
+                          value={controls.sensitivity.touchAds}
+                          onChange={(e) => updateSensitivity('touchAds', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Aumentar sensibilidade mobile mira aberta"
+                          onClick={() =>
+                            updateSensitivity(
+                              'touchAds',
+                              Number(Math.min(4.0, controls.sensitivity.touchAds + 0.1).toFixed(2))
+                            )
+                          }
+                          className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 font-medium text-zinc-200">
+                        <Monitor className="w-3 h-3 text-amber-400" />
+                        Resolução de Renderização
+                      </span>
+                      <span className="font-mono tabular-nums text-[10px] text-zinc-400">
+                        {formatTargetResolution(optics.resolutionPreset)}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                      {RESOLUTION_OPTIONS.map((opt) => {
+                        const active = optics.resolutionPreset === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateField('resolutionPreset', opt.id)}
+                            className={`min-h-[28px] py-1 px-1 text-[10px] font-mono rounded transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-amber-400 text-zinc-950 font-semibold'
+                                : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 font-medium text-zinc-200">
+                        <Sparkles className="w-3 h-3 text-amber-400" />
+                        Qualidade Gráfica
+                      </span>
+                      <span className="font-mono text-[10px] text-amber-300">
+                        {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.label}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-5 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                      {GRAPHICS_OPTIONS.map((opt) => {
+                        const active = optics.graphicsQuality === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateField('graphicsQuality', opt.id)}
+                            className={`min-h-[28px] py-1 px-1 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                              active
+                                ? opt.id === 'dlss5'
+                                  ? 'bg-emerald-400 text-zinc-950 font-semibold'
+                                  : 'bg-amber-400 text-zinc-950 font-semibold'
+                                : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="mt-1 text-[10px] text-zinc-400 leading-tight">
+                      {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.desc}
+                    </p>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 font-medium text-zinc-200">
+                        <Sun className="w-3 h-3 text-amber-400" />
+                        Sombras Dinâmicas
+                      </span>
+                      <span className="font-mono text-[10px] text-amber-300">
+                        {SHADOW_OPTIONS.find((s) => s.id === optics.shadowQuality)?.label}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                      {SHADOW_OPTIONS.map((opt) => {
+                        const active = optics.shadowQuality === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateField('shadowQuality', opt.id)}
+                            className={`min-h-[28px] py-1 px-1 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                              active
+                                ? 'bg-amber-400 text-zinc-950 font-semibold'
+                                : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 font-medium text-zinc-200">
+                        <Maximize className="w-3 h-3 text-amber-400" />
+                        Modo de Tela
+                      </span>
+                      <span className="font-mono text-[10px] text-amber-300">
+                        {screenMode === 'fullscreen'
+                          ? 'Tela Cheia'
+                          : screenMode === 'square'
+                            ? 'Quadrado (1:1)'
+                            : 'Normal'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                      {(
+                        [
+                          { id: 'normal', label: 'Normal', icon: 'monitor' },
+                          { id: 'square', label: 'Quadrado', icon: 'square' },
+                          { id: 'fullscreen', label: 'Tela Cheia', icon: 'max' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = screenMode === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onChangeScreenMode(opt.id)}
+                            className={`min-h-[30px] py-1 px-1.5 inline-flex items-center justify-center gap-1 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                              active
+                                ? 'bg-amber-400 text-zinc-950 font-semibold'
+                                : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.icon === 'monitor' && <Monitor className="w-3 h-3 shrink-0" />}
+                            {opt.icon === 'square' && <Square className="w-3 h-3 shrink-0" />}
+                            {opt.icon === 'max' && <Maximize className="w-3 h-3 shrink-0" />}
+                            <span>{opt.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-2.5 border-t border-white/10 grid grid-cols-4 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => updateField('touchControls', !optics.touchControls)}
+                    className={`flex items-center justify-center gap-1 px-2 py-2 min-h-[34px] text-[10px] font-medium rounded-md border transition-colors cursor-pointer ${
+                      optics.touchControls
+                        ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+                        : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <Gamepad2 className="w-3 h-3 shrink-0" />
+                    <span className="truncate">Touch: {optics.touchControls ? 'On' : 'Off'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => updateField('irNightMode', !optics.irNightMode)}
+                    className={`flex items-center justify-center gap-1 px-2 py-2 min-h-[34px] text-[10px] font-medium rounded-md border transition-colors cursor-pointer ${
+                      optics.irNightMode
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                        : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <Flashlight className="w-3 h-3 shrink-0" />
+                    <span className="truncate">IR: {optics.irNightMode ? 'On' : 'Off'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => updateField('showReticle', !optics.showReticle)}
+                    className={`flex items-center justify-center gap-1 px-2 py-2 min-h-[34px] text-[10px] font-medium rounded-md border transition-colors cursor-pointer ${
+                      optics.showReticle
+                        ? 'bg-white/12 border-white/25 text-white'
+                        : 'bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="truncate">Dot: {optics.showReticle ? 'On' : 'Off'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => updateField('audioEnabled', !optics.audioEnabled)}
+                    className={`flex items-center justify-center gap-1 px-2 py-2 min-h-[34px] text-[10px] font-medium rounded-md border transition-colors cursor-pointer ${
+                      optics.audioEnabled
+                        ? 'bg-white/12 border-white/20 text-white'
+                        : 'bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10'
+                    }`}
+                  >
+                    {optics.audioEnabled ? (
+                      <Volume2 className="w-3 h-3 shrink-0" />
+                    ) : (
+                      <VolumeX className="w-3 h-3 shrink-0" />
+                    )}
+                    <span className="truncate">Audio: {optics.audioEnabled ? 'On' : 'Off'}</span>
+                  </button>
                 </div>
               </div>
             </div>
+          )}
 
-            {/* Right Column: Mobile Touch Screen Sensitivity & Performance Settings */}
-            <div className="lg:col-span-7 p-4 sm:p-6 space-y-5">
+          {/* TAB 2: KEYBOARD, MOUSE & SENSITIVITY */}
+          {activeTab === 'kbm' && (
+            <div className="p-3.5 space-y-4">
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-                    <Smartphone className="w-4 h-4 text-amber-400" />
-                    <span>Sensibilidade da Tela Mobile (Touch)</span>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                    <Mouse className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Sensibilidade Normal &amp; Mira Aberta (ADS)</span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      const def = createDefaultSensitivityConfig();
+                    onClick={() =>
                       onChangeControls({
                         ...controls,
-                        sensitivity: {
-                          ...controls.sensitivity,
-                          touchNormal: def.touchNormal,
-                          touchAds: def.touchAds,
-                        },
-                      });
-                    }}
-                    className="min-h-[32px] px-2 text-xs font-medium text-zinc-400 hover:text-amber-400 transition-colors cursor-pointer"
+                        sensitivity: createDefaultSensitivityConfig(),
+                      })
+                    }
+                    className="text-[11px] text-zinc-400 hover:text-amber-400 cursor-pointer"
                   >
-                    Padrão
+                    Restaurar Sensibilidade
                   </button>
                 </div>
-                <p className="text-[11px] text-zinc-400 mb-3">
-                  Aumente ou diminua a velocidade ao arrastar o dedo na tela (óptica Bodycam padrão travada).
-                </p>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white/[0.03] border border-white/10 rounded-xl p-3.5">
+                <div className="grid grid-cols-2 gap-3 bg-white/[0.03] border border-white/10 rounded-lg p-3">
+                  <label className="block">
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="text-zinc-200 font-medium">Mouse — Normal</span>
+                      <span className="font-mono tabular-nums text-amber-300">
+                        {controls.sensitivity.mouseNormal.toFixed(2)}×
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.2}
+                      max={3.0}
+                      step={0.05}
+                      value={controls.sensitivity.mouseNormal}
+                      onChange={(e) => updateSensitivity('mouseNormal', Number(e.target.value))}
+                      className="optics-slider w-full"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 text-zinc-200 font-medium">
+                        <Crosshair className="w-3 h-3 text-amber-400" />
+                        Mouse — Mira (ADS)
+                      </span>
+                      <span className="font-mono tabular-nums text-amber-300">
+                        {controls.sensitivity.mouseAds.toFixed(2)}×
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={3.0}
+                      step={0.05}
+                      value={controls.sensitivity.mouseAds}
+                      onChange={(e) => updateSensitivity('mouseAds', Number(e.target.value))}
+                      className="optics-slider w-full"
+                    />
+                  </label>
+
                   <div>
-                    <div className="flex justify-between text-xs mb-2">
-                      <span className="text-zinc-200 font-medium">Tela Mobile — Normal</span>
-                      <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="text-zinc-200 font-medium">Touch — Normal</span>
+                      <span className="font-mono tabular-nums text-amber-300">
                         {controls.sensitivity.touchNormal.toFixed(2)}×
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        aria-label="Diminuir sensibilidade mobile normal"
+                        aria-label="Diminuir sensibilidade touch normal"
                         onClick={() =>
                           updateSensitivity(
                             'touchNormal',
                             Number(Math.max(0.15, controls.sensitivity.touchNormal - 0.1).toFixed(2))
                           )
                         }
-                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                        className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
                       >
                         −
                       </button>
@@ -789,14 +1495,14 @@ export function PauseOpticsOverlay({
                       />
                       <button
                         type="button"
-                        aria-label="Aumentar sensibilidade mobile normal"
+                        aria-label="Aumentar sensibilidade touch normal"
                         onClick={() =>
                           updateSensitivity(
                             'touchNormal',
                             Number(Math.min(4.0, controls.sensitivity.touchNormal + 0.1).toFixed(2))
                           )
                         }
-                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                        className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
                       >
                         +
                       </button>
@@ -804,26 +1510,26 @@ export function PauseOpticsOverlay({
                   </div>
 
                   <div>
-                    <div className="flex justify-between text-xs mb-2">
-                      <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
-                        <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                        Tela Mobile — Mira (ADS)
+                    <div className="flex justify-between text-[11px] mb-1">
+                      <span className="inline-flex items-center gap-1 text-zinc-200 font-medium">
+                        <Crosshair className="w-3 h-3 text-amber-400" />
+                        Touch — Mira (ADS)
                       </span>
-                      <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                      <span className="font-mono tabular-nums text-amber-300">
                         {controls.sensitivity.touchAds.toFixed(2)}×
                       </span>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        aria-label="Diminuir sensibilidade mobile mira aberta"
+                        aria-label="Diminuir sensibilidade touch mira aberta"
                         onClick={() =>
                           updateSensitivity(
                             'touchAds',
                             Number(Math.max(0.1, controls.sensitivity.touchAds - 0.1).toFixed(2))
                           )
                         }
-                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                        className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
                       >
                         −
                       </button>
@@ -838,14 +1544,14 @@ export function PauseOpticsOverlay({
                       />
                       <button
                         type="button"
-                        aria-label="Aumentar sensibilidade mobile mira aberta"
+                        aria-label="Aumentar sensibilidade touch mira aberta"
                         onClick={() =>
                           updateSensitivity(
                             'touchAds',
                             Number(Math.min(4.0, controls.sensitivity.touchAds + 0.1).toFixed(2))
                           )
                         }
-                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                        className="w-6 h-6 shrink-0 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-100 cursor-pointer"
                       >
                         +
                       </button>
@@ -854,199 +1560,468 @@ export function PauseOpticsOverlay({
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-white/10 space-y-4">
-                <div>
-                  <div className="flex items-center justify-between text-xs mb-1.5">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
-                      <Monitor className="w-3.5 h-3.5 text-amber-400" />
-                      Resolução de Renderização
-                    </span>
-                    <span className="font-mono tabular-nums text-zinc-400">
-                      {formatTargetResolution(optics.resolutionPreset)}
-                    </span>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                    <Keyboard className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Mapeamento de Teclado &amp; Mouse</span>
                   </div>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
-                    {RESOLUTION_OPTIONS.map((opt) => {
-                      const active = optics.resolutionPreset === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => updateField('resolutionPreset', opt.id)}
-                          className={`min-h-[34px] py-1 px-1.5 text-xs font-mono rounded transition-colors cursor-pointer ${
-                            active
-                              ? 'bg-amber-400 text-zinc-950 font-semibold'
-                              : 'text-zinc-300 hover:text-white hover:bg-white/5'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeControls({
+                        ...controls,
+                        keyBindings: createDefaultKeyBindings(),
+                      })
+                    }
+                    className="text-[11px] text-zinc-400 hover:text-amber-400 cursor-pointer"
+                  >
+                    Restaurar Padrão
+                  </button>
                 </div>
 
-                <div>
-                  <div className="flex items-center justify-between text-xs mb-1.5">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
-                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                      Qualidade Gráfica
-                    </span>
-                    <span className="font-mono text-[11px] text-amber-300">
-                      {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.label}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
-                    {GRAPHICS_OPTIONS.map((opt) => {
-                      const active = optics.graphicsQuality === opt.id;
-                      return (
+                <p className="text-[10px] text-zinc-400 mb-2">
+                  Clique em qualquer botão e pressione a tecla ou botão do mouse desejado (ESC cancela).
+                </p>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {KEY_ACTION_ITEMS.map(({ action, label }) => {
+                    const isListening = listeningKeyAction === action;
+                    return (
+                      <div
+                        key={action}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-white/[0.03] border border-white/10"
+                      >
+                        <span className="text-[11px] text-zinc-200 truncate">{label}</span>
                         <button
-                          key={opt.id}
                           type="button"
-                          onClick={() => updateField('graphicsQuality', opt.id)}
-                          className={`min-h-[36px] py-1 px-1 text-[11px] sm:text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                            active
-                              ? opt.id === 'dlss5'
-                                ? 'bg-emerald-400 text-zinc-950 font-semibold'
-                                : 'bg-amber-400 text-zinc-950 font-semibold'
-                              : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                          onClick={() => setListeningKeyAction(isListening ? null : action)}
+                          className={`min-w-[104px] px-2 py-1 rounded border font-mono text-[10px] transition-colors cursor-pointer ${
+                            isListening
+                              ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
+                              : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
                           }`}
                         >
-                          {opt.label}
+                          {isListening ? 'Pressione tecla...' : formatInputCode(controls.keyBindings[action])}
                         </button>
-                      );
-                    })}
-                  </div>
-                  <p className="mt-1.5 text-[11px] text-zinc-400 leading-snug">
-                    {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.desc}
-                  </p>
+                      </div>
+                    );
+                  })}
                 </div>
-
-                <div>
-                  <div className="flex items-center justify-between text-xs mb-1.5">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
-                      <Sun className="w-3.5 h-3.5 text-amber-400" />
-                      Sombras Dinâmicas
-                    </span>
-                    <span className="font-mono text-[11px] text-amber-300">
-                      {SHADOW_OPTIONS.find((s) => s.id === optics.shadowQuality)?.label}
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
-                    {SHADOW_OPTIONS.map((opt) => {
-                      const active = optics.shadowQuality === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => updateField('shadowQuality', opt.id)}
-                          className={`min-h-[36px] py-1 px-1.5 text-[11px] sm:text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                            active
-                              ? 'bg-amber-400 text-zinc-950 font-semibold'
-                              : 'text-zinc-300 hover:text-white hover:bg-white/5'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <p className="mt-1.5 text-[11px] text-zinc-400 leading-snug">
-                    {SHADOW_OPTIONS.find((s) => s.id === optics.shadowQuality)?.desc}
-                  </p>
-                </div>
-              </div>
-
-              <div className="pt-4 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => updateField('touchControls', !optics.touchControls)}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                    optics.touchControls
-                      ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
-                      : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
-                  }`}
-                >
-                  <Gamepad2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Touch: {optics.touchControls ? 'On' : 'Off'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => updateField('irNightMode', !optics.irNightMode)}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                    optics.irNightMode
-                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
-                      : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
-                  }`}
-                >
-                  <Flashlight className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">IR: {optics.irNightMode ? 'On' : 'Off'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => updateField('showReticle', !optics.showReticle)}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                    optics.showReticle
-                      ? 'bg-white/12 border-white/25 text-white'
-                      : 'bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10'
-                  }`}
-                >
-                  <span className="truncate">Dot: {optics.showReticle ? 'On' : 'Off'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => updateField('audioEnabled', !optics.audioEnabled)}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
-                    optics.audioEnabled
-                      ? 'bg-white/12 border-white/20 text-white'
-                      : 'bg-white/5 border-white/10 text-zinc-400 hover:bg-white/10'
-                  }`}
-                >
-                  {optics.audioEnabled ? (
-                    <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <VolumeX className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">Audio: {optics.audioEnabled ? 'On' : 'Off'}</span>
-                </button>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* TAB 2: KEYBOARD, MOUSE & SENSITIVITY */}
-        {activeTab === 'kbm' && (
-          <div className="p-4 sm:p-6 space-y-6">
-            {/* Sensitivity Controls: Normal & Mira Aberta (ADS) */}
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-                  <Mouse className="w-4 h-4 text-amber-400" />
-                  <span>Sensibilidade Normal &amp; Mira Aberta (ADS)</span>
+          {/* TAB 3: USB GAMEPAD */}
+          {activeTab === 'gamepad' && (
+            <div className="p-3.5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.04] border border-white/10">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div
+                    className={`w-8 h-8 shrink-0 rounded-md border flex items-center justify-center ${
+                      gamepadStatus.connected
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                        : 'bg-white/5 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    <Gamepad2 className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold text-white">
+                      {gamepadStatus.connected
+                        ? `${gamepadStatus.availablePads.length} Controle(s) USB Conectado(s)`
+                        : 'Nenhum Controle USB Detectado'}
+                    </div>
+                    <div className="text-[10px] font-mono text-zinc-400 max-w-xs truncate">
+                      {gamepadStatus.connected
+                        ? `Porta #${gamepadStatus.activePadIndex}: ${gamepadStatus.activePadId}`
+                        : 'Conecte o controle USB e aperte qualquer botão.'}
+                    </div>
+                  </div>
                 </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {gamepadStatus.availablePads.length > 0 && (
+                    <select
+                      aria-label="Porta do Controle USB"
+                      value={controls.gamepadIndex === null ? 'auto' : String(controls.gamepadIndex)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onChangeControls({
+                          ...controls,
+                          gamepadIndex: val === 'auto' ? null : Number(val),
+                        });
+                      }}
+                      className="px-2 py-1 rounded-md bg-black/70 border border-white/15 text-[10px] font-mono text-zinc-200 cursor-pointer max-w-[165px]"
+                    >
+                      <option value="auto">Porta: Automático</option>
+                      {gamepadStatus.availablePads.map((p) => (
+                        <option key={p.index} value={String(p.index)}>
+                          #{p.index}: {p.id.slice(0, 18)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeControls({
+                        ...controls,
+                        gamepadEnabled: !controls.gamepadEnabled,
+                      })
+                    }
+                    className={`px-2.5 py-1 rounded-md border text-[10px] font-semibold transition-colors cursor-pointer ${
+                      controls.gamepadEnabled
+                        ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                        : 'bg-white/5 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    USB: {controls.gamepadEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeControls({
+                        ...controls,
+                        gamepadBindings: createPs2GamepadBindings(),
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-md bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 text-[10px] font-medium text-amber-200 cursor-pointer"
+                  >
+                    Preset: PS2 USB
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeControls({
+                        ...controls,
+                        gamepadBindings: createDefaultGamepadBindings(),
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-md bg-white/6 hover:bg-white/12 border border-white/10 text-[10px] font-medium text-zinc-200 cursor-pointer"
+                  >
+                    Preset: Xbox / XInput
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    const b = controls.gamepadBindings;
                     onChangeControls({
                       ...controls,
-                      sensitivity: createDefaultSensitivityConfig(),
-                    })
-                  }
-                  className="text-xs text-zinc-400 hover:text-amber-400 cursor-pointer"
+                      gamepadBindings: {
+                        ...b,
+                        moveForward: b.lookUp,
+                        moveBackward: b.lookDown,
+                        moveLeft: b.lookLeft,
+                        moveRight: b.lookRight,
+                        lookUp: b.moveForward,
+                        lookDown: b.moveBackward,
+                        lookLeft: b.moveLeft,
+                        lookRight: b.moveRight,
+                      },
+                    });
+                  }}
+                  className="px-2.5 py-1 rounded-md bg-white/6 hover:bg-white/12 border border-white/10 text-[10px] text-zinc-200 cursor-pointer"
                 >
-                  Restaurar Sensibilidade
+                  Inverter Analógicos
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-white/[0.03] border border-white/10 rounded-xl p-4">
+              {gamepadStatus.connected && (
+                <div className="p-2.5 rounded-lg bg-black/45 border border-white/10 space-y-2 text-[10px] font-mono">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-zinc-300 font-semibold">
+                      Diagnóstico (#{gamepadStatus.activePadIndex})
+                    </span>
+                    <div className="text-amber-300 truncate max-w-full">
+                      Botões:{' '}
+                      {gamepadStatus.pressedButtons.length > 0
+                        ? gamepadStatus.pressedButtons.map(formatGamepadButton).join(', ')
+                        : 'Nenhum'}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {gamepadStatus.axes.map((val, idx) => {
+                      const isHatNeutral = Math.abs(val) > 1.2;
+                      const clamped = Math.max(-1, Math.min(1, isHatNeutral ? 0 : val));
+                      const pct = clamped * 50;
+                      return (
+                        <div
+                          key={idx}
+                          className="px-2 py-1 rounded bg-white/[0.04] border border-white/10"
+                        >
+                          <div className="flex justify-between text-[9px] text-zinc-400 mb-0.5">
+                            <span>Eixo {idx}</span>
+                            <span
+                              className={
+                                !isHatNeutral && Math.abs(val) > 0.25
+                                  ? 'text-amber-300'
+                                  : 'text-zinc-400'
+                              }
+                            >
+                              {isHatNeutral ? 'POV' : val.toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="relative h-1 w-full bg-white/10 rounded-full overflow-hidden">
+                            <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/25" />
+                            <div
+                              className="absolute top-0 bottom-0 bg-amber-400"
+                              style={{
+                                left: pct >= 0 ? '50%' : `${50 + pct}%`,
+                                width: `${Math.abs(pct)}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="text-xs font-semibold text-zinc-200 mb-1">
+                  1. Direções de Movimento
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {GAMEPAD_MOVE_ITEMS.map(({ action, label, prompt }) => {
+                    const isListening = listeningGamepadAction === action;
+                    const binding = controls.gamepadBindings[action];
+                    const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
+                    return (
+                      <div
+                        key={action}
+                        className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-md border transition-colors ${
+                          isActiveNow
+                            ? 'bg-emerald-500/12 border-emerald-400/50'
+                            : 'bg-white/[0.03] border-white/10'
+                        }`}
+                      >
+                        <span className="text-[11px] text-zinc-100 truncate">{label}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startListeningGamepadAction(action)}
+                            className={`min-w-[106px] px-2 py-1 rounded border font-mono text-[10px] transition-colors cursor-pointer ${
+                              isListening
+                                ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
+                                : isActiveNow
+                                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                                  : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
+                            }`}
+                          >
+                            {isListening ? prompt : formatGamepadBinding(binding)}
+                          </button>
+                          {binding.kind !== 'none' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChangeControls({
+                                  ...controls,
+                                  gamepadBindings: {
+                                    ...controls.gamepadBindings,
+                                    [action]: { kind: 'none' },
+                                  },
+                                })
+                              }
+                              aria-label={`Limpar ${label}`}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-red-500/20 border border-white/10 text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    2. Direções da Câmera (Olhar)
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = controls.gamepadBindings;
+                        onChangeControls({
+                          ...controls,
+                          gamepadBindings: {
+                            ...b,
+                            lookUp: b.lookDown,
+                            lookDown: b.lookUp,
+                          },
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-[10px] text-zinc-200 cursor-pointer"
+                    >
+                      Inverter Cima ↔ Baixo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = controls.gamepadBindings;
+                        onChangeControls({
+                          ...controls,
+                          gamepadBindings: {
+                            ...b,
+                            lookLeft: b.lookRight,
+                            lookRight: b.lookLeft,
+                          },
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-[10px] text-zinc-200 cursor-pointer"
+                    >
+                      Inverter Esq ↔ Dir
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {GAMEPAD_LOOK_ITEMS.map(({ action, label, prompt }) => {
+                    const isListening = listeningGamepadAction === action;
+                    const binding = controls.gamepadBindings[action];
+                    const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
+                    return (
+                      <div
+                        key={action}
+                        className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-md border transition-colors ${
+                          isActiveNow
+                            ? 'bg-emerald-500/12 border-emerald-400/50'
+                            : 'bg-white/[0.03] border-white/10'
+                        }`}
+                      >
+                        <span className="text-[11px] text-zinc-100 truncate">{label}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startListeningGamepadAction(action)}
+                            className={`min-w-[106px] px-2 py-1 rounded border font-mono text-[10px] transition-colors cursor-pointer ${
+                              isListening
+                                ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
+                                : isActiveNow
+                                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                                  : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
+                            }`}
+                          >
+                            {isListening ? prompt : formatGamepadBinding(binding)}
+                          </button>
+                          {binding.kind !== 'none' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChangeControls({
+                                  ...controls,
+                                  gamepadBindings: {
+                                    ...controls.gamepadBindings,
+                                    [action]: { kind: 'none' },
+                                  },
+                                })
+                              }
+                              aria-label={`Limpar ${label}`}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-red-500/20 border border-white/10 text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="text-xs font-semibold text-zinc-200">
+                    3. Botões de Ação
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeControls({
+                        ...controls,
+                        gamepadBindings: createDefaultGamepadBindings(),
+                      })
+                    }
+                    className="text-[10px] text-zinc-400 hover:text-amber-400 cursor-pointer"
+                  >
+                    Restaurar Tudo
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {GAMEPAD_ACTION_ITEMS.map(({ action, label }) => {
+                    const isListening = listeningGamepadAction === action;
+                    const binding = controls.gamepadBindings[action];
+                    const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
+                    return (
+                      <div
+                        key={action}
+                        className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-md border transition-colors ${
+                          isActiveNow
+                            ? 'bg-emerald-500/12 border-emerald-400/50'
+                            : 'bg-white/[0.03] border-white/10'
+                        }`}
+                      >
+                        <span className="text-[11px] text-zinc-200 truncate">{label}</span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => startListeningGamepadAction(action)}
+                            className={`min-w-[100px] px-2 py-1 rounded border font-mono text-[10px] transition-colors cursor-pointer ${
+                              isListening
+                                ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
+                                : isActiveNow
+                                  ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
+                                  : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
+                            }`}
+                          >
+                            {isListening ? 'Aperte...' : formatGamepadBinding(binding)}
+                          </button>
+                          {binding.kind !== 'none' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onChangeControls({
+                                  ...controls,
+                                  gamepadBindings: {
+                                    ...controls.gamepadBindings,
+                                    [action]: { kind: 'none' },
+                                  },
+                                })
+                              }
+                              aria-label={`Limpar ${label}`}
+                              className="px-1.5 py-1 rounded bg-white/5 hover:bg-red-500/20 border border-white/10 text-[10px] text-zinc-400 hover:text-red-300 cursor-pointer"
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-2.5 bg-white/[0.03] border border-white/10 rounded-lg p-2.5">
                 <label className="block">
-                  <div className="flex justify-between text-xs mb-1.5">
-                    <span className="text-zinc-200 font-medium">Mouse — Sensibilidade Normal</span>
+                  <div className="flex justify-between text-[10px] mb-1">
+                    <span className="text-zinc-200 font-medium">Normal</span>
                     <span className="font-mono tabular-nums text-amber-300">
-                      {controls.sensitivity.mouseNormal.toFixed(2)}×
+                      {controls.sensitivity.gamepadNormal.toFixed(2)}×
                     </span>
                   </div>
                   <input
@@ -1054,20 +2029,17 @@ export function PauseOpticsOverlay({
                     min={0.2}
                     max={3.0}
                     step={0.05}
-                    value={controls.sensitivity.mouseNormal}
-                    onChange={(e) => updateSensitivity('mouseNormal', Number(e.target.value))}
+                    value={controls.sensitivity.gamepadNormal}
+                    onChange={(e) => updateSensitivity('gamepadNormal', Number(e.target.value))}
                     className="optics-slider w-full"
                   />
                 </label>
 
                 <label className="block">
-                  <div className="flex justify-between text-xs mb-1.5">
-                    <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
-                      <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                      Mouse — Mira Aberta (ADS)
-                    </span>
+                  <div className="flex justify-between text-[10px] mb-1">
+                    <span className="text-zinc-200 font-medium">Mira (ADS)</span>
                     <span className="font-mono tabular-nums text-amber-300">
-                      {controls.sensitivity.mouseAds.toFixed(2)}×
+                      {controls.sensitivity.gamepadAds.toFixed(2)}×
                     </span>
                   </div>
                   <input
@@ -1075,756 +2047,162 @@ export function PauseOpticsOverlay({
                     min={0.1}
                     max={3.0}
                     step={0.05}
-                    value={controls.sensitivity.mouseAds}
-                    onChange={(e) => updateSensitivity('mouseAds', Number(e.target.value))}
+                    value={controls.sensitivity.gamepadAds}
+                    onChange={(e) => updateSensitivity('gamepadAds', Number(e.target.value))}
                     className="optics-slider w-full"
                   />
                 </label>
 
-                <div>
-                  <div className="flex justify-between text-xs mb-1.5">
-                    <span className="text-zinc-200 font-medium">Tela Mobile (Touch) — Normal</span>
-                    <span className="font-mono tabular-nums text-amber-300">
-                      {controls.sensitivity.touchNormal.toFixed(2)}×
+                <label className="block">
+                  <div className="flex justify-between text-[10px] mb-1">
+                    <span className="text-zinc-300">Zona Morta</span>
+                    <span className="font-mono tabular-nums text-zinc-300">
+                      {Math.round(controls.sensitivity.gamepadDeadzone * 100)}%
                     </span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label="Diminuir sensibilidade touch normal"
-                      onClick={() =>
-                        updateSensitivity(
-                          'touchNormal',
-                          Number(Math.max(0.15, controls.sensitivity.touchNormal - 0.1).toFixed(2))
-                        )
-                      }
-                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
-                    >
-                      −
-                    </button>
-                    <input
-                      type="range"
-                      min={0.15}
-                      max={4.0}
-                      step={0.05}
-                      value={controls.sensitivity.touchNormal}
-                      onChange={(e) => updateSensitivity('touchNormal', Number(e.target.value))}
-                      className="optics-slider w-full"
-                    />
-                    <button
-                      type="button"
-                      aria-label="Aumentar sensibilidade touch normal"
-                      onClick={() =>
-                        updateSensitivity(
-                          'touchNormal',
-                          Number(Math.min(4.0, controls.sensitivity.touchNormal + 0.1).toFixed(2))
-                        )
-                      }
-                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
+                  <input
+                    type="range"
+                    min={0.04}
+                    max={0.35}
+                    step={0.01}
+                    value={controls.sensitivity.gamepadDeadzone}
+                    onChange={(e) => updateSensitivity('gamepadDeadzone', Number(e.target.value))}
+                    className="optics-slider w-full"
+                  />
+                </label>
 
-                <div>
-                  <div className="flex justify-between text-xs mb-1.5">
-                    <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
-                      <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                      Tela Mobile (Touch) — Mira Aberta (ADS)
-                    </span>
-                    <span className="font-mono tabular-nums text-amber-300">
-                      {controls.sensitivity.touchAds.toFixed(2)}×
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label="Diminuir sensibilidade touch mira aberta"
-                      onClick={() =>
-                        updateSensitivity(
-                          'touchAds',
-                          Number(Math.max(0.1, controls.sensitivity.touchAds - 0.1).toFixed(2))
-                        )
-                      }
-                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
-                    >
-                      −
-                    </button>
-                    <input
-                      type="range"
-                      min={0.1}
-                      max={4.0}
-                      step={0.05}
-                      value={controls.sensitivity.touchAds}
-                      onChange={(e) => updateSensitivity('touchAds', Number(e.target.value))}
-                      className="optics-slider w-full"
-                    />
-                    <button
-                      type="button"
-                      aria-label="Aumentar sensibilidade touch mira aberta"
-                      onClick={() =>
-                        updateSensitivity(
-                          'touchAds',
-                          Number(Math.min(4.0, controls.sensitivity.touchAds + 0.1).toFixed(2))
-                        )
-                      }
-                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Key & Mouse Bindings */}
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-                  <Keyboard className="w-4 h-4 text-amber-400" />
-                  <span>Mapeamento de Teclado &amp; Mouse</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChangeControls({
-                      ...controls,
-                      keyBindings: createDefaultKeyBindings(),
-                    })
-                  }
-                  className="text-xs text-zinc-400 hover:text-amber-400 cursor-pointer"
-                >
-                  Restaurar Padrão
-                </button>
-              </div>
-
-              <p className="text-xs text-zinc-400 mb-3">
-                Clique em qualquer botão abaixo e pressione a tecla ou botão do mouse desejado (ESC cancela).
-              </p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {KEY_ACTION_ITEMS.map(({ action, label }) => {
-                  const isListening = listeningKeyAction === action;
-                  return (
-                    <div
-                      key={action}
-                      className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-white/[0.03] border border-white/10"
-                    >
-                      <span className="text-xs text-zinc-200">{label}</span>
-                      <button
-                        type="button"
-                        onClick={() => setListeningKeyAction(isListening ? null : action)}
-                        className={`min-w-[126px] px-2.5 py-1.5 rounded-md border font-mono text-[11px] transition-colors cursor-pointer ${
-                          isListening
-                            ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
-                            : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
-                        }`}
-                      >
-                        {isListening ? 'Pressione tecla...' : formatInputCode(controls.keyBindings[action])}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 3: USB GAMEPAD */}
-        {activeTab === 'gamepad' && (
-          <div className="p-4 sm:p-6 space-y-6">
-            {/* Connection Status Banner + Port Selector */}
-            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-white/[0.04] border border-white/10">
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className={`w-10 h-10 shrink-0 rounded-lg border flex items-center justify-center ${
-                    gamepadStatus.connected
-                      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
-                      : 'bg-white/5 border-white/10 text-zinc-400'
-                  }`}
-                >
-                  <Gamepad2 className="w-5 h-5" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white">
-                    {gamepadStatus.connected
-                      ? `${gamepadStatus.availablePads.length} Controle(s) USB Conectado(s)`
-                      : 'Nenhum Controle USB Detectado'}
-                  </div>
-                  <div className="text-[11px] font-mono text-zinc-400 max-w-md truncate">
-                    {gamepadStatus.connected
-                      ? `Porta #${gamepadStatus.activePadIndex}: ${gamepadStatus.activePadId}`
-                      : 'Conecte o controle PS2/USB e aperte qualquer botão (ex: Analog / X / Start) para acordar o navegador.'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {gamepadStatus.availablePads.length > 0 && (
-                  <select
-                    aria-label="Porta do Controle USB"
-                    value={controls.gamepadIndex === null ? 'auto' : String(controls.gamepadIndex)}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      onChangeControls({
-                        ...controls,
-                        gamepadIndex: val === 'auto' ? null : Number(val),
-                      });
-                    }}
-                    className="px-2.5 py-2 rounded-lg bg-black/70 border border-white/15 text-[11px] font-mono text-zinc-200 cursor-pointer max-w-[200px]"
-                  >
-                    <option value="auto">Porta: Automático (Todos)</option>
-                    {gamepadStatus.availablePads.map((p) => (
-                      <option key={p.index} value={String(p.index)}>
-                        Porta #{p.index}: {p.id.slice(0, 22)}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChangeControls({
-                      ...controls,
-                      gamepadEnabled: !controls.gamepadEnabled,
-                    })
-                  }
-                  className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
-                    controls.gamepadEnabled
-                      ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
-                      : 'bg-white/5 border-white/10 text-zinc-400'
-                  }`}
-                >
-                  Controle USB: {controls.gamepadEnabled ? 'Ativado' : 'Desativado'}
-                </button>
-              </div>
-            </div>
-
-            {/* Presets + Live Telemetry */}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChangeControls({
-                      ...controls,
-                      gamepadBindings: createPs2GamepadBindings(),
-                    })
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 border border-amber-400/40 text-xs font-medium text-amber-200 cursor-pointer"
-                >
-                  Preset: PS2 USB (Genérico)
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onChangeControls({
-                      ...controls,
-                      gamepadBindings: createDefaultGamepadBindings(),
-                    })
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs font-medium text-zinc-200 cursor-pointer"
-                >
-                  Preset: Padrão Xbox / XInput
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const b = controls.gamepadBindings;
-                  onChangeControls({
-                    ...controls,
-                    gamepadBindings: {
-                      ...b,
-                      moveForward: b.lookUp,
-                      moveBackward: b.lookDown,
-                      moveLeft: b.lookLeft,
-                      moveRight: b.lookRight,
-                      lookUp: b.moveForward,
-                      lookDown: b.moveBackward,
-                      lookLeft: b.moveLeft,
-                      lookRight: b.moveRight,
-                    },
-                  });
-                }}
-                className="px-3 py-1.5 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs text-zinc-200 cursor-pointer"
-              >
-                Trocar Analógicos (Mover ↔ Olhar)
-              </button>
-            </div>
-
-            {gamepadStatus.connected && (
-              <div className="p-3.5 rounded-xl bg-black/45 border border-white/10 space-y-3 text-xs font-mono">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-zinc-300 font-semibold">
-                    Diagnóstico ao Vivo (Porta #{gamepadStatus.activePadIndex})
-                  </span>
-                  <div className="text-[11px] text-amber-300 truncate max-w-full">
-                    Botões:{' '}
-                    {gamepadStatus.pressedButtons.length > 0
-                      ? gamepadStatus.pressedButtons.map(formatGamepadButton).join(', ')
-                      : 'Nenhum'}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {gamepadStatus.axes.map((val, idx) => {
-                    const isHatNeutral = Math.abs(val) > 1.2;
-                    const clamped = Math.max(-1, Math.min(1, isHatNeutral ? 0 : val));
-                    const pct = clamped * 50;
-                    return (
-                      <div
-                        key={idx}
-                        className="px-2.5 py-1.5 rounded bg-white/[0.04] border border-white/10"
-                      >
-                        <div className="flex justify-between text-[10px] text-zinc-400 mb-1">
-                          <span>Eixo {idx}</span>
-                          <span
-                            className={
-                              !isHatNeutral && Math.abs(val) > 0.25
-                                ? 'text-amber-300'
-                                : 'text-zinc-400'
-                            }
-                          >
-                            {isHatNeutral ? 'POV' : val.toFixed(2)}
-                          </span>
-                        </div>
-                        <div className="relative h-1.5 w-full bg-white/10 rounded-full overflow-hidden">
-                          <div className="absolute left-1/2 top-0 bottom-0 w-px bg-white/25" />
-                          <div
-                            className="absolute top-0 bottom-0 bg-amber-400"
-                            style={{
-                              left: pct >= 0 ? '50%' : `${50 + pct}%`,
-                              width: `${Math.abs(pct)}%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* 1. Movement Directions (Individual 4-way mapping) */}
-            <div>
-              <div className="mb-2.5">
-                <div className="text-sm font-semibold text-zinc-200">
-                  1. Direções de Movimento (Andar)
-                </div>
-                <p className="text-[11px] text-zinc-400">
-                  Clique em cada direção e puxe o analógico, aperte o D-Pad (setinhas) ou qualquer botão correspondente.
-                </p>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {GAMEPAD_MOVE_ITEMS.map(({ action, label, prompt }) => {
-                  const isListening = listeningGamepadAction === action;
-                  const binding = controls.gamepadBindings[action];
-                  const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
-                  return (
-                    <div
-                      key={action}
-                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border transition-colors ${
-                        isActiveNow
-                          ? 'bg-emerald-500/12 border-emerald-400/50'
-                          : 'bg-white/[0.03] border-white/10'
-                      }`}
-                    >
-                      <span className="text-xs text-zinc-100 font-medium">{label}</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => startListeningGamepadAction(action)}
-                          className={`min-w-[136px] px-2.5 py-1.5 rounded-md border font-mono text-[11px] transition-colors cursor-pointer ${
-                            isListening
-                              ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
-                              : isActiveNow
-                                ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
-                                : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
-                          }`}
-                        >
-                          {isListening ? prompt : formatGamepadBinding(binding)}
-                        </button>
-                        {binding.kind !== 'none' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeControls({
-                                ...controls,
-                                gamepadBindings: {
-                                  ...controls.gamepadBindings,
-                                  [action]: { kind: 'none' },
-                                },
-                              })
-                            }
-                            aria-label={`Limpar ${label}`}
-                            className="px-2 py-1.5 rounded-md bg-white/5 hover:bg-red-500/20 border border-white/10 text-[11px] text-zinc-400 hover:text-red-300 cursor-pointer"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 2. Camera / Look Directions (Individual 4-way mapping) */}
-            <div>
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                <div>
-                  <div className="text-sm font-semibold text-zinc-200">
-                    2. Direções da Câmera (Olhar)
-                  </div>
-                  <p className="text-[11px] text-zinc-400">
-                    Clique em cada direção e puxe o analógico direito (ou qualquer eixo/botão) para aquele lado.
-                  </p>
-                </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-end">
                   <button
                     type="button"
-                    onClick={() => {
-                      const b = controls.gamepadBindings;
-                      onChangeControls({
-                        ...controls,
-                        gamepadBindings: {
-                          ...b,
-                          lookUp: b.lookDown,
-                          lookDown: b.lookUp,
-                        },
-                      });
-                    }}
-                    className="px-2.5 py-1.5 rounded-md bg-white/6 hover:bg-white/12 border border-white/10 text-[11px] text-zinc-200 cursor-pointer"
+                    onClick={() =>
+                      updateSensitivity('gamepadInvertY', !controls.sensitivity.gamepadInvertY)
+                    }
+                    className={`w-full py-1.5 px-2 rounded border text-[10px] font-medium cursor-pointer ${
+                      controls.sensitivity.gamepadInvertY
+                        ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                        : 'bg-white/5 border-white/15 text-zinc-300 hover:bg-white/10'
+                    }`}
                   >
-                    Inverter Cima ↔ Baixo
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const b = controls.gamepadBindings;
-                      onChangeControls({
-                        ...controls,
-                        gamepadBindings: {
-                          ...b,
-                          lookLeft: b.lookRight,
-                          lookRight: b.lookLeft,
-                        },
-                      });
-                    }}
-                    className="px-2.5 py-1.5 rounded-md bg-white/6 hover:bg-white/12 border border-white/10 text-[11px] text-zinc-200 cursor-pointer"
-                  >
-                    Inverter Esq ↔ Dir
+                    Eixo Y: {controls.sensitivity.gamepadInvertY ? 'Inv' : 'Norm'}
                   </button>
                 </div>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {GAMEPAD_LOOK_ITEMS.map(({ action, label, prompt }) => {
-                  const isListening = listeningGamepadAction === action;
-                  const binding = controls.gamepadBindings[action];
-                  const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
-                  return (
-                    <div
-                      key={action}
-                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border transition-colors ${
-                        isActiveNow
-                          ? 'bg-emerald-500/12 border-emerald-400/50'
-                          : 'bg-white/[0.03] border-white/10'
-                      }`}
-                    >
-                      <span className="text-xs text-zinc-100 font-medium">{label}</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => startListeningGamepadAction(action)}
-                          className={`min-w-[136px] px-2.5 py-1.5 rounded-md border font-mono text-[11px] transition-colors cursor-pointer ${
-                            isListening
-                              ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
-                              : isActiveNow
-                                ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
-                                : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
-                          }`}
-                        >
-                          {isListening ? prompt : formatGamepadBinding(binding)}
-                        </button>
-                        {binding.kind !== 'none' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeControls({
-                                ...controls,
-                                gamepadBindings: {
-                                  ...controls.gamepadBindings,
-                                  [action]: { kind: 'none' },
-                                },
-                              })
-                            }
-                            aria-label={`Limpar ${label}`}
-                            className="px-2 py-1.5 rounded-md bg-white/5 hover:bg-red-500/20 border border-white/10 text-[11px] text-zinc-400 hover:text-red-300 cursor-pointer"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
             </div>
+          )}
 
-            {/* 3. Combat & Action Buttons */}
-            <div>
-              <div className="flex items-center justify-between gap-2 mb-2.5">
+          {/* TAB 4: HUD CUSTOMIZATION */}
+          {activeTab === 'hud' && (
+            <div className="p-3.5 space-y-3.5">
+              <div className="flex items-center justify-between gap-3 p-3 rounded-lg bg-amber-400/8 border border-amber-400/30">
                 <div>
-                  <div className="text-sm font-semibold text-zinc-200">
-                    3. Botões de Ação (Atirar, Mirar, Pular, Agachar...)
-                  </div>
-                  <p className="text-[11px] text-zinc-400">
-                    Clique em qualquer ação e aperte o botão, gatilho ou setinha do controle (ESC cancela).
+                  <h2 className="text-xs font-semibold text-white">
+                    Editor Visual de HUD (Arrastar, Tamanho &amp; Transparência)
+                  </h2>
+                  <p className="mt-0.5 text-[11px] text-zinc-300">
+                    Arraste qualquer painel ou botão touch diretamente sobre a câmera tática.
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    onChangeControls({
-                      ...controls,
-                      gamepadBindings: createDefaultGamepadBindings(),
-                    })
-                  }
-                  className="text-xs text-zinc-400 hover:text-amber-400 cursor-pointer"
+                  onClick={onOpenHudCustomizer}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-semibold cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  Restaurar Tudo
+                  <Move className="w-3.5 h-3.5" />
+                  Abrir Editor Visual
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {GAMEPAD_ACTION_ITEMS.map(({ action, label }) => {
-                  const isListening = listeningGamepadAction === action;
-                  const binding = controls.gamepadBindings[action];
-                  const isActiveNow = Boolean(gamepadStatus.activeActions[action]);
-                  return (
-                    <div
-                      key={action}
-                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border transition-colors ${
-                        isActiveNow
-                          ? 'bg-emerald-500/12 border-emerald-400/50'
-                          : 'bg-white/[0.03] border-white/10'
-                      }`}
-                    >
-                      <span className="text-xs text-zinc-200">{label}</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => startListeningGamepadAction(action)}
-                          className={`min-w-[126px] px-2.5 py-1.5 rounded-md border font-mono text-[11px] transition-colors cursor-pointer ${
-                            isListening
-                              ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold animate-pulse'
-                              : isActiveNow
-                                ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
-                                : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
-                          }`}
-                        >
-                          {isListening
-                            ? 'Aperte no controle...'
-                            : formatGamepadBinding(binding)}
-                        </button>
-                        {binding.kind !== 'none' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onChangeControls({
-                                ...controls,
-                                gamepadBindings: {
-                                  ...controls.gamepadBindings,
-                                  [action]: { kind: 'none' },
-                                },
-                              })
-                            }
-                            aria-label={`Limpar ${label}`}
-                            className="px-2 py-1.5 rounded-md bg-white/5 hover:bg-red-500/20 border border-white/10 text-[11px] text-zinc-400 hover:text-red-300 cursor-pointer"
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+              <div className="grid grid-cols-2 gap-3 bg-white/[0.03] border border-white/10 rounded-lg p-3">
+                <label className="block">
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span className="text-zinc-200 font-medium">Tamanho Global do HUD</span>
+                    <span className="font-mono tabular-nums text-amber-300">
+                      {Math.round(avgHudScale * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.55}
+                    max={1.65}
+                    step={0.05}
+                    value={Number(avgHudScale.toFixed(2))}
+                    onChange={(e) => applyGlobalHudPatch({ scale: Number(e.target.value) })}
+                    className="optics-slider w-full"
+                  />
+                </label>
+
+                <label className="block">
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span className="text-zinc-200 font-medium">Transparência Global do HUD</span>
+                    <span className="font-mono tabular-nums text-amber-300">
+                      {Math.round(avgHudOpacity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.15}
+                    max={1}
+                    step={0.05}
+                    value={Number(avgHudOpacity.toFixed(2))}
+                    onChange={(e) => applyGlobalHudPatch({ opacity: Number(e.target.value) })}
+                    className="optics-slider w-full"
+                  />
+                </label>
               </div>
-            </div>
 
-            {/* 4. Gamepad Sensitivity, Deadzone & Invert Y */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 bg-white/[0.03] border border-white/10 rounded-xl p-4">
-              <label className="block">
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="text-zinc-200 font-medium">Sensibilidade Normal</span>
-                  <span className="font-mono tabular-nums text-amber-300">
-                    {controls.sensitivity.gamepadNormal.toFixed(2)}×
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={3.0}
-                  step={0.05}
-                  value={controls.sensitivity.gamepadNormal}
-                  onChange={(e) => updateSensitivity('gamepadNormal', Number(e.target.value))}
-                  className="optics-slider w-full"
-                />
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => updateField('touchControls', !optics.touchControls)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-[11px] font-medium cursor-pointer ${
+                    optics.touchControls
+                      ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
+                      : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                  }`}
+                >
+                  <Gamepad2 className="w-3.5 h-3.5" />
+                  Botões Touch: {optics.touchControls ? 'Visíveis' : 'Ocultos'}
+                </button>
 
-              <label className="block">
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
-                    <Crosshair className="w-3.5 h-3.5 text-amber-400" />
-                    Mira Aberta (ADS)
-                  </span>
-                  <span className="font-mono tabular-nums text-amber-300">
-                    {controls.sensitivity.gamepadAds.toFixed(2)}×
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.1}
-                  max={3.0}
-                  step={0.05}
-                  value={controls.sensitivity.gamepadAds}
-                  onChange={(e) => updateSensitivity('gamepadAds', Number(e.target.value))}
-                  className="optics-slider w-full"
-                />
-              </label>
-
-              <label className="block">
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="text-zinc-300">Zona Morta (Deadzone)</span>
-                  <span className="font-mono tabular-nums text-zinc-300">
-                    {Math.round(controls.sensitivity.gamepadDeadzone * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.04}
-                  max={0.35}
-                  step={0.01}
-                  value={controls.sensitivity.gamepadDeadzone}
-                  onChange={(e) => updateSensitivity('gamepadDeadzone', Number(e.target.value))}
-                  className="optics-slider w-full"
-                />
-              </label>
-
-              <div className="flex items-end">
                 <button
                   type="button"
                   onClick={() =>
-                    updateSensitivity('gamepadInvertY', !controls.sensitivity.gamepadInvertY)
+                    onChangeControls({
+                      ...controls,
+                      hudLayout: createDefaultHudLayout(),
+                    })
                   }
-                  className={`w-full py-2 px-3 rounded-lg border text-xs font-medium cursor-pointer ${
-                    controls.sensitivity.gamepadInvertY
-                      ? 'bg-amber-400/20 border-amber-400 text-amber-200'
-                      : 'bg-white/5 border-white/15 text-zinc-300 hover:bg-white/10'
-                  }`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/6 hover:bg-white/12 border border-white/10 text-[11px] text-zinc-200 cursor-pointer"
                 >
-                  Eixo Y: {controls.sensitivity.gamepadInvertY ? 'Invertido' : 'Normal'}
+                  <RotateCcw className="w-3 h-3" />
+                  Resetar Posições &amp; Tamanhos
                 </button>
               </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
 
-        {/* TAB 4: HUD CUSTOMIZATION */}
-        {activeTab === 'hud' && (
-          <div className="p-4 sm:p-6 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-amber-400/8 border border-amber-400/30">
-              <div>
-                <h2 className="text-sm font-semibold text-white">
-                  Editor Visual de HUD (Arrastar, Tamanho &amp; Transparência)
-                </h2>
-                <p className="mt-1 text-xs text-zinc-300">
-                  Abra o editor sobre a câmera para arrastar qualquer painel ou botão touch na tela, ajustar o tamanho individual e a transparência.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenHudCustomizer}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-xs font-semibold cursor-pointer whitespace-nowrap"
-              >
-                <Move className="w-4 h-4" />
-                Abrir Editor Visual na Tela
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-white/[0.03] border border-white/10 rounded-xl p-4">
-              <label className="block">
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="text-zinc-200 font-medium">Tamanho Global do HUD</span>
-                  <span className="font-mono tabular-nums text-amber-300">
-                    {Math.round(avgHudScale * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.55}
-                  max={1.65}
-                  step={0.05}
-                  value={Number(avgHudScale.toFixed(2))}
-                  onChange={(e) => applyGlobalHudPatch({ scale: Number(e.target.value) })}
-                  className="optics-slider w-full"
-                />
-              </label>
-
-              <label className="block">
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="text-zinc-200 font-medium">Transparência Global do HUD</span>
-                  <span className="font-mono tabular-nums text-amber-300">
-                    {Math.round(avgHudOpacity * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.15}
-                  max={1}
-                  step={0.05}
-                  value={Number(avgHudOpacity.toFixed(2))}
-                  onChange={(e) => applyGlobalHudPatch({ opacity: Number(e.target.value) })}
-                  className="optics-slider w-full"
-                />
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => updateField('touchControls', !optics.touchControls)}
-                className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                  optics.touchControls
-                    ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
-                    : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
-                }`}
-              >
-                <Gamepad2 className="w-4 h-4" />
-                Botões na Tela (Touch): {optics.touchControls ? 'Visíveis' : 'Ocultos'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeControls({
-                    ...controls,
-                    hudLayout: createDefaultHudLayout(),
-                  })
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/6 hover:bg-white/12 border border-white/10 text-xs text-zinc-200 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Resetar Posições &amp; Tamanhos do HUD
-              </button>
-            </div>
-          </div>
-        )}
+        {/* Subtle Tactical Screen Glass Reflection, Scanlines & Fingertip Contact Feedback */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 bg-[linear-gradient(125deg,rgba(255,255,255,0.06)_0%,transparent_36%,transparent_72%,rgba(34,211,238,0.03)_100%)]"
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 opacity-[0.07] bg-[repeating-linear-gradient(to_bottom,transparent_0px,transparent_2px,rgba(255,255,255,0.5)_3px)]"
+        />
+        <div
+          ref={fingerRippleRef}
+          aria-hidden="true"
+          style={{ left: '50%', top: '50%', opacity: 0 }}
+          className="pointer-events-none absolute w-7 h-7 rounded-full border border-amber-300/80 shadow-[0_0_14px_rgba(251,191,36,0.5)]"
+        />
+        <div
+          ref={fingerDotRef}
+          aria-hidden="true"
+          style={{ left: '50%', top: '50%', opacity: 0 }}
+          className="pointer-events-none absolute w-2.5 h-2.5 rounded-full bg-cyan-300/55 ring-2 ring-cyan-200/35 shadow-[0_0_10px_rgba(34,211,238,0.55)]"
+        />
       </div>
     </div>
   );

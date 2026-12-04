@@ -40,11 +40,26 @@ export class ProceduralAudio {
       decoding: false,
     },
   };
+
+  // Master dynamics & organic dual-space convolution reverb graph
+  private masterGain: GainNode | null = null;
+  private masterCompressor: DynamicsCompressorNode | null = null;
+  private intimateDryBus: GainNode | null = null;
+  private sfxDryBus: GainNode | null = null;
+  private reverbSendBus: GainNode | null = null;
+  private openFieldReturn: GainNode | null = null;
+  private bunkerReturn: GainNode | null = null;
+
   private windGain: GainNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
   private windSource: AudioBufferSourceNode | null = null;
+  private windLfo: OscillatorNode | null = null;
+
   private enabled = true;
   private artilleryTimer: number | null = null;
   private lastShellSoundMs = 0;
+  private lastTunnelAmount = -1;
+  private lastTrenchDepth = -1;
 
   private prefetchPromises: Promise<void>[] = [];
 
@@ -112,8 +127,46 @@ export class ProceduralAudio {
 
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(enabled ? 0.94 : 0.0, this.ctx.currentTime, 0.08);
+    }
     if (this.windGain && this.ctx) {
-      this.windGain.gain.setTargetAtTime(enabled ? 0.045 : 0.0, this.ctx.currentTime, 0.25);
+      const tun = Math.max(0, this.lastTunnelAmount);
+      const targetWind = enabled ? 0.044 * (1 - tun * 0.65) : 0.0;
+      this.windGain.gain.setTargetAtTime(targetWind, this.ctx.currentTime, 0.2);
+    }
+  }
+
+  /**
+   * Smoothly adapts the organic convolution reverb mix & wind muffling to the player's
+   * acoustic environment (open field vs deep dirt trench vs enclosed tunnel/dugout).
+   */
+  public setEnvironment(tunnelAmount: number, trenchDepth = 0): void {
+    if (!this.ctx || !this.openFieldReturn || !this.bunkerReturn) return;
+    const tun = Math.max(0, Math.min(1, tunnelAmount));
+    const dep = Math.max(0, Math.min(1, trenchDepth));
+    if (
+      Math.abs(tun - this.lastTunnelAmount) < 0.015 &&
+      Math.abs(dep - this.lastTrenchDepth) < 0.02
+    ) {
+      return;
+    }
+    this.lastTunnelAmount = tun;
+    this.lastTrenchDepth = dep;
+
+    const now = this.ctx.currentTime;
+    const openGain = (0.54 + dep * 0.10) * (1 - tun * 0.72);
+    const bunkerGain = 0.08 * dep * (1 - tun) + tun * 0.76;
+
+    this.openFieldReturn.gain.setTargetAtTime(openGain, now, 0.09);
+    this.bunkerReturn.gain.setTargetAtTime(bunkerGain, now, 0.09);
+
+    if (this.windGain) {
+      const targetWind = this.enabled ? 0.044 * (1 - tun * 0.65) * (1 - dep * 0.22) : 0.0;
+      this.windGain.gain.setTargetAtTime(targetWind, now, 0.18);
+    }
+    if (this.windFilter) {
+      this.windFilter.frequency.setTargetAtTime(285 - tun * 155 - dep * 40, now, 0.18);
     }
   }
 
@@ -125,6 +178,7 @@ export class ProceduralAudio {
       if (!AudioCtx) return;
       this.ctx = new AudioCtx();
       this.noiseBuffer = this.createNoiseBuffer(this.ctx, 3.0);
+      this.buildAcousticGraph(this.ctx);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -137,6 +191,208 @@ export class ProceduralAudio {
     this.decodeSampleIfReady('headshot');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
+  }
+
+  private buildAcousticGraph(ctx: AudioContext): void {
+    const masterGain = ctx.createGain();
+    masterGain.gain.value = this.enabled ? 0.94 : 0.0;
+    masterGain.connect(ctx.destination);
+
+    // Soft-knee dynamics control prevents clipping during automatic fire while keeping transients punchy
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.value = -11;
+    compressor.knee.value = 14;
+    compressor.ratio.value = 3.4;
+    compressor.attack.value = 0.0025;
+    compressor.release.value = 0.16;
+    compressor.connect(masterGain);
+
+    const intimateDryBus = ctx.createGain();
+    intimateDryBus.gain.value = 1.0;
+    intimateDryBus.connect(compressor);
+
+    const sfxDryBus = ctx.createGain();
+    sfxDryBus.gain.value = 1.0;
+    sfxDryBus.connect(compressor);
+
+    // Pre-reverb acoustic conditioning: strips mud (<165Hz), tames harsh sibilance (>5.2kHz), and keeps low-mids clean
+    const reverbSendBus = ctx.createGain();
+    reverbSendBus.gain.value = 1.0;
+
+    const sendHp = ctx.createBiquadFilter();
+    sendHp.type = 'highpass';
+    sendHp.frequency.value = 165;
+    sendHp.Q.value = 0.65;
+
+    const sendWarmCut = ctx.createBiquadFilter();
+    sendWarmCut.type = 'peaking';
+    sendWarmCut.frequency.value = 290;
+    sendWarmCut.Q.value = 0.9;
+    sendWarmCut.gain.value = -2.4;
+
+    const sendLp = ctx.createBiquadFilter();
+    sendLp.type = 'lowpass';
+    sendLp.frequency.value = 5100;
+    sendLp.Q.value = 0.58;
+
+    reverbSendBus.connect(sendHp);
+    sendHp.connect(sendWarmCut);
+    sendWarmCut.connect(sendLp);
+
+    const openConvolver = ctx.createConvolver();
+    openConvolver.normalize = false;
+    openConvolver.buffer = this.createOrganicImpulseResponse(ctx, 'open');
+
+    const openReturn = ctx.createGain();
+    openReturn.gain.value = 0.56;
+    sendLp.connect(openConvolver);
+    openConvolver.connect(openReturn);
+    openReturn.connect(compressor);
+
+    const bunkerConvolver = ctx.createConvolver();
+    bunkerConvolver.normalize = false;
+    bunkerConvolver.buffer = this.createOrganicImpulseResponse(ctx, 'tunnel');
+
+    const bunkerReturn = ctx.createGain();
+    bunkerReturn.gain.value = 0.04;
+    sendLp.connect(bunkerConvolver);
+    bunkerConvolver.connect(bunkerReturn);
+    bunkerReturn.connect(compressor);
+
+    this.masterGain = masterGain;
+    this.masterCompressor = compressor;
+    this.intimateDryBus = intimateDryBus;
+    this.sfxDryBus = sfxDryBus;
+    this.reverbSendBus = reverbSendBus;
+    this.openFieldReturn = openReturn;
+    this.bunkerReturn = bunkerReturn;
+  }
+
+  /**
+   * Generates a decorrelated stereo organic impulse response with discrete early reflections,
+   * velvet-smooth pre-delay bloom, time-varying air/earth high-frequency absorption, and L2 normalization.
+   */
+  private createOrganicImpulseResponse(ctx: AudioContext, kind: 'open' | 'tunnel'): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const isTunnel = kind === 'tunnel';
+    const durSec = isTunnel ? 0.92 : 1.55;
+    const length = Math.max(1, Math.floor(sr * durSec));
+    const buffer = ctx.createBuffer(2, length, sr);
+
+    const tauFast = isTunnel ? 0.14 : 0.25;
+    const tauSlow = isTunnel ? 0.30 : 0.54;
+    const preDelayEnd = isTunnel ? 0.018 : 0.056;
+    const preDelayStart = isTunnel ? 0.004 : 0.016;
+    const startCutoff = isTunnel ? 4400 : 5400;
+    const endCutoff = isTunnel ? 520 : 720;
+    const hpCutoff = isTunnel ? 115 : 140;
+    const hpAlpha = (2 * Math.PI * hpCutoff) / (sr + 2 * Math.PI * hpCutoff);
+    const targetNorm = isTunnel ? 0.50 : 0.46;
+
+    // Asymmetric early reflection taps modeling earth trench walls / timber revetments
+    const tapCount = isTunnel ? 24 : 20;
+    const earlyTaps: Array<{ sample: number; l: number; r: number }> = [];
+    for (let k = 0; k < tapCount; k++) {
+      const frac = k / Math.max(1, tapCount - 1);
+      const tapSec = isTunnel
+        ? 0.004 + Math.pow(frac, 1.35) * 0.058 + Math.random() * 0.003
+        : 0.015 + Math.pow(frac, 1.4) * 0.105 + Math.random() * 0.006;
+      const tapSample = Math.min(length - 1, Math.floor(tapSec * sr));
+      const amp = (isTunnel ? 0.62 : 0.52) * Math.exp(-tapSec * (isTunnel ? 18 : 13)) * (k % 2 === 0 ? 1 : -1);
+      const pan = (k % 2 === 0 ? -1 : 1) * (0.28 + Math.random() * 0.58);
+      const panAngle = ((pan + 1) * Math.PI) * 0.25;
+      earlyTaps.push({
+        sample: tapSample,
+        l: amp * Math.cos(panAngle),
+        r: amp * Math.sin(panAngle),
+      });
+    }
+
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let lp = 0;
+      let hp = 0;
+
+      for (let i = 0; i < length; i++) {
+        const t = i / sr;
+        const tNorm = Math.min(1, t / durSec);
+
+        // Soft velvet onset prevents metallic comb-filter buzz right after the dry transient
+        let onset = 0;
+        if (t > preDelayStart) {
+          const u = Math.min(1, (t - preDelayStart) / Math.max(0.001, preDelayEnd - preDelayStart));
+          onset = u * u * (3 - 2 * u);
+        }
+
+        // Gaussian-approximated white noise (3 uniform draws) for silky natural diffusion
+        const gNoise = (Math.random() + Math.random() + Math.random() - 1.5) * 0.66;
+        const env = (0.64 * Math.exp(-t / tauFast) + 0.36 * Math.exp(-t / tauSlow)) * onset;
+
+        // Progressive air & soil absorption: highs decay faster than warm midrange
+        const fc = endCutoff + (startCutoff - endCutoff) * Math.pow(1 - tNorm, 1.65);
+        const lpAlpha = Math.min(0.92, (2 * Math.PI * fc) / (sr + 2 * Math.PI * fc));
+        lp += lpAlpha * (gNoise * env - lp);
+        hp += hpAlpha * (lp - hp);
+        data[i] = lp - hp;
+      }
+
+      // Inject smoothed early reflections
+      for (let k = 0; k < earlyTaps.length; k++) {
+        const tap = earlyTaps[k];
+        const g = ch === 0 ? tap.l : tap.r;
+        const sIdx = tap.sample;
+        if (sIdx >= 1 && sIdx < length - 2) {
+          data[sIdx - 1] += g * 0.25;
+          data[sIdx] += g * 0.65;
+          data[sIdx + 1] += g * 0.30;
+        }
+      }
+
+      // Sample-rate independent L2 energy normalization so wet reverb stays crystal clear
+      let energy = 0;
+      for (let i = 0; i < length; i++) {
+        energy += data[i] * data[i];
+      }
+      const norm = Math.sqrt(Math.max(1e-8, energy));
+      const scale = targetNorm / norm;
+      for (let i = 0; i < length; i++) {
+        data[i] *= scale;
+      }
+    }
+
+    return buffer;
+  }
+
+  /**
+   * Routes an audio source through the calibrated dry + organic reverb bus.
+   */
+  private routeToAcousticBus(source: AudioNode, dryLevel: number, reverbSendLevel: number): void {
+    if (!this.ctx) return;
+    if (!this.sfxDryBus || !this.reverbSendBus) {
+      source.connect(this.ctx.destination);
+      return;
+    }
+    if (dryLevel > 0.001) {
+      const dg = this.ctx.createGain();
+      dg.gain.value = dryLevel;
+      source.connect(dg);
+      dg.connect(this.sfxDryBus);
+    }
+    if (reverbSendLevel > 0.001) {
+      const wg = this.ctx.createGain();
+      wg.gain.value = reverbSendLevel;
+      source.connect(wg);
+      wg.connect(this.reverbSendBus);
+    }
+  }
+
+  private routeIntimate(source: AudioNode): void {
+    if (!this.ctx) return;
+    if (this.intimateDryBus) {
+      source.connect(this.intimateDryBus);
+    } else {
+      source.connect(this.ctx.destination);
+    }
   }
 
   private createNoiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
@@ -165,28 +421,30 @@ export class ProceduralAudio {
 
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'bandpass';
-    filter.frequency.value = 280;
-    filter.Q.value = 1.4;
+    filter.frequency.value = 285;
+    filter.Q.value = 1.35;
 
-    // Slow wind gust modulation
+    // Slow organic wind gust modulation
     const lfo = this.ctx.createOscillator();
     const lfoGain = this.ctx.createGain();
     lfo.frequency.value = 0.11;
-    lfoGain.gain.value = 130;
+    lfoGain.gain.value = 120;
     lfo.connect(lfoGain);
     lfoGain.connect(filter.frequency);
     lfo.start();
 
     const gain = this.ctx.createGain();
-    gain.gain.value = this.enabled ? 0.045 : 0.0;
+    gain.gain.value = this.enabled ? 0.044 : 0.0;
 
     src.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeIntimate(gain);
     src.start();
 
     this.windSource = src;
+    this.windFilter = filter;
     this.windGain = gain;
+    this.windLfo = lfo;
   }
 
   private scheduleDistantArtillery(): void {
@@ -206,7 +464,7 @@ export class ProceduralAudio {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
 
-    // Muffled sub-bass horizon thud + rumble tail
+    // Muffled sub-bass horizon thud + organic valley tail
     const osc = this.ctx.createOscillator();
     const oscGain = this.ctx.createGain();
     osc.type = 'sine';
@@ -215,9 +473,9 @@ export class ProceduralAudio {
 
     oscGain.gain.setValueAtTime(0.001, now);
     oscGain.gain.linearRampToValueAtTime(0.09, now + 0.05);
-    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
     osc.connect(oscGain);
-    oscGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(oscGain, 0.9, 0.35);
     osc.start(now);
     osc.stop(now + 0.75);
 
@@ -225,17 +483,17 @@ export class ProceduralAudio {
     noise.buffer = this.noiseBuffer;
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(210, now);
-    lp.frequency.exponentialRampToValueAtTime(65, now + 1.4);
+    lp.frequency.setValueAtTime(260, now);
+    lp.frequency.exponentialRampToValueAtTime(75, now + 1.45);
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(0.085, now + 0.08);
+    nGain.gain.linearRampToValueAtTime(0.088, now + 0.08);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 1.6);
 
     noise.connect(lp);
     lp.connect(nGain);
-    nGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(nGain, 0.75, 0.72);
     noise.start(now, Math.random(), 1.65);
   }
 
@@ -247,20 +505,20 @@ export class ProceduralAudio {
     const clamped = Math.min(1.2, Math.max(0.2, intensity));
 
     if (surface === 'wood') {
-      // Hollow wooden duckboard plank resonance
+      // Hollow wooden duckboard plank resonance + crisp boot tap
       const osc = this.ctx.createOscillator();
       const oscGain = this.ctx.createGain();
       osc.type = 'triangle';
-      const baseFreq = isLeft ? 128 : 136;
+      const baseFreq = isLeft ? 124 : 134;
       osc.frequency.setValueAtTime(baseFreq + Math.random() * 12, now);
-      osc.frequency.exponentialRampToValueAtTime(54, now + 0.075);
+      osc.frequency.exponentialRampToValueAtTime(52, now + 0.075);
 
       oscGain.gain.setValueAtTime(0.001, now);
-      oscGain.gain.linearRampToValueAtTime(0.19 * clamped, now + 0.006);
+      oscGain.gain.linearRampToValueAtTime(0.18 * clamped, now + 0.006);
       oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
 
       osc.connect(oscGain);
-      oscGain.connect(this.ctx.destination);
+      this.routeToAcousticBus(oscGain, 0.95, 0.22);
       osc.start(now);
       osc.stop(now + 0.09);
 
@@ -268,20 +526,20 @@ export class ProceduralAudio {
       noise.buffer = this.noiseBuffer;
       const filter = this.ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(680, now);
-      filter.Q.setValueAtTime(1.5, now);
+      filter.frequency.setValueAtTime(720 + Math.random() * 110, now);
+      filter.Q.setValueAtTime(1.45, now);
 
       const nGain = this.ctx.createGain();
       nGain.gain.setValueAtTime(0.001, now);
-      nGain.gain.linearRampToValueAtTime(0.09 * clamped, now + 0.008);
-      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      nGain.gain.linearRampToValueAtTime(0.095 * clamped, now + 0.007);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.062);
 
       noise.connect(filter);
       filter.connect(nGain);
-      nGain.connect(this.ctx.destination);
+      this.routeToAcousticBus(nGain, 0.92, 0.24);
       noise.start(now, Math.random() * 1.2, 0.07);
     } else {
-      // Wet mud / grit boot impact
+      // Wet mud & soil grit boot impact
       const osc = this.ctx.createOscillator();
       const oscGain = this.ctx.createGain();
       osc.type = 'sine';
@@ -294,7 +552,7 @@ export class ProceduralAudio {
       oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
 
       osc.connect(oscGain);
-      oscGain.connect(this.ctx.destination);
+      this.routeToAcousticBus(oscGain, 0.95, 0.12);
       osc.start(now);
       osc.stop(now + 0.11);
 
@@ -302,17 +560,17 @@ export class ProceduralAudio {
       noise.buffer = this.noiseBuffer;
       const filter = this.ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(isLeft ? 920 : 1040, now);
+      filter.frequency.setValueAtTime((isLeft ? 880 : 1010) + Math.random() * 120, now);
       filter.Q.setValueAtTime(0.95, now);
 
       const nGain = this.ctx.createGain();
       nGain.gain.setValueAtTime(0.001, now);
-      nGain.gain.linearRampToValueAtTime(0.12 * clamped, now + 0.012);
-      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+      nGain.gain.linearRampToValueAtTime(0.115 * clamped, now + 0.012);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.088);
 
       noise.connect(filter);
       filter.connect(nGain);
-      nGain.connect(this.ctx.destination);
+      this.routeToAcousticBus(nGain, 0.92, 0.16);
       noise.start(now, Math.random() * 1.4, 0.1);
     }
   }
@@ -325,7 +583,7 @@ export class ProceduralAudio {
     const noise = this.ctx.createBufferSource();
     noise.buffer = this.noiseBuffer;
 
-    // Primary airway / throat formant
+    // Primary airway / throat formant (chest-mic intimate, bypasses environmental reverb)
     const airway = this.ctx.createBiquadFilter();
     airway.type = 'bandpass';
     const baseFreq = isInhale ? 640 + level * 340 : 350 + level * 210;
@@ -360,15 +618,14 @@ export class ProceduralAudio {
 
     noise.connect(airway);
     airway.connect(mainGain);
-    mainGain.connect(this.ctx.destination);
+    this.routeIntimate(mainGain);
 
     noise.connect(mouthAir);
     mouthAir.connect(mouthGain);
-    mouthGain.connect(this.ctx.destination);
+    this.routeIntimate(mouthGain);
 
     noise.start(now, Math.random() * 1.6, dur + 0.04);
 
-    // Subtle vocal-cord breathy sigh on heavy exhales
     if (!isInhale && level > 0.52) {
       const osc = this.ctx.createOscillator();
       const oGain = this.ctx.createGain();
@@ -381,7 +638,7 @@ export class ProceduralAudio {
       oGain.gain.exponentialRampToValueAtTime(0.0005, now + dur * 0.85);
 
       osc.connect(oGain);
-      oGain.connect(this.ctx.destination);
+      this.routeIntimate(oGain);
       osc.start(now);
       osc.stop(now + dur * 0.9);
     }
@@ -401,11 +658,11 @@ export class ProceduralAudio {
     osc.frequency.exponentialRampToValueAtTime(25, now + 0.14);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.28 * strength, now + 0.01);
+    gain.gain.linearRampToValueAtTime(0.26 * strength, now + 0.01);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.95, 0.15);
     osc.start(now);
     osc.stop(now + 0.18);
 
@@ -417,12 +674,12 @@ export class ProceduralAudio {
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(0.16 * strength, now + 0.014);
+    nGain.gain.linearRampToValueAtTime(0.15 * strength, now + 0.014);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
 
     noise.connect(filter);
     filter.connect(nGain);
-    nGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(nGain, 0.92, 0.22);
     noise.start(now, Math.random() * 0.5, 0.16);
   }
 
@@ -440,12 +697,12 @@ export class ProceduralAudio {
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.06, now + 0.025);
+    gain.gain.linearRampToValueAtTime(0.055, now + 0.025);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeIntimate(gain);
     noise.start(now, Math.random() * 0.6, 0.13);
   }
 
@@ -464,12 +721,12 @@ export class ProceduralAudio {
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.16, now + 0.04);
+    gain.gain.linearRampToValueAtTime(0.15, now + 0.04);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.92, 0.24);
     noise.start(now, 0.1, 0.48);
   }
 
@@ -484,13 +741,72 @@ export class ProceduralAudio {
     osc.frequency.setValueAtTime(2200, now);
     osc.frequency.exponentialRampToValueAtTime(640, now + 0.018);
 
-    gain.gain.setValueAtTime(0.07, now);
+    gain.gain.setValueAtTime(0.065, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.95, 0.10);
     osc.start(now);
     osc.stop(now + 0.025);
+  }
+
+  public playTabletTap(isAction = false): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+
+    // Subtle capacitive glass tap + damped chassis thud
+    const glassOsc = this.ctx.createOscillator();
+    const glassGain = this.ctx.createGain();
+    glassOsc.type = 'triangle';
+    const startHz = isAction ? 1480 + Math.random() * 140 : 1180 + Math.random() * 120;
+    glassOsc.frequency.setValueAtTime(startHz, now);
+    glassOsc.frequency.exponentialRampToValueAtTime(340, now + 0.016);
+
+    glassGain.gain.setValueAtTime(0.001, now);
+    glassGain.gain.linearRampToValueAtTime(isAction ? 0.048 : 0.032, now + 0.002);
+    glassGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.022);
+    glassOsc.connect(glassGain);
+    this.routeIntimate(glassGain);
+    glassOsc.start(now);
+    glassOsc.stop(now + 0.025);
+
+    const chassisOsc = this.ctx.createOscillator();
+    const chassisGain = this.ctx.createGain();
+    chassisOsc.type = 'sine';
+    chassisOsc.frequency.setValueAtTime(isAction ? 210 : 175, now);
+    chassisOsc.frequency.exponentialRampToValueAtTime(72, now + 0.026);
+    chassisGain.gain.setValueAtTime(0.001, now);
+    chassisGain.gain.linearRampToValueAtTime(isAction ? 0.052 : 0.034, now + 0.003);
+    chassisGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.03);
+    chassisOsc.connect(chassisGain);
+    this.routeIntimate(chassisGain);
+    chassisOsc.start(now);
+    chassisOsc.stop(now + 0.034);
+  }
+
+  public playTabletRaise(raising: boolean): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(raising ? 480 : 620, now);
+    bp.frequency.exponentialRampToValueAtTime(raising ? 820 : 380, now + 0.14);
+    bp.Q.setValueAtTime(1.4, now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.045, now + 0.028);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + 0.16);
+    noise.connect(bp);
+    bp.connect(gain);
+    this.routeIntimate(gain);
+    noise.start(now, Math.random() * 0.6, 0.18);
   }
 
   public playReloadStage(
@@ -526,7 +842,7 @@ export class ProceduralAudio {
         bodyGain.gain.linearRampToValueAtTime(0.11 * b.amp, bt + 0.004);
         bodyGain.gain.exponentialRampToValueAtTime(0.0008, bt + 0.058);
         bodyOsc.connect(bodyGain);
-        bodyGain.connect(this.ctx.destination);
+        this.routeToAcousticBus(bodyGain, 0.94, 0.28);
         bodyOsc.start(bt);
         bodyOsc.stop(bt + 0.065);
 
@@ -536,10 +852,10 @@ export class ProceduralAudio {
         ringOsc.frequency.setValueAtTime((1240 + Math.random() * 240) * b.pitch, bt);
         ringOsc.frequency.exponentialRampToValueAtTime(680 * b.pitch, bt + 0.045);
         ringGain.gain.setValueAtTime(0.001, bt);
-        ringGain.gain.linearRampToValueAtTime(0.052 * b.amp, bt + 0.002);
+        ringGain.gain.linearRampToValueAtTime(0.05 * b.amp, bt + 0.002);
         ringGain.gain.exponentialRampToValueAtTime(0.0008, bt + 0.05);
         ringOsc.connect(ringGain);
-        ringGain.connect(this.ctx.destination);
+        this.routeToAcousticBus(ringGain, 0.94, 0.30);
         ringOsc.start(bt);
         ringOsc.stop(bt + 0.055);
 
@@ -551,11 +867,11 @@ export class ProceduralAudio {
         bp.Q.setValueAtTime(1.8, bt);
         const ng = this.ctx.createGain();
         ng.gain.setValueAtTime(0.001, bt);
-        ng.gain.linearRampToValueAtTime(0.085 * b.amp, bt + 0.003);
+        ng.gain.linearRampToValueAtTime(0.08 * b.amp, bt + 0.003);
         ng.gain.exponentialRampToValueAtTime(0.0008, bt + 0.048);
         n.connect(bp);
         bp.connect(ng);
-        ng.connect(this.ctx.destination);
+        this.routeToAcousticBus(ng, 0.94, 0.26);
         n.start(bt, Math.random() * 0.5, 0.055);
       });
       return;
@@ -570,10 +886,10 @@ export class ProceduralAudio {
       osc.frequency.setValueAtTime(590 * jitter, now);
       osc.frequency.exponentialRampToValueAtTime(240 * jitter, now + 0.036);
       gain.gain.setValueAtTime(0.001, now);
-      gain.gain.linearRampToValueAtTime(0.095, now + 0.003);
+      gain.gain.linearRampToValueAtTime(0.092, now + 0.003);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
       osc.connect(gain);
-      gain.connect(this.ctx.destination);
+      this.routeToAcousticBus(gain, 0.96, 0.14);
       osc.start(now);
       osc.stop(now + 0.048);
 
@@ -585,11 +901,11 @@ export class ProceduralAudio {
       bp.Q.setValueAtTime(2.6, now);
       const ng = this.ctx.createGain();
       ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime(0.082, now + 0.004);
+      ng.gain.linearRampToValueAtTime(0.078, now + 0.004);
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
       scrape.connect(bp);
       bp.connect(ng);
-      ng.connect(this.ctx.destination);
+      this.routeToAcousticBus(ng, 0.96, 0.14);
       scrape.start(now, Math.random() * 0.4, 0.065);
       return;
     }
@@ -601,59 +917,66 @@ export class ProceduralAudio {
     let noiseFreq = 1550;
     let noisePeak = 0.09;
     let noiseDur = 0.075;
+    let reverbSend = 0.15;
 
     if (stage === 'magCatch') {
       osc.frequency.setValueAtTime(1650, now);
       osc.frequency.exponentialRampToValueAtTime(720, now + 0.024);
-      gain.gain.setValueAtTime(0.085, now);
+      gain.gain.setValueAtTime(0.082, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
       noiseFreq = 2600;
-      noisePeak = 0.065;
+      noisePeak = 0.062;
       noiseDur = 0.032;
+      reverbSend = 0.12;
     } else if (stage === 'magOut') {
       osc.frequency.setValueAtTime(420, now);
       osc.frequency.exponentialRampToValueAtTime(155, now + 0.065);
-      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.setValueAtTime(0.105, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.078);
       noiseFreq = 1480;
-      noisePeak = 0.10;
+      noisePeak = 0.095;
       noiseDur = 0.085;
+      reverbSend = 0.14;
     } else if (stage === 'magIn') {
       osc.frequency.setValueAtTime(210, now);
       osc.frequency.exponentialRampToValueAtTime(560, now + 0.044);
-      gain.gain.setValueAtTime(0.15, now);
+      gain.gain.setValueAtTime(0.145, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.072);
       noiseFreq = 1750;
-      noisePeak = 0.12;
+      noisePeak = 0.115;
       noiseDur = 0.075;
+      reverbSend = 0.18;
     } else if (stage === 'magTap') {
       osc.frequency.setValueAtTime(340, now);
       osc.frequency.exponentialRampToValueAtTime(145, now + 0.045);
-      gain.gain.setValueAtTime(0.10, now);
+      gain.gain.setValueAtTime(0.095, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
       noiseFreq = 1280;
-      noisePeak = 0.075;
+      noisePeak = 0.072;
       noiseDur = 0.055;
+      reverbSend = 0.15;
     } else if (stage === 'boltPull') {
       osc.frequency.setValueAtTime(520, now);
       osc.frequency.exponentialRampToValueAtTime(890, now + 0.095);
-      gain.gain.setValueAtTime(0.11, now);
+      gain.gain.setValueAtTime(0.105, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.105);
       noiseFreq = 2250;
-      noisePeak = 0.115;
+      noisePeak = 0.11;
       noiseDur = 0.105;
+      reverbSend = 0.18;
     } else {
       osc.frequency.setValueAtTime(810, now);
       osc.frequency.exponentialRampToValueAtTime(275, now + 0.078);
-      gain.gain.setValueAtTime(0.16, now);
+      gain.gain.setValueAtTime(0.15, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
       noiseFreq = 2500;
-      noisePeak = 0.145;
+      noisePeak = 0.14;
       noiseDur = 0.082;
+      reverbSend = 0.22;
     }
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.95, reverbSend);
     osc.start(now);
     osc.stop(now + noiseDur + 0.03);
 
@@ -671,7 +994,7 @@ export class ProceduralAudio {
 
     noise.connect(filter);
     filter.connect(nGain);
-    nGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(nGain, 0.95, reverbSend);
     noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
@@ -680,10 +1003,33 @@ export class ProceduralAudio {
       return;
     }
     const now = this.ctx.currentTime;
-    const atten = distanceM <= 0.5 ? 1.0 : Math.max(0.045, 1.0 / (1.0 + distanceM * 0.14));
+    const isPlayerShot = distanceM <= 0.5;
+    const atten = isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.12));
     const isAk = weapon === 'ak';
 
-    // Real MP3 weapon gunshot processed in real time with distance absorption & trench reflection
+    // Distance-aware organic reverb send: player shots keep sharp punch + space bloom; distant shots bloom further across trenches
+    const wetSend = isPlayerShot
+      ? (isAk ? 0.36 : 0.30)
+      : Math.min(0.95, (isAk ? 0.42 : 0.36) + Math.min(0.48, distanceM * 0.02));
+    const dryScale = isPlayerShot ? 1.0 : Math.max(0.45, 1.0 - Math.min(0.42, distanceM * 0.012));
+
+    // Subtle chest-rig sub-pressure transient on own shots
+    if (isPlayerShot) {
+      const punch = this.ctx.createOscillator();
+      const punchGain = this.ctx.createGain();
+      punch.type = 'sine';
+      punch.frequency.setValueAtTime(isAk ? 96 : 112, now);
+      punch.frequency.exponentialRampToValueAtTime(34, now + (isAk ? 0.055 : 0.042));
+      punchGain.gain.setValueAtTime(0.001, now);
+      punchGain.gain.linearRampToValueAtTime(isAk ? 0.14 : 0.095, now + 0.002);
+      punchGain.gain.exponentialRampToValueAtTime(0.001, now + (isAk ? 0.062 : 0.048));
+      punch.connect(punchGain);
+      this.routeIntimate(punchGain);
+      punch.start(now);
+      punch.stop(now + 0.07);
+    }
+
+    // Real MP3 weapon gunshot processed in real time with distance absorption & organic convolution space
     const slot = this.samples[weapon];
     if (slot.buffer) {
       const src = this.ctx.createBufferSource();
@@ -694,36 +1040,22 @@ export class ProceduralAudio {
 
       const airLp = this.ctx.createBiquadFilter();
       airLp.type = 'lowpass';
-      const cutoff = distanceM <= 0.5 ? 16800 : Math.max(680, 14800 - distanceM * 265);
+      const cutoff = isPlayerShot ? 16800 : Math.max(680, 14800 * Math.exp(-distanceM * 0.045));
       airLp.frequency.setValueAtTime(cutoff, now);
 
       const mainGain = this.ctx.createGain();
       const baseVol = isAk
-        ? distanceM <= 0.5
-          ? 0.84
-          : 0.78
-        : distanceM <= 0.5
-          ? 0.78
-          : 0.72;
+        ? isPlayerShot
+          ? 0.80
+          : 0.74
+        : isPlayerShot
+          ? 0.74
+          : 0.68;
       mainGain.gain.setValueAtTime(baseVol * atten, now);
 
       src.connect(airLp);
       airLp.connect(mainGain);
-      mainGain.connect(this.ctx.destination);
-
-      // Subtle trench-wall early reflection echo tail
-      const delay = this.ctx.createDelay(0.25);
-      delay.delayTime.setValueAtTime(0.068 + Math.min(0.06, distanceM * 0.002), now);
-      const echoLp = this.ctx.createBiquadFilter();
-      echoLp.type = 'lowpass';
-      echoLp.frequency.setValueAtTime(1250, now);
-      const echoGain = this.ctx.createGain();
-      echoGain.gain.setValueAtTime((isAk ? 0.19 : 0.16) * atten, now);
-
-      airLp.connect(delay);
-      delay.connect(echoLp);
-      echoLp.connect(echoGain);
-      echoGain.connect(this.ctx.destination);
+      this.routeToAcousticBus(mainGain, dryScale, wetSend);
 
       const maxClip = isAk ? 1.48 : 1.62;
       const playDur = Math.min(maxClip, Math.max(0.2, slot.buffer.duration - slot.trimStart));
@@ -731,7 +1063,7 @@ export class ProceduralAudio {
       return;
     }
 
-    // 1. Sharp supersonic muzzle crack / transient punch
+    // Procedural fallback: supersonic muzzle crack + concussive blast routed through organic reverb
     const osc = this.ctx.createOscillator();
     const oscGain = this.ctx.createGain();
     osc.type = isAk ? 'sawtooth' : 'triangle';
@@ -742,11 +1074,10 @@ export class ProceduralAudio {
     oscGain.gain.linearRampToValueAtTime((isAk ? 0.34 : 0.24) * atten, now + 0.003);
     oscGain.gain.exponentialRampToValueAtTime(0.001, now + (isAk ? 0.13 : 0.09));
     osc.connect(oscGain);
-    oscGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(oscGain, dryScale, wetSend * 0.65);
     osc.start(now);
     osc.stop(now + 0.15);
 
-    // 2. Concussive muzzle blast + trench echo tail (lowpass deepens with distance)
     const noise = this.ctx.createBufferSource();
     noise.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
@@ -762,7 +1093,7 @@ export class ProceduralAudio {
 
     noise.connect(filter);
     filter.connect(nGain);
-    nGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(nGain, dryScale, wetSend);
     noise.start(now, Math.random() * 0.6, 0.48);
   }
 
@@ -774,10 +1105,10 @@ export class ProceduralAudio {
     osc.type = 'square';
     osc.frequency.setValueAtTime(1650, now);
     osc.frequency.exponentialRampToValueAtTime(480, now + 0.014);
-    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.setValueAtTime(0.075, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.96, 0.12);
     osc.start(now);
     osc.stop(now + 0.02);
   }
@@ -811,7 +1142,7 @@ export class ProceduralAudio {
       ng.gain.exponentialRampToValueAtTime(0.0005, now + 0.028);
       n.connect(bp);
       bp.connect(ng);
-      ng.connect(this.ctx.destination);
+      this.routeToAcousticBus(ng, 0.95, 0.14);
       n.start(now, Math.random() * 0.5, 0.035);
       return;
     }
@@ -835,7 +1166,7 @@ export class ProceduralAudio {
       g.gain.linearRampToValueAtTime(idx === 0 ? ringGainPeak : ringGainPeak * 0.55, now + 0.0015);
       g.gain.exponentialRampToValueAtTime(0.0004, now + (idx === 0 ? ringDur : ringDur * 0.65));
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      this.routeToAcousticBus(g, 0.94, 0.24);
       osc.start(now);
       osc.stop(now + ringDur + 0.01);
     });
@@ -852,11 +1183,11 @@ export class ProceduralAudio {
     hp.Q.setValueAtTime(1.4, now);
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.32, now + 0.002);
+    gain.gain.linearRampToValueAtTime(0.30, now + 0.002);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
     noise.connect(hp);
     hp.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.92, 0.36);
     noise.start(now, Math.random() * 0.5, 0.08);
   }
 
@@ -879,7 +1210,8 @@ export class ProceduralAudio {
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    const wetSend = isFlesh ? 0.18 : Math.min(0.45, 0.22 + distanceM * 0.01);
+    this.routeToAcousticBus(gain, 0.92, wetSend);
     noise.start(now, Math.random() * 0.4, 0.1);
   }
 
@@ -894,9 +1226,9 @@ export class ProceduralAudio {
     const src = this.ctx.createBufferSource();
     src.buffer = slot.buffer;
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.88, now);
+    gain.gain.setValueAtTime(0.84, now);
     src.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeToAcousticBus(gain, 0.94, 0.22);
     src.start(now, slot.trimStart);
   }
 
@@ -918,7 +1250,7 @@ export class ProceduralAudio {
       g.gain.linearRampToValueAtTime((idx === 0 ? 0.22 : 0.16) * atten, now + 0.003);
       g.gain.exponentialRampToValueAtTime(0.0006, now + (idx === 0 ? 0.26 : 0.18));
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      this.routeToAcousticBus(g, 0.90, 0.42);
       osc.start(now);
       osc.stop(now + 0.28);
     });
@@ -936,7 +1268,7 @@ export class ProceduralAudio {
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
     noise.connect(hp);
     hp.connect(nGain);
-    nGain.connect(this.ctx.destination);
+    this.routeToAcousticBus(nGain, 0.90, 0.36);
     noise.start(now, Math.random() * 0.5, 0.09);
   }
 
@@ -955,11 +1287,11 @@ export class ProceduralAudio {
 
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.001, now);
-    g.gain.linearRampToValueAtTime(0.26 * atten, now + 0.008);
+    g.gain.linearRampToValueAtTime(0.24 * atten, now + 0.008);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     noise.connect(bp);
     bp.connect(g);
-    g.connect(this.ctx.destination);
+    this.routeToAcousticBus(g, 0.94, 0.18);
     noise.start(now, Math.random() * 0.4, 0.2);
   }
 
@@ -967,16 +1299,16 @@ export class ProceduralAudio {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
 
-    // Low chest thump + brief tinnitus ring
+    // Low chest thump + brief tinnitus ring (intimate/internal)
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(115, now);
     osc.frequency.exponentialRampToValueAtTime(32, now + 0.18);
-    gain.gain.setValueAtTime(0.36, now);
+    gain.gain.setValueAtTime(0.34, now);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    this.routeIntimate(gain);
     osc.start(now);
     osc.stop(now + 0.24);
 
@@ -988,7 +1320,7 @@ export class ProceduralAudio {
     rGain.gain.linearRampToValueAtTime(0.032, now + 0.03);
     rGain.gain.exponentialRampToValueAtTime(0.0005, now + 1.4);
     ring.connect(rGain);
-    rGain.connect(this.ctx.destination);
+    this.routeIntimate(rGain);
     ring.start(now);
     ring.stop(now + 1.45);
   }
@@ -996,7 +1328,7 @@ export class ProceduralAudio {
   public playHeartbeat(intensity: number): void {
     if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
-    const vol = Math.min(0.28, Math.max(0.04, intensity * 0.24));
+    const vol = Math.min(0.26, Math.max(0.04, intensity * 0.22));
 
     [0, 0.19].forEach((offset, idx) => {
       if (!this.ctx) return;
@@ -1009,7 +1341,7 @@ export class ProceduralAudio {
       g.gain.linearRampToValueAtTime(idx === 0 ? vol : vol * 0.72, now + offset + 0.015);
       g.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.14);
       osc.connect(g);
-      g.connect(this.ctx.destination);
+      this.routeIntimate(g);
       osc.start(now + offset);
       osc.stop(now + offset + 0.16);
     });
@@ -1019,6 +1351,14 @@ export class ProceduralAudio {
     if (this.artilleryTimer !== null) {
       window.clearTimeout(this.artilleryTimer);
       this.artilleryTimer = null;
+    }
+    if (this.windLfo) {
+      try {
+        this.windLfo.stop();
+      } catch {
+        // Ignore already stopped
+      }
+      this.windLfo = null;
     }
     if (this.windSource) {
       try {
@@ -1034,5 +1374,13 @@ export class ProceduralAudio {
     }
     this.noiseBuffer = null;
     this.windGain = null;
+    this.windFilter = null;
+    this.masterGain = null;
+    this.masterCompressor = null;
+    this.intimateDryBus = null;
+    this.sfxDryBus = null;
+    this.reverbSendBus = null;
+    this.openFieldReturn = null;
+    this.bunkerReturn = null;
   }
 }

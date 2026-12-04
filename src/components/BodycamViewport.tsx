@@ -14,17 +14,26 @@ import type {
   ControlSettings,
   OpticsConfig,
   ResolutionPreset,
+  TabletScreenProjection,
   TelemetryState,
 } from '../types/bodycam';
+
+export interface TabletInteractionBridge {
+  setPointer: (u: number, v: number, active: boolean) => void;
+  triggerTap: (u: number, v: number, isAction?: boolean) => void;
+}
 
 interface BodycamViewportProps {
   optics: OpticsConfig;
   controls: ControlSettings;
   isLocked: boolean;
+  isMenuOpen: boolean;
   onLockChange: (locked: boolean) => void;
   onTelemetry: (telemetry: TelemetryState) => void;
   onSoldierLoadState: (state: 'loading' | 'ready' | 'error') => void;
   onBootProgress?: (progress: BootLoadProgress) => void;
+  onTabletProjectionFrame?: (projection: TabletScreenProjection | null) => void;
+  tabletBridgeRef?: React.RefObject<TabletInteractionBridge | null>;
   onToggleWeapon: () => void;
   onOpenMenu: () => void;
   resetSignal: number;
@@ -44,14 +53,19 @@ const RESOLUTION_SHORT_PX: Record<Exclude<ResolutionPreset, 'native'>, number> =
   '2160p': 2160,
 };
 
-function computeHardwareScalingLevel(preset: ResolutionPreset): number {
+function computeHardwareScalingLevel(
+  preset: ResolutionPreset,
+  canvas?: HTMLCanvasElement | null
+): number {
   if (typeof window === 'undefined') return 1;
   if (preset === 'native') {
     const dpr = Math.min(2.5, window.devicePixelRatio || 1);
     return 1 / dpr;
   }
   const shortPx = RESOLUTION_SHORT_PX[preset];
-  const cssShort = Math.max(1, Math.min(window.innerWidth, window.innerHeight));
+  const cssW = canvas?.clientWidth || window.innerWidth;
+  const cssH = canvas?.clientHeight || window.innerHeight;
+  const cssShort = Math.max(1, Math.min(cssW, cssH));
   return Math.max(0.35, Math.min(4.0, cssShort / shortPx));
 }
 
@@ -59,10 +73,13 @@ export function BodycamViewport({
   optics,
   controls,
   isLocked,
+  isMenuOpen,
   onLockChange,
   onTelemetry,
   onSoldierLoadState,
   onBootProgress,
+  onTabletProjectionFrame,
+  tabletBridgeRef,
   onToggleWeapon,
   onOpenMenu,
   resetSignal,
@@ -74,20 +91,24 @@ export function BodycamViewport({
   const opticsRef = useRef<OpticsConfig>(optics);
   const controlsRef = useRef<ControlSettings>(controls);
   const isLockedRef = useRef<boolean>(isLocked);
+  const isMenuOpenRef = useRef<boolean>(isMenuOpen);
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
   const onSoldierLoadStateRef = useRef(onSoldierLoadState);
   const onBootProgressRef = useRef(onBootProgress);
+  const onTabletProjectionFrameRef = useRef(onTabletProjectionFrame);
   const onToggleWeaponRef = useRef(onToggleWeapon);
   const onOpenMenuRef = useRef(onOpenMenu);
 
   opticsRef.current = optics;
   controlsRef.current = controls;
   isLockedRef.current = isLocked;
+  isMenuOpenRef.current = isMenuOpen;
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
   onSoldierLoadStateRef.current = onSoldierLoadState;
   onBootProgressRef.current = onBootProgress;
+  onTabletProjectionFrameRef.current = onTabletProjectionFrame;
   onToggleWeaponRef.current = onToggleWeapon;
   onOpenMenuRef.current = onOpenMenu;
 
@@ -115,7 +136,9 @@ export function BodycamViewport({
       },
       true
     );
-    engine.setHardwareScalingLevel(computeHardwareScalingLevel(opticsRef.current.resolutionPreset));
+    engine.setHardwareScalingLevel(
+      computeHardwareScalingLevel(opticsRef.current.resolutionPreset, canvas)
+    );
 
     const scene = new Scene(engine);
     const instrumentation = new SceneInstrumentation(scene);
@@ -147,9 +170,11 @@ export function BodycamViewport({
       enemies: 'loading',
       ak: 'loading',
       glock: 'loading',
+      tablet: 'loading',
       enemiesProgress: 0,
       akProgress: 0,
       glockProgress: 0,
+      tabletProgress: 0,
       actorsBuilt: false,
     };
 
@@ -158,14 +183,16 @@ export function BodycamViewport({
       const hasError =
         soldierSnap.enemies === 'error' ||
         soldierSnap.ak === 'error' ||
-        soldierSnap.glock === 'error';
+        soldierSnap.glock === 'error' ||
+        soldierSnap.tablet === 'error';
 
       const rawPercent =
-        (worldReady ? 10 : 3) +
-        (audioReady ? 10 : 2) +
-        (soldierSnap.enemies === 'ready' ? 20 : soldierSnap.enemiesProgress * 19) +
-        (soldierSnap.ak === 'ready' ? 25 : soldierSnap.akProgress * 24) +
-        (soldierSnap.glock === 'ready' ? 25 : soldierSnap.glockProgress * 24) +
+        (worldReady ? 8 : 3) +
+        (audioReady ? 8 : 2) +
+        (soldierSnap.enemies === 'ready' ? 18 : soldierSnap.enemiesProgress * 17) +
+        (soldierSnap.ak === 'ready' ? 22 : soldierSnap.akProgress * 21) +
+        (soldierSnap.glock === 'ready' ? 22 : soldierSnap.glockProgress * 21) +
+        (soldierSnap.tablet === 'ready' ? 12 : soldierSnap.tabletProgress * 11) +
         (shadersReady ? 10 : shaderWarmupStarted ? 5 : 0);
 
       const ready =
@@ -174,6 +201,7 @@ export function BodycamViewport({
         soldierSnap.enemies === 'ready' &&
         soldierSnap.ak === 'ready' &&
         soldierSnap.glock === 'ready' &&
+        soldierSnap.tablet === 'ready' &&
         soldierSnap.actorsBuilt &&
         shadersReady;
 
@@ -193,6 +221,8 @@ export function BodycamViewport({
         stageLabel = 'Carregando soldados inimigos 3D...';
       } else if (soldierSnap.ak !== 'ready' || soldierSnap.glock !== 'ready') {
         stageLabel = 'Carregando armamentos 3D (AK-74 e Glock 19)...';
+      } else if (soldierSnap.tablet !== 'ready') {
+        stageLabel = 'Carregando tablet tático 3D e interface...';
       } else if (!audioReady) {
         stageLabel = 'Carregando efeitos sonoros táticos...';
       } else if (!shadersReady) {
@@ -210,6 +240,7 @@ export function BodycamViewport({
           enemies: soldierSnap.enemies,
           ak: soldierSnap.ak,
           glock: soldierSnap.glock,
+          tablet: soldierSnap.tablet,
           shaders: shadersReady ? 'ready' : 'loading',
         },
       });
@@ -224,7 +255,8 @@ export function BodycamViewport({
         !soldierSnap.actorsBuilt ||
         soldierSnap.enemies !== 'ready' ||
         soldierSnap.ak !== 'ready' ||
-        soldierSnap.glock !== 'ready'
+        soldierSnap.glock !== 'ready' ||
+        soldierSnap.tablet !== 'ready'
       ) {
         return;
       }
@@ -298,6 +330,15 @@ export function BodycamViewport({
     world.applyLightingPreset(opticsRef.current.lightingPreset);
     world.applyGraphicsQuality(opticsRef.current.graphicsQuality, opticsRef.current.shadowQuality);
     soldiers.setNightMode(opticsRef.current.lightingPreset === 'night');
+    soldiers.setTacticalDevice(opticsRef.current.tacticalDevice);
+    soldiers.setMenuOpen(isMenuOpenRef.current);
+
+    if (tabletBridgeRef) {
+      tabletBridgeRef.current = {
+        setPointer: (u, v, active) => soldiers.setTabletPointer(u, v, active),
+        triggerTap: (u, v, isAction) => soldiers.triggerTabletTap(u, v, isAction),
+      };
+    }
 
     engineRef.current = engine;
     worldRef.current = world;
@@ -326,9 +367,19 @@ export function BodycamViewport({
     };
 
     const onResize = () => {
-      engine.setHardwareScalingLevel(computeHardwareScalingLevel(opticsRef.current.resolutionPreset));
+      engine.setHardwareScalingLevel(
+        computeHardwareScalingLevel(opticsRef.current.resolutionPreset, canvas)
+      );
       engine.resize();
     };
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            onResize();
+          })
+        : null;
+    resizeObserver?.observe(canvas);
 
     const onWebglContextLost = (event: Event) => {
       event.preventDefault();
@@ -369,8 +420,20 @@ export function BodycamViewport({
         controller.camera,
         controller.wantsFire(),
         controller.hasBufferedShotTap(),
-        () => controller.consumeBufferedShotTap()
+        () => controller.consumeBufferedShotTap(),
+        currentOptics.lensDistortion
       );
+
+      const menuBlurAmount = soldiers.getMenuBlurAmount();
+      const tabletProj = soldiers.getTabletProjection();
+      let tabletBounds: [number, number, number, number] = [0, 0, 0, 0];
+      if (tabletProj && tabletProj.visible) {
+        const minU = Math.min(tabletProj.tl.x, tabletProj.tr.x, tabletProj.bl.x, tabletProj.br.x);
+        const maxU = Math.max(tabletProj.tl.x, tabletProj.tr.x, tabletProj.bl.x, tabletProj.br.x);
+        const minY = Math.min(tabletProj.tl.y, tabletProj.tr.y, tabletProj.bl.y, tabletProj.br.y);
+        const maxY = Math.max(tabletProj.tl.y, tabletProj.tr.y, tabletProj.bl.y, tabletProj.br.y);
+        tabletBounds = [minU - 0.04, 1 - maxY - 0.04, maxU + 0.04, 1 - minY + 0.04];
+      }
 
       postProcess.update(
         elapsedSec,
@@ -378,8 +441,12 @@ export function BodycamViewport({
         currentOptics,
         faceBlurs,
         damageShader,
-        suppressionShader
+        suppressionShader,
+        menuBlurAmount,
+        tabletBounds
       );
+
+      onTabletProjectionFrameRef.current?.(tabletProj);
 
       if (reticleRef.current && currentOptics.showReticle && !bodyState.isAiming && !bodyState.isDead) {
         const w = Math.max(1, engine.getRenderWidth());
@@ -412,6 +479,11 @@ export function BodycamViewport({
 
     return () => {
       effectDisposed = true;
+      if (tabletBridgeRef) {
+        tabletBridgeRef.current = null;
+      }
+      onTabletProjectionFrameRef.current?.(null);
+      resizeObserver?.disconnect();
       canvas.removeEventListener('webglcontextlost', onWebglContextLost);
       canvas.removeEventListener('webglcontextrestored', onWebglContextRestored);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
@@ -432,7 +504,7 @@ export function BodycamViewport({
       soldiersRef.current = null;
       postProcessRef.current = null;
     };
-  }, [canvasRef, controllerRef, reticleRef]);
+  }, [canvasRef, controllerRef, reticleRef, tabletBridgeRef]);
 
   useEffect(() => {
     controllerRef.current?.setPointerLocked(isLocked);
@@ -440,6 +512,10 @@ export function BodycamViewport({
       audioRef.current?.unlock();
     }
   }, [isLocked, controllerRef]);
+
+  useEffect(() => {
+    soldiersRef.current?.setMenuOpen(isMenuOpen);
+  }, [isMenuOpen]);
 
   useEffect(() => {
     controllerRef.current?.setControlSettings(controls);
@@ -463,11 +539,17 @@ export function BodycamViewport({
   }, [optics.selectedWeapon]);
 
   useEffect(() => {
+    soldiersRef.current?.setTacticalDevice(optics.tacticalDevice);
+  }, [optics.tacticalDevice]);
+
+  useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    engine.setHardwareScalingLevel(computeHardwareScalingLevel(optics.resolutionPreset));
+    engine.setHardwareScalingLevel(
+      computeHardwareScalingLevel(optics.resolutionPreset, canvasRef.current)
+    );
     engine.resize();
-  }, [optics.resolutionPreset]);
+  }, [optics.resolutionPreset, canvasRef]);
 
   useEffect(() => {
     if (resetSignal === lastResetSignalRef.current) return;

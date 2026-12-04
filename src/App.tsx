@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BodycamHud } from './components/BodycamHud';
-import { BodycamViewport } from './components/BodycamViewport';
+import {
+  BodycamViewport,
+  type TabletInteractionBridge,
+} from './components/BodycamViewport';
 import { HudCustomizerOverlay } from './components/HudCustomizerOverlay';
 import { LoadingScreen } from './components/LoadingScreen';
 import { MobileControls } from './components/MobileControls';
@@ -15,8 +18,57 @@ import {
   type BootLoadProgress,
   type ControlSettings,
   type OpticsConfig,
+  type ScreenDisplayMode,
+  type TabletScreenProjection,
+  type TacticalDeviceMode,
   type TelemetryState,
 } from './types/bodycam';
+
+interface FullscreenDoc extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+interface FullscreenElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+function getFullscreenElement(): Element | null {
+  if (typeof document === 'undefined') return null;
+  const doc = document as FullscreenDoc;
+  return document.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+}
+
+async function enterNativeFullscreen(el: HTMLElement | null): Promise<void> {
+  const target = (el ?? document.documentElement) as FullscreenElement;
+  try {
+    if (target.requestFullscreen) {
+      await target.requestFullscreen();
+    } else if (target.webkitRequestFullscreen) {
+      await target.webkitRequestFullscreen();
+    }
+  } catch {
+    // Ignore fullscreen rejection (e.g. restricted iframe or unsupported browser)
+  }
+}
+
+async function exitNativeFullscreen(): Promise<void> {
+  const doc = document as FullscreenDoc;
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen();
+    } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+      await doc.webkitExitFullscreen();
+    }
+  } catch {
+    // Ignore exit errors
+  }
+}
+
+function checkIsLandscape(): boolean {
+  if (typeof window === 'undefined') return true;
+  return window.innerWidth >= window.innerHeight;
+}
 
 const INITIAL_TELEMETRY: TelemetryState = {
   fps: 60,
@@ -53,6 +105,7 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
     enemies: 'loading',
     ak: 'loading',
     glock: 'loading',
+    tablet: 'loading',
     shaders: 'loading',
   },
 };
@@ -60,6 +113,8 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
 export default function App() {
   const [optics, setOptics] = useState<OpticsConfig>(DEFAULT_OPTICS_CONFIG);
   const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
+  const [hasStartedLoading, setHasStartedLoading] = useState<boolean>(() => checkIsLandscape());
+  const [screenMode, setScreenMode] = useState<ScreenDisplayMode>('normal');
   const [isLocked, setIsLocked] = useState(false);
   const [isCustomizingHud, setIsCustomizingHud] = useState(false);
   const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -69,12 +124,92 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
   const [resetSignal, setResetSignal] = useState(0);
   const [retryLoadSignal, setRetryLoadSignal] = useState(0);
+  const mainRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
+  const tabletBridgeRef = useRef<TabletInteractionBridge | null>(null);
+  const tabletProjectionHandlerRef = useRef<((proj: TabletScreenProjection | null) => void) | null>(null);
+  const lastTabletProjectionRef = useRef<TabletScreenProjection | null>(null);
+
+  // Start loading only once the viewport reaches landscape orientation
+  useEffect(() => {
+    if (hasStartedLoading) return;
+
+    const checkOrientation = () => {
+      if (checkIsLandscape()) {
+        setHasStartedLoading(true);
+      }
+    };
+
+    checkOrientation();
+    window.addEventListener('resize', checkOrientation);
+    window.addEventListener('orientationchange', checkOrientation);
+    const orientationApi = typeof screen !== 'undefined' ? screen.orientation : undefined;
+    orientationApi?.addEventListener?.('change', checkOrientation);
+
+    return () => {
+      window.removeEventListener('resize', checkOrientation);
+      window.removeEventListener('orientationchange', checkOrientation);
+      orientationApi?.removeEventListener?.('change', checkOrientation);
+    };
+  }, [hasStartedLoading]);
+
+  // Keep screenMode synced with native browser fullscreen state
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      const active = Boolean(getFullscreenElement());
+      setScreenMode((prev) => {
+        if (active) return 'fullscreen';
+        return prev === 'fullscreen' ? 'normal' : prev;
+      });
+    };
+
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
+    };
+  }, []);
+
+  const handleChangeScreenMode = useCallback((mode: ScreenDisplayMode) => {
+    setScreenMode(mode);
+    if (mode === 'fullscreen') {
+      void enterNativeFullscreen(mainRef.current);
+    } else {
+      void exitNativeFullscreen();
+    }
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    const next: ScreenDisplayMode = screenMode === 'fullscreen' ? 'normal' : 'fullscreen';
+    setScreenMode(next);
+    if (next === 'fullscreen') {
+      void enterNativeFullscreen(mainRef.current);
+    } else {
+      void exitNativeFullscreen();
+    }
+  }, [screenMode]);
+
+  const handleRequestLandscapeFullscreen = useCallback(async () => {
+    setScreenMode('fullscreen');
+    await enterNativeFullscreen(mainRef.current);
+    try {
+      const orientationApi = typeof screen !== 'undefined' ? screen.orientation : undefined;
+      if (orientationApi && typeof orientationApi.lock === 'function') {
+        await orientationApi.lock('landscape');
+      }
+    } catch {
+      // Orientation lock may not be supported on all browsers
+    }
+    if (checkIsLandscape()) {
+      setHasStartedLoading(true);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!bootProgress.ready) {
+    if (!hasStartedLoading || !bootProgress.ready) {
       setShowLoadingScreen(true);
       setLoadingFadingOut(false);
       return;
@@ -89,7 +224,7 @@ export default function App() {
       window.clearTimeout(fadeTimer);
       window.clearTimeout(hideTimer);
     };
-  }, [bootProgress.ready]);
+  }, [hasStartedLoading, bootProgress.ready]);
 
   const handleChangeControls = useCallback((next: ControlSettings) => {
     setControls(next);
@@ -113,6 +248,11 @@ export default function App() {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
         } else if (e.code === controls.keyBindings.weaponSecondary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'glock' }));
+        } else if (e.code === controls.keyBindings.switchTacticalMode) {
+          setOptics((prev) => ({
+            ...prev,
+            tacticalDevice: prev.tacticalDevice === 'flashlight' ? 'laser' : 'flashlight',
+          }));
         }
       }
     };
@@ -125,7 +265,13 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerlockerror', onPointerLockError);
     };
-  }, [isLocked, isCustomizingHud, controls.keyBindings.weaponPrimary, controls.keyBindings.weaponSecondary]);
+  }, [
+    isLocked,
+    isCustomizingHud,
+    controls.keyBindings.weaponPrimary,
+    controls.keyBindings.weaponSecondary,
+    controls.keyBindings.switchTacticalMode,
+  ]);
 
   const handleEnterView = useCallback(() => {
     if (!bootProgress.ready) return;
@@ -202,65 +348,130 @@ export default function App() {
     }));
   }, []);
 
+  const handleToggleTacticalDevice = useCallback(() => {
+    setOptics((prev) => ({
+      ...prev,
+      tacticalDevice: prev.tacticalDevice === 'flashlight' ? 'laser' : 'flashlight',
+    }));
+  }, []);
+
+  const handleSelectTacticalDevice = useCallback((mode: TacticalDeviceMode) => {
+    setOptics((prev) => (prev.tacticalDevice === mode ? prev : { ...prev, tacticalDevice: mode }));
+  }, []);
+
+  const handleTabletProjectionFrame = useCallback((proj: TabletScreenProjection | null) => {
+    lastTabletProjectionRef.current = proj;
+    tabletProjectionHandlerRef.current?.(proj);
+  }, []);
+
+  const registerTabletProjectionHandler = useCallback(
+    (handler: ((proj: TabletScreenProjection | null) => void) | null) => {
+      tabletProjectionHandlerRef.current = handler;
+      if (handler && lastTabletProjectionRef.current) {
+        handler(lastTabletProjectionRef.current);
+      }
+    },
+    []
+  );
+
+  const handlePointerTablet = useCallback((u: number, v: number, active: boolean) => {
+    tabletBridgeRef.current?.setPointer(u, v, active);
+  }, []);
+
+  const handleTapTablet = useCallback((u: number, v: number, isAction = false) => {
+    tabletBridgeRef.current?.triggerTap(u, v, isAction);
+  }, []);
+
+  const isTabletMenuOpen =
+    hasStartedLoading && bootProgress.ready && !isLocked && !telemetry.isDead && !isCustomizingHud;
+
+  const stageClassName =
+    screenMode === 'square'
+      ? 'relative w-[min(94vw,92dvh)] h-[min(94vw,92dvh)] rounded-xl overflow-hidden border border-white/15 shadow-[0_0_50px_rgba(0,0,0,0.9)] transition-[width,height] duration-200'
+      : 'relative w-full h-full';
+
   return (
-    <main className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none">
-      <BodycamViewport
-        optics={optics}
-        controls={controls}
-        isLocked={isLocked}
-        onLockChange={setIsLocked}
-        onTelemetry={setTelemetry}
-        onSoldierLoadState={setSoldierLoadState}
-        onBootProgress={setBootProgress}
-        onToggleWeapon={handleToggleWeapon}
-        onOpenMenu={handleOpenMenu}
-        resetSignal={resetSignal}
-        retryLoadSignal={retryLoadSignal}
-        canvasRef={canvasRef}
-        controllerRef={controllerRef}
-        reticleRef={reticleRef}
-      />
+    <main
+      ref={mainRef}
+      className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none flex items-center justify-center"
+    >
+      <div className={stageClassName}>
+        {hasStartedLoading && (
+          <BodycamViewport
+            optics={optics}
+            controls={controls}
+            isLocked={isLocked}
+            isMenuOpen={isTabletMenuOpen}
+            onLockChange={setIsLocked}
+            onTelemetry={setTelemetry}
+            onSoldierLoadState={setSoldierLoadState}
+            onBootProgress={setBootProgress}
+            onTabletProjectionFrame={handleTabletProjectionFrame}
+            tabletBridgeRef={tabletBridgeRef}
+            onToggleWeapon={handleToggleWeapon}
+            onOpenMenu={handleOpenMenu}
+            resetSignal={resetSignal}
+            retryLoadSignal={retryLoadSignal}
+            canvasRef={canvasRef}
+            controllerRef={controllerRef}
+            reticleRef={reticleRef}
+          />
+        )}
 
-      {bootProgress.ready && !isCustomizingHud && (
-        <BodycamHud
-          telemetry={telemetry}
-          optics={optics}
-          isLocked={isLocked}
-          hudLayout={controls.hudLayout}
-          onRedeploy={handleRedeploy}
-          reticleRef={reticleRef}
-        />
-      )}
+        {hasStartedLoading && bootProgress.ready && (isLocked || telemetry.isDead) && !isCustomizingHud && (
+          <BodycamHud
+            telemetry={telemetry}
+            optics={optics}
+            controls={controls}
+            isLocked={isLocked}
+            hudLayout={controls.hudLayout}
+            onRedeploy={handleRedeploy}
+            onSelectTacticalDevice={handleSelectTacticalDevice}
+            reticleRef={reticleRef}
+          />
+        )}
 
-      {bootProgress.ready && isLocked && optics.touchControls && !telemetry.isDead && !isCustomizingHud && (
+        {isTabletMenuOpen && (
+          <PauseOpticsOverlay
+            optics={optics}
+            controls={controls}
+            telemetry={telemetry}
+            soldierLoadState={soldierLoadState}
+            screenMode={screenMode}
+            registerProjectionHandler={registerTabletProjectionHandler}
+            onPointerTablet={handlePointerTablet}
+            onTapTablet={handleTapTablet}
+            onChangeScreenMode={handleChangeScreenMode}
+            onToggleFullscreen={handleToggleFullscreen}
+            onChangeOptics={setOptics}
+            onChangeControls={handleChangeControls}
+            onOpenHudCustomizer={() => setIsCustomizingHud(true)}
+            onEnterView={handleEnterView}
+            onResetPosition={handleResetPosition}
+            onRetryModels={() => setRetryLoadSignal((n) => n + 1)}
+          />
+        )}
+      </div>
+
+      {hasStartedLoading && bootProgress.ready && isLocked && optics.touchControls && !telemetry.isDead && !isCustomizingHud && (
         <MobileControls
           controllerRef={controllerRef}
           isAiming={telemetry.isAiming}
           flashlightOn={telemetry.flashlightOn}
+          tacticalDevice={optics.tacticalDevice}
           isCrouching={telemetry.isCrouching}
           isSprinting={telemetry.stance === 'SPRINT'}
           selectedWeapon={optics.selectedWeapon}
+          screenMode={screenMode}
           hudLayout={controls.hudLayout}
           onToggleWeapon={handleToggleWeapon}
+          onToggleTacticalDevice={handleToggleTacticalDevice}
           onOpenMenu={handleOpenMenu}
+          onToggleFullscreen={handleToggleFullscreen}
         />
       )}
 
-      {bootProgress.ready && !isLocked && !telemetry.isDead && !isCustomizingHud && (
-        <PauseOpticsOverlay
-          optics={optics}
-          controls={controls}
-          soldierLoadState={soldierLoadState}
-          onChangeOptics={setOptics}
-          onChangeControls={handleChangeControls}
-          onOpenHudCustomizer={() => setIsCustomizingHud(true)}
-          onEnterView={handleEnterView}
-          onResetPosition={handleResetPosition}
-          onRetryModels={() => setRetryLoadSignal((n) => n + 1)}
-        />
-      )}
-
-      {bootProgress.ready && isCustomizingHud && (
+      {hasStartedLoading && bootProgress.ready && isCustomizingHud && (
         <HudCustomizerOverlay
           hudLayout={controls.hudLayout}
           showTouchControls={optics.touchControls}
@@ -278,6 +489,8 @@ export default function App() {
         <LoadingScreen
           progress={bootProgress}
           isFadingOut={loadingFadingOut}
+          waitingForLandscape={!hasStartedLoading}
+          onRequestLandscapeFullscreen={handleRequestLandscapeFullscreen}
           onRetry={() => setRetryLoadSignal((n) => n + 1)}
         />
       )}

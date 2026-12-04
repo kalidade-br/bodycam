@@ -121,6 +121,7 @@ export function createPlayerController(
   let weaponSwitchHandler: (() => void) | null = null;
   let pauseHandler: (() => void) | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
+  let currentTacticalDevice = initialOptics.tacticalDevice;
 
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
@@ -234,6 +235,7 @@ export function createPlayerController(
   let leanValue = 0;
   let leanVel = 0;
   let smoothLeanOffset = 0;
+  let smoothLeanForwardPeek = 0;
   let breathTimer = 0.8;
   let exertion = 0;
   let breathInhale = true;
@@ -319,7 +321,7 @@ export function createPlayerController(
       reloadHandler?.();
     } else if (code === kb.flashlight) {
       flashlightOn = !flashlightOn;
-      flashlight.intensity = flashlightOn ? 42 : 0;
+      flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 42 : 0;
       audio.playFlashlightClick();
     } else if (code === kb.jump) {
       e.preventDefault();
@@ -356,7 +358,7 @@ export function createPlayerController(
         reloadHandler?.();
       } else if (mouseCode === kb.flashlight) {
         flashlightOn = !flashlightOn;
-        flashlight.intensity = flashlightOn ? 42 : 0;
+        flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 42 : 0;
         audio.playFlashlightClick();
       } else if (mouseCode === kb.jump) {
         doJump();
@@ -383,7 +385,7 @@ export function createPlayerController(
 
   const applyLookInput = (deltaYaw: number, deltaPitch: number) => {
     const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
-    if (aimingNow) {
+    if (aimingNow || (!isDead && combatStats.isReloading)) {
       targetYaw += deltaYaw;
       targetPitch = clampPitch(targetPitch + deltaPitch);
       return;
@@ -782,7 +784,7 @@ export function createPlayerController(
     toggleFlashlight() {
       if (isDead) return flashlightOn;
       flashlightOn = !flashlightOn;
-      flashlight.intensity = flashlightOn ? 44 : 0;
+      flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 44 : 0;
       audio.playFlashlightClick();
       return flashlightOn;
     },
@@ -790,7 +792,7 @@ export function createPlayerController(
       if (isDead) return;
       if (flashlightOn !== on) {
         flashlightOn = on;
-        flashlight.intensity = flashlightOn ? 44 : 0;
+        flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 44 : 0;
       }
     },
     setFlashlightTransform(worldPos: Vector3, worldDir: Vector3) {
@@ -851,6 +853,7 @@ export function createPlayerController(
       leanValue = 0;
       leanVel = 0;
       smoothLeanOffset = 0;
+      smoothLeanForwardPeek = 0;
       virtualInput.lean = 0;
       playerHp = 100;
       isDead = false;
@@ -986,7 +989,7 @@ export function createPlayerController(
             }
             if (justPressed('flashlight', checkAction('flashlight'))) {
               flashlightOn = !flashlightOn;
-              flashlight.intensity = flashlightOn ? 44 : 0;
+              flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 44 : 0;
               audio.playFlashlightClick();
             }
             if (justPressed('switchWeapon', checkAction('switchWeapon'))) {
@@ -1196,10 +1199,16 @@ export function createPlayerController(
         stance = wantsWalkSlow ? 'TACTICAL' : 'WALK';
       }
 
-      const kbLean = isDead ? 0 : (isActionHeld('leanRight') ? 1 : 0) - (isActionHeld('leanLeft') ? 1 : 0);
-      const gpLean = isDead ? 0 : (gamepadLeanRightHeld ? 1 : 0) - (gamepadLeanLeftHeld ? 1 : 0);
-      const leanInput =
-        kbLean !== 0 ? kbLean : gpLean !== 0 ? gpLean : isDead ? 0 : Math.max(-1, Math.min(1, virtualInput.lean));
+      const blockLean = isDead || combatStats.isReloading;
+      const kbLean = blockLean ? 0 : (isActionHeld('leanRight') ? 1 : 0) - (isActionHeld('leanLeft') ? 1 : 0);
+      const gpLean = blockLean ? 0 : (gamepadLeanRightHeld ? 1 : 0) - (gamepadLeanLeftHeld ? 1 : 0);
+      const leanInput = blockLean
+        ? 0
+        : kbLean !== 0
+          ? kbLean
+          : gpLean !== 0
+            ? gpLean
+            : Math.max(-1, Math.min(1, virtualInput.lean));
 
       // Smooth organic second-order spring so leaning accelerates & settles fluidly instead of snapping stiffly
       const leanStiffness = 78;
@@ -1211,32 +1220,39 @@ export function createPlayerController(
         leanVel = 0;
       }
 
-      const desiredLeanOffset = leanValue * 0.42;
+      const desiredLeanOffset = leanValue * 0.56;
+      const desiredForwardPeek = Math.abs(leanValue) * 0.075;
       let safeLeanOffset = desiredLeanOffset;
-      if (Math.abs(desiredLeanOffset) > 0.005) {
-        const leanDirX = Math.cos(smoothYaw);
-        const leanDirZ = -Math.sin(smoothYaw);
-        const collidesAt = (dist: number) => {
-          const testX = pos.x + leanDirX * dist;
-          const testZ = pos.z + leanDirZ * dist;
+      let safeForwardPeek = desiredForwardPeek;
+      if (Math.abs(desiredLeanOffset) > 0.005 || desiredForwardPeek > 0.005) {
+        const leanRightX = Math.cos(smoothYaw);
+        const leanRightZ = -Math.sin(smoothYaw);
+        const leanFwdX = Math.sin(smoothYaw);
+        const leanFwdZ = Math.cos(smoothYaw);
+        const collidesAt = (latDist: number, fwdDist: number) => {
+          const testX = pos.x + leanRightX * latDist + leanFwdX * fwdDist;
+          const testZ = pos.z + leanRightZ * latDist + leanFwdZ * fwdDist;
           for (const box of world.colliders) {
             if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
             if (overlapsXZ(testX, testZ, 0.24, box)) return true;
           }
           return false;
         };
-        if (collidesAt(desiredLeanOffset)) {
+        if (collidesAt(desiredLeanOffset, desiredForwardPeek)) {
           let lo = 0;
-          let hi = desiredLeanOffset;
+          let hi = 1;
           for (let step = 0; step < 5; step++) {
             const mid = (lo + hi) * 0.5;
-            if (collidesAt(mid)) hi = mid;
+            if (collidesAt(desiredLeanOffset * mid, desiredForwardPeek * mid)) hi = mid;
             else lo = mid;
           }
-          safeLeanOffset = lo;
+          safeLeanOffset = desiredLeanOffset * lo;
+          safeForwardPeek = desiredForwardPeek * lo;
         }
       }
-      smoothLeanOffset += (safeLeanOffset - smoothLeanOffset) * (1 - Math.exp(-16 * clampedDt));
+      const leanFollowAlpha = 1 - Math.exp(-16 * clampedDt);
+      smoothLeanOffset += (safeLeanOffset - smoothLeanOffset) * leanFollowAlpha;
+      smoothLeanForwardPeek += (safeForwardPeek - smoothLeanForwardPeek) * leanFollowAlpha;
 
       const targetMountY = isDead
         ? 0.24
@@ -1462,9 +1478,9 @@ export function createPlayerController(
         recoilClimbYaw += stepYaw;
       }
 
-      // 5. Free-aim ADS/sprint transitions & chest-rig rotational inertia
-      if (aimingNow) {
-        // Transfer free-aim offset into camera/body orientation so sights come up on the exact aimed spot
+      // 5. Free-aim ADS/sprint/reload transitions & chest-rig rotational inertia
+      if (aimingNow || (!isDead && combatStats.isReloading)) {
+        // Transfer free-aim offset into camera/body orientation so sights/reload stay centered in front of the bodycam
         const adsDecay = Math.exp(-16 * clampedDt);
         const nextFreeYaw = freeAimYaw * adsDecay;
         const nextFreePitch = freeAimPitch * adsDecay;
@@ -1495,9 +1511,9 @@ export function createPlayerController(
       const targetTurnRoll = Math.max(-0.068, Math.min(0.068, -yawRate * 0.017));
       smoothTurnRoll += (targetTurnRoll - smoothTurnRoll) * (1 - Math.exp(-11 * clampedDt));
 
-      const leanRoll = -leanValue * 0.24;
-      const leanDrop = -Math.abs(leanValue) * 0.045;
-      const strafeCamRoll = -latestStrafeSpeed * 0.0058;
+      const leanRoll = -leanValue * 0.34;
+      const leanDrop = -Math.abs(leanValue) * 0.072;
+      const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (combatStats.isReloading ? 0.25 : 1);
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
       const sprintPitchTilt = stance === 'SPRINT' ? 0.022 : 0;
       const deadPitchTilt = isDead ? -0.22 : 0;
@@ -1506,8 +1522,14 @@ export function createPlayerController(
       const shotJitterYaw = !isDead ? Math.cos(elapsedSec * 49.0 + 1.3) * 0.0062 * shotShakeAmp : 0;
       const shotJitterRoll = !isDead ? Math.sin(elapsedSec * 43.0 + 0.6) * 0.016 * shotShakeAmp : 0;
 
-      const camX = pos.x + Math.cos(smoothYaw) * (smoothLeanOffset + bobX + camSkewX);
-      const camZ = pos.z - Math.sin(smoothYaw) * (smoothLeanOffset + bobX + camSkewX);
+      const camX =
+        pos.x +
+        Math.cos(smoothYaw) * (smoothLeanOffset + bobX + camSkewX) +
+        Math.sin(smoothYaw) * smoothLeanForwardPeek;
+      const camZ =
+        pos.z -
+        Math.sin(smoothYaw) * (smoothLeanOffset + bobX + camSkewX) +
+        Math.cos(smoothYaw) * smoothLeanForwardPeek;
       const camY = pos.y + camMountY + leanDrop + bobY + landingDip + camSkewY;
 
       camera.position.set(camX, camY, camZ);
@@ -1544,13 +1566,21 @@ export function createPlayerController(
       camera.fov += (targetFovRad - camera.fov) * (1 - Math.exp(-9.5 * clampedDt));
 
       // Update tactical flashlight parameters (exact emitter pos & forward dir come from weapon tip / left-hand rig)
+      currentTacticalDevice = optics.tacticalDevice;
       const isNight = optics.lightingPreset === 'night';
       const tunnelDark = world.getTunnelDarkness(pos.x, pos.z, pos.y);
+      const trenchDepth = Math.max(0, Math.min(1, (-0.35 - pos.y) / 1.05));
+      audio.setEnvironment(tunnelDark, trenchDepth);
       const darkBoost = isNight ? 1 : tunnelDark;
       flashlight.angle = isNight ? 1.12 : 0.90 + 0.22 * darkBoost;
       flashlight.exponent = isNight ? 3.8 : 6.4 - 2.6 * darkBoost;
       flashlight.range = isNight ? 84 : 58 + 26 * darkBoost;
-      flashlight.intensity = flashlightOn && !isDead ? (isNight ? 132 : 62 + 68 * darkBoost) : 0;
+      flashlight.intensity =
+        flashlightOn && !isDead && optics.tacticalDevice !== 'laser'
+          ? isNight
+            ? 132
+            : 62 + 68 * darkBoost
+          : 0;
       if (hasRigFlashPose) {
         flashlight.position.copyFrom(rigFlashPos);
         flashlight.direction.copyFrom(rigFlashDir);

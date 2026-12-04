@@ -2,18 +2,23 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { RotateCcw } from 'lucide-react';
 import {
   createDefaultHudLayout,
+  formatInputCode,
+  type ControlSettings,
   type HudElementTransform,
   type HudLayoutConfig,
   type OpticsConfig,
+  type TacticalDeviceMode,
   type TelemetryState,
 } from '../types/bodycam';
 
 interface BodycamHudProps {
   telemetry: TelemetryState;
   optics: OpticsConfig;
+  controls?: ControlSettings;
   isLocked: boolean;
   hudLayout?: HudLayoutConfig;
   onRedeploy?: () => void;
+  onSelectTacticalDevice?: (mode: TacticalDeviceMode) => void;
   reticleRef?: React.RefObject<HTMLDivElement | null>;
 }
 
@@ -81,9 +86,11 @@ function RecordingStamp({ isRecording, isDead, isLocked }: { isRecording: boolea
 export function BodycamHud({
   telemetry,
   optics,
+  controls,
   isLocked,
   hudLayout = DEFAULT_LAYOUT,
   onRedeploy,
+  onSelectTacticalDevice,
   reticleRef,
 }: BodycamHudProps) {
 
@@ -91,10 +98,12 @@ export function BodycamHud({
   const compactTouchHud = optics.touchControls;
   const lowAmmo = telemetry.ammo <= (optics.selectedWeapon === 'ak' ? 6 : 3);
   const lowHp = telemetry.playerHp <= 40;
+  const isLaserMode = optics.tacticalDevice === 'laser';
+  const switchDeviceKey = formatInputCode(controls?.keyBindings.switchTacticalMode ?? 'KeyL');
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-3 sm:p-6 font-mono text-white/90">
-      <div className="pointer-events-none fixed inset-3 sm:inset-6 border border-white/[0.04]" aria-hidden="true" />
+    <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between p-3 sm:p-6 font-mono text-white/90">
+      <div className="pointer-events-none absolute inset-3 sm:inset-6 border border-white/[0.04]" aria-hidden="true" />
 
       {/* Top Row: Compass/Squad (Left) & Authentic Bodycam OSD Stamp (Right) */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
@@ -163,7 +172,7 @@ export function BodycamHud({
       {optics.showReticle && isLocked && !telemetry.isAiming && !telemetry.isDead && (
         <div
           ref={reticleRef}
-          className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center will-change-[left,top]"
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center will-change-[left,top]"
           aria-hidden="true"
         >
           <div className="w-1 h-1 rounded-full bg-white/80 shadow-[0_0_4px_rgba(0,0,0,0.9)]" />
@@ -180,7 +189,7 @@ export function BodycamHud({
 
       {/* KIA / Signal Lost Overlay */}
       {telemetry.isDead && (
-        <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center bg-black/70 backdrop-blur-xs p-6">
+        <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black/70 backdrop-blur-xs p-6">
           <div className="max-w-sm w-full bg-zinc-950/95 border border-red-500/40 rounded-xl p-6 text-center shadow-2xl">
             <div className="text-xs font-semibold tracking-[0.22em] text-red-500">
               AXON-TAC // SIGNAL LOST
@@ -242,9 +251,50 @@ export function BodycamHud({
                     : `R ${Math.round(telemetry.leanAmount * 11)}°`}
               </span>
               <span className="text-white/25" aria-hidden="true">·</span>
-              <span className={telemetry.flashlightOn ? 'text-amber-300' : 'text-zinc-400'}>
-                LIGHT {telemetry.flashlightOn ? 'ON' : 'OFF'}
+              <span
+                className={
+                  telemetry.flashlightOn
+                    ? isLaserMode
+                      ? 'text-red-400 font-semibold'
+                      : 'text-amber-300 font-semibold'
+                    : 'text-zinc-400'
+                }
+              >
+                {isLaserMode ? 'LASER' : 'LIGHT'} {telemetry.flashlightOn ? 'ON' : 'OFF'}
               </span>
+            </div>
+
+            <div className="pointer-events-auto mt-2 pt-2 border-t border-white/10 flex items-center justify-between gap-2 text-[10px]">
+              <span className="text-zinc-400 tracking-wider">MODO [{switchDeviceKey}]</span>
+              <div className="inline-flex items-center gap-1 bg-white/5 p-0.5 rounded border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => onSelectTacticalDevice?.('flashlight')}
+                  className={`px-2 py-0.5 rounded-xs font-semibold tracking-wider transition-colors cursor-pointer ${
+                    !isLaserMode
+                      ? 'bg-amber-400/90 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  LUZ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectTacticalDevice?.('laser')}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs font-semibold tracking-wider transition-colors cursor-pointer ${
+                    isLaserMode
+                      ? 'bg-red-500/90 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isLaserMode ? 'bg-white shadow-[0_0_4px_#fff]' : 'bg-red-500/80'
+                    }`}
+                  />
+                  LASER
+                </button>
+              </div>
             </div>
           </div>
 
