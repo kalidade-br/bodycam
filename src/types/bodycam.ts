@@ -171,6 +171,12 @@ export interface TelemetryState {
   alliesRemaining: number;
 }
 
+export interface LaserGlareState {
+  u: number;
+  v: number;
+  intensity: number;
+}
+
 export interface VirtualInputState {
   moveX: number; // -1 (left) to 1 (right)
   moveY: number; // -1 (back) to 1 (forward)

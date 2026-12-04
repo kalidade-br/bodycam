@@ -40,6 +40,7 @@ import {
   WEAPON_PROFILES,
   type FaceBlurBox,
   type GraphicsQuality,
+  type LaserGlareState,
   type TabletScreenPoint,
   type TabletScreenProjection,
   type TacticalDeviceMode,
@@ -575,6 +576,7 @@ export interface SoldierSystemHandle {
   triggerTabletTap: (u: number, v: number, isAction?: boolean) => void;
   getMenuBlurAmount: () => number;
   getTabletProjection: () => TabletScreenProjection | null;
+  getLaserGlareState: () => LaserGlareState;
   triggerReload: () => void;
   resetCombat: () => void;
   getDynamicObstacles: () => DynamicObstacle[];
@@ -845,6 +847,13 @@ const _laserReflectNormal = new Vector3(0, 1, 0);
 const _laserReflectMid = new Vector3();
 const _laserReflectQuat = new Quaternion();
 const _laserDroppedCenter = new Vector3();
+const _laserToCam = new Vector3();
+const _laserToCamDir = new Vector3();
+const _laserCamFwd = new Vector3();
+const _laserGlareNdc = new Vector3();
+const _laserViewProj = new Matrix();
+const _laserReflect2Dir = new Vector3();
+const _laserReflect2Origin = new Vector3();
 const _npcRPole = new Vector3();
 const _npcLPole = new Vector3();
 const _npcLocalA = new Vector3();
@@ -7079,6 +7088,9 @@ export function createSoldierSystem(
   let tabletRaiseBlend = 0;
   let weaponHideBlend = 0;
   let latestTabletProjection: TabletScreenProjection | null = null;
+  let laserGlareU = 0.5;
+  let laserGlareV = 0.5;
+  let laserGlareIntensity = 0;
   let disposed = false;
 
   let weaponMount: TransformNode | null = null;
@@ -10422,6 +10434,13 @@ export function createSoldierSystem(
     getTabletProjection() {
       return latestTabletProjection;
     },
+    getLaserGlareState(): LaserGlareState {
+      return {
+        u: laserGlareU,
+        v: laserGlareV,
+        intensity: laserGlareIntensity,
+      };
+    },
     triggerReload,
     resetCombat() {
       ammoByWeapon.ak = 30;
@@ -10462,6 +10481,7 @@ export function createSoldierSystem(
       cameraAdjustNudgeFired = false;
       cameraAdjustSecondNudgeFired = false;
       playerGunshotRevealTimer = 0;
+      laserGlareIntensity = 0;
       clearVfx();
       if (loadState === 'ready') {
         rebuildActors();
@@ -11558,6 +11578,10 @@ export function createSoldierSystem(
             );
           }
 
+          let targetLaserGlare = 0;
+          let targetLaserGlareU = laserGlareU;
+          let targetLaserGlareV = laserGlareV;
+
           weaponMount.computeWorldMatrix(true);
           if (
             menuStowEase < 0.25 &&
@@ -11702,6 +11726,7 @@ export function createSoldierSystem(
               laserBeamMesh.isVisible = false;
 
               if (didHitSurface) {
+                const primaryWorldSurface = _debrisHit.surface;
                 _laserHitPos.set(
                   _laserAimOrigin.x + _laserAimDir.x * bestDist,
                   _laserAimOrigin.y + _laserAimDir.y * bestDist,
@@ -11710,7 +11735,8 @@ export function createSoldierSystem(
 
                 const isReflectiveHit =
                   hitState.kind === 'helmet' ||
-                  (hitState.kind === 'world' && (_debrisHit.surface === 'puddle' || _debrisHit.surface === 'metal'));
+                  (hitState.kind === 'world' &&
+                    (primaryWorldSurface === 'puddle' || primaryWorldSurface === 'metal'));
 
                 const dotScale = Math.max(0.75, Math.min(34, 0.72 + bestDist * 0.048));
                 laserDotMesh.position.set(
@@ -11755,21 +11781,112 @@ export function createSoldierSystem(
                       _laserHitPos.z + _laserHitNormal.z * 0.016
                     );
 
+                    const evalCameraLaserGlare = (
+                      bouncePos: Vector3,
+                      bounceOrigin: Vector3,
+                      bounceDir: Vector3,
+                      surfKind: 'helmet' | 'puddle' | 'metal',
+                      energyMul: number
+                    ) => {
+                      camera.position.subtractToRef(bouncePos, _laserToCam);
+                      const camDist = _laserToCam.length();
+                      if (camDist <= 0.14) return;
+                      _laserToCam.scaleToRef(1 / camDist, _laserToCamDir);
+
+                      camera.getDirectionToRef(Vector3.Forward(), _laserCamFwd);
+                      const inFrontDot = -(
+                        _laserCamFwd.x * _laserToCamDir.x +
+                        _laserCamFwd.y * _laserToCamDir.y +
+                        _laserCamFwd.z * _laserToCamDir.z
+                      );
+                      if (inFrontDot <= 0.12) return;
+
+                      const reflectDot =
+                        bounceDir.x * _laserToCamDir.x +
+                        bounceDir.y * _laserToCamDir.y +
+                        bounceDir.z * _laserToCamDir.z;
+                      if (reflectDot <= 0.65) return;
+
+                      const minDot = surfKind === 'puddle' ? 0.92 : surfKind === 'helmet' ? 0.90 : 0.88;
+                      const rawAng = Math.max(0, Math.min(1, (reflectDot - minDot) / (0.994 - minDot)));
+                      const angMatch = rawAng * rawAng * (2.2 - 1.2 * rawAng);
+
+                      const perpDist = camDist * Math.sqrt(Math.max(0, 1 - reflectDot * reflectDot));
+                      let nearMatch = 0;
+                      if (perpDist < 0.42) {
+                        const tPerp = Math.max(0, Math.min(1, (0.42 - perpDist) / (0.42 - 0.08)));
+                        const smoothPerp = tPerp * tPerp * (3 - 2 * tPerp);
+                        const tCone = Math.max(0, Math.min(1, (reflectDot - 0.65) / (0.88 - 0.65)));
+                        nearMatch = smoothPerp * tCone * tCone * (3 - 2 * tCone);
+                      }
+
+                      const combinedAlign = Math.max(angMatch, nearMatch * 0.92);
+                      if (combinedAlign <= 0.01) return;
+
+                      if (camDist > 0.32) {
+                        const losHit = world.raycast(bounceOrigin, _laserToCamDir, camDist - 0.14);
+                        if (losHit !== null && losHit < camDist - 0.16) return;
+                      }
+
+                      const distAtten = 1 / (1 + 0.014 * camDist + 0.0018 * camDist * camDist);
+                      const surfGain = surfKind === 'puddle' ? 1.12 : surfKind === 'helmet' ? 1.08 : 1.0;
+                      const darkBoost = 1 + darkVis * 0.35;
+                      const glareStrength = Math.min(
+                        1.25,
+                        combinedAlign * distAtten * surfGain * darkBoost * energyMul
+                      );
+                      if (glareStrength <= targetLaserGlare) return;
+
+                      const engine = scene.getEngine();
+                      const aspect = engine.getRenderWidth() / Math.max(1, engine.getRenderHeight());
+                      const kDistort = lensDistortion * 1.45;
+                      const edgeScale = 1 / (1 + kDistort * (0.25 * aspect * aspect + 0.25) * 0.42);
+                      camera.getViewMatrix(true).multiplyToRef(camera.getProjectionMatrix(), _laserViewProj);
+                      const projected = projectWorldToDistortedHtmlPoint(
+                        bouncePos,
+                        _laserViewProj,
+                        aspect,
+                        kDistort,
+                        edgeScale,
+                        _laserGlareNdc
+                      );
+                      targetLaserGlare = glareStrength;
+                      targetLaserGlareU = projected.x;
+                      targetLaserGlareV = 1 - projected.y;
+                    };
+
+                    const primaryReflectSurf: 'helmet' | 'puddle' | 'metal' =
+                      hitState.kind === 'helmet'
+                        ? 'helmet'
+                        : primaryWorldSurface === 'puddle'
+                          ? 'puddle'
+                          : 'metal';
+                    evalCameraLaserGlare(
+                      _laserHitPos,
+                      _laserReflectOrigin,
+                      _laserReflectDir,
+                      primaryReflectSurf,
+                      1.0
+                    );
+
                     let reflectDist = maxLaserRange;
                     let reflectHit = false;
+                    let reflect2IsHelmet = false;
                     if (world.raycastSurface(_laserReflectOrigin, _laserReflectDir, maxLaserRange, _debrisHit)) {
                       reflectDist = _debrisHit.dist;
                       _laserReflectNormal.copyFrom(_debrisHit.normal);
                       reflectHit = true;
                     }
+                    const reflect2WorldSurf = _debrisHit.surface;
                     testNpcLaserSpheres(
                       _laserReflectOrigin,
                       _laserReflectDir,
                       reflectDist,
                       _laserReflectNormal,
-                      (dist) => {
+                      (dist, isHelmetSphere) => {
                         reflectDist = dist;
                         reflectHit = true;
+                        reflect2IsHelmet = isHelmetSphere;
                       }
                     );
 
@@ -11783,7 +11900,7 @@ export function createSoldierSystem(
                     laserReflectBeamMesh.position.copyFrom(_laserReflectMid);
                     laserReflectBeamMesh.rotationQuaternion?.copyFrom(_laserReflectQuat);
                     laserReflectBeamMesh.scaling.set(1, Math.max(0.02, reflectBeamLen), 1);
-                    laserReflectBeamMat.alpha = Math.min(0.42, 0.22 + darkVis * 0.18);
+                    laserReflectBeamMat.alpha = Math.min(0.55, 0.22 + darkVis * 0.18 + targetLaserGlare * 0.22);
                     laserReflectBeamMesh.isVisible = true;
 
                     if (reflectHit) {
@@ -11808,9 +11925,50 @@ export function createSoldierSystem(
                       );
                       laserReflectHaloMesh.scaling.setAll(reflectDotScale * (0.85 + darkVis * 0.30));
                       laserReflectHaloMesh.isVisible = true;
+
+                      // Secondary bounce specular glint into camera if 2nd surface is also reflective
+                      const isReflect2Surface =
+                        reflect2IsHelmet ||
+                        reflect2WorldSurf === 'metal' ||
+                        reflect2WorldSurf === 'puddle';
+                      if (isReflect2Surface) {
+                        const d2DotN =
+                          _laserReflectDir.x * _laserReflectNormal.x +
+                          _laserReflectDir.y * _laserReflectNormal.y +
+                          _laserReflectDir.z * _laserReflectNormal.z;
+                        _laserReflect2Dir.set(
+                          _laserReflectDir.x - 2 * d2DotN * _laserReflectNormal.x,
+                          _laserReflectDir.y - 2 * d2DotN * _laserReflectNormal.y,
+                          _laserReflectDir.z - 2 * d2DotN * _laserReflectNormal.z
+                        );
+                        if (_laserReflect2Dir.lengthSquared() > 1e-6) {
+                          _laserReflect2Dir.normalize();
+                          _laserReflect2Origin.set(
+                            _laserReflectHitPos.x + _laserReflectNormal.x * 0.016,
+                            _laserReflectHitPos.y + _laserReflectNormal.y * 0.016,
+                            _laserReflectHitPos.z + _laserReflectNormal.z * 0.016
+                          );
+                          evalCameraLaserGlare(
+                            _laserReflectHitPos,
+                            _laserReflect2Origin,
+                            _laserReflect2Dir,
+                            reflect2IsHelmet
+                              ? 'helmet'
+                              : reflect2WorldSurf === 'puddle'
+                                ? 'puddle'
+                                : 'metal',
+                            0.58
+                          );
+                        }
+                      }
                     } else {
                       laserReflectDotMesh.isVisible = false;
                       laserReflectHaloMesh.isVisible = false;
+                    }
+
+                    if (targetLaserGlare > 0.05) {
+                      laserHaloMesh.scaling.setAll(dotScale * (0.9 + darkVis * 0.35 + targetLaserGlare * 1.4));
+                      laserHaloMat.alpha = Math.min(0.95, 0.34 + darkVis * 0.30 + targetLaserGlare * 0.55);
                     }
                   } else {
                     laserReflectBeamMesh.isVisible = false;
@@ -11835,6 +11993,25 @@ export function createSoldierSystem(
             }
           } else {
             hideLaser();
+          }
+
+          // Smooth eye/CMOS dazzle attack & brief retinal/sensor persistence decay
+          if (targetLaserGlare > 0.002) {
+            laserGlareU = targetLaserGlareU;
+            laserGlareV = targetLaserGlareV;
+            const attackAlpha = 1 - Math.exp(-26 * clampedDt);
+            laserGlareIntensity += (targetLaserGlare - laserGlareIntensity) * attackAlpha;
+          } else {
+            const laserSwitchedOff =
+              !playerState.flashlightOn ||
+              tacticalDevice !== 'laser' ||
+              menuStowEase >= 0.25 ||
+              playerState.isDead;
+            const decayRate = laserSwitchedOff ? 16 : 8.5;
+            laserGlareIntensity *= Math.exp(-decayRate * clampedDt);
+            if (laserGlareIntensity < 0.002) {
+              laserGlareIntensity = 0;
+            }
           }
 
           const canTriggerShot = isAk

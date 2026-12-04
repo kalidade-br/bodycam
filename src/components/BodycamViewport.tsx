@@ -428,6 +428,7 @@ export function BodycamViewport({
 
       const menuBlurAmount = soldiers.getMenuBlurAmount();
       const tabletProj = soldiers.getTabletProjection();
+      const laserGlare = soldiers.getLaserGlareState();
       let tabletBounds: [number, number, number, number] = [0, 0, 0, 0];
       if (tabletProj && tabletProj.visible) {
         const minU = Math.min(tabletProj.tl.x, tabletProj.tr.x, tabletProj.bl.x, tabletProj.br.x);
@@ -445,7 +446,8 @@ export function BodycamViewport({
         damageShader,
         suppressionShader,
         menuBlurAmount,
-        tabletBounds
+        tabletBounds,
+        laserGlare
       );
 
       onTabletProjectionFrameRef.current?.(tabletProj);

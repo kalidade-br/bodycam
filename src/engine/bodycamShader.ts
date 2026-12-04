@@ -1,6 +1,11 @@
 import { Camera, Effect, PostProcess, Scene, Texture } from '@babylonjs/core';
 import '@babylonjs/core/Rendering/depthRendererSceneComponent';
-import { detectTouchDevice, type FaceBlurBox, type OpticsConfig } from '../types/bodycam';
+import {
+  detectTouchDevice,
+  type FaceBlurBox,
+  type LaserGlareState,
+  type OpticsConfig,
+} from '../types/bodycam';
 
 const BODYCAM_FRAGMENT_SHADER = `
   varying vec2 vUV;
@@ -26,6 +31,8 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform vec2 uTexelSize;
   uniform float uMenuBlur;
   uniform vec4 uTabletBounds;
+  uniform vec2 uLaserGlarePos;
+  uniform float uLaserGlareIntensity;
 
   // Up to 8 oriented rectangular eye-censor bars:
   // uBlurSegK  = vec4(u1, v1, u2, v2) endpoints across enemy eye line
@@ -404,6 +411,81 @@ const BODYCAM_FRAGMENT_SHADER = `
       color *= 1.0 - edgeMask * 0.22 * pulse;
     }
 
+    // 6. Optical Red Laser Reflection Glare (blinding eye/CMOS lens scatter, starburst & sensor smear)
+    if (uLaserGlareIntensity > 0.002) {
+      float gInt = clamp(uLaserGlareIntensity, 0.0, 1.35);
+      vec2 gDelta = (vUV - uLaserGlarePos) * vec2(uAspect, 1.0);
+      float gDist = length(gDelta);
+      float gAng = atan(gDelta.y, gDelta.x);
+
+      // Blinding overexposed laser core (650nm crimson -> hot pink-white saturation)
+      float hotCore = exp(-gDist * 62.0) * 1.40 + exp(-gDist * 20.0) * 0.78;
+      // Tight corona + wide full-lens optical red scatter
+      float corona = exp(-gDist * 6.2) * 0.96;
+      float wideSpread = exp(-gDist * 1.65) * 0.68 + 0.26 / (1.0 + gDist * gDist * 2.5);
+
+      // Coherent laser speckle shimmer + aperture/corneal diffraction spikes
+      float rayFine =
+        0.55 +
+        0.45 * sin(gAng * 37.0 + uTime * 3.2) * cos(gAng * 23.0 - uTime * 2.5);
+      float rayCoarse =
+        pow(abs(cos(gAng * 3.0 + 0.35)), 15.0) * 0.90 +
+        pow(abs(cos(gAng * 6.0 - 0.55)), 26.0) * 0.52 +
+        pow(abs(sin(gAng * 11.0 + 0.9)), 18.0) * 0.30;
+      float spikes = rayCoarse * exp(-gDist * 2.55) * (0.74 + 0.26 * rayFine);
+
+      // CMOS sensor horizontal/vertical smear + microlens flare
+      float horizSmear = exp(-abs(gDelta.y) * 54.0) * exp(-abs(gDelta.x) * 1.55) * 0.72;
+      float vertSmear = exp(-abs(gDelta.x) * 80.0) * exp(-abs(gDelta.y) * 3.2) * 0.30;
+
+      // Micro-scratched / dusty front lens element scatter around beam
+      float lensGrain = hash12(vUV * 420.0 + vec2(fract(uTime * 1.7) * 19.0));
+      float speckleRing =
+        smoothstep(0.015, 0.14, gDist) *
+        exp(-gDist * 2.3) *
+        (0.68 + 0.52 * lensGrain) *
+        (0.65 + 0.35 * rayFine);
+
+      // Internal lens glass ghost reflections opposite optical center (0.5, 0.5)
+      vec2 gCenterOffset = uLaserGlarePos - vec2(0.5);
+      vec2 ghost1Pos = vec2(0.5) - gCenterOffset * 0.55;
+      vec2 ghost2Pos = vec2(0.5) - gCenterOffset * 1.15;
+      float dGhost1 = length((vUV - ghost1Pos) * vec2(uAspect, 1.0));
+      float dGhost2 = length((vUV - ghost2Pos) * vec2(uAspect, 1.0));
+      float ghost1 =
+        smoothstep(0.115, 0.015, dGhost1) * 0.24 +
+        exp(-abs(dGhost1 - 0.088) * 66.0) * 0.16;
+      float ghost2 = smoothstep(0.068, 0.008, dGhost2) * 0.18;
+
+      float redEnergy =
+        (corona * 0.94 +
+          wideSpread * 0.88 +
+          spikes * 1.08 +
+          horizSmear +
+          vertSmear +
+          speckleRing * 0.44 +
+          ghost1 +
+          ghost2) *
+        gInt;
+      float coreEnergy = hotCore * gInt;
+
+      // Veiling glare washes out dark areas into glowing crimson across the lens
+      float veil = clamp((wideSpread * 0.62 + 0.24) * gInt, 0.0, 0.85);
+      color = mix(color, color * vec3(1.16, 0.42, 0.40) + vec3(0.48, 0.018, 0.022), veil);
+
+      vec3 laserCrimson = vec3(1.0, 0.025, 0.032);
+      vec3 laserHotCore = vec3(1.0, 0.84, 0.88);
+      if (uIrMode > 0.5) {
+        laserCrimson = mix(laserCrimson, vec3(1.0, 0.38, 0.42), 0.35);
+      }
+      color += laserCrimson * redEnergy;
+      color += mix(laserCrimson, laserHotCore, clamp(coreEnergy * 0.72, 0.0, 1.0)) * coreEnergy;
+
+      // Outer lens housing rim illumination when dazzled
+      float edgeScatter = smoothstep(0.30, 1.05, vigRadius) * clamp(gInt - 0.20, 0.0, 1.0);
+      color += vec3(0.58, 0.014, 0.02) * edgeScatter * 0.46;
+    }
+
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
   }
 `;
@@ -418,7 +500,8 @@ export interface BodycamPostProcessHandle {
     damageAmount?: number,
     suppressionAmount?: number,
     menuBlurAmount?: number,
-    tabletBounds?: [number, number, number, number]
+    tabletBounds?: [number, number, number, number],
+    laserGlare?: LaserGlareState
   ) => void;
   dispose: () => void;
 }
@@ -441,6 +524,9 @@ export function createBodycamPostProcess(
   let currentSuppression = 0;
   let currentMenuBlur = 0;
   let currentTabletBounds: [number, number, number, number] = [0.28, 0.20, 0.72, 0.80];
+  let currentLaserGlareU = 0.5;
+  let currentLaserGlareV = 0.5;
+  let currentLaserGlareIntensity = 0;
   let activeConfig = initialConfig;
   let activeBlurs: FaceBlurBox[] = [];
 
@@ -506,6 +592,8 @@ export function createBodycamPostProcess(
       'uTexelSize',
       'uMenuBlur',
       'uTabletBounds',
+      'uLaserGlarePos',
+      'uLaserGlareIntensity',
       ...BLUR_SEG_UNIFORMS,
       ...BLUR_META_UNIFORMS,
     ],
@@ -553,6 +641,8 @@ export function createBodycamPostProcess(
       currentTabletBounds[2],
       currentTabletBounds[3]
     );
+    effect.setFloat2('uLaserGlarePos', currentLaserGlareU, currentLaserGlareV);
+    effect.setFloat('uLaserGlareIntensity', currentLaserGlareIntensity);
 
     for (let i = 0; i < uploadLimit; i++) {
       const b = activeBlurs[i] ?? EMPTY_BLUR;
@@ -575,7 +665,8 @@ export function createBodycamPostProcess(
       damageAmount = 0,
       suppressionAmount = 0,
       menuBlurAmount = 0,
-      tabletBounds?: [number, number, number, number]
+      tabletBounds?: [number, number, number, number],
+      laserGlare?: LaserGlareState
     ) {
       currentTime = timeSec;
       currentImpact = impactAmount;
@@ -584,6 +675,13 @@ export function createBodycamPostProcess(
       currentMenuBlur = Math.max(0, Math.min(1, menuBlurAmount));
       if (tabletBounds) {
         currentTabletBounds = tabletBounds;
+      }
+      if (laserGlare) {
+        currentLaserGlareU = laserGlare.u;
+        currentLaserGlareV = laserGlare.v;
+        currentLaserGlareIntensity = Math.max(0, laserGlare.intensity);
+      } else {
+        currentLaserGlareIntensity = 0;
       }
       activeConfig = config;
       const nextUseDepth = shouldUseDepth(config.graphicsQuality);
