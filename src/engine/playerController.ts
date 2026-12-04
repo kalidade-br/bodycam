@@ -1,6 +1,18 @@
 import { Color3, Scene, SpotLight, UniversalCamera, Vector3 } from '@babylonjs/core';
 import type { ProceduralAudio } from '../audio/proceduralAudio';
-import type { MovementStance, OpticsConfig, TelemetryState, VirtualInputState } from '../types/bodycam';
+import {
+  createDefaultControlSettings,
+  getTargetGamepads,
+  isPadsBindingActive,
+  readPadsBindingStrength,
+  type ControlSettings,
+  type GamepadAction,
+  type KeyBindingsConfig,
+  type MovementStance,
+  type OpticsConfig,
+  type TelemetryState,
+  type VirtualInputState,
+} from '../types/bodycam';
 import type { ColliderBox, TrenchWorld } from './trenchWorld';
 
 const PLAYER_RADIUS = 0.38;
@@ -72,6 +84,9 @@ export interface PlayerControllerHandle {
   setCombatStats: (stats: CombatStatsSnapshot) => void;
   setDynamicObstacles: (obstacles: DynamicObstacle[]) => void;
   setReloadHandler: (handler: (() => void) | null) => void;
+  setWeaponSwitchHandler: (handler: (() => void) | null) => void;
+  setPauseHandler: (handler: (() => void) | null) => void;
+  setControlSettings: (settings: ControlSettings) => void;
   triggerReload: () => void;
   toggleFlashlight: () => boolean;
   setFlashlight: (on: boolean) => void;
@@ -91,7 +106,8 @@ export function createPlayerController(
   scene: Scene,
   world: TrenchWorld,
   audio: ProceduralAudio,
-  initialOptics: OpticsConfig
+  initialOptics: OpticsConfig,
+  initialControls?: ControlSettings
 ): PlayerControllerHandle {
   const spawnY = world.getGroundHeight(0, -6);
   const camera = new UniversalCamera('bodycamRig', new Vector3(0, spawnY + STAND_CAM_OFFSET, -6), scene);
@@ -102,6 +118,9 @@ export function createPlayerController(
 
   let dynamicObstacles: DynamicObstacle[] = [];
   let reloadHandler: (() => void) | null = null;
+  let weaponSwitchHandler: (() => void) | null = null;
+  let pauseHandler: (() => void) | null = null;
+  let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
 
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
@@ -153,7 +172,7 @@ export function createPlayerController(
     maxAmmo: 30,
     isReloading: false,
     friendlyFireTimer: 0,
-    enemiesRemaining: 4,
+    enemiesRemaining: 12,
     alliesRemaining: 0,
   };
 
@@ -203,20 +222,40 @@ export function createPlayerController(
   const smoothFlashDir = new Vector3(0, 0, 1);
 
   let isDragging = false;
-  let mouseFireHeld = false;
-  let mouseAimHeld = false;
   let virtualFireHeld = false;
   let virtualAimToggled = false;
   let touchControlsActive = initialOptics.touchControls;
 
+  // Gamepad state
+  let prevGamepadActions: Partial<Record<GamepadAction, boolean>> = {};
+  let gamepadAimHeld = false;
+  let gamepadFireHeld = false;
+  let gamepadLeanLeftHeld = false;
+  let gamepadLeanRightHeld = false;
+  let gamepadSprintHeld = false;
+  let gamepadSprintToggled = false;
+
   // Input map & Virtual Touch state
   const keys = new Set<string>();
+  const activeMouseButtons = new Set<string>();
   const virtualInput: VirtualInputState = {
     moveX: 0,
     moveY: 0,
     sprint: false,
     lean: 0,
   };
+
+  const isActionHeld = (action: keyof KeyBindingsConfig): boolean => {
+    const bound = controlSettings.keyBindings[action];
+    if (!bound) return false;
+    if (bound.startsWith('Mouse')) {
+      return activeMouseButtons.has(bound);
+    }
+    return keys.has(bound);
+  };
+
+  const isAimInputHeld = () => isActionHeld('aim') || virtualAimToggled || gamepadAimHeld;
+  const isFireInputHeld = () => isActionHeld('fire') || virtualFireHeld || gamepadFireHeld;
 
   const doJump = () => {
     if (isDead) return;
@@ -251,15 +290,16 @@ export function createPlayerController(
     const code = e.code;
     keys.add(code);
 
-    if (code === 'KeyC' || code === 'ControlLeft' || code === 'ControlRight') {
-      doCrouchOrSlide(keys.has('ShiftLeft'));
-    } else if (code === 'KeyR') {
+    const kb = controlSettings.keyBindings;
+    if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
+      doCrouchOrSlide(isActionHeld('sprint'));
+    } else if (code === kb.reload) {
       reloadHandler?.();
-    } else if (code === 'KeyF') {
+    } else if (code === kb.flashlight) {
       flashlightOn = !flashlightOn;
       flashlight.intensity = flashlightOn ? 42 : 0;
       audio.playFlashlightClick();
-    } else if (code === 'Space') {
+    } else if (code === kb.jump) {
       e.preventDefault();
       doJump();
     }
@@ -273,19 +313,33 @@ export function createPlayerController(
     if (!pointerLocked || isDead || touchControlsActive) return;
     const canvas = scene.getEngine().getRenderingCanvas();
     const hasCanvasLock = canvas !== null && document.pointerLockElement === canvas;
-    if (e.button === 0) {
-      if (hasCanvasLock) {
-        mouseFireHeld = true;
+    const mouseCode = `Mouse${e.button}`;
+
+    if (!hasCanvasLock && e.button === 0 && e.target === canvas) {
+      // Drag-look fallback only pans camera and never fires on screen click
+      isDragging = true;
+      activeMouseButtons.delete('Mouse0');
+      fireTapBufferTimer = 0;
+      return;
+    }
+
+    if (hasCanvasLock || e.target === canvas) {
+      activeMouseButtons.add(mouseCode);
+      const kb = controlSettings.keyBindings;
+      if (mouseCode === kb.fire) {
         fireTapBufferTimer = 0.075;
-      } else if (e.target === canvas) {
-        // Drag-look fallback only pans camera and never fires on screen click
-        isDragging = true;
-        mouseFireHeld = false;
-        fireTapBufferTimer = 0;
-      }
-    } else if (e.button === 2) {
-      if (hasCanvasLock || e.target === canvas) {
-        mouseAimHeld = true;
+      } else if (mouseCode === kb.crouch) {
+        doCrouchOrSlide(isActionHeld('sprint'));
+      } else if (mouseCode === kb.reload) {
+        reloadHandler?.();
+      } else if (mouseCode === kb.flashlight) {
+        flashlightOn = !flashlightOn;
+        flashlight.intensity = flashlightOn ? 42 : 0;
+        audio.playFlashlightClick();
+      } else if (mouseCode === kb.jump) {
+        doJump();
+      } else if (mouseCode === kb.weaponPrimary || mouseCode === kb.weaponSecondary) {
+        weaponSwitchHandler?.();
       }
     }
   };
@@ -293,10 +347,8 @@ export function createPlayerController(
   const onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) {
       isDragging = false;
-      mouseFireHeld = false;
-    } else if (e.button === 2) {
-      mouseAimHeld = false;
     }
+    activeMouseButtons.delete(`Mouse${e.button}`);
   };
 
   const onContextMenu = (e: MouseEvent) => {
@@ -308,7 +360,7 @@ export function createPlayerController(
   const clampPitch = (p: number) => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, p));
 
   const applyLookInput = (deltaYaw: number, deltaPitch: number) => {
-    const aimingNow = !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled) && !combatStats.isReloading;
+    const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
     if (aimingNow) {
       targetYaw += deltaYaw;
       targetPitch = clampPitch(targetPitch + deltaPitch);
@@ -352,17 +404,23 @@ export function createPlayerController(
     if (!pointerLocked || isDead) return;
     const hasLock = document.pointerLockElement !== null;
     if (!hasLock && !isDragging) return;
-    const aimingNow = mouseAimHeld || virtualAimToggled;
-    const sensitivity = aimingNow ? 0.0013 : 0.00185;
+    const aimingNow = isAimInputHeld();
+    const sensScale = aimingNow ? controlSettings.sensitivity.mouseAds : controlSettings.sensitivity.mouseNormal;
+    const sensitivity = 0.00185 * sensScale;
     applyPlayerLookWithRecoilComp(e.movementX * sensitivity, e.movementY * sensitivity);
   };
 
   const onBlur = () => {
     keys.clear();
+    activeMouseButtons.clear();
     isDragging = false;
-    mouseFireHeld = false;
-    mouseAimHeld = false;
     virtualFireHeld = false;
+    gamepadAimHeld = false;
+    gamepadFireHeld = false;
+    gamepadLeanLeftHeld = false;
+    gamepadLeanRightHeld = false;
+    gamepadSprintHeld = false;
+    gamepadSprintToggled = false;
     fireTapBufferTimer = 0;
   };
 
@@ -507,6 +565,15 @@ export function createPlayerController(
     setReloadHandler(handler: (() => void) | null) {
       reloadHandler = handler;
     },
+    setWeaponSwitchHandler(handler: (() => void) | null) {
+      weaponSwitchHandler = handler;
+    },
+    setPauseHandler(handler: (() => void) | null) {
+      pauseHandler = handler;
+    },
+    setControlSettings(settings: ControlSettings) {
+      controlSettings = settings;
+    },
     triggerReload() {
       if (!isDead) reloadHandler?.();
     },
@@ -514,7 +581,7 @@ export function createPlayerController(
       combatStats = stats;
     },
     wantsFire() {
-      return !isDead && pointerLocked && (mouseFireHeld || virtualFireHeld);
+      return !isDead && pointerLocked && isFireInputHeld();
     },
     hasBufferedShotTap() {
       return !isDead && pointerLocked && fireTapBufferTimer > 0;
@@ -523,7 +590,7 @@ export function createPlayerController(
       fireTapBufferTimer = 0;
     },
     isAiming() {
-      return !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled);
+      return !isDead && pointerLocked && isAimInputHeld();
     },
     isDeadState() {
       return isDead;
@@ -553,10 +620,15 @@ export function createPlayerController(
 
       if (playerHp <= 0) {
         isDead = true;
-        mouseFireHeld = false;
-        mouseAimHeld = false;
+        activeMouseButtons.clear();
         virtualFireHeld = false;
         virtualAimToggled = false;
+        gamepadAimHeld = false;
+        gamepadFireHeld = false;
+        gamepadLeanLeftHeld = false;
+        gamepadLeanRightHeld = false;
+        gamepadSprintHeld = false;
+        gamepadSprintToggled = false;
         fireTapBufferTimer = 0;
         recoilClimbPitch = 0;
         recoilClimbYaw = 0;
@@ -574,7 +646,7 @@ export function createPlayerController(
       recoilVelYaw += (Math.random() - 0.5) * amount * 0.18;
     },
     addWeaponRecoil(pitchKick: number, yawKick: number, rollKick = 0, climbFraction = 0.40) {
-      const aimingNow = !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled) && !combatStats.isReloading;
+      const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
 
       // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
       // and tracks accumulated offset so operator stance actively recovers back toward original aim
@@ -618,9 +690,14 @@ export function createPlayerController(
       pointerLocked = locked;
       if (!locked) {
         keys.clear();
-        mouseFireHeld = false;
-        mouseAimHeld = false;
+        activeMouseButtons.clear();
         virtualFireHeld = false;
+        gamepadAimHeld = false;
+        gamepadFireHeld = false;
+        gamepadLeanLeftHeld = false;
+        gamepadLeanRightHeld = false;
+        gamepadSprintHeld = false;
+        gamepadSprintToggled = false;
         fireTapBufferTimer = 0;
         virtualInput.moveX = 0;
         virtualInput.moveY = 0;
@@ -658,7 +735,7 @@ export function createPlayerController(
       doJump();
     },
     triggerCrouchOrSlide() {
-      doCrouchOrSlide(keys.has('ShiftLeft') || virtualInput.sprint);
+      doCrouchOrSlide(isActionHeld('sprint') || virtualInput.sprint || gamepadSprintHeld || gamepadSprintToggled);
     },
     setVirtualInput(partial: Partial<VirtualInputState>) {
       if (partial.moveX !== undefined) virtualInput.moveX = partial.moveX;
@@ -668,8 +745,9 @@ export function createPlayerController(
     },
     addLookDelta(dx: number, dy: number) {
       if (isDead) return;
-      const aimingNow = mouseAimHeld || virtualAimToggled;
-      const sensitivity = aimingNow ? 0.0026 : 0.0038;
+      const aimingNow = isAimInputHeld();
+      const sensScale = aimingNow ? controlSettings.sensitivity.touchAds : controlSettings.sensitivity.touchNormal;
+      const sensitivity = 0.0038 * sensScale;
       applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
     resetPosition() {
@@ -719,10 +797,15 @@ export function createPlayerController(
       recoilClimbYaw = 0;
       recoilRecoveryDelay = 0;
       fireTapBufferTimer = 0;
-      mouseFireHeld = false;
-      mouseAimHeld = false;
+      activeMouseButtons.clear();
       virtualFireHeld = false;
       virtualAimToggled = false;
+      gamepadAimHeld = false;
+      gamepadFireHeld = false;
+      gamepadLeanLeftHeld = false;
+      gamepadLeanRightHeld = false;
+      gamepadSprintHeld = false;
+      gamepadSprintToggled = false;
     },
     update(dt: number, elapsedSec: number, optics: OpticsConfig) {
       const clampedDt = Math.min(dt, 0.05);
@@ -745,31 +828,149 @@ export function createPlayerController(
         }
       }
 
+      // 0. Poll USB Gamepad (HTML5 Gamepad API)
+      let gpForward = 0;
+      let gpStrafe = 0;
+      gamepadAimHeld = false;
+      gamepadFireHeld = false;
+      gamepadLeanLeftHeld = false;
+      gamepadLeanRightHeld = false;
+      gamepadSprintHeld = false;
+
+      if (controlSettings.gamepadEnabled && pointerLocked) {
+        const activePads = getTargetGamepads(controlSettings.gamepadIndex);
+        if (activePads.length > 0) {
+          const dz = Math.max(0.03, Math.min(0.45, controlSettings.sensitivity.gamepadDeadzone));
+          const gb = controlSettings.gamepadBindings;
+
+          gpForward =
+            readPadsBindingStrength(activePads, gb.moveForward, dz) -
+            readPadsBindingStrength(activePads, gb.moveBackward, dz);
+          gpStrafe =
+            readPadsBindingStrength(activePads, gb.moveRight, dz) -
+            readPadsBindingStrength(activePads, gb.moveLeft, dz);
+
+          const rx =
+            readPadsBindingStrength(activePads, gb.lookRight, dz) -
+            readPadsBindingStrength(activePads, gb.lookLeft, dz);
+          const rawRy =
+            readPadsBindingStrength(activePads, gb.lookDown, dz) -
+            readPadsBindingStrength(activePads, gb.lookUp, dz);
+          const ry = controlSettings.sensitivity.gamepadInvertY ? -rawRy : rawRy;
+
+          const nextActions: Partial<Record<GamepadAction, boolean>> = {};
+          const checkAction = (action: GamepadAction): boolean => {
+            const active = isPadsBindingActive(activePads, gb[action]);
+            nextActions[action] = active;
+            return active;
+          };
+          const justPressed = (action: GamepadAction, active: boolean): boolean =>
+            active && !(prevGamepadActions[action] ?? false);
+
+          if (!isDead) {
+            gamepadAimHeld = checkAction('aim');
+            gamepadFireHeld = checkAction('fire');
+            if (justPressed('fire', gamepadFireHeld)) {
+              fireTapBufferTimer = 0.075;
+            }
+            gamepadLeanLeftHeld = checkAction('leanLeft');
+            gamepadLeanRightHeld = checkAction('leanRight');
+            gamepadSprintHeld = checkAction('sprint');
+            if (justPressed('sprint', gamepadSprintHeld)) {
+              gamepadSprintToggled = !gamepadSprintToggled;
+            }
+            if (gpForward <= 0.15) {
+              gamepadSprintToggled = false;
+            }
+            if (justPressed('jump', checkAction('jump'))) {
+              doJump();
+            }
+            if (justPressed('crouch', checkAction('crouch'))) {
+              doCrouchOrSlide(gamepadSprintHeld || gamepadSprintToggled || isActionHeld('sprint'));
+            }
+            if (justPressed('reload', checkAction('reload'))) {
+              reloadHandler?.();
+            }
+            if (justPressed('flashlight', checkAction('flashlight'))) {
+              flashlightOn = !flashlightOn;
+              flashlight.intensity = flashlightOn ? 44 : 0;
+              audio.playFlashlightClick();
+            }
+            if (justPressed('switchWeapon', checkAction('switchWeapon'))) {
+              weaponSwitchHandler?.();
+            }
+          }
+          if (justPressed('pause', checkAction('pause'))) {
+            pauseHandler?.();
+          }
+
+          if (!isDead && (Math.abs(rx) > 0 || Math.abs(ry) > 0)) {
+            const aimingLook = gamepadAimHeld || isActionHeld('aim') || virtualAimToggled;
+            const sens = aimingLook
+              ? controlSettings.sensitivity.gamepadAds
+              : controlSettings.sensitivity.gamepadNormal;
+            const curve = (v: number) =>
+              Math.sign(v) * (Math.abs(v) * 0.45 + Math.pow(Math.abs(v), 2.0) * 0.55);
+            const yawDelta = curve(rx) * 2.65 * sens * clampedDt;
+            const pitchDelta = curve(ry) * 1.85 * sens * clampedDt;
+            applyPlayerLookWithRecoilComp(yawDelta, pitchDelta);
+          }
+
+          prevGamepadActions = nextActions;
+        } else {
+          prevGamepadActions = {};
+          gamepadSprintToggled = false;
+        }
+      } else {
+        prevGamepadActions = {};
+        gamepadSprintToggled = false;
+      }
+
       // 1. Determine stance & desired speed
       const { ceilingY } = getFloorAndCeiling(pos.x, pos.z, pos.y);
       const forcedCrouch = ceilingY - pos.y < STAND_HEIGHT + 0.04;
       const isCrouching = crouchToggled || forcedCrouch || isDead;
       effectiveCrouching = isCrouching;
-      const aimingNow = !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled) && !combatStats.isReloading;
+      const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
+
+      const kbFwdCode = controlSettings.keyBindings.moveForward;
+      const kbBackCode = controlSettings.keyBindings.moveBackward;
+      const kbLeftCode = controlSettings.keyBindings.moveLeft;
+      const kbRightCode = controlSettings.keyBindings.moveRight;
 
       const kbForward = isDead
         ? 0
-        : (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
-          (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+        : (keys.has(kbFwdCode) || activeMouseButtons.has(kbFwdCode) || keys.has('ArrowUp') ? 1 : 0) -
+          (keys.has(kbBackCode) || activeMouseButtons.has(kbBackCode) || keys.has('ArrowDown') ? 1 : 0);
       const kbStrafe = isDead
         ? 0
-        : (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
-          (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+        : (keys.has(kbRightCode) || activeMouseButtons.has(kbRightCode) || keys.has('ArrowRight') ? 1 : 0) -
+          (keys.has(kbLeftCode) || activeMouseButtons.has(kbLeftCode) || keys.has('ArrowLeft') ? 1 : 0);
 
-      const forwardInput = Math.abs(kbForward) > 0.05 ? kbForward : isDead ? 0 : virtualInput.moveY;
-      const strafeInput = Math.abs(kbStrafe) > 0.05 ? kbStrafe : isDead ? 0 : virtualInput.moveX;
+      const forwardInput = isDead
+        ? 0
+        : Math.abs(kbForward) > 0.05
+          ? kbForward
+          : Math.abs(gpForward) > 0.05
+            ? gpForward
+            : virtualInput.moveY;
+      const strafeInput = isDead
+        ? 0
+        : Math.abs(kbStrafe) > 0.05
+          ? kbStrafe
+          : Math.abs(gpStrafe) > 0.05
+            ? gpStrafe
+            : virtualInput.moveX;
       const analogMagnitude = Math.min(1, Math.hypot(forwardInput, strafeInput));
 
-      const wantsWalkSlow = keys.has('AltLeft') || keys.has('AltRight') || aimingNow;
+      const wantsWalkSlow =
+        isActionHeld('slowWalk') ||
+        (controlSettings.keyBindings.slowWalk === 'AltLeft' && keys.has('AltRight')) ||
+        aimingNow;
       const wantsSprint =
         !isDead &&
         !aimingNow &&
-        (keys.has('ShiftLeft') || virtualInput.sprint) &&
+        (isActionHeld('sprint') || virtualInput.sprint || gamepadSprintHeld || gamepadSprintToggled) &&
         forwardInput > 0.25 &&
         !isCrouching &&
         !wantsWalkSlow &&
@@ -894,9 +1095,10 @@ export function createPlayerController(
         stance = wantsWalkSlow ? 'TACTICAL' : 'WALK';
       }
 
-      const kbLean = isDead ? 0 : (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
+      const kbLean = isDead ? 0 : (isActionHeld('leanRight') ? 1 : 0) - (isActionHeld('leanLeft') ? 1 : 0);
+      const gpLean = isDead ? 0 : (gamepadLeanRightHeld ? 1 : 0) - (gamepadLeanLeftHeld ? 1 : 0);
       const leanInput =
-        kbLean !== 0 ? kbLean : isDead ? 0 : Math.max(-1, Math.min(1, virtualInput.lean));
+        kbLean !== 0 ? kbLean : gpLean !== 0 ? gpLean : isDead ? 0 : Math.max(-1, Math.min(1, virtualInput.lean));
 
       // Smooth organic second-order spring so leaning accelerates & settles fluidly instead of snapping stiffly
       const leanStiffness = 78;
@@ -1198,7 +1400,7 @@ export function createPlayerController(
         isSliding: slideTimer > 0,
         isAirborne: !grounded,
         leanValue,
-        isAiming: !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled),
+        isAiming: !isDead && pointerLocked && isAimInputHeld(),
         flashlightOn,
         isDead,
         suppression,

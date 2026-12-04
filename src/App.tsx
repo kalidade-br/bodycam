@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BodycamHud } from './components/BodycamHud';
 import { BodycamViewport } from './components/BodycamViewport';
+import { HudCustomizerOverlay } from './components/HudCustomizerOverlay';
 import { MobileControls } from './components/MobileControls';
 import { PauseOpticsOverlay } from './components/PauseOpticsOverlay';
 import type { PlayerControllerHandle } from './engine/playerController';
-import { DEFAULT_OPTICS_CONFIG, type OpticsConfig, type TelemetryState } from './types/bodycam';
+import {
+  DEFAULT_OPTICS_CONFIG,
+  getTargetGamepads,
+  isPadsBindingActive,
+  loadControlSettings,
+  saveControlSettings,
+  type ControlSettings,
+  type OpticsConfig,
+  type TelemetryState,
+} from './types/bodycam';
 
 const INITIAL_TELEMETRY: TelemetryState = {
   fps: 60,
@@ -26,13 +36,15 @@ const INITIAL_TELEMETRY: TelemetryState = {
   playerHp: 100,
   isDead: false,
   friendlyFireTimer: 0,
-  enemiesRemaining: 4,
+  enemiesRemaining: 12,
   alliesRemaining: 0,
 };
 
 export default function App() {
   const [optics, setOptics] = useState<OpticsConfig>(DEFAULT_OPTICS_CONFIG);
+  const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
   const [isLocked, setIsLocked] = useState(false);
+  const [isCustomizingHud, setIsCustomizingHud] = useState(false);
   const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
   const [resetSignal, setResetSignal] = useState(0);
@@ -40,14 +52,29 @@ export default function App() {
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
 
+  const handleChangeControls = useCallback((next: ControlSettings) => {
+    setControls(next);
+    saveControlSettings(next);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape' && isLocked && document.pointerLockElement === null) {
-        setIsLocked(false);
-      } else if (isLocked && e.code === 'Digit1') {
-        setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
-      } else if (isLocked && e.code === 'Digit2') {
-        setOptics((prev) => ({ ...prev, selectedWeapon: 'glock' }));
+      if (e.code === 'Escape') {
+        if (isCustomizingHud) {
+          setIsCustomizingHud(false);
+          return;
+        }
+        if (isLocked && document.pointerLockElement === null) {
+          setIsLocked(false);
+          return;
+        }
+      }
+      if (isLocked && !isCustomizingHud) {
+        if (e.code === controls.keyBindings.weaponPrimary) {
+          setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
+        } else if (e.code === controls.keyBindings.weaponSecondary) {
+          setOptics((prev) => ({ ...prev, selectedWeapon: 'glock' }));
+        }
       }
     };
     const onPointerLockError = () => {
@@ -59,12 +86,13 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('pointerlockerror', onPointerLockError);
     };
-  }, [isLocked]);
+  }, [isLocked, isCustomizingHud, controls.keyBindings.weaponPrimary, controls.keyBindings.weaponSecondary]);
 
   const handleEnterView = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     canvas.focus();
+    setIsCustomizingHud(false);
     setIsLocked(true);
 
     if (optics.touchControls) {
@@ -90,6 +118,33 @@ export default function App() {
     setIsLocked(false);
   }, []);
 
+  // Allow pressing Start on a USB Gamepad to resume from the pause menu
+  useEffect(() => {
+    if (isLocked || isCustomizingHud || telemetry.isDead || !controls.gamepadEnabled) return;
+    let wasPressed = true; // require fresh press after opening menu
+    const id = window.setInterval(() => {
+      const pads = getTargetGamepads(controls.gamepadIndex);
+      if (pads.length === 0) {
+        wasPressed = false;
+        return;
+      }
+      const isPressed = isPadsBindingActive(pads, controls.gamepadBindings.pause);
+      if (isPressed && !wasPressed) {
+        handleEnterView();
+      }
+      wasPressed = isPressed;
+    }, 80);
+    return () => window.clearInterval(id);
+  }, [
+    isLocked,
+    isCustomizingHud,
+    telemetry.isDead,
+    controls.gamepadEnabled,
+    controls.gamepadIndex,
+    controls.gamepadBindings.pause,
+    handleEnterView,
+  ]);
+
   const handleResetPosition = useCallback(() => {
     setResetSignal((n) => n + 1);
   }, []);
@@ -110,25 +165,31 @@ export default function App() {
     <main className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none">
       <BodycamViewport
         optics={optics}
+        controls={controls}
         isLocked={isLocked}
         onLockChange={setIsLocked}
         onTelemetry={setTelemetry}
         onSoldierLoadState={setSoldierLoadState}
+        onToggleWeapon={handleToggleWeapon}
+        onOpenMenu={handleOpenMenu}
         resetSignal={resetSignal}
         canvasRef={canvasRef}
         controllerRef={controllerRef}
         reticleRef={reticleRef}
       />
 
-      <BodycamHud
-        telemetry={telemetry}
-        optics={optics}
-        isLocked={isLocked}
-        onRedeploy={handleRedeploy}
-        reticleRef={reticleRef}
-      />
+      {!isCustomizingHud && (
+        <BodycamHud
+          telemetry={telemetry}
+          optics={optics}
+          isLocked={isLocked}
+          hudLayout={controls.hudLayout}
+          onRedeploy={handleRedeploy}
+          reticleRef={reticleRef}
+        />
+      )}
 
-      {isLocked && optics.touchControls && !telemetry.isDead && (
+      {isLocked && optics.touchControls && !telemetry.isDead && !isCustomizingHud && (
         <MobileControls
           controllerRef={controllerRef}
           isAiming={telemetry.isAiming}
@@ -136,18 +197,36 @@ export default function App() {
           isCrouching={telemetry.isCrouching}
           isSprinting={telemetry.stance === 'SPRINT'}
           selectedWeapon={optics.selectedWeapon}
+          hudLayout={controls.hudLayout}
           onToggleWeapon={handleToggleWeapon}
           onOpenMenu={handleOpenMenu}
         />
       )}
 
-      {!isLocked && !telemetry.isDead && (
+      {!isLocked && !telemetry.isDead && !isCustomizingHud && (
         <PauseOpticsOverlay
           optics={optics}
+          controls={controls}
           soldierLoadState={soldierLoadState}
           onChangeOptics={setOptics}
+          onChangeControls={handleChangeControls}
+          onOpenHudCustomizer={() => setIsCustomizingHud(true)}
           onEnterView={handleEnterView}
           onResetPosition={handleResetPosition}
+        />
+      )}
+
+      {isCustomizingHud && (
+        <HudCustomizerOverlay
+          hudLayout={controls.hudLayout}
+          showTouchControls={optics.touchControls}
+          onToggleTouchControls={(show) =>
+            setOptics((prev) => ({ ...prev, touchControls: show }))
+          }
+          onChangeHudLayout={(hudLayout) =>
+            handleChangeControls({ ...controls, hudLayout })
+          }
+          onClose={() => setIsCustomizingHud(false)}
         />
       )}
     </main>

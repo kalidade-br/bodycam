@@ -459,6 +459,62 @@ const PATROL_ENEMY_TUNNEL: Array<[number, number]> = [
   [3.6, -7.4],
 ];
 
+const PATROL_ENEMY_FRONTLINE_WEST: Array<[number, number]> = [
+  [-22.0, 2.8],
+  [-18.0, 4.0],
+  [-13.5, 2.0],
+  [-18.0, 4.0],
+];
+
+const PATROL_ENEMY_FRONTLINE_EAST: Array<[number, number]> = [
+  [14.0, 1.5],
+  [19.0, 4.0],
+  [24.5, 2.4],
+  [19.0, 4.0],
+];
+
+const PATROL_ENEMY_CONTESTED_WEST: Array<[number, number]> = [
+  [-15.5, 39.4],
+  [-9.5, 37.9],
+  [-4.5, 37.4],
+  [-9.5, 37.9],
+];
+
+const PATROL_ENEMY_CONTESTED_CENTER: Array<[number, number]> = [
+  [1.5, 39.3],
+  [7.0, 41.0],
+  [12.5, 39.9],
+  [7.0, 41.0],
+];
+
+const PATROL_ENEMY_CONTESTED_EAST: Array<[number, number]> = [
+  [16.5, 39.1],
+  [21.5, 38.1],
+  [18.5, 35.5],
+  [15.5, 39.3],
+];
+
+const PATROL_ENEMY_PYLON: Array<[number, number]> = [
+  [-18.5, 22.0],
+  [-16.0, 26.0],
+  [-19.5, 28.5],
+  [-16.5, 24.5],
+];
+
+const PATROL_ENEMY_CRATERS: Array<[number, number]> = [
+  [-9.5, 13.5],
+  [-11.5, 16.5],
+  [-7.0, 17.5],
+  [-9.5, 14.5],
+];
+
+const PATROL_ENEMY_REAR_EAST: Array<[number, number]> = [
+  [14.5, -18.0],
+  [9.5, -18.0],
+  [17.5, -18.0],
+  [12.0, -18.0],
+];
+
 function findNodeByRegex(nodes: TransformNode[], pattern: RegExp): TransformNode | undefined {
   return nodes.find((n) => pattern.test(n.name));
 }
@@ -7242,6 +7298,14 @@ export function createSoldierSystem(
       { weaponId: 'ak', route: PATROL_ENEMY_EAST },
       { weaponId: 'glock', route: PATROL_ENEMY_RUINS },
       { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL, forcedCrouch: true },
+      { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_WEST },
+      { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_EAST },
+      { weaponId: 'ak', route: PATROL_ENEMY_CONTESTED_WEST },
+      { weaponId: 'ak', route: PATROL_ENEMY_CONTESTED_CENTER },
+      { weaponId: 'glock', route: PATROL_ENEMY_CONTESTED_EAST },
+      { weaponId: 'ak', route: PATROL_ENEMY_PYLON },
+      { weaponId: 'glock', route: PATROL_ENEMY_CRATERS },
+      { weaponId: 'ak', route: PATROL_ENEMY_REAR_EAST },
     ];
 
     spawns.forEach((spec, idx) => {

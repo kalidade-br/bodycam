@@ -14,12 +14,12 @@ export const WEAPON_PROFILES: WeaponProfile[] = [
   {
     id: 'ak',
     name: 'AK-74',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/ak.glb',
+    url: '/soldado/ak.glb',
   },
   {
     id: 'glock',
     name: 'Glock 19',
-    url: 'https://kalidade-br.github.io/bodycam/soldado/glock.glb',
+    url: '/soldado/glock.glb',
   },
 ];
 
@@ -103,6 +103,524 @@ export interface VirtualInputState {
   moveY: number; // -1 (back) to 1 (forward)
   sprint: boolean;
   lean: number; // -1 (left), 0 (center), 1 (right)
+}
+
+export interface SensitivityConfig {
+  mouseNormal: number; // 0.2 to 3.0 (default 1.0)
+  mouseAds: number; // 0.1 to 3.0 (default 0.70)
+  touchNormal: number; // 0.2 to 3.0 (default 1.0)
+  touchAds: number; // 0.1 to 3.0 (default 0.68)
+  gamepadNormal: number; // 0.2 to 3.0 (default 1.0)
+  gamepadAds: number; // 0.1 to 3.0 (default 0.60)
+  gamepadDeadzone: number; // 0.05 to 0.35 (default 0.14)
+  gamepadInvertY: boolean;
+}
+
+export type KeyAction =
+  | 'moveForward'
+  | 'moveBackward'
+  | 'moveLeft'
+  | 'moveRight'
+  | 'sprint'
+  | 'slowWalk'
+  | 'crouch'
+  | 'jump'
+  | 'leanLeft'
+  | 'leanRight'
+  | 'reload'
+  | 'flashlight'
+  | 'weaponPrimary'
+  | 'weaponSecondary'
+  | 'fire'
+  | 'aim';
+
+export type KeyBindingsConfig = Record<KeyAction, string>;
+
+export type GamepadAction =
+  | 'moveForward'
+  | 'moveBackward'
+  | 'moveLeft'
+  | 'moveRight'
+  | 'lookUp'
+  | 'lookDown'
+  | 'lookLeft'
+  | 'lookRight'
+  | 'fire'
+  | 'aim'
+  | 'jump'
+  | 'crouch'
+  | 'reload'
+  | 'switchWeapon'
+  | 'sprint'
+  | 'leanLeft'
+  | 'leanRight'
+  | 'flashlight'
+  | 'pause';
+
+export type GamepadInputBinding =
+  | { kind: 'button'; index: number }
+  | { kind: 'axis'; index: number; dir: 1 | -1; rest: number }
+  | { kind: 'hat'; index: number; value: number; rest: number }
+  | { kind: 'none' };
+
+export type GamepadBindingsConfig = Record<GamepadAction, GamepadInputBinding>;
+
+export interface GamepadAxisBinding {
+  axisIndex: number;
+  invert: boolean;
+  restOffset: number;
+}
+
+export interface GamepadDirectionsConfig {
+  moveX: GamepadAxisBinding;
+  moveY: GamepadAxisBinding;
+  lookX: GamepadAxisBinding;
+  lookY: GamepadAxisBinding;
+}
+
+export type HudElementId =
+  | 'topLeft'
+  | 'topRight'
+  | 'bottomLeft'
+  | 'bottomRight'
+  | 'touchTopBar'
+  | 'touchJoystick'
+  | 'touchFire'
+  | 'touchAim'
+  | 'touchLean'
+  | 'touchFlashlight'
+  | 'touchReload'
+  | 'touchCrouch'
+  | 'touchJump';
+
+export interface HudElementTransform {
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  opacity: number;
+}
+
+export type HudLayoutConfig = Record<HudElementId, HudElementTransform>;
+
+export interface ControlSettings {
+  sensitivity: SensitivityConfig;
+  keyBindings: KeyBindingsConfig;
+  gamepadBindings: GamepadBindingsConfig;
+  gamepadDirections: GamepadDirectionsConfig;
+  gamepadEnabled: boolean;
+  gamepadIndex: number | null; // null = Auto (polls all connected controllers)
+  hudLayout: HudLayoutConfig;
+}
+
+export function createDefaultSensitivityConfig(): SensitivityConfig {
+  return {
+    mouseNormal: 1.0,
+    mouseAds: 0.7,
+    touchNormal: 1.0,
+    touchAds: 0.68,
+    gamepadNormal: 1.0,
+    gamepadAds: 0.6,
+    gamepadDeadzone: 0.14,
+    gamepadInvertY: false,
+  };
+}
+
+export function createDefaultKeyBindings(): KeyBindingsConfig {
+  return {
+    moveForward: 'KeyW',
+    moveBackward: 'KeyS',
+    moveLeft: 'KeyA',
+    moveRight: 'KeyD',
+    sprint: 'ShiftLeft',
+    slowWalk: 'AltLeft',
+    crouch: 'KeyC',
+    jump: 'Space',
+    leanLeft: 'KeyQ',
+    leanRight: 'KeyE',
+    reload: 'KeyR',
+    flashlight: 'KeyF',
+    weaponPrimary: 'Digit1',
+    weaponSecondary: 'Digit2',
+    fire: 'Mouse0',
+    aim: 'Mouse2',
+  };
+}
+
+export function createDefaultGamepadBindings(): GamepadBindingsConfig {
+  return {
+    moveForward: { kind: 'axis', index: 1, dir: -1, rest: 0 },
+    moveBackward: { kind: 'axis', index: 1, dir: 1, rest: 0 },
+    moveLeft: { kind: 'axis', index: 0, dir: -1, rest: 0 },
+    moveRight: { kind: 'axis', index: 0, dir: 1, rest: 0 },
+    lookUp: { kind: 'axis', index: 3, dir: -1, rest: 0 },
+    lookDown: { kind: 'axis', index: 3, dir: 1, rest: 0 },
+    lookLeft: { kind: 'axis', index: 2, dir: -1, rest: 0 },
+    lookRight: { kind: 'axis', index: 2, dir: 1, rest: 0 },
+    fire: { kind: 'button', index: 7 }, // RT / R2
+    aim: { kind: 'button', index: 6 }, // LT / L2
+    jump: { kind: 'button', index: 0 }, // A / Cross
+    crouch: { kind: 'button', index: 1 }, // B / Circle
+    reload: { kind: 'button', index: 2 }, // X / Square
+    switchWeapon: { kind: 'button', index: 3 }, // Y / Triangle
+    sprint: { kind: 'button', index: 10 }, // L3
+    leanLeft: { kind: 'button', index: 4 }, // LB / L1
+    leanRight: { kind: 'button', index: 5 }, // RB / R1
+    flashlight: { kind: 'button', index: 12 }, // D-Pad Up
+    pause: { kind: 'button', index: 9 }, // Start
+  };
+}
+
+export function createPs2GamepadBindings(): GamepadBindingsConfig {
+  return {
+    moveForward: { kind: 'axis', index: 1, dir: -1, rest: 0 },
+    moveBackward: { kind: 'axis', index: 1, dir: 1, rest: 0 },
+    moveLeft: { kind: 'axis', index: 0, dir: -1, rest: 0 },
+    moveRight: { kind: 'axis', index: 0, dir: 1, rest: 0 },
+    lookUp: { kind: 'axis', index: 2, dir: -1, rest: 0 },
+    lookDown: { kind: 'axis', index: 2, dir: 1, rest: 0 },
+    lookLeft: { kind: 'axis', index: 5, dir: -1, rest: 0 },
+    lookRight: { kind: 'axis', index: 5, dir: 1, rest: 0 },
+    fire: { kind: 'button', index: 7 }, // R1 (PS2 DirectInput)
+    aim: { kind: 'button', index: 6 }, // L1 (PS2 DirectInput)
+    jump: { kind: 'button', index: 2 }, // ✕ Cross (PS2 DirectInput)
+    crouch: { kind: 'button', index: 1 }, // ○ Circle (PS2 DirectInput)
+    reload: { kind: 'button', index: 3 }, // □ Square (PS2 DirectInput)
+    switchWeapon: { kind: 'button', index: 0 }, // △ Triangle (PS2 DirectInput)
+    sprint: { kind: 'button', index: 10 }, // L3
+    leanLeft: { kind: 'button', index: 4 }, // L2 (PS2 DirectInput)
+    leanRight: { kind: 'button', index: 5 }, // R2 (PS2 DirectInput)
+    flashlight: { kind: 'button', index: 11 }, // R3
+    pause: { kind: 'button', index: 9 }, // Start
+  };
+}
+
+export function createDefaultGamepadDirections(): GamepadDirectionsConfig {
+  return {
+    moveX: { axisIndex: 0, invert: false, restOffset: 0 },
+    moveY: { axisIndex: 1, invert: false, restOffset: 0 },
+    lookX: { axisIndex: 2, invert: false, restOffset: 0 },
+    lookY: { axisIndex: 3, invert: false, restOffset: 0 },
+  };
+}
+
+export function createDefaultHudLayout(): HudLayoutConfig {
+  const base = (): HudElementTransform => ({ offsetX: 0, offsetY: 0, scale: 1, opacity: 1 });
+  return {
+    topLeft: base(),
+    topRight: base(),
+    bottomLeft: base(),
+    bottomRight: base(),
+    touchTopBar: base(),
+    touchJoystick: base(),
+    touchFire: base(),
+    touchAim: base(),
+    touchLean: base(),
+    touchFlashlight: base(),
+    touchReload: base(),
+    touchCrouch: base(),
+    touchJump: base(),
+  };
+}
+
+export function createDefaultControlSettings(): ControlSettings {
+  return {
+    sensitivity: createDefaultSensitivityConfig(),
+    keyBindings: createDefaultKeyBindings(),
+    gamepadBindings: createDefaultGamepadBindings(),
+    gamepadDirections: createDefaultGamepadDirections(),
+    gamepadEnabled: true,
+    gamepadIndex: null,
+    hudLayout: createDefaultHudLayout(),
+  };
+}
+
+const CONTROL_STORAGE_KEY = 'bodycam_control_settings_v1';
+
+function normalizeGamepadBinding(
+  raw: unknown,
+  fallback: GamepadInputBinding
+): GamepadInputBinding {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return { kind: 'button', index: raw };
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Partial<GamepadInputBinding>;
+    if (obj.kind === 'none') return { kind: 'none' };
+    if (obj.kind === 'button' && typeof obj.index === 'number' && Number.isFinite(obj.index)) {
+      return { kind: 'button', index: obj.index };
+    }
+    if (
+      obj.kind === 'axis' &&
+      typeof obj.index === 'number' &&
+      Number.isFinite(obj.index) &&
+      (obj.dir === 1 || obj.dir === -1)
+    ) {
+      return {
+        kind: 'axis',
+        index: obj.index,
+        dir: obj.dir,
+        rest: typeof obj.rest === 'number' && Number.isFinite(obj.rest) ? obj.rest : 0,
+      };
+    }
+    if (
+      obj.kind === 'hat' &&
+      typeof obj.index === 'number' &&
+      Number.isFinite(obj.index) &&
+      typeof obj.value === 'number' &&
+      Number.isFinite(obj.value)
+    ) {
+      return {
+        kind: 'hat',
+        index: obj.index,
+        value: obj.value,
+        rest: typeof obj.rest === 'number' && Number.isFinite(obj.rest) ? obj.rest : 3.29,
+      };
+    }
+  }
+  return fallback;
+}
+
+function normalizeAxisBinding(
+  raw: unknown,
+  fallback: GamepadAxisBinding
+): GamepadAxisBinding {
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Partial<GamepadAxisBinding>;
+    return {
+      axisIndex:
+        typeof obj.axisIndex === 'number' && Number.isFinite(obj.axisIndex)
+          ? Math.max(0, Math.round(obj.axisIndex))
+          : fallback.axisIndex,
+      invert: typeof obj.invert === 'boolean' ? obj.invert : fallback.invert,
+      restOffset:
+        typeof obj.restOffset === 'number' && Number.isFinite(obj.restOffset)
+          ? Math.max(-1, Math.min(1, obj.restOffset))
+          : fallback.restOffset,
+    };
+  }
+  return fallback;
+}
+
+export function getTargetGamepads(selectedIndex: number | null): Gamepad[] {
+  if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+    return [];
+  }
+  const pads = navigator.getGamepads();
+  if (selectedIndex !== null && selectedIndex >= 0 && selectedIndex < pads.length) {
+    const specific = pads[selectedIndex];
+    return specific && specific.connected ? [specific] : [];
+  }
+  const result: Gamepad[] = [];
+  for (let i = 0; i < pads.length; i++) {
+    const p = pads[i];
+    if (p && p.connected) {
+      result.push(p);
+    }
+  }
+  return result;
+}
+
+export function readGamepadBindingStrength(
+  pad: Gamepad,
+  binding: GamepadInputBinding,
+  deadzone = 0.14
+): number {
+  if (binding.kind === 'none') return 0;
+  if (binding.kind === 'button') {
+    if (binding.index < 0 || binding.index >= pad.buttons.length) return 0;
+    const b = pad.buttons[binding.index];
+    if (!b) return 0;
+    if (b.value > 0.05) return Math.min(1, b.value);
+    return b.pressed ? 1 : 0;
+  }
+  if (binding.kind === 'hat') {
+    if (binding.index < 0 || binding.index >= pad.axes.length) return 0;
+    const val = pad.axes[binding.index];
+    if (val === undefined || Math.abs(val) > 1.15) return 0;
+    return Math.abs(val - binding.value) <= 0.2 ? 1 : 0;
+  }
+  if (binding.index < 0 || binding.index >= pad.axes.length) return 0;
+  const val = pad.axes[binding.index];
+  if (val === undefined || Math.abs(val) > 1.25) return 0;
+
+  if (Math.abs(binding.rest) >= 0.55) {
+    const span = binding.dir > 0 ? 1 - binding.rest : binding.rest + 1;
+    const progress = ((val - binding.rest) * binding.dir) / Math.max(0.5, span);
+    const dz = deadzone * 0.5;
+    if (progress <= dz) return 0;
+    return Math.min(1, (progress - dz) / Math.max(0.1, 1 - dz));
+  }
+
+  const raw = (val - binding.rest) * binding.dir;
+  if (raw <= deadzone) return 0;
+  return Math.min(1, (raw - deadzone) / Math.max(0.1, 1 - deadzone));
+}
+
+export function readPadsBindingStrength(
+  pads: Gamepad[],
+  binding: GamepadInputBinding,
+  deadzone = 0.14
+): number {
+  let max = 0;
+  for (let i = 0; i < pads.length; i++) {
+    const s = readGamepadBindingStrength(pads[i], binding, deadzone);
+    if (s > max) max = s;
+  }
+  return max;
+}
+
+export function isGamepadBindingActive(
+  pad: Gamepad,
+  binding: GamepadInputBinding
+): boolean {
+  return readGamepadBindingStrength(pad, binding, 0.22) > 0.28;
+}
+
+export function isPadsBindingActive(
+  pads: Gamepad[],
+  binding: GamepadInputBinding
+): boolean {
+  for (let i = 0; i < pads.length; i++) {
+    if (isGamepadBindingActive(pads[i], binding)) return true;
+  }
+  return false;
+}
+
+export function loadControlSettings(): ControlSettings {
+  const defaults = createDefaultControlSettings();
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(CONTROL_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<ControlSettings>;
+    const hudLayout = createDefaultHudLayout();
+    if (parsed.hudLayout) {
+      (Object.keys(hudLayout) as HudElementId[]).forEach((id) => {
+        const entry = parsed.hudLayout?.[id];
+        if (entry && typeof entry === 'object') {
+          hudLayout[id] = {
+            offsetX: Number.isFinite(entry.offsetX) ? entry.offsetX : 0,
+            offsetY: Number.isFinite(entry.offsetY) ? entry.offsetY : 0,
+            scale: Number.isFinite(entry.scale) ? Math.max(0.55, Math.min(1.65, entry.scale)) : 1,
+            opacity: Number.isFinite(entry.opacity) ? Math.max(0.15, Math.min(1, entry.opacity)) : 1,
+          };
+        }
+      });
+    }
+
+    const gamepadBindings = createDefaultGamepadBindings();
+    const rawBindings = parsed.gamepadBindings as Record<string, unknown> | undefined;
+    if (rawBindings) {
+      (Object.keys(gamepadBindings) as GamepadAction[]).forEach((act) => {
+        const candidate = rawBindings[act];
+        // Upgrade old optional 'none' movement slots from previous schema to default analog sticks
+        if (
+          (act === 'moveForward' || act === 'moveBackward' || act === 'moveLeft' || act === 'moveRight') &&
+          !('lookUp' in rawBindings) &&
+          candidate &&
+          typeof candidate === 'object' &&
+          (candidate as { kind?: string }).kind === 'none'
+        ) {
+          return;
+        }
+        gamepadBindings[act] = normalizeGamepadBinding(candidate, gamepadBindings[act]);
+      });
+    }
+
+    const gamepadDirections = createDefaultGamepadDirections();
+    if (parsed.gamepadDirections) {
+      gamepadDirections.moveX = normalizeAxisBinding(
+        parsed.gamepadDirections.moveX,
+        gamepadDirections.moveX
+      );
+      gamepadDirections.moveY = normalizeAxisBinding(
+        parsed.gamepadDirections.moveY,
+        gamepadDirections.moveY
+      );
+      gamepadDirections.lookX = normalizeAxisBinding(
+        parsed.gamepadDirections.lookX,
+        gamepadDirections.lookX
+      );
+      gamepadDirections.lookY = normalizeAxisBinding(
+        parsed.gamepadDirections.lookY,
+        gamepadDirections.lookY
+      );
+    } else if (parsed.sensitivity?.gamepadInvertY) {
+      gamepadDirections.lookY.invert = true;
+    }
+
+    const mergedSens = { ...defaults.sensitivity, ...(parsed.sensitivity ?? {}) };
+    mergedSens.gamepadInvertY = gamepadDirections.lookY.invert;
+
+    return {
+      sensitivity: mergedSens,
+      keyBindings: { ...defaults.keyBindings, ...(parsed.keyBindings ?? {}) },
+      gamepadBindings,
+      gamepadDirections,
+      gamepadEnabled: typeof parsed.gamepadEnabled === 'boolean' ? parsed.gamepadEnabled : true,
+      gamepadIndex:
+        typeof parsed.gamepadIndex === 'number' && Number.isFinite(parsed.gamepadIndex)
+          ? parsed.gamepadIndex
+          : null,
+      hudLayout,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveControlSettings(settings: ControlSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CONTROL_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function formatInputCode(code: string): string {
+  if (!code) return '---';
+  if (code === 'Mouse0') return 'LMB (Botão Esq.)';
+  if (code === 'Mouse1') return 'MMB (Botão Meio)';
+  if (code === 'Mouse2') return 'RMB (Botão Dir.)';
+  if (code === 'Mouse3') return 'Mouse 4';
+  if (code === 'Mouse4') return 'Mouse 5';
+  if (code === 'Space') return 'Space';
+  if (code === 'ShiftLeft') return 'L-Shift';
+  if (code === 'ShiftRight') return 'R-Shift';
+  if (code === 'ControlLeft') return 'L-Ctrl';
+  if (code === 'ControlRight') return 'R-Ctrl';
+  if (code === 'AltLeft') return 'L-Alt';
+  if (code === 'AltRight') return 'R-Alt';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  return code;
+}
+
+export function formatGamepadButton(btnIdx: number): string {
+  if (btnIdx === 12) return 'Botão 12 (D-Pad ↑)';
+  if (btnIdx === 13) return 'Botão 13 (D-Pad ↓)';
+  if (btnIdx === 14) return 'Botão 14 (D-Pad ←)';
+  if (btnIdx === 15) return 'Botão 15 (D-Pad →)';
+  return `Botão ${btnIdx}`;
+}
+
+function formatHatValue(val: number): string {
+  if (val < -0.85) return '↑';
+  if (val < -0.55) return '↗';
+  if (val < -0.28) return '→';
+  if (val < 0.0) return '↘';
+  if (val < 0.28) return '↓';
+  if (val < 0.55) return '↙';
+  if (val < 0.85) return '←';
+  return '↖';
+}
+
+export function formatGamepadBinding(binding: GamepadInputBinding): string {
+  if (binding.kind === 'none') return 'Nenhum';
+  if (binding.kind === 'button') return formatGamepadButton(binding.index);
+  if (binding.kind === 'hat') return `D-Pad Eixo ${binding.index} (${formatHatValue(binding.value)})`;
+  return `Eixo ${binding.index} (${binding.dir > 0 ? '+' : '−'})`;
 }
 
 export function detectTouchDevice(): boolean {

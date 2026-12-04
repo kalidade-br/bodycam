@@ -9,9 +9,14 @@ import {
   RotateCw,
   SlidersHorizontal,
 } from 'lucide-react';
-import { memo, useRef, useState } from 'react';
+import { memo, useRef, useState, type CSSProperties } from 'react';
 import type { PlayerControllerHandle } from '../engine/playerController';
-import type { WeaponId } from '../types/bodycam';
+import {
+  createDefaultHudLayout,
+  type HudElementTransform,
+  type HudLayoutConfig,
+  type WeaponId,
+} from '../types/bodycam';
 
 interface MobileControlsProps {
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
@@ -20,14 +25,24 @@ interface MobileControlsProps {
   isCrouching: boolean;
   isSprinting: boolean;
   selectedWeapon: WeaponId;
+  hudLayout?: HudLayoutConfig;
   onToggleWeapon: () => void;
   onOpenMenu: () => void;
 }
 
+const DEFAULT_LAYOUT = createDefaultHudLayout();
 const JOYSTICK_RADIUS = 56;
 const DEADZONE = 0.12;
 const LEAN_TRAVEL = 46;
 const LEAN_DEADZONE = 0.08;
+
+function touchTransformStyle(t: HudElementTransform, origin = 'center center'): CSSProperties {
+  return {
+    transform: `translate3d(${t.offsetX}px, ${t.offsetY}px, 0) scale(${t.scale})`,
+    transformOrigin: origin,
+    opacity: t.opacity,
+  };
+}
 
 export const MobileControls = memo(function MobileControls({
   controllerRef,
@@ -36,6 +51,7 @@ export const MobileControls = memo(function MobileControls({
   isCrouching,
   isSprinting,
   selectedWeapon,
+  hudLayout = DEFAULT_LAYOUT,
   onToggleWeapon,
   onOpenMenu,
 }: MobileControlsProps) {
@@ -66,8 +82,9 @@ export const MobileControls = memo(function MobileControls({
       stickCenterRef.current = center;
     }
 
-    let dx = clientX - center.cx;
-    let dy = clientY - center.cy;
+    const stickScale = Math.max(0.4, hudLayout.touchJoystick.scale || 1);
+    let dx = (clientX - center.cx) / stickScale;
+    let dy = (clientY - center.cy) / stickScale;
     const dist = Math.hypot(dx, dy);
     if (dist > JOYSTICK_RADIUS) {
       dx = (dx / dist) * JOYSTICK_RADIUS;
@@ -162,7 +179,8 @@ export const MobileControls = memo(function MobileControls({
       leanCenterXRef.current = centerX;
     }
 
-    const dx = Math.max(-LEAN_TRAVEL, Math.min(LEAN_TRAVEL, clientX - centerX));
+    const leanScale = Math.max(0.4, hudLayout.touchLean.scale || 1);
+    const dx = Math.max(-LEAN_TRAVEL, Math.min(LEAN_TRAVEL, (clientX - centerX) / leanScale));
     if (leanKnobRef.current) {
       leanKnobRef.current.style.transform = `translate3d(${dx}px, 0px, 0)`;
     }
@@ -235,7 +253,12 @@ export const MobileControls = memo(function MobileControls({
       {/* Top-Center Optics & Quick Weapon Switch Buttons */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-auto fixed top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 touch-none"
+        className="pointer-events-auto fixed top-3 left-1/2 z-20 flex items-center gap-2 touch-none will-change-transform"
+        style={{
+          transform: `translate3d(calc(-50% + ${hudLayout.touchTopBar.offsetX}px), ${hudLayout.touchTopBar.offsetY}px, 0) scale(${hudLayout.touchTopBar.scale})`,
+          transformOrigin: 'top center',
+          opacity: hudLayout.touchTopBar.opacity,
+        }}
       >
         <button
           type="button"
@@ -264,7 +287,8 @@ export const MobileControls = memo(function MobileControls({
         onPointerMove={handleStickPointerMove}
         onPointerUp={handleStickPointerUp}
         onPointerCancel={handleStickPointerUp}
-        className={`pointer-events-auto fixed bottom-5 left-5 sm:bottom-8 sm:left-8 z-20 w-[124px] h-[124px] rounded-full border flex items-center justify-center touch-none transition-colors ${
+        style={touchTransformStyle(hudLayout.touchJoystick)}
+        className={`pointer-events-auto fixed bottom-5 left-5 sm:bottom-8 sm:left-8 z-20 w-[124px] h-[124px] rounded-full border flex items-center justify-center touch-none transition-colors will-change-transform ${
           isAutoSprint
             ? 'border-amber-400/75 bg-amber-400/18'
             : 'border-white/25 bg-black/55'
@@ -288,160 +312,159 @@ export const MobileControls = memo(function MobileControls({
         />
       </div>
 
-      {/* Right Thumb: Tactical Combat & Movement Action Cluster */}
-      <div
-        onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-auto fixed bottom-5 right-5 sm:bottom-8 sm:right-8 z-20 flex flex-col items-end gap-2 touch-none"
+      {/* Individual Right-Side Combat & Movement Action Controls */}
+      {/* AIM */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.toggleAim();
+        }}
+        style={touchTransformStyle(hudLayout.touchAim)}
+        aria-label="Toggle Aim Down Sights"
+        className={`pointer-events-auto fixed bottom-[141px] sm:bottom-[153px] right-[98px] sm:right-[110px] z-20 min-w-[54px] min-h-[54px] rounded-2xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none will-change-transform ${
+          isAiming
+            ? 'bg-amber-400/35 border-amber-400 text-amber-300'
+            : 'bg-black/72 border-white/20 text-zinc-100'
+        }`}
       >
-        {/* Top Row: Aim + Fire Trigger */}
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.toggleAim();
-            }}
-            aria-label="Toggle Aim Down Sights"
-            className={`min-w-[54px] min-h-[54px] rounded-2xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer ${
-              isAiming
-                ? 'bg-amber-400/35 border-amber-400 text-amber-300'
-                : 'bg-black/72 border-white/20 text-zinc-100'
-            }`}
-          >
-            <Crosshair className="w-5 h-5" />
-            <span className="text-[10px] font-mono font-semibold tracking-tight">AIM</span>
-          </button>
+        <Crosshair className="w-5 h-5" />
+        <span className="text-[10px] font-mono font-semibold tracking-tight">AIM</span>
+      </button>
 
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              e.currentTarget.setPointerCapture(e.pointerId);
-              controllerRef.current?.setVirtualFire(true);
-            }}
-            onPointerUp={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.setVirtualFire(false);
-            }}
-            onPointerCancel={() => {
-              controllerRef.current?.setVirtualFire(false);
-            }}
-            aria-label="Fire Weapon"
-            className="min-w-[68px] min-h-[68px] rounded-full border-2 border-red-400/80 bg-red-600/58 text-white flex flex-col items-center justify-center gap-0.5 active:scale-92 active:bg-red-500/80 transition-transform cursor-pointer shadow-lg"
-          >
-            <Flame className="w-5 h-5 text-amber-200" />
-            <span className="text-[10px] font-mono font-bold tracking-wider">FIRE</span>
-          </button>
-        </div>
+      {/* FIRE */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          controllerRef.current?.setVirtualFire(true);
+        }}
+        onPointerUp={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.setVirtualFire(false);
+        }}
+        onPointerCancel={() => {
+          controllerRef.current?.setVirtualFire(false);
+        }}
+        style={touchTransformStyle(hudLayout.touchFire)}
+        aria-label="Fire Weapon"
+        className="pointer-events-auto fixed bottom-[134px] sm:bottom-[146px] right-5 sm:right-8 z-20 min-w-[68px] min-h-[68px] rounded-full border-2 border-red-400/80 bg-red-600/58 text-white flex flex-col items-center justify-center gap-0.5 active:scale-92 active:bg-red-500/80 transition-transform cursor-pointer shadow-lg touch-none will-change-transform"
+      >
+        <Flame className="w-5 h-5 text-amber-200" />
+        <span className="text-[10px] font-mono font-bold tracking-wider">FIRE</span>
+      </button>
 
-        {/* Middle Row: Light + Spring-Return Analog Lean Slider */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.toggleFlashlight();
-            }}
-            aria-label="Toggle Flashlight"
-            className={`min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center active:scale-95 transition-transform cursor-pointer ${
-              flashlightOn
-                ? 'bg-amber-400/32 border-amber-400 text-amber-300'
-                : 'bg-black/70 border-white/15 text-zinc-200'
-            }`}
-          >
-            <Flashlight className="w-4 h-4" />
-          </button>
+      {/* FLASHLIGHT */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.toggleFlashlight();
+        }}
+        style={touchTransformStyle(hudLayout.touchFlashlight)}
+        aria-label="Toggle Flashlight"
+        className={`pointer-events-auto fixed bottom-[82px] sm:bottom-[94px] right-[164px] sm:right-[176px] z-20 min-w-[44px] min-h-[44px] rounded-xl border flex items-center justify-center active:scale-95 transition-transform cursor-pointer touch-none will-change-transform ${
+          flashlightOn
+            ? 'bg-amber-400/32 border-amber-400 text-amber-300'
+            : 'bg-black/70 border-white/15 text-zinc-200'
+        }`}
+      >
+        <Flashlight className="w-4 h-4" />
+      </button>
 
-          <div
-            ref={leanTrackRef}
-            onPointerDown={handleLeanPointerDown}
-            onPointerMove={handleLeanPointerMove}
-            onPointerUp={handleLeanPointerUp}
-            onPointerCancel={handleLeanPointerUp}
-            onLostPointerCapture={handleLeanPointerUp}
-            aria-label="Analog Lean Slider"
-            className={`relative w-[136px] h-[44px] rounded-xl border flex items-center justify-center overflow-hidden touch-none cursor-ew-resize transition-colors ${
-              isLeaning
-                ? 'border-amber-400/80 bg-black/82'
-                : 'border-white/20 bg-black/70'
-            }`}
-          >
-            {/* Proportional left/right tilt fill bars */}
-            <div
-              ref={leanFillLeftRef}
-              className="absolute right-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
-              style={{ width: '0%' }}
-            />
-            <div
-              ref={leanFillRightRef}
-              className="absolute left-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
-              style={{ width: '0%' }}
-            />
-            <div className="absolute inset-y-2 left-1/2 w-px bg-white/18 pointer-events-none" />
-            <ChevronLeft className="absolute left-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
-            <ChevronRight className="absolute right-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
-            <div
-              ref={leanKnobRef}
-              className={`relative z-10 w-9 h-7 rounded-lg border flex items-center justify-center pointer-events-none will-change-transform ${
-                isLeaning
-                  ? 'bg-amber-400/50 border-amber-300 text-amber-100 transition-none'
-                  : 'bg-white/25 border-white/50 text-zinc-200 transition-transform duration-150 ease-out'
-              }`}
-              style={{ transform: 'translate3d(0px, 0px, 0)' }}
-            >
-              <span className="text-[8px] font-mono font-semibold tracking-wider">LEAN</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom Row: Reload + Crouch/Slide + Jump */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.triggerReload();
-            }}
-            aria-label="Reload Weapon"
-            className="min-w-[48px] min-h-[50px] px-2 rounded-xl border border-white/15 bg-black/70 text-zinc-100 flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-transform cursor-pointer"
-          >
-            <RotateCw className="w-4 h-4 text-amber-300" />
-            <span className="text-[9px] font-mono font-medium tracking-tight">RELOAD</span>
-          </button>
-
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.triggerCrouchOrSlide();
-            }}
-            aria-label="Crouch or Slide"
-            className={`min-w-[52px] min-h-[50px] px-2.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer ${
-              isCrouching
-                ? 'bg-amber-400/32 border-amber-400 text-amber-300'
-                : 'bg-black/70 border-white/15 text-zinc-100'
-            }`}
-          >
-            <ChevronsDown className="w-4 h-4" />
-            <span className="text-[9px] font-mono font-medium tracking-tight">
-              {isSprinting ? 'SLIDE' : 'CROUCH'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              controllerRef.current?.triggerJump();
-            }}
-            aria-label="Jump"
-            className="min-w-[54px] min-h-[54px] rounded-2xl border border-white/25 bg-black/72 text-white flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-transform cursor-pointer"
-          >
-            <ArrowUp className="w-4 h-4" />
-            <span className="text-[9px] font-mono font-semibold tracking-tight">JUMP</span>
-          </button>
+      {/* ANALOG LEAN SLIDER */}
+      <div
+        ref={leanTrackRef}
+        onPointerDown={handleLeanPointerDown}
+        onPointerMove={handleLeanPointerMove}
+        onPointerUp={handleLeanPointerUp}
+        onPointerCancel={handleLeanPointerUp}
+        onLostPointerCapture={handleLeanPointerUp}
+        style={touchTransformStyle(hudLayout.touchLean)}
+        aria-label="Analog Lean Slider"
+        className={`pointer-events-auto fixed bottom-[82px] sm:bottom-[94px] right-5 sm:right-8 z-20 w-[136px] h-[44px] rounded-xl border flex items-center justify-center overflow-hidden touch-none cursor-ew-resize transition-colors will-change-transform ${
+          isLeaning
+            ? 'border-amber-400/80 bg-black/82'
+            : 'border-white/20 bg-black/70'
+        }`}
+      >
+        <div
+          ref={leanFillLeftRef}
+          className="absolute right-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
+          style={{ width: '0%' }}
+        />
+        <div
+          ref={leanFillRightRef}
+          className="absolute left-1/2 top-0 bottom-0 bg-amber-400/28 pointer-events-none"
+          style={{ width: '0%' }}
+        />
+        <div className="absolute inset-y-2 left-1/2 w-px bg-white/18 pointer-events-none" />
+        <ChevronLeft className="absolute left-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
+        <ChevronRight className="absolute right-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
+        <div
+          ref={leanKnobRef}
+          className={`relative z-10 w-9 h-7 rounded-lg border flex items-center justify-center pointer-events-none will-change-transform ${
+            isLeaning
+              ? 'bg-amber-400/50 border-amber-300 text-amber-100 transition-none'
+              : 'bg-white/25 border-white/50 text-zinc-200 transition-transform duration-150 ease-out'
+          }`}
+          style={{ transform: 'translate3d(0px, 0px, 0)' }}
+        >
+          <span className="text-[8px] font-mono font-semibold tracking-wider">LEAN</span>
         </div>
       </div>
+
+      {/* RELOAD */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.triggerReload();
+        }}
+        style={touchTransformStyle(hudLayout.touchReload)}
+        aria-label="Reload Weapon"
+        className="pointer-events-auto fixed bottom-5 sm:bottom-8 right-[142px] sm:right-[154px] z-20 min-w-[48px] min-h-[50px] px-2 rounded-xl border border-white/15 bg-black/70 text-zinc-100 flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-transform cursor-pointer touch-none will-change-transform"
+      >
+        <RotateCw className="w-4 h-4 text-amber-300" />
+        <span className="text-[9px] font-mono font-medium tracking-tight">RELOAD</span>
+      </button>
+
+      {/* CROUCH / SLIDE */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.triggerCrouchOrSlide();
+        }}
+        style={touchTransformStyle(hudLayout.touchCrouch)}
+        aria-label="Crouch or Slide"
+        className={`pointer-events-auto fixed bottom-5 sm:bottom-8 right-[82px] sm:right-[94px] z-20 min-w-[52px] min-h-[50px] px-2.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none will-change-transform ${
+          isCrouching
+            ? 'bg-amber-400/32 border-amber-400 text-amber-300'
+            : 'bg-black/70 border-white/15 text-zinc-100'
+        }`}
+      >
+        <ChevronsDown className="w-4 h-4" />
+        <span className="text-[9px] font-mono font-medium tracking-tight">
+          {isSprinting ? 'SLIDE' : 'CROUCH'}
+        </span>
+      </button>
+
+      {/* JUMP */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.triggerJump();
+        }}
+        style={touchTransformStyle(hudLayout.touchJump)}
+        aria-label="Jump"
+        className="pointer-events-auto fixed bottom-5 sm:bottom-8 right-5 sm:right-8 z-20 min-w-[54px] min-h-[54px] rounded-2xl border border-white/25 bg-black/72 text-white flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-transform cursor-pointer touch-none will-change-transform"
+      >
+        <ArrowUp className="w-4 h-4" />
+        <span className="text-[9px] font-mono font-semibold tracking-tight">JUMP</span>
+      </button>
     </div>
   );
 });

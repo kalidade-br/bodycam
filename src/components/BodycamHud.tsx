@@ -1,13 +1,30 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { RotateCcw } from 'lucide-react';
-import type { OpticsConfig, TelemetryState } from '../types/bodycam';
+import {
+  createDefaultHudLayout,
+  type HudElementTransform,
+  type HudLayoutConfig,
+  type OpticsConfig,
+  type TelemetryState,
+} from '../types/bodycam';
 
 interface BodycamHudProps {
   telemetry: TelemetryState;
   optics: OpticsConfig;
   isLocked: boolean;
+  hudLayout?: HudLayoutConfig;
   onRedeploy?: () => void;
   reticleRef?: React.RefObject<HTMLDivElement | null>;
+}
+
+const DEFAULT_LAYOUT = createDefaultHudLayout();
+
+function hudPanelStyle(t: HudElementTransform, origin: string): CSSProperties {
+  return {
+    transform: `translate3d(${t.offsetX}px, ${t.offsetY}px, 0) scale(${t.scale})`,
+    transformOrigin: origin,
+    opacity: t.opacity,
+  };
 }
 
 function formatRecordingClock(totalTenths: number): string {
@@ -61,7 +78,14 @@ function RecordingStamp({ isRecording, isDead, isLocked }: { isRecording: boolea
   );
 }
 
-export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef }: BodycamHudProps) {
+export function BodycamHud({
+  telemetry,
+  optics,
+  isLocked,
+  hudLayout = DEFAULT_LAYOUT,
+  onRedeploy,
+  reticleRef,
+}: BodycamHudProps) {
 
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
@@ -74,7 +98,10 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef
 
       {/* Top Row: Compass/Squad (Left) & Authentic Bodycam OSD Stamp (Right) */}
       <div className="flex items-start justify-between gap-2 sm:gap-4">
-        <div className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none">
+        <div
+          className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none will-change-transform"
+          style={hudPanelStyle(hudLayout.topLeft, 'top left')}
+        >
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs tracking-wide tabular-nums text-zinc-200">
             <span className="text-amber-400 font-semibold">
               {String(Math.round(telemetry.headingDeg)).padStart(3, '0')}° {headingCardinal(telemetry.headingDeg)}
@@ -119,7 +146,10 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef
         </div>
 
         {/* Bodycam Date/Time & REC Stamp */}
-        <div className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md text-right max-w-[46%] sm:max-w-none">
+        <div
+          className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md text-right max-w-[46%] sm:max-w-none will-change-transform"
+          style={hudPanelStyle(hudLayout.topRight, 'top right')}
+        >
           <RecordingStamp isRecording={isLocked && !telemetry.isDead} isDead={telemetry.isDead} isLocked={isLocked} />
           <div className="mt-0.5 text-[10px] sm:text-[11px] text-zinc-400 tracking-wide">
             {compactTouchHud
@@ -175,7 +205,10 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef
       {!compactTouchHud && !telemetry.isDead && (
         <div className="flex items-end justify-between gap-4">
           {/* Left: Health, Locomotion & Stance */}
-          <div className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md min-w-[250px]">
+          <div
+            className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md min-w-[250px] will-change-transform"
+            style={hudPanelStyle(hudLayout.bottomLeft, 'bottom left')}
+          >
             <div className="flex items-baseline justify-between gap-4">
               <span className={`text-xs font-semibold tracking-wider ${lowHp ? 'text-red-400' : 'text-emerald-300'}`}>
                 VITALS {telemetry.playerHp}%
@@ -216,7 +249,10 @@ export function BodycamHud({ telemetry, optics, isLocked, onRedeploy, reticleRef
           </div>
 
           {/* Right: Ammunition & Optics Readout */}
-          <div className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md text-right min-w-[230px]">
+          <div
+            className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md text-right min-w-[230px] will-change-transform"
+            style={hudPanelStyle(hudLayout.bottomRight, 'bottom right')}
+          >
             <div className="flex items-baseline justify-end gap-2.5 tabular-nums">
               <span className="text-[11px] text-zinc-400">
                 {optics.selectedWeapon === 'ak' ? '5.45×39 AUTO' : '9×19 SEMI'}
