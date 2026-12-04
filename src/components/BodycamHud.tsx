@@ -271,7 +271,7 @@ export function BodycamHud({
               {isLocked && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-zinc-300">ESC OPTICS</span>
+                  <span className="text-zinc-300">ESC MENU</span>
                 </>
               )}
             </div>

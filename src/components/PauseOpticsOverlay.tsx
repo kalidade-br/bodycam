@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Shield,
   Sliders,
+  Smartphone,
   Sparkles,
   Sun,
   Volume2,
@@ -20,7 +21,6 @@ import {
   createDefaultGamepadBindings,
   createDefaultHudLayout,
   createDefaultKeyBindings,
-  createDefaultOpticsConfig,
   createDefaultSensitivityConfig,
   createPs2GamepadBindings,
   formatGamepadBinding,
@@ -500,7 +500,7 @@ export function PauseOpticsOverlay({
     },
     { keys: formatInputCode(kb.jump), action: 'Pular' },
     { keys: formatInputCode(kb.flashlight), action: 'Lanterna Tática' },
-    { keys: 'Esc', action: 'Abrir Menu & Óptica' },
+    { keys: 'Esc', action: 'Abrir Menu' },
   ];
 
   const bindings = optics.touchControls ? TOUCH_BINDINGS : dynamicKeySummary;
@@ -573,7 +573,7 @@ export function PauseOpticsOverlay({
               }`}
             >
               <Sliders className="w-3.5 h-3.5" />
-              Óptica &amp; Mundo
+              Geral &amp; Gráficos
             </button>
 
             <button
@@ -713,110 +713,132 @@ export function PauseOpticsOverlay({
               </div>
             </div>
 
-            {/* Right Column: Real-Time Lens Shader & Performance Calibration */}
+            {/* Right Column: Mobile Touch Screen Sensitivity & Performance Settings */}
             <div className="lg:col-span-7 p-4 sm:p-6 space-y-5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-                  <Sliders className="w-4 h-4 text-amber-400" />
-                  <span>Optics &amp; Shader Calibration</span>
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
+                    <Smartphone className="w-4 h-4 text-amber-400" />
+                    <span>Sensibilidade da Tela Mobile (Touch)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const def = createDefaultSensitivityConfig();
+                      onChangeControls({
+                        ...controls,
+                        sensitivity: {
+                          ...controls.sensitivity,
+                          touchNormal: def.touchNormal,
+                          touchAds: def.touchAds,
+                        },
+                      });
+                    }}
+                    className="min-h-[32px] px-2 text-xs font-medium text-zinc-400 hover:text-amber-400 transition-colors cursor-pointer"
+                  >
+                    Padrão
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onChangeOptics(createDefaultOpticsConfig())}
-                  className="min-h-[36px] px-2 text-xs font-medium text-zinc-400 hover:text-amber-400 transition-colors cursor-pointer"
-                >
-                  Restore Defaults
-                </button>
-              </div>
+                <p className="text-[11px] text-zinc-400 mb-3">
+                  Aumente ou diminua a velocidade ao arrastar o dedo na tela (óptica Bodycam padrão travada).
+                </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
-                <label className="block">
-                  <div className="flex justify-between text-xs mb-2">
-                    <span className="text-zinc-300">Camera FOV</span>
-                    <span className="font-mono tabular-nums text-zinc-400">{optics.fovDegrees}°</span>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white/[0.03] border border-white/10 rounded-xl p-3.5">
+                  <div>
+                    <div className="flex justify-between text-xs mb-2">
+                      <span className="text-zinc-200 font-medium">Tela Mobile — Normal</span>
+                      <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                        {controls.sensitivity.touchNormal.toFixed(2)}×
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label="Diminuir sensibilidade mobile normal"
+                        onClick={() =>
+                          updateSensitivity(
+                            'touchNormal',
+                            Number(Math.max(0.15, controls.sensitivity.touchNormal - 0.1).toFixed(2))
+                          )
+                        }
+                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="range"
+                        min={0.15}
+                        max={4.0}
+                        step={0.05}
+                        value={controls.sensitivity.touchNormal}
+                        onChange={(e) => updateSensitivity('touchNormal', Number(e.target.value))}
+                        className="optics-slider w-full"
+                      />
+                      <button
+                        type="button"
+                        aria-label="Aumentar sensibilidade mobile normal"
+                        onClick={() =>
+                          updateSensitivity(
+                            'touchNormal',
+                            Number(Math.min(4.0, controls.sensitivity.touchNormal + 0.1).toFixed(2))
+                          )
+                        }
+                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={85}
-                    max={125}
-                    step={1}
-                    value={optics.fovDegrees}
-                    onChange={(e) => updateField('fovDegrees', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
 
-                <label className="block">
-                  <div className="flex justify-between text-xs mb-2">
-                    <span className="text-zinc-300">Lens Distortion (K1)</span>
-                    <span className="font-mono tabular-nums text-zinc-400">
-                      {optics.lensDistortion.toFixed(2)}
-                    </span>
+                  <div>
+                    <div className="flex justify-between text-xs mb-2">
+                      <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
+                        <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                        Tela Mobile — Mira (ADS)
+                      </span>
+                      <span className="font-mono tabular-nums text-amber-300 font-semibold">
+                        {controls.sensitivity.touchAds.toFixed(2)}×
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label="Diminuir sensibilidade mobile mira aberta"
+                        onClick={() =>
+                          updateSensitivity(
+                            'touchAds',
+                            Number(Math.max(0.1, controls.sensitivity.touchAds - 0.1).toFixed(2))
+                          )
+                        }
+                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={4.0}
+                        step={0.05}
+                        value={controls.sensitivity.touchAds}
+                        onChange={(e) => updateSensitivity('touchAds', Number(e.target.value))}
+                        className="optics-slider w-full"
+                      />
+                      <button
+                        type="button"
+                        aria-label="Aumentar sensibilidade mobile mira aberta"
+                        onClick={() =>
+                          updateSensitivity(
+                            'touchAds',
+                            Number(Math.min(4.0, controls.sensitivity.touchAds + 0.1).toFixed(2))
+                          )
+                        }
+                        className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={0.55}
-                    step={0.01}
-                    value={optics.lensDistortion}
-                    onChange={(e) => updateField('lensDistortion', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
-
-                <label className="block">
-                  <div className="flex justify-between text-xs mb-2">
-                    <span className="text-zinc-300">Chromatic Aberration</span>
-                    <span className="font-mono tabular-nums text-zinc-400">
-                      {Math.round(optics.chromaticAberration * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={optics.chromaticAberration}
-                    onChange={(e) => updateField('chromaticAberration', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
-
-                <label className="block">
-                  <div className="flex justify-between text-xs mb-2">
-                    <span className="text-zinc-300">CMOS Sensor Grain</span>
-                    <span className="font-mono tabular-nums text-zinc-400">
-                      {Math.round(optics.sensorGrain * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={optics.sensorGrain}
-                    onChange={(e) => updateField('sensorGrain', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
-
-                <label className="block sm:col-span-2">
-                  <div className="flex justify-between text-xs mb-2">
-                    <span className="text-zinc-300">Housing Vignette</span>
-                    <span className="font-mono tabular-nums text-zinc-400">
-                      {Math.round(optics.vignette * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.02}
-                    value={optics.vignette}
-                    onChange={(e) => updateField('vignette', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
+                </div>
               </div>
 
               <div className="pt-4 border-t border-white/10 space-y-4">
@@ -1046,41 +1068,100 @@ export function PauseOpticsOverlay({
                   />
                 </label>
 
-                <label className="block">
+                <div>
                   <div className="flex justify-between text-xs mb-1.5">
-                    <span className="text-zinc-300">Touch — Sensibilidade Normal</span>
-                    <span className="font-mono tabular-nums text-zinc-300">
+                    <span className="text-zinc-200 font-medium">Tela Mobile (Touch) — Normal</span>
+                    <span className="font-mono tabular-nums text-amber-300">
                       {controls.sensitivity.touchNormal.toFixed(2)}×
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    min={0.2}
-                    max={3.0}
-                    step={0.05}
-                    value={controls.sensitivity.touchNormal}
-                    onChange={(e) => updateSensitivity('touchNormal', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Diminuir sensibilidade touch normal"
+                      onClick={() =>
+                        updateSensitivity(
+                          'touchNormal',
+                          Number(Math.max(0.15, controls.sensitivity.touchNormal - 0.1).toFixed(2))
+                        )
+                      }
+                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                    >
+                      −
+                    </button>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={4.0}
+                      step={0.05}
+                      value={controls.sensitivity.touchNormal}
+                      onChange={(e) => updateSensitivity('touchNormal', Number(e.target.value))}
+                      className="optics-slider w-full"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Aumentar sensibilidade touch normal"
+                      onClick={() =>
+                        updateSensitivity(
+                          'touchNormal',
+                          Number(Math.min(4.0, controls.sensitivity.touchNormal + 0.1).toFixed(2))
+                        )
+                      }
+                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
 
-                <label className="block">
+                <div>
                   <div className="flex justify-between text-xs mb-1.5">
-                    <span className="text-zinc-300">Touch — Mira Aberta (ADS)</span>
-                    <span className="font-mono tabular-nums text-zinc-300">
+                    <span className="inline-flex items-center gap-1.5 text-zinc-200 font-medium">
+                      <Crosshair className="w-3.5 h-3.5 text-amber-400" />
+                      Tela Mobile (Touch) — Mira Aberta (ADS)
+                    </span>
+                    <span className="font-mono tabular-nums text-amber-300">
                       {controls.sensitivity.touchAds.toFixed(2)}×
                     </span>
                   </div>
-                  <input
-                    type="range"
-                    min={0.1}
-                    max={3.0}
-                    step={0.05}
-                    value={controls.sensitivity.touchAds}
-                    onChange={(e) => updateSensitivity('touchAds', Number(e.target.value))}
-                    className="optics-slider w-full"
-                  />
-                </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label="Diminuir sensibilidade touch mira aberta"
+                      onClick={() =>
+                        updateSensitivity(
+                          'touchAds',
+                          Number(Math.max(0.1, controls.sensitivity.touchAds - 0.1).toFixed(2))
+                        )
+                      }
+                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                    >
+                      −
+                    </button>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={4.0}
+                      step={0.05}
+                      value={controls.sensitivity.touchAds}
+                      onChange={(e) => updateSensitivity('touchAds', Number(e.target.value))}
+                      className="optics-slider w-full"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Aumentar sensibilidade touch mira aberta"
+                      onClick={() =>
+                        updateSensitivity(
+                          'touchAds',
+                          Number(Math.min(4.0, controls.sensitivity.touchAds + 0.1).toFixed(2))
+                        )
+                      }
+                      className="w-8 h-8 shrink-0 rounded-md bg-white/8 hover:bg-white/15 border border-white/15 text-sm font-bold text-zinc-100 cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
 

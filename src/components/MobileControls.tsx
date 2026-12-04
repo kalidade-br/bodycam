@@ -263,11 +263,11 @@ export const MobileControls = memo(function MobileControls({
         <button
           type="button"
           onClick={onOpenMenu}
-          aria-label="Open Optics & Settings"
+          aria-label="Abrir Menu e Sensibilidade"
           className="min-w-[44px] min-h-[44px] px-3 flex items-center gap-2 rounded-lg bg-black/72 border border-white/15 text-xs font-mono text-zinc-100 active:scale-95 transition-transform cursor-pointer"
         >
           <SlidersHorizontal className="w-4 h-4 text-amber-400" />
-          <span className="hidden xs:inline">OPTICS</span>
+          <span className="hidden xs:inline">MENU</span>
         </button>
 
         <button
