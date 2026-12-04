@@ -7921,19 +7921,19 @@ export function createSoldierSystem(
     return { albedo, bump };
   };
 
-  // Sculpted 3D relief disc mesh facing +Y (recessed inner pit + jagged rim, curved option for tree trunks)
+  // Sculpted 3D relief disc mesh facing +Y (flush inner cavity + subtle spall/tear lip, exact cylindrical wrap for trees)
   const buildSculptedCraterMaster = (
     name: string,
     mat: PBRMaterial,
     radiusX: number,
     radiusZ: number,
-    pitDepth: number,
     rimLift: number,
-    trunkWrapCurvature = 0
+    trunkWrapRadius = 0,
+    edgeTuck = 0
   ): Mesh => {
     const rings = 5;
     const segs = 20;
-    const positions: number[] = [0, -pitDepth, 0];
+    const positions: number[] = [0, 0.0005, 0];
     const uvs: number[] = [0.5, 0.5];
     const indices: number[] = [];
 
@@ -7943,26 +7943,27 @@ export function createSoldierSystem(
         const ang = (si / segs) * Math.PI * 2;
         const jag =
           1 +
-          Math.sin(ang * 5 + ri * 0.8) * 0.11 +
-          Math.cos(ang * 9 - ri * 0.5) * 0.07;
+          Math.sin(ang * 5 + ri * 0.8) * 0.10 +
+          Math.cos(ang * 9 - ri * 0.5) * 0.06;
         const rx = radiusX * t * jag;
         const rz = radiusZ * t * jag;
         const lx = Math.cos(ang) * rx;
         const lz = Math.sin(ang) * rz;
-        // Center dips below surface (-pitDepth), rim rises cleanly (+rimLift), outer feather meets surface
-        let ly = 0.004;
-        if (t < 0.52) {
-          const inner = t / 0.52;
-          ly = -pitDepth * (1 - inner * inner) + 0.003 * inner;
-        } else if (t < 0.84) {
-          const rimT = Math.sin(((t - 0.52) / 0.32) * Math.PI);
-          ly = 0.003 + rimLift * rimT;
+        // Keep interior >= 0.0005 so solid geometry never Z-occludes the dark bore hole;
+        // subtle rim rises cleanly, outer feather tucks flush (or slightly inset on curved/sloped surfaces)
+        let ly = 0.0005;
+        if (t < 0.46) {
+          const inner = t / 0.46;
+          ly = 0.0005 + 0.0010 * inner * inner;
+        } else if (t < 0.80) {
+          const rimT = Math.sin(((t - 0.46) / 0.34) * Math.PI);
+          ly = 0.0014 + rimLift * rimT;
         } else {
-          const fade = 1 - (t - 0.84) / 0.16;
-          ly = 0.002 + rimLift * 0.25 * fade;
+          const fade = Math.min(1, Math.max(0, (t - 0.80) / 0.20));
+          ly = (0.0012 + rimLift * 0.18) * (1 - fade) + edgeTuck * fade;
         }
-        if (trunkWrapCurvature > 0) {
-          ly -= lx * lx * trunkWrapCurvature;
+        if (trunkWrapRadius > 0) {
+          ly -= (lx * lx) / (2 * trunkWrapRadius);
         }
         positions.push(lx, ly, lz);
         uvs.push(0.5 + lx / (radiusX * 2.25), 0.5 + lz / (radiusZ * 2.25));
@@ -8015,7 +8016,7 @@ export function createSoldierSystem(
     mat.albedoTexture.hasAlpha = true;
     mat.useAlphaFromAlbedoTexture = true;
     mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHATESTANDBLEND;
-    mat.alphaCutOff = 0.14;
+    mat.alphaCutOff = 0.02;
     mat.bumpTexture = texPair.bump;
     mat.roughness = roughness;
     mat.metallic = metallic;
@@ -8024,218 +8025,222 @@ export function createSoldierSystem(
     return mat;
   };
 
-  // 1) Tree bark tear + bright exposed raw sapwood & vertical wood fibers (NO black)
+  // 1) Tree bark tear synced with #38322d charred bark + exposed #c49b63 inner sapwood + deep entry bore
   const treeWoundTex = makeMaterialCraterTextures(
     'treeWound',
     (u, v, rNorm) => {
-      if (rNorm > 1.06) return { r: 62, g: 46, b: 30, a: 0, h: 0.5 };
-      const fiberWave = Math.sin(u * 44 + Math.sin(v * 9) * 1.4) * 0.5 + 0.5;
-      const microGrain = Math.sin(u * 96 + v * 6) * 0.5 + 0.5;
-      const alpha = rNorm < 0.92 ? 255 : Math.max(0, (1.06 - rNorm) / 0.14) * 255;
-      if (rNorm < 0.68) {
-        // Exposed warm golden-amber sapwood + deeper golden-tan split fibers along center
-        const depth = Math.max(0, 1 - rNorm / 0.68);
-        const shade = 1 - depth * 0.26 + (fiberWave - 0.5) * 0.22 + (microGrain - 0.5) * 0.12;
+      if (rNorm > 1.02) return { r: 54, g: 48, b: 43, a: 0, h: 0.5 };
+      const fiberWave = Math.sin(u * 48 + Math.sin(v * 9) * 1.4) * 0.5 + 0.5;
+      const microGrain = Math.sin(u * 102 + v * 6) * 0.5 + 0.5;
+      const barkNoise = Math.sin(u * 32 + v * 4) * 0.5 + 0.5;
+      const alpha = rNorm < 0.62 ? 255 : Math.max(0, Math.min(1, (1.02 - rNorm) / 0.40)) * 255;
+      if (rNorm < 0.25) {
+        // Deep dark bullet entry tunnel in heartwood
+        const pitT = rNorm / 0.25;
         return {
-          r: 214 * shade,
-          g: 170 * shade,
-          b: 102 * shade,
+          r: 18 + pitT * 36 + fiberWave * 10,
+          g: 12 + pitT * 24 + fiberWave * 8,
+          b: 8 + pitT * 14 + fiberWave * 5,
           a: alpha,
-          h: 0.18 + fiberWave * 0.28 - depth * 0.14,
+          h: 0.03 + pitT * 0.09,
         };
       }
-      // Peeled dark reddish-brown outer bark collar
-      const barkNoise = Math.sin(u * 28 + v * 12) * 0.5 + 0.5;
-      return {
-        r: 72 + barkNoise * 26,
-        g: 53 + barkNoise * 19,
-        b: 36 + barkNoise * 14,
-        a: alpha,
-        h: 0.78 + barkNoise * 0.18,
-      };
-    },
-    3.6
-  );
-  const treeWoundMat = makeWorldDmgPbr('treeWoundMat', treeWoundTex, 0.88, 0.01);
-  const treeWoundMaster = buildSculptedCraterMaster('treeWoundMaster', treeWoundMat, 0.072, 0.128, 0.008, 0.013, 1.35);
-
-  // 2) Wood deep fibrous bore hole (recessed warm walnut/honey wood walls + frayed entry grain, NO black sticker)
-  const woodHoleTex = makeMaterialCraterTextures(
-    'woodHole',
-    (u, v, rNorm) => {
-      if (rNorm > 1.05) return { r: 140, g: 104, b: 64, a: 0, h: 0.5 };
-      const fiber = Math.sin(u * 52 + v * 5) * 0.5 + 0.5;
-      const radial = Math.sin(Math.atan2(v, u) * 16 + rNorm * 6) * 0.5 + 0.5;
-      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.05 - rNorm) / 0.15) * 255;
-      if (rNorm < 0.36) {
-        // Deep fibrous bore: rich dark chestnut/ochre fiber depth (never flat black)
-        const boreLight = 0.52 + (rNorm / 0.36) * 0.34 + fiber * 0.18;
+      if (rNorm < 0.56) {
+        // Exposed warm sapwood fibers matching innerWoodFiberTex (#c49b63)
+        const edgeBlend = Math.max(0, (rNorm - 0.44) / 0.12);
+        const shade = 0.78 + (fiberWave - 0.5) * 0.26 + (microGrain - 0.5) * 0.12;
+        const r = 192 * shade * (1 - edgeBlend) + 58 * edgeBlend;
+        const g = 148 * shade * (1 - edgeBlend) + 46 * edgeBlend;
+        const b = 88 * shade * (1 - edgeBlend) + 34 * edgeBlend;
         return {
-          r: 104 * boreLight,
-          g: 68 * boreLight,
-          b: 34 * boreLight,
+          r,
+          g,
+          b,
           a: alpha,
-          h: 0.06 + fiber * 0.10,
+          h: 0.18 + fiberWave * 0.26,
         };
       }
-      if (rNorm < 0.72) {
-        // Fresh fractured warm honey/pine wood tunnel wall
-        const s = 0.78 + fiber * 0.22 + radial * 0.10;
-        return { r: 186 * s, g: 138 * s, b: 80 * s, a: alpha, h: 0.38 + fiber * 0.25 };
-      }
-      // Torn outer splinter rim
+      // Peeled dark charred bark collar matching createBarkTexture (#38322d = 56, 50, 45)
+      const bv = 38 + barkNoise * 26;
       return {
-        r: 158 + radial * 36,
-        g: 118 + radial * 28,
-        b: 72 + radial * 18,
+        r: bv + 6,
+        g: bv + 2,
+        b: bv - 2,
         a: alpha,
-        h: 0.74 + radial * 0.22,
-      };
-    },
-    4.0
-  );
-  const woodHoleMat = makeWorldDmgPbr('woodHoleMat', woodHoleTex, 0.84, 0.01);
-  const woodHoleMaster = buildSculptedCraterMaster('woodHoleMaster', woodHoleMat, 0.056, 0.072, 0.022, 0.010, 0);
-
-  // 3) Concrete chipped spall crater (crushed pale-grey stone aggregate, missing chunk look, NO black disc)
-  const concreteSpallTex = makeMaterialCraterTextures(
-    'concreteSpall',
-    (u, v, rNorm, ang) => {
-      if (rNorm > 1.06) return { r: 155, g: 151, b: 142, a: 0, h: 0.5 };
-      const grit = Math.sin(u * 62 + v * 48) * Math.cos(u * 39 - v * 71) * 0.5 + 0.5;
-      const facet = Math.sin(ang * 7 + rNorm * 9) * 0.5 + 0.5;
-      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.06 - rNorm) / 0.16) * 255;
-      if (rNorm < 0.42) {
-        // Deep chipped concrete hollow showing cool shadowy stone + bright crushed aggregate specs
-        const base = 98 + grit * 42 + facet * 16;
-        return { r: base, g: base - 2, b: base - 6, a: alpha, h: 0.10 + grit * 0.16 };
-      }
-      if (rNorm < 0.78) {
-        // Chalky freshly fractured pale grey concrete wall
-        const dusty = 158 + grit * 34 + facet * 14;
-        return { r: dusty, g: dusty - 3, b: dusty - 8, a: alpha, h: 0.38 + facet * 0.26 };
-      }
-      // Powdered impact dust halo around spall lip
-      return { r: 178 + grit * 20, g: 174 + grit * 18, b: 166 + grit * 18, a: alpha * 0.85, h: 0.64 };
-    },
-    4.2
-  );
-  const concreteSpallMat = makeWorldDmgPbr('concreteSpallMat', concreteSpallTex, 0.93, 0.02);
-  const concreteSpallMaster = buildSculptedCraterMaster('concreteSpallMaster', concreteSpallMat, 0.095, 0.088, 0.018, 0.008, 0);
-
-  // 4) Brick chipped masonry crater (terracotta crushed brick + pale lime mortar, NO black disc)
-  const brickSpallTex = makeMaterialCraterTextures(
-    'brickSpall',
-    (u, v, rNorm, ang) => {
-      if (rNorm > 1.06) return { r: 160, g: 88, b: 64, a: 0, h: 0.5 };
-      const grit = Math.sin(u * 58 + v * 41) * Math.cos(u * 44 - v * 65) * 0.5 + 0.5;
-      const facet = Math.sin(ang * 8 + rNorm * 7) * 0.5 + 0.5;
-      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.06 - rNorm) / 0.16) * 255;
-      if (rNorm < 0.42) {
-        return {
-          r: 122 + grit * 34,
-          g: 56 + grit * 20,
-          b: 40 + grit * 14,
-          a: alpha,
-          h: 0.12 + grit * 0.16,
-        };
-      }
-      // Bright orange-red freshly chipped brick + pale mortar powder
-      const mortarMask = facet > 0.82 ? 0.45 : 0;
-      return {
-        r: (172 + grit * 28) * (1 - mortarMask) + 195 * mortarMask,
-        g: (88 + grit * 22) * (1 - mortarMask) + 186 * mortarMask,
-        b: (62 + grit * 16) * (1 - mortarMask) + 174 * mortarMask,
-        a: alpha,
-        h: 0.42 + facet * 0.25,
+        h: 0.68 + barkNoise * 0.22,
       };
     },
     3.8
   );
-  const brickSpallMat = makeWorldDmgPbr('brickSpallMat', brickSpallTex, 0.90, 0.02);
-  const brickSpallMaster = buildSculptedCraterMaster('brickSpallMaster', brickSpallMat, 0.085, 0.078, 0.015, 0.007, 0);
+  const treeWoundMat = makeWorldDmgPbr('treeWoundMat', treeWoundTex, 0.90, 0.01);
+  const treeWoundMaster = buildSculptedCraterMaster('treeWoundMaster', treeWoundMat, 0.048, 0.088, 0.0045, 0.16, -0.0035);
 
-  // 5) Metal torn puncture (bright sheared raw silver steel rim + bent gunmetal recess)
+  // 2) Wood deep bullet bore hole (dark center void + fractured honey/olive splinter wall + feather collar)
+  const woodHoleTex = makeMaterialCraterTextures(
+    'woodHole',
+    (u, v, rNorm) => {
+      if (rNorm > 1.02) return { r: 70, g: 60, b: 45, a: 0, h: 0.5 };
+      const fiber = Math.sin(u * 54 + v * 5) * 0.5 + 0.5;
+      const radial = Math.sin(Math.atan2(v, u) * 16 + rNorm * 6) * 0.5 + 0.5;
+      const alpha = rNorm < 0.66 ? 255 : Math.max(0, (1.02 - rNorm) / 0.36) * 255;
+      if (rNorm < 0.32) {
+        const pit = rNorm / 0.32;
+        return {
+          r: 20 + pit * 46 + fiber * 12,
+          g: 13 + pit * 30 + fiber * 8,
+          b: 7 + pit * 16 + fiber * 5,
+          a: alpha,
+          h: 0.03 + pit * 0.08,
+        };
+      }
+      if (rNorm < 0.68) {
+        const s = 0.72 + fiber * 0.26 + radial * 0.10;
+        return { r: 162 * s, g: 120 * s, b: 68 * s, a: alpha, h: 0.36 + fiber * 0.24 };
+      }
+      return {
+        r: 72 + radial * 24,
+        g: 60 + radial * 20,
+        b: 42 + radial * 14,
+        a: alpha,
+        h: 0.68 + radial * 0.20,
+      };
+    },
+    4.0
+  );
+  const woodHoleMat = makeWorldDmgPbr('woodHoleMat', woodHoleTex, 0.86, 0.01);
+  const woodHoleMaster = buildSculptedCraterMaster('woodHoleMaster', woodHoleMat, 0.044, 0.058, 0.0042, 0, 0);
+
+  // 3) Concrete chipped spall crater (deep dark bore cavity + crushed pale aggregate + feather dust)
+  const concreteSpallTex = makeMaterialCraterTextures(
+    'concreteSpall',
+    (u, v, rNorm, ang) => {
+      if (rNorm > 1.03) return { r: 130, g: 127, b: 120, a: 0, h: 0.5 };
+      const grit = Math.sin(u * 62 + v * 48) * Math.cos(u * 39 - v * 71) * 0.5 + 0.5;
+      const facet = Math.sin(ang * 7 + rNorm * 9) * 0.5 + 0.5;
+      const alpha = rNorm < 0.64 ? 255 : Math.max(0, (1.03 - rNorm) / 0.39) * 255;
+      if (rNorm < 0.30) {
+        const base = 32 + (rNorm / 0.30) * 44 + grit * 16;
+        return { r: base, g: base - 1, b: base - 4, a: alpha, h: 0.04 + grit * 0.08 };
+      }
+      if (rNorm < 0.68) {
+        const dusty = 136 + grit * 34 + facet * 14;
+        return { r: dusty, g: dusty - 3, b: dusty - 8, a: alpha, h: 0.36 + facet * 0.26 };
+      }
+      return { r: 156 + grit * 18, g: 152 + grit * 16, b: 145 + grit * 16, a: alpha * 0.85, h: 0.60 };
+    },
+    4.2
+  );
+  const concreteSpallMat = makeWorldDmgPbr('concreteSpallMat', concreteSpallTex, 0.93, 0.02);
+  const concreteSpallMaster = buildSculptedCraterMaster('concreteSpallMaster', concreteSpallMat, 0.068, 0.064, 0.0045, 0, 0);
+
+  // 4) Brick / ruined masonry crater synced with #524e4a grey-brown masonry
+  const brickSpallTex = makeMaterialCraterTextures(
+    'brickSpall',
+    (u, v, rNorm, ang) => {
+      if (rNorm > 1.03) return { r: 82, g: 78, b: 72, a: 0, h: 0.5 };
+      const grit = Math.sin(u * 58 + v * 41) * Math.cos(u * 44 - v * 65) * 0.5 + 0.5;
+      const facet = Math.sin(ang * 8 + rNorm * 7) * 0.5 + 0.5;
+      const alpha = rNorm < 0.64 ? 255 : Math.max(0, (1.03 - rNorm) / 0.39) * 255;
+      if (rNorm < 0.30) {
+        const pit = 24 + (rNorm / 0.30) * 34 + grit * 12;
+        return { r: pit + 4, g: pit + 1, b: pit - 2, a: alpha, h: 0.04 + grit * 0.08 };
+      }
+      if (rNorm < 0.70) {
+        const dusty = 104 + grit * 28 + facet * 14;
+        return { r: dusty + 6, g: dusty + 1, b: dusty - 6, a: alpha, h: 0.38 + facet * 0.25 };
+      }
+      return { r: 82 + grit * 18, g: 78 + grit * 16, b: 73 + grit * 14, a: alpha * 0.9, h: 0.62 };
+    },
+    4.0
+  );
+  const brickSpallMat = makeWorldDmgPbr('brickSpallMat', brickSpallTex, 0.91, 0.02);
+  const brickSpallMaster = buildSculptedCraterMaster('brickSpallMaster', brickSpallMat, 0.064, 0.060, 0.0042, 0, 0);
+
+  // 5) Metal pierced puncture (deep dark void + thin sheared gunmetal tear rim + gunpowder scorch)
   const metalPunctureTex = makeMaterialCraterTextures(
     'metalPuncture',
     (u, v, rNorm, ang) => {
-      if (rNorm > 1.05) return { r: 160, g: 168, b: 176, a: 0, h: 0.5 };
-      const tear = Math.sin(ang * 9 + rNorm * 4) * 0.5 + 0.5;
-      const alpha = rNorm < 0.90 ? 255 : Math.max(0, (1.05 - rNorm) / 0.15) * 255;
-      if (rNorm < 0.36) {
-        return { r: 58 + tear * 18, g: 62 + tear * 18, b: 68 + tear * 20, a: alpha, h: 0.08 };
+      if (rNorm > 1.02) return { r: 42, g: 40, b: 38, a: 0, h: 0.5 };
+      const tear = Math.sin(ang * 10 + rNorm * 5) * 0.5 + 0.5;
+      const alpha = rNorm < 0.62 ? 255 : Math.max(0, (1.02 - rNorm) / 0.40) * 255;
+      if (rNorm < 0.38) {
+        return { r: 10 + tear * 8, g: 11 + tear * 8, b: 13 + tear * 10, a: alpha, h: 0.04 };
       }
-      if (rNorm < 0.68) {
-        return { r: 212 + tear * 28, g: 218 + tear * 28, b: 226 + tear * 26, a: alpha, h: 0.86 + tear * 0.14 };
+      if (rNorm < 0.60) {
+        return { r: 134 + tear * 38, g: 140 + tear * 38, b: 148 + tear * 36, a: alpha, h: 0.84 + tear * 0.14 };
       }
-      return { r: 92 + tear * 24, g: 94 + tear * 24, b: 96 + tear * 24, a: alpha * 0.82, h: 0.55 };
+      return { r: 34 + tear * 16, g: 32 + tear * 14, b: 30 + tear * 12, a: alpha * 0.85, h: 0.52 };
     },
     3.6
   );
-  const metalPunctureMat = makeWorldDmgPbr('metalPunctureMat', metalPunctureTex, 0.28, 0.86);
-  const metalPunctureMaster = buildSculptedCraterMaster('metalPunctureMaster', metalPunctureMat, 0.046, 0.046, 0.012, 0.011, 0);
+  const metalPunctureMat = makeWorldDmgPbr('metalPunctureMat', metalPunctureTex, 0.36, 0.72);
+  const metalPunctureMaster = buildSculptedCraterMaster('metalPunctureMaster', metalPunctureMat, 0.036, 0.036, 0.0045, 0, 0);
 
-  // 6) Mud / Dirt overturned clod crater (moist brown soil pit + raised earthy lip)
+  // 6) Mud / Dirt overturned clod crater (deep dark moist soil bore + subtle earthen collar tucked into slope)
   const mudCraterTex = makeMaterialCraterTextures(
     'mudCrater',
     (u, v, rNorm) => {
-      if (rNorm > 1.06) return { r: 90, g: 70, b: 48, a: 0, h: 0.5 };
+      if (rNorm > 1.02) return { r: 66, g: 51, b: 35, a: 0, h: 0.5 };
       const clump = Math.sin(u * 34 + v * 28) * Math.cos(u * 23 - v * 39) * 0.5 + 0.5;
-      const alpha = rNorm < 0.88 ? 255 : Math.max(0, (1.06 - rNorm) / 0.18) * 255;
-      if (rNorm < 0.48) {
-        return { r: 64 + clump * 22, g: 49 + clump * 16, b: 33 + clump * 12, a: alpha, h: 0.14 + clump * 0.14 };
+      const alpha = rNorm < 0.58 ? 255 : Math.max(0, (1.02 - rNorm) / 0.44) * 255;
+      if (rNorm < 0.38) {
+        const pit = rNorm / 0.38;
+        return { r: 26 + pit * 28 + clump * 12, g: 19 + pit * 22 + clump * 9, b: 12 + pit * 14 + clump * 7, a: alpha, h: 0.06 + clump * 0.10 };
       }
-      return { r: 102 + clump * 26, g: 80 + clump * 20, b: 54 + clump * 14, a: alpha * 0.92, h: 0.72 + clump * 0.24 };
+      return { r: 78 + clump * 22, g: 60 + clump * 16, b: 40 + clump * 12, a: alpha * 0.92, h: 0.68 + clump * 0.22 };
     },
-    3.4
+    3.6
   );
   const mudCraterMat = makeWorldDmgPbr('mudCraterMat', mudCraterTex, 0.94, 0.01);
-  const mudCraterMaster = buildSculptedCraterMaster('mudCraterMaster', mudCraterMat, 0.105, 0.105, 0.014, 0.014, 0);
+  const mudCraterMaster = buildSculptedCraterMaster('mudCraterMaster', mudCraterMat, 0.082, 0.082, 0.0055, 0, -0.005);
 
-  // 7) Sandbag torn burlap + spilled bright dry quartz sand
+  // 7) Sandbag torn burlap + shadowed sand leak pocket
   const sandbagTearTex = makeMaterialCraterTextures(
     'sandbagTear',
     (u, v, rNorm) => {
-      if (rNorm > 1.06) return { r: 175, g: 158, b: 120, a: 0, h: 0.5 };
+      if (rNorm > 1.02) return { r: 128, g: 112, b: 84, a: 0, h: 0.5 };
       const weave = Math.sin(u * 66) * Math.sin(v * 66) * 0.5 + 0.5;
-      const alpha = rNorm < 0.88 ? 255 : Math.max(0, (1.06 - rNorm) / 0.18) * 255;
-      if (rNorm < 0.58) {
-        return { r: 204 + weave * 22, g: 189 + weave * 20, b: 146 + weave * 18, a: alpha, h: 0.24 + weave * 0.2 };
+      const alpha = rNorm < 0.62 ? 255 : Math.max(0, (1.02 - rNorm) / 0.40) * 255;
+      if (rNorm < 0.26) {
+        return { r: 52 + weave * 20, g: 44 + weave * 16, b: 30 + weave * 12, a: alpha, h: 0.08 };
       }
-      return { r: 136 + weave * 28, g: 118 + weave * 24, b: 88 + weave * 18, a: alpha, h: 0.74 + weave * 0.18 };
+      if (rNorm < 0.58) {
+        return { r: 176 + weave * 24, g: 160 + weave * 22, b: 122 + weave * 18, a: alpha, h: 0.24 + weave * 0.2 };
+      }
+      return { r: 118 + weave * 24, g: 102 + weave * 20, b: 76 + weave * 16, a: alpha, h: 0.70 + weave * 0.18 };
     },
-    3.0
+    3.2
   );
   const sandbagTearMat = makeWorldDmgPbr('sandbagTearMat', sandbagTearTex, 0.92, 0.01);
-  const sandbagTearMaster = buildSculptedCraterMaster('sandbagTearMaster', sandbagTearMat, 0.088, 0.082, 0.012, 0.010, 0);
+  const sandbagTearMaster = buildSculptedCraterMaster('sandbagTearMaster', sandbagTearMat, 0.068, 0.064, 0.0045, 0, -0.002);
 
-  // 8) 3D protruding fractured wood splinters & exposed concrete rebar + flying physical debris materials
+  // 8) Flying physical debris & concrete rebar materials
   const rawSplinterMat = new PBRMaterial('rawWoodSplinterMat', scene);
-  rawSplinterMat.albedoColor = new Color3(0.84, 0.67, 0.40);
-  rawSplinterMat.roughness = 0.78;
+  rawSplinterMat.albedoColor = new Color3(0.76, 0.58, 0.34);
+  rawSplinterMat.roughness = 0.80;
   rawSplinterMat.metallic = 0.01;
   rawSplinterMat.maxSimultaneousLights = performanceMode ? 3 : 10;
 
   const rawBarkFlakeMat = new PBRMaterial('rawBarkFlakeMat', scene);
-  rawBarkFlakeMat.albedoColor = new Color3(0.28, 0.21, 0.15);
+  rawBarkFlakeMat.albedoColor = new Color3(0.22, 0.19, 0.17);
   rawBarkFlakeMat.roughness = 0.92;
   rawBarkFlakeMat.metallic = 0.01;
   rawBarkFlakeMat.maxSimultaneousLights = performanceMode ? 3 : 10;
 
   const rawConcreteChunkMat = new PBRMaterial('rawConcreteChunkMat', scene);
-  rawConcreteChunkMat.albedoColor = new Color3(0.64, 0.62, 0.58);
+  rawConcreteChunkMat.albedoColor = new Color3(0.56, 0.54, 0.50);
   rawConcreteChunkMat.roughness = 0.91;
   rawConcreteChunkMat.metallic = 0.02;
   rawConcreteChunkMat.maxSimultaneousLights = performanceMode ? 3 : 10;
 
   const rawBrickChipMat = new PBRMaterial('rawBrickChipMat', scene);
-  rawBrickChipMat.albedoColor = new Color3(0.62, 0.30, 0.21);
-  rawBrickChipMat.roughness = 0.89;
+  rawBrickChipMat.albedoColor = new Color3(0.36, 0.34, 0.31);
+  rawBrickChipMat.roughness = 0.90;
   rawBrickChipMat.metallic = 0.02;
   rawBrickChipMat.maxSimultaneousLights = performanceMode ? 3 : 10;
 
   const rawDirtClodMat = new PBRMaterial('rawDirtClodMat', scene);
-  rawDirtClodMat.albedoColor = new Color3(0.36, 0.27, 0.19);
+  rawDirtClodMat.albedoColor = new Color3(0.30, 0.23, 0.16);
   rawDirtClodMat.roughness = 0.95;
   rawDirtClodMat.metallic = 0.01;
   rawDirtClodMat.maxSimultaneousLights = performanceMode ? 3 : 10;
@@ -8245,15 +8250,6 @@ export function createSoldierSystem(
   rawRebarMat.roughness = 0.42;
   rawRebarMat.metallic = 0.78;
   rawRebarMat.maxSimultaneousLights = performanceMode ? 3 : 10;
-
-  const treeFiberTuftMaster = MeshBuilder.CreateCylinder(
-    'treeFiberTuftMaster',
-    { diameterBottom: 0.018, diameterTop: 0.002, height: 0.068, tessellation: 5 },
-    scene
-  );
-  treeFiberTuftMaster.material = rawSplinterMat;
-  treeFiberTuftMaster.isPickable = false;
-  treeFiberTuftMaster.isVisible = false;
 
   const concreteRebarMaster = MeshBuilder.CreateCylinder(
     'concreteRebarMaster',
@@ -8355,11 +8351,13 @@ export function createSoldierSystem(
     normal: Vector3,
     surface: DebrisSurfaceKind,
     count: number,
-    speedMul = 1.0
+    speedMul = 1.0,
+    sprayDir?: Vector3
   ) => {
     if (surface === 'puddle' || surface === 'metal') return;
     const actualCount = performanceMode ? Math.max(1, Math.ceil(count * 0.5)) : count;
     const maxDebris = performanceMode ? 48 : MAX_WORLD_DEBRIS;
+    const outDir = sprayDir ?? normal;
 
     for (let k = 0; k < actualCount; k++) {
       while (activeWorldDebris.length >= maxDebris) {
@@ -8412,11 +8410,11 @@ export function createSoldierSystem(
       inst.isPickable = false;
       inst.receiveShadows = true;
       const startPos = origin
-        .add(normal.scale(0.035))
+        .add(outDir.scale(0.025))
         .addInPlaceFromFloats(
-          (Math.random() - 0.5) * 0.05,
-          (Math.random() - 0.5) * 0.05,
-          (Math.random() - 0.5) * 0.05
+          (Math.random() - 0.5) * 0.04,
+          (Math.random() - 0.5) * 0.04,
+          (Math.random() - 0.5) * 0.04
         );
       inst.position.copyFrom(startPos);
       inst.scaling.set(scaleX, scaleY, scaleZ);
@@ -8427,12 +8425,12 @@ export function createSoldierSystem(
       );
 
       const spraySpd = (1.9 + Math.random() * 3.4) * speedMul;
-      const vel = normal
+      const vel = outDir
         .scale(spraySpd)
         .addInPlaceFromFloats(
-          (Math.random() - 0.5) * 2.8 * speedMul,
-          1.2 + Math.random() * 2.6 * speedMul,
-          (Math.random() - 0.5) * 2.8 * speedMul
+          (Math.random() - 0.5) * 2.6 * speedMul,
+          0.9 + Math.random() * 2.4 * speedMul,
+          (Math.random() - 0.5) * 2.6 * speedMul
         );
       const inTun = world.getTunnelDarkness(startPos.x, startPos.z, startPos.y) > 0.35;
       if (inTun) world.setOutdoorLightsExcluded([inst], true);
@@ -8462,7 +8460,9 @@ export function createSoldierSystem(
     surface: DebrisSurfaceKind,
     shotDir: Vector3,
     treeId: number | undefined,
-    hitPower = 1.0
+    hitPower = 1.0,
+    hitRadius?: number,
+    isExit = false
   ) => {
     let clusterCount = 0;
     const matchRadius = surface === 'tree' ? 0.25 : 0.19;
@@ -8481,32 +8481,34 @@ export function createSoldierSystem(
       hitClusterSpots.push({ pos: impactPoint.clone(), surface, treeId, count: 0 });
     }
 
-    const cumulativeScale = Math.min(1.85, (0.92 + Math.random() * 0.26) * hitPower * (1 + clusterCount * 0.18));
+    const exitMul = isExit ? 1.18 : 1.0;
+    const cumulativeScale = Math.min(1.85, (0.92 + Math.random() * 0.24) * hitPower * exitMul * (1 + clusterCount * 0.18));
+    const sprayDir = isExit ? shotDir : normal;
 
     if (surface === 'metal') {
-      spawnHelmetSparks(impactPoint, normal);
+      spawnHelmetSparks(impactPoint, sprayDir);
     } else if (surface === 'puddle') {
       spawnImpactBurst(impactPoint, false, 1.3);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 2, 0.85);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 2, 0.85, sprayDir);
       return;
     } else if (surface === 'mud') {
-      spawnImpactBurst(impactPoint, false, 1.45);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 4 + Math.min(3, clusterCount), 1.08);
+      spawnImpactBurst(impactPoint, false, isExit ? 1.65 : 1.45);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'mud', 4 + Math.min(3, clusterCount), isExit ? 1.25 : 1.08, sprayDir);
     } else if (surface === 'sandbag') {
       spawnImpactBurst(impactPoint, false, 1.2);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'sandbag', 3, 0.85);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'sandbag', 3, isExit ? 1.15 : 0.85, sprayDir);
     } else if (surface === 'concrete') {
       spawnImpactBurst(impactPoint, false, 1.35);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'concrete', 4 + Math.min(3, clusterCount), 1.05);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'concrete', 4 + Math.min(3, clusterCount), 1.05, sprayDir);
     } else if (surface === 'brick') {
       spawnImpactBurst(impactPoint, false, 1.25);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'brick', 4 + Math.min(3, clusterCount), 1.0);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'brick', 4 + Math.min(3, clusterCount), 1.0, sprayDir);
     } else if (surface === 'tree') {
-      spawnImpactBurst(impactPoint, false, 0.75);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'tree', 4 + Math.min(3, clusterCount), 0.95);
+      spawnImpactBurst(impactPoint, false, isExit ? 1.05 : 0.75);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'tree', 4 + Math.min(3, clusterCount), isExit ? 1.25 : 0.95, sprayDir);
     } else if (surface === 'wood') {
-      spawnImpactBurst(impactPoint, false, 0.8);
-      spawnFlyingSurfaceDebris(impactPoint, normal, 'wood', 3 + Math.min(2, clusterCount), 0.95);
+      spawnImpactBurst(impactPoint, false, isExit ? 1.05 : 0.8);
+      spawnFlyingSurfaceDebris(impactPoint, normal, 'wood', 3 + Math.min(2, clusterCount), isExit ? 1.25 : 0.95, sprayDir);
     }
 
     while (worldDamages.length >= MAX_WORLD_DAMAGES) {
@@ -8550,32 +8552,32 @@ export function createSoldierSystem(
     const baseQuat = new Quaternion();
     buildAlignQuatFromYAndGrain(placeNorm, _dmgGrain, baseQuat);
     const rotJitter =
-      surface === 'tree' ? (Math.random() - 0.5) * 0.24 : (Math.random() - 0.5) * 0.42;
+      surface === 'tree' ? (Math.random() - 0.5) * 0.14 : (Math.random() - 0.5) * 0.38;
     baseQuat.multiplyInPlace(Quaternion.RotationAxis(_UNIT_UP, rotJitter));
 
     let mainMaster: Mesh;
-    let mainOffset = 0.004;
+    let mainOffset = 0.0012;
     if (surface === 'tree') {
       mainMaster = treeWoundMaster;
-      mainOffset = 0.007;
+      mainOffset = 0.0012;
     } else if (surface === 'wood') {
       mainMaster = woodHoleMaster;
-      mainOffset = 0.005;
+      mainOffset = 0.0012;
     } else if (surface === 'concrete') {
       mainMaster = concreteSpallMaster;
-      mainOffset = 0.004;
+      mainOffset = 0.0012;
     } else if (surface === 'brick') {
       mainMaster = brickSpallMaster;
-      mainOffset = 0.004;
+      mainOffset = 0.0012;
     } else if (surface === 'metal') {
       mainMaster = metalPunctureMaster;
-      mainOffset = 0.005;
+      mainOffset = 0.0014;
     } else if (surface === 'sandbag') {
       mainMaster = sandbagTearMaster;
-      mainOffset = 0.004;
+      mainOffset = 0.0014;
     } else {
       mainMaster = mudCraterMaster;
-      mainOffset = 0.005;
+      mainOffset = 0.0018;
     }
 
     const mainMesh = mainMaster.createInstance(`wd_${vfxSeq++}`);
@@ -8584,15 +8586,18 @@ export function createSoldierSystem(
     mainMesh.position.copyFrom(placePos).addInPlace(placeNorm.scale(mainOffset));
     mainMesh.rotationQuaternion = baseQuat.clone();
     if (surface === 'tree') {
+      // Scale X and Y equally by trunk radius ratio so cylindrical wrap matches exact trunk curvature at any height
+      const trunkScale = Math.min(1.22, Math.max(0.42, (hitRadius ?? 0.16) / 0.16));
+      const widthScale = Math.min(trunkScale * 1.15, cumulativeScale * trunkScale);
       mainMesh.scaling.set(
-        cumulativeScale * (1.0 + clusterCount * 0.10),
-        1.0 + clusterCount * 0.14,
-        cumulativeScale * (0.95 + Math.random() * 0.30)
+        widthScale,
+        widthScale,
+        cumulativeScale * (0.92 + Math.random() * 0.24)
       );
     } else {
       mainMesh.scaling.set(
         cumulativeScale * (0.92 + Math.random() * 0.18),
-        1.0 + clusterCount * 0.12,
+        1.0 + clusterCount * 0.10,
         cumulativeScale * (0.92 + Math.random() * 0.18)
       );
     }
@@ -8600,53 +8605,18 @@ export function createSoldierSystem(
     if (inTun) world.setOutdoorLightsExcluded([mainMesh], true);
     spawnedMeshes.push(mainMesh);
 
-    if (surface === 'tree' || surface === 'wood') {
-      const tuftCount = surface === 'tree' ? 3 + Math.min(2, clusterCount) : 2;
-      const spreadX = surface === 'tree' ? 0.032 * cumulativeScale : 0.028 * cumulativeScale;
-      const spreadZ = surface === 'tree' ? 0.068 * cumulativeScale : 0.036 * cumulativeScale;
-      for (let ti = 0; ti < tuftCount; ti++) {
-        const tuft = treeFiberTuftMaster.createInstance(`wdF_${vfxSeq++}`);
-        tuft.isPickable = false;
-        tuft.receiveShadows = true;
-        const sideSign = ti % 2 === 0 ? 1 : -1;
-        const localOff = new Vector3(
-          (Math.random() - 0.5) * spreadX,
-          0.012,
-          sideSign * (0.35 + Math.random() * 0.65) * spreadZ
-        );
-        const worldOff = new Vector3();
-        localOff.rotateByQuaternionToRef(baseQuat, worldOff);
-        tuft.position.copyFrom(placePos).addInPlace(worldOff);
-
-        const tuftTilt = Quaternion.RotationYawPitchRoll(
-          (Math.random() - 0.5) * 0.4,
-          sideSign * (0.55 + Math.random() * 0.45),
-          (Math.random() - 0.5) * 0.5
-        );
-        tuft.rotationQuaternion = baseQuat.multiply(tuftTilt);
-        tuft.scaling.set(
-          0.85 + Math.random() * 0.5,
-          (0.75 + Math.random() * 0.65) * Math.min(1.5, cumulativeScale),
-          0.85 + Math.random() * 0.5
-        );
-        if (attachNode) tuft.parent = attachNode;
-        if (inTun) world.setOutdoorLightsExcluded([tuft], true);
-        spawnedMeshes.push(tuft);
-      }
-    }
-
-    if (surface === 'concrete' && (clusterCount >= 1 || hitPower >= 1.1) && Math.random() < 0.55) {
+    if (surface === 'concrete' && !isExit && (clusterCount >= 1 || hitPower >= 1.1) && Math.random() < 0.45) {
       const rebar = concreteRebarMaster.createInstance(`wdR_${vfxSeq++}`);
       rebar.isPickable = false;
       rebar.receiveShadows = true;
-      rebar.position.copyFrom(placePos).addInPlace(placeNorm.scale(0.003));
+      rebar.position.copyFrom(placePos).addInPlace(placeNorm.scale(0.001));
       const tilt = Quaternion.RotationYawPitchRoll(
         Math.random() * Math.PI,
         Math.PI * 0.5 + (Math.random() - 0.5) * 0.25,
         (Math.random() - 0.5) * 0.4
       );
       rebar.rotationQuaternion = baseQuat.multiply(tilt);
-      rebar.scaling.setAll(Math.min(1.4, cumulativeScale));
+      rebar.scaling.setAll(Math.min(1.3, cumulativeScale));
       if (inTun) world.setOutdoorLightsExcluded([rebar], true);
       spawnedMeshes.push(rebar);
     }
@@ -11177,223 +11147,28 @@ export function createSoldierSystem(
         ? camera.position.add(toMuzzle.scale(Math.max(0.05, muzzleBlockDist - 0.02) / toMuzzleLen))
         : muzzleWorldPos.clone();
 
-    const maxRange = 20000;
-    const playerWorldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
-    const hasWorldHit = world.raycastSurface(rayOrigin, shotDir, maxRange, playerWorldHit);
-    const worldHitDist = hasWorldHit ? playerWorldHit.dist : null;
-    let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
-    let hitNpc: NpcSoldier | null = null;
-    let hitZone: HitZone = 'torso';
-    let hitOrganZone: 'chest' | 'abdomen' | 'none' = 'none';
-    let hitIsHelmet = false;
-    let damage = isAk ? 38 : 28;
-
-    // Test every soldier using LIVE skeleton bone world positions across all 6 granular HitZones + war helmet dome
-    for (const npc of npcSoldiers) {
-      npc.instance.root.computeWorldMatrix(true);
-      const j = npc.instance.joints;
-      const fallbackUp = npc.status === 'active';
-
-      let headBasePos: Vector3 | null = null;
-      let headUpAxis = Vector3.Up();
-      let headCenter: Vector3 | null = null;
-      let helmetCenter: Vector3 | null = null;
-      let upperChestCenter: Vector3;
-      let waistCenter: Vector3;
-      const limbSpheres: Array<{ center: Vector3; radius: number; zone: HitZone; dmg: number }> = [];
-
-      if (j.head && j.spine && j.hips) {
-        j.head.computeWorldMatrix(true);
-        j.spine.computeWorldMatrix(true);
-        j.hips.computeWorldMatrix(true);
-        const hPos = j.head.absolutePosition;
-        const sPos = j.spine.absolutePosition;
-        const pPos = j.hips.absolutePosition;
-        const spineToHead = hPos.subtract(sPos);
-        headUpAxis = spineToHead.lengthSquared() > 1e-4 ? spineToHead.normalize() : Vector3.Up();
-        headBasePos = hPos;
-
-        if (!npc.severedParts.head) {
-          headCenter = hPos.add(headUpAxis.scale(0.105));
-          if (npc.hasHelmet) {
-            helmetCenter = hPos.add(headUpAxis.scale(0.175));
-          }
-        }
-        upperChestCenter = Vector3.Lerp(sPos, hPos, 0.56);
-        waistCenter = Vector3.Lerp(pPos, sPos, 0.48);
-
-        if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
-          j.leftUpLeg.computeWorldMatrix(true);
-          j.leftLeg.computeWorldMatrix(true);
-          const lUp = j.leftUpLeg.absolutePosition;
-          const lKn = j.leftLeg.absolutePosition;
-          const lDir = lKn.subtract(lUp);
-          const lNorm = lDir.lengthSquared() > 1e-4 ? lDir.normalize() : Vector3.Down();
-          limbSpheres.push({ center: Vector3.Lerp(lUp, lKn, 0.48), radius: 0.14, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
-          if (npc.severedParts.leftLeg === 'none') {
-            limbSpheres.push({ center: lKn.add(lNorm.scale(0.20)), radius: 0.12, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
-          }
-        }
-        if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
-          j.rightUpLeg.computeWorldMatrix(true);
-          j.rightLeg.computeWorldMatrix(true);
-          const rUp = j.rightUpLeg.absolutePosition;
-          const rKn = j.rightLeg.absolutePosition;
-          const rDir = rKn.subtract(rUp);
-          const rNorm = rDir.lengthSquared() > 1e-4 ? rDir.normalize() : Vector3.Down();
-          limbSpheres.push({ center: Vector3.Lerp(rUp, rKn, 0.48), radius: 0.14, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
-          if (npc.severedParts.rightLeg === 'none') {
-            limbSpheres.push({ center: rKn.add(rNorm.scale(0.20)), radius: 0.12, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
-          }
-        }
-        if (npc.severedParts.leftArm !== 'full' && j.leftArm && j.leftForeArm) {
-          j.leftArm.computeWorldMatrix(true);
-          j.leftForeArm.computeWorldMatrix(true);
-          limbSpheres.push({
-            center: Vector3.Lerp(j.leftArm.absolutePosition, j.leftForeArm.absolutePosition, 0.5),
-            radius: 0.11,
-            zone: 'leftArm',
-            dmg: isAk ? 30 : 24,
-          });
-          if (npc.severedParts.leftArm === 'none' && j.leftHand) {
-            j.leftHand.computeWorldMatrix(true);
-            limbSpheres.push({
-              center: Vector3.Lerp(j.leftForeArm.absolutePosition, j.leftHand.absolutePosition, 0.5),
-              radius: 0.11,
-              zone: 'leftArm',
-              dmg: isAk ? 30 : 24,
-            });
-          }
-        }
-        if (npc.severedParts.rightArm !== 'full' && j.rightArm && j.rightForeArm) {
-          j.rightArm.computeWorldMatrix(true);
-          j.rightForeArm.computeWorldMatrix(true);
-          limbSpheres.push({
-            center: Vector3.Lerp(j.rightArm.absolutePosition, j.rightForeArm.absolutePosition, 0.5),
-            radius: 0.11,
-            zone: 'rightArm',
-            dmg: isAk ? 30 : 24,
-          });
-          if (npc.severedParts.rightArm === 'none' && j.rightHand) {
-            j.rightHand.computeWorldMatrix(true);
-            limbSpheres.push({
-              center: Vector3.Lerp(j.rightForeArm.absolutePosition, j.rightHand.absolutePosition, 0.5),
-              radius: 0.11,
-              zone: 'rightArm',
-              dmg: isAk ? 30 : 24,
-            });
-          }
-        }
-      } else {
-        if (!npc.severedParts.head) {
-          headCenter = fallbackUp
-            ? new Vector3(npc.x, npc.y + 1.58 - (npc.crouching ? 0.45 : 0), npc.z)
-            : new Vector3(npc.x, npc.y + 0.30, npc.z);
-          if (npc.hasHelmet) {
-            helmetCenter = headCenter.add(new Vector3(0, 0.09, 0));
-          }
-        }
-        upperChestCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 1.18 : 0.26), npc.z);
-        waistCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 0.85 : 0.20), npc.z);
-        limbSpheres.push({
-          center: new Vector3(npc.x, npc.y + (fallbackUp ? 0.42 : 0.16), npc.z),
-          radius: 0.20,
-          zone: 'leftLeg',
-          dmg: isAk ? 28 : 22,
-        });
+    const surfacePenResistance = (surface: DebrisSurfaceKind): number => {
+      switch (surface) {
+        case 'puddle':
+          return 0.35;
+        case 'wood':
+          return 1.05;
+        case 'tree':
+          return 1.20;
+        case 'sandbag':
+          return 1.55;
+        case 'mud':
+          return 1.95;
+        case 'metal':
+          return 2.35;
+        case 'brick':
+          return 3.30;
+        case 'concrete':
+          return 4.20;
+        default:
+          return 2.50;
       }
-
-      let bestNpcT: number | null = null;
-      let bestZone: HitZone = 'torso';
-      let bestOrganZone: 'chest' | 'abdomen' | 'none' = 'none';
-      let bestIsHelmet = false;
-      let bestDmg = isAk ? 38 : 28;
-
-      const helmetT = helmetCenter
-        ? rayIntersectSegmentSphere(rayOrigin, shotDir, helmetCenter, 0.138, closestDist)
-        : null;
-      const hT = headCenter
-        ? rayIntersectSegmentSphere(rayOrigin, shotDir, headCenter, 0.145, closestDist)
-        : null;
-      const cT = rayIntersectSegmentSphere(rayOrigin, shotDir, upperChestCenter, 0.23, closestDist);
-      const wT = rayIntersectSegmentSphere(rayOrigin, shotDir, waistCenter, 0.22, closestDist);
-
-      let helmetAboveRim = false;
-      if (helmetT !== null) {
-        const hitPt = rayOrigin.add(shotDir.scale(helmetT));
-        helmetAboveRim = headBasePos ? Vector3.Dot(hitPt.subtract(headBasePos), headUpAxis) >= 0.088 : true;
-        if (helmetAboveRim || hT === null || helmetT < hT - 0.01) {
-          bestNpcT = helmetT;
-          bestZone = 'head';
-          bestOrganZone = 'none';
-          bestIsHelmet = true;
-          bestDmg = isAk ? 22 : 16;
-        }
-      }
-      if (hT !== null && (!bestIsHelmet || (!helmetAboveRim && bestNpcT !== null && hT < bestNpcT - 0.03))) {
-        bestNpcT = hT;
-        bestZone = 'head';
-        bestOrganZone = 'none';
-        bestIsHelmet = false;
-        bestDmg = isAk ? 54 : 46;
-      }
-      if (cT !== null && (bestNpcT === null || (cT < bestNpcT - 0.06 && bestZone !== 'head') || cT < bestNpcT - 0.10)) {
-        bestNpcT = cT;
-        bestZone = 'torso';
-        bestOrganZone = 'chest';
-        bestIsHelmet = false;
-        bestDmg = isAk ? 45 : 34;
-      }
-      if (wT !== null && (bestNpcT === null || (wT < bestNpcT - 0.06 && bestZone !== 'head') || wT < bestNpcT - 0.10)) {
-        bestNpcT = wT;
-        bestZone = 'torso';
-        bestOrganZone = 'abdomen';
-        bestIsHelmet = false;
-        bestDmg = isAk ? 38 : 30;
-      }
-      for (const ls of limbSpheres) {
-        const lT = rayIntersectSegmentSphere(rayOrigin, shotDir, ls.center, ls.radius, closestDist);
-        if (lT !== null && (bestNpcT === null || lT < bestNpcT)) {
-          bestNpcT = lT;
-          bestZone = ls.zone;
-          bestOrganZone = 'none';
-          bestIsHelmet = false;
-          bestDmg = ls.dmg;
-        }
-      }
-
-      if (bestNpcT !== null && bestNpcT < closestDist) {
-        closestDist = bestNpcT;
-        hitNpc = npc;
-        hitZone = bestZone;
-        hitOrganZone = bestOrganZone;
-        hitIsHelmet = bestIsHelmet;
-        damage = bestDmg;
-      }
-    }
-
-    // Also test shooting fallen helmets lying on the ground if no soldier body part is closer
-    let hitDroppedHelmetNpc: NpcSoldier | null = null;
-    if (!hitNpc) {
-      for (const npc of npcSoldiers) {
-        const hd = npc.helmetDropState;
-        if (npc.hasHelmet || !hd) continue;
-        const dhT = rayIntersectSegmentSphere(
-          rayOrigin,
-          shotDir,
-          new Vector3(hd.x, hd.y, hd.z),
-          0.125,
-          closestDist
-        );
-        if (dhT !== null && dhT < closestDist) {
-          closestDist = dhT;
-          hitDroppedHelmetNpc = npc;
-        }
-      }
-    }
-
-    const impactPoint = rayOrigin.add(shotDir.scale(closestDist));
-    spawnTracer(rayOrigin, impactPoint);
+    };
 
     for (const npc of npcSoldiers) {
       if (npc.status !== 'active') continue;
@@ -11404,58 +11179,342 @@ export function createSoldierSystem(
       }
     }
 
-    const wasAlive = hitNpc ? hitNpc.status !== 'dead' : false;
+    const maxRange = 20000;
+    const playerWorldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
+    let penPower = isAk ? 0.44 : 0.19;
+    let dmgMul = 1.0;
+    let segOrigin = rayOrigin.clone();
+    let curDir = shotDir.clone();
+    let totalTraveled = 0;
+    const hitNpcSet = new Set<NpcSoldier>();
+    const choppedTreeSet = new Set<number>();
+    const MAX_PEN_STEPS = 4;
 
-    if (hitNpc && hitIsHelmet) {
-      audio.playHelmetRicochet(closestDist);
-      audio.playBulletImpact(true, true, closestDist);
-      if (wasAlive) {
-        audio.playHeadshot();
+    for (let step = 0; step < MAX_PEN_STEPS && penPower > 0.02; step++) {
+      const hasWorldHit = world.raycastSurface(segOrigin, curDir, maxRange, playerWorldHit);
+      const worldHitDist = hasWorldHit ? playerWorldHit.dist : null;
+      let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
+      let hitNpc: NpcSoldier | null = null;
+      let hitZone: HitZone = 'torso';
+      let hitOrganZone: 'chest' | 'abdomen' | 'none' = 'none';
+      let hitIsHelmet = false;
+      let damage = isAk ? 38 : 28;
+
+      // Test every unhit soldier using LIVE skeleton bone world positions across all 6 granular HitZones + helmet dome
+      for (const npc of npcSoldiers) {
+        if (hitNpcSet.has(npc)) continue;
+        npc.instance.root.computeWorldMatrix(true);
+        const j = npc.instance.joints;
+        const fallbackUp = npc.status === 'active';
+
+        let headBasePos: Vector3 | null = null;
+        let headUpAxis = Vector3.Up();
+        let headCenter: Vector3 | null = null;
+        let helmetCenter: Vector3 | null = null;
+        let upperChestCenter: Vector3;
+        let waistCenter: Vector3;
+        const limbSpheres: Array<{ center: Vector3; radius: number; zone: HitZone; dmg: number }> = [];
+
+        if (j.head && j.spine && j.hips) {
+          j.head.computeWorldMatrix(true);
+          j.spine.computeWorldMatrix(true);
+          j.hips.computeWorldMatrix(true);
+          const hPos = j.head.absolutePosition;
+          const sPos = j.spine.absolutePosition;
+          const pPos = j.hips.absolutePosition;
+          const spineToHead = hPos.subtract(sPos);
+          headUpAxis = spineToHead.lengthSquared() > 1e-4 ? spineToHead.normalize() : Vector3.Up();
+          headBasePos = hPos;
+
+          if (!npc.severedParts.head) {
+            headCenter = hPos.add(headUpAxis.scale(0.105));
+            if (npc.hasHelmet) {
+              helmetCenter = hPos.add(headUpAxis.scale(0.175));
+            }
+          }
+          upperChestCenter = Vector3.Lerp(sPos, hPos, 0.56);
+          waistCenter = Vector3.Lerp(pPos, sPos, 0.48);
+
+          if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
+            j.leftUpLeg.computeWorldMatrix(true);
+            j.leftLeg.computeWorldMatrix(true);
+            const lUp = j.leftUpLeg.absolutePosition;
+            const lKn = j.leftLeg.absolutePosition;
+            const lDir = lKn.subtract(lUp);
+            const lNorm = lDir.lengthSquared() > 1e-4 ? lDir.normalize() : Vector3.Down();
+            limbSpheres.push({ center: Vector3.Lerp(lUp, lKn, 0.48), radius: 0.14, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
+            if (npc.severedParts.leftLeg === 'none') {
+              limbSpheres.push({ center: lKn.add(lNorm.scale(0.20)), radius: 0.12, zone: 'leftLeg', dmg: isAk ? 30 : 24 });
+            }
+          }
+          if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
+            j.rightUpLeg.computeWorldMatrix(true);
+            j.rightLeg.computeWorldMatrix(true);
+            const rUp = j.rightUpLeg.absolutePosition;
+            const rKn = j.rightLeg.absolutePosition;
+            const rDir = rKn.subtract(rUp);
+            const rNorm = rDir.lengthSquared() > 1e-4 ? rDir.normalize() : Vector3.Down();
+            limbSpheres.push({ center: Vector3.Lerp(rUp, rKn, 0.48), radius: 0.14, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
+            if (npc.severedParts.rightLeg === 'none') {
+              limbSpheres.push({ center: rKn.add(rNorm.scale(0.20)), radius: 0.12, zone: 'rightLeg', dmg: isAk ? 30 : 24 });
+            }
+          }
+          if (npc.severedParts.leftArm !== 'full' && j.leftArm && j.leftForeArm) {
+            j.leftArm.computeWorldMatrix(true);
+            j.leftForeArm.computeWorldMatrix(true);
+            limbSpheres.push({
+              center: Vector3.Lerp(j.leftArm.absolutePosition, j.leftForeArm.absolutePosition, 0.5),
+              radius: 0.11,
+              zone: 'leftArm',
+              dmg: isAk ? 30 : 24,
+            });
+            if (npc.severedParts.leftArm === 'none' && j.leftHand) {
+              j.leftHand.computeWorldMatrix(true);
+              limbSpheres.push({
+                center: Vector3.Lerp(j.leftForeArm.absolutePosition, j.leftHand.absolutePosition, 0.5),
+                radius: 0.11,
+                zone: 'leftArm',
+                dmg: isAk ? 30 : 24,
+              });
+            }
+          }
+          if (npc.severedParts.rightArm !== 'full' && j.rightArm && j.rightForeArm) {
+            j.rightArm.computeWorldMatrix(true);
+            j.rightForeArm.computeWorldMatrix(true);
+            limbSpheres.push({
+              center: Vector3.Lerp(j.rightArm.absolutePosition, j.rightForeArm.absolutePosition, 0.5),
+              radius: 0.11,
+              zone: 'rightArm',
+              dmg: isAk ? 30 : 24,
+            });
+            if (npc.severedParts.rightArm === 'none' && j.rightHand) {
+              j.rightHand.computeWorldMatrix(true);
+              limbSpheres.push({
+                center: Vector3.Lerp(j.rightForeArm.absolutePosition, j.rightHand.absolutePosition, 0.5),
+                radius: 0.11,
+                zone: 'rightArm',
+                dmg: isAk ? 30 : 24,
+              });
+            }
+          }
+        } else {
+          if (!npc.severedParts.head) {
+            headCenter = fallbackUp
+              ? new Vector3(npc.x, npc.y + 1.58 - (npc.crouching ? 0.45 : 0), npc.z)
+              : new Vector3(npc.x, npc.y + 0.30, npc.z);
+            if (npc.hasHelmet) {
+              helmetCenter = headCenter.add(new Vector3(0, 0.09, 0));
+            }
+          }
+          upperChestCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 1.18 : 0.26), npc.z);
+          waistCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 0.85 : 0.20), npc.z);
+          limbSpheres.push({
+            center: new Vector3(npc.x, npc.y + (fallbackUp ? 0.42 : 0.16), npc.z),
+            radius: 0.20,
+            zone: 'leftLeg',
+            dmg: isAk ? 28 : 22,
+          });
+        }
+
+        let bestNpcT: number | null = null;
+        let bestZone: HitZone = 'torso';
+        let bestOrganZone: 'chest' | 'abdomen' | 'none' = 'none';
+        let bestIsHelmet = false;
+        let bestDmg = isAk ? 38 : 28;
+
+        const helmetT = helmetCenter
+          ? rayIntersectSegmentSphere(segOrigin, curDir, helmetCenter, 0.138, closestDist)
+          : null;
+        const hT = headCenter
+          ? rayIntersectSegmentSphere(segOrigin, curDir, headCenter, 0.145, closestDist)
+          : null;
+        const cT = rayIntersectSegmentSphere(segOrigin, curDir, upperChestCenter, 0.23, closestDist);
+        const wT = rayIntersectSegmentSphere(segOrigin, curDir, waistCenter, 0.22, closestDist);
+
+        let helmetAboveRim = false;
+        if (helmetT !== null) {
+          const hitPt = segOrigin.add(curDir.scale(helmetT));
+          helmetAboveRim = headBasePos ? Vector3.Dot(hitPt.subtract(headBasePos), headUpAxis) >= 0.088 : true;
+          if (helmetAboveRim || hT === null || helmetT < hT - 0.01) {
+            bestNpcT = helmetT;
+            bestZone = 'head';
+            bestOrganZone = 'none';
+            bestIsHelmet = true;
+            bestDmg = isAk ? 22 : 16;
+          }
+        }
+        if (hT !== null && (!bestIsHelmet || (!helmetAboveRim && bestNpcT !== null && hT < bestNpcT - 0.03))) {
+          bestNpcT = hT;
+          bestZone = 'head';
+          bestOrganZone = 'none';
+          bestIsHelmet = false;
+          bestDmg = isAk ? 54 : 46;
+        }
+        if (cT !== null && (bestNpcT === null || (cT < bestNpcT - 0.06 && bestZone !== 'head') || cT < bestNpcT - 0.10)) {
+          bestNpcT = cT;
+          bestZone = 'torso';
+          bestOrganZone = 'chest';
+          bestIsHelmet = false;
+          bestDmg = isAk ? 45 : 34;
+        }
+        if (wT !== null && (bestNpcT === null || (wT < bestNpcT - 0.06 && bestZone !== 'head') || wT < bestNpcT - 0.10)) {
+          bestNpcT = wT;
+          bestZone = 'torso';
+          bestOrganZone = 'abdomen';
+          bestIsHelmet = false;
+          bestDmg = isAk ? 38 : 30;
+        }
+        for (const ls of limbSpheres) {
+          const lT = rayIntersectSegmentSphere(segOrigin, curDir, ls.center, ls.radius, closestDist);
+          if (lT !== null && (bestNpcT === null || lT < bestNpcT)) {
+            bestNpcT = lT;
+            bestZone = ls.zone;
+            bestOrganZone = 'none';
+            bestIsHelmet = false;
+            bestDmg = ls.dmg;
+          }
+        }
+
+        if (bestNpcT !== null && bestNpcT < closestDist) {
+          closestDist = bestNpcT;
+          hitNpc = npc;
+          hitZone = bestZone;
+          hitOrganZone = bestOrganZone;
+          hitIsHelmet = bestIsHelmet;
+          damage = bestDmg;
+        }
       }
-      applyHelmetHitToNpc(hitNpc, impactPoint, shotDir, isAk ? 54 : 46, playerState.x, playerState.z);
-    } else if (hitNpc) {
-      audio.playBulletImpact(true, hitZone === 'head', closestDist);
-      if (wasAlive && hitZone === 'head') {
-        audio.playHeadshot();
+
+      // Test shooting fallen helmets on the ground if no soldier body part is closer
+      let hitDroppedHelmetNpc: NpcSoldier | null = null;
+      if (!hitNpc) {
+        for (const npc of npcSoldiers) {
+          const hd = npc.helmetDropState;
+          if (npc.hasHelmet || !hd) continue;
+          const dhT = rayIntersectSegmentSphere(
+            segOrigin,
+            curDir,
+            new Vector3(hd.x, hd.y, hd.z),
+            0.125,
+            closestDist
+          );
+          if (dhT !== null && dhT < closestDist) {
+            closestDist = dhT;
+            hitDroppedHelmetNpc = npc;
+          }
+        }
       }
-      applyBulletDamageToNpc(
-        hitNpc,
-        hitZone,
-        damage,
-        impactPoint,
-        playerState.x,
-        playerState.z,
-        true,
-        hitOrganZone
-      );
-    } else if (hitDroppedHelmetNpc && hitDroppedHelmetNpc.helmetDropState) {
-      const hd = hitDroppedHelmetNpc.helmetDropState;
-      paintBulletHoleOnHelmet(hitDroppedHelmetNpc, impactPoint);
-      spawnHelmetSparks(impactPoint, shotDir);
-      audio.playHelmetRicochet(closestDist);
-      hd.vx += shotDir.x * 1.15;
-      hd.vz += shotDir.z * 1.15;
-      hd.vy = Math.max(hd.vy, 0.95);
-      hd.angVel.set(
-        (Math.random() - 0.5) * 14,
-        (Math.random() - 0.5) * 12,
-        (Math.random() - 0.5) * 14
-      );
-      hd.settled = false;
-      hitDroppedHelmetNpc.settledDead = false;
-    } else if (worldHitDist !== null) {
-      spawnPermanentWorldDamage(
-        impactPoint,
-        playerWorldHit.normal,
-        playerWorldHit.surface,
-        shotDir,
-        playerWorldHit.treeId,
-        isAk ? 1.15 : 0.88
-      );
-      if (playerWorldHit.surface === 'tree' && playerWorldHit.treeId !== undefined) {
-        world.applyTreeBulletDamage(playerWorldHit.treeId, impactPoint, shotDir, isAk ? 22 : 13);
+
+      const impactPoint = segOrigin.add(curDir.scale(closestDist));
+      totalTraveled += closestDist;
+      if (step === 0 || closestDist > 0.25) {
+        spawnTracer(segOrigin, impactPoint);
       }
-      audio.playMaterialImpact(playerWorldHit.surface, closestDist);
+
+      const wasAlive = hitNpc ? hitNpc.status !== 'dead' : false;
+
+      if (hitNpc && hitIsHelmet) {
+        hitNpcSet.add(hitNpc);
+        audio.playHelmetRicochet(totalTraveled);
+        audio.playBulletImpact(true, true, totalTraveled);
+        if (wasAlive) audio.playHeadshot();
+        applyHelmetHitToNpc(hitNpc, impactPoint, curDir, Math.round((isAk ? 54 : 46) * dmgMul), playerState.x, playerState.z);
+        const penCost = 0.22;
+        if (penPower > penCost + 0.03) {
+          penPower -= penCost;
+          dmgMul *= 0.55;
+          spawnImpactBurst(impactPoint.add(curDir.scale(0.24)), true, 0.8);
+          segOrigin = impactPoint.add(curDir.scale(0.28));
+          continue;
+        }
+        break;
+      } else if (hitNpc) {
+        hitNpcSet.add(hitNpc);
+        audio.playBulletImpact(true, hitZone === 'head', totalTraveled);
+        if (wasAlive && hitZone === 'head') audio.playHeadshot();
+        applyBulletDamageToNpc(
+          hitNpc,
+          hitZone,
+          Math.max(6, Math.round(damage * dmgMul)),
+          impactPoint,
+          playerState.x,
+          playerState.z,
+          true,
+          hitOrganZone
+        );
+        const bodyCost = hitZone === 'torso' ? 0.21 : hitZone === 'head' ? 0.16 : 0.11;
+        if (penPower > bodyCost + 0.03) {
+          penPower -= bodyCost;
+          dmgMul *= 0.56;
+          spawnImpactBurst(impactPoint.add(curDir.scale(0.26)), true, 0.9);
+          segOrigin = impactPoint.add(curDir.scale(0.32));
+          curDir = curDir
+            .add(new Vector3((Math.random() - 0.5) * 0.025, (Math.random() - 0.5) * 0.025, (Math.random() - 0.5) * 0.025))
+            .normalize();
+          continue;
+        }
+        break;
+      } else if (hitDroppedHelmetNpc && hitDroppedHelmetNpc.helmetDropState) {
+        const hd = hitDroppedHelmetNpc.helmetDropState;
+        paintBulletHoleOnHelmet(hitDroppedHelmetNpc, impactPoint);
+        spawnHelmetSparks(impactPoint, curDir);
+        audio.playHelmetRicochet(totalTraveled);
+        hd.vx += curDir.x * 1.15;
+        hd.vz += curDir.z * 1.15;
+        hd.vy = Math.max(hd.vy, 0.95);
+        hd.angVel.set((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 12, (Math.random() - 0.5) * 14);
+        hd.settled = false;
+        hitDroppedHelmetNpc.settledDead = false;
+        break;
+      } else if (worldHitDist !== null) {
+        const hitSurf = playerWorldHit.surface;
+        const hitTree = playerWorldHit.treeId;
+        spawnPermanentWorldDamage(
+          impactPoint,
+          playerWorldHit.normal,
+          hitSurf,
+          curDir,
+          hitTree,
+          (isAk ? 1.15 : 0.88) * Math.max(0.55, Math.min(1.0, dmgMul + 0.15)),
+          playerWorldHit.hitRadius,
+          false
+        );
+        if (hitSurf === 'tree' && hitTree !== undefined && !choppedTreeSet.has(hitTree)) {
+          choppedTreeSet.add(hitTree);
+          world.applyTreeBulletDamage(hitTree, impactPoint, curDir, (isAk ? 22 : 13) * dmgMul);
+        }
+        audio.playMaterialImpact(hitSurf, totalTraveled);
+
+        const exitDist = playerWorldHit.exitDist;
+        const thickness = exitDist !== undefined ? exitDist - worldHitDist : 999;
+        const penCost = thickness * surfacePenResistance(hitSurf);
+        if (thickness > 0.004 && thickness < 2.2 && penCost < penPower) {
+          const exitPoint = segOrigin.add(curDir.scale(exitDist!));
+          if (hitSurf !== 'puddle' && exitPoint.y > world.getGroundHeight(exitPoint.x, exitPoint.z) + 0.03) {
+            spawnPermanentWorldDamage(
+              exitPoint,
+              curDir,
+              hitSurf,
+              curDir,
+              hitTree,
+              (isAk ? 1.05 : 0.82) * Math.max(0.55, dmgMul),
+              playerWorldHit.hitRadius,
+              true
+            );
+          }
+          penPower -= penCost;
+          dmgMul *= Math.max(0.28, 1 - (penCost / (penPower + penCost)) * 0.52);
+          segOrigin = exitPoint.add(curDir.scale(0.03));
+          const defl = hitSurf === 'metal' || hitSurf === 'brick' ? 0.035 : 0.018;
+          curDir = curDir
+            .add(new Vector3((Math.random() - 0.5) * defl, (Math.random() - 0.5) * defl, (Math.random() - 0.5) * defl))
+            .normalize();
+          continue;
+        }
+        break;
+      } else {
+        break;
+      }
     }
   };
 
@@ -11498,88 +11557,165 @@ export function createSoldierSystem(
 
     const nightAimPenalty = nightModeActive && !playerState.flashlightOn ? 1.48 : nightModeActive ? 1.18 : 1.0;
     const spread = (isAk ? 0.058 : 0.068) * nightAimPenalty;
-    const shotDir = new Vector3(
+    let curDir = new Vector3(
       dirNorm.x + (Math.random() - 0.5) * 2 * spread,
       dirNorm.y + (Math.random() - 0.5) * 1.4 * spread,
       dirNorm.z + (Math.random() - 0.5) * 2 * spread
     ).normalize();
 
+    const surfacePenResistance = (surface: DebrisSurfaceKind): number => {
+      switch (surface) {
+        case 'puddle':
+          return 0.35;
+        case 'wood':
+          return 1.05;
+        case 'tree':
+          return 1.20;
+        case 'sandbag':
+          return 1.55;
+        case 'mud':
+          return 1.95;
+        case 'metal':
+          return 2.35;
+        case 'brick':
+          return 3.30;
+        case 'concrete':
+          return 4.20;
+        default:
+          return 2.50;
+      }
+    };
+
     const maxRange = 2000;
     const npcWorldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
-    const hasNpcWorldHit = world.raycastSurface(muzzlePos, shotDir, maxRange, npcWorldHit);
-    const worldHitDist = hasNpcWorldHit ? npcWorldHit.dist : null;
-    let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
+    let penPower = isAk ? 0.36 : 0.16;
+    let dmgMul = 1.0;
+    let segOrigin = muzzlePos.clone();
+    const hitNpcSet = new Set<NpcSoldier>([shooter]);
+    let nearMissTriggered = false;
 
-    let hitNpc: NpcSoldier | null = null;
-    const npcDmg = isAk ? 24 : 18;
-    for (const other of npcSoldiers) {
-      if (other.status === 'dead' || other === shooter) continue;
-      const isDown = other.status !== 'active';
-      const chest = isDown
-        ? new Vector3(other.x, other.y + 0.18, other.z)
-        : new Vector3(other.x, other.y + 1.15 - (other.crouching ? 0.29 : 0), other.z);
-      const t = rayIntersectSegmentSphere(muzzlePos, shotDir, chest, 0.30, closestDist);
-      if (t !== null) {
-        closestDist = t;
-        hitNpc = other;
-      }
-    }
+    for (let step = 0; step < 3 && penPower > 0.02; step++) {
+      const hasNpcWorldHit = world.raycastSurface(segOrigin, curDir, maxRange, npcWorldHit);
+      const worldHitDist = hasNpcWorldHit ? npcWorldHit.dist : null;
+      let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
 
-    let hitPlayer = false;
-    let nearMissPlayer = false;
-    if (!playerState.isDead) {
-      const pHeight = playerState.isCrouching ? 0.72 : 1.18;
-      const pCenter = new Vector3(playerState.x, playerState.y + pHeight, playerState.z);
-      const toPlayer = pCenter.subtract(muzzlePos);
-      const proj = Vector3.Dot(toPlayer, shotDir);
-      if (proj > 0.5 && proj < closestDist) {
-        const closestPt = muzzlePos.add(shotDir.scale(proj));
-        const perpDist = Vector3.Distance(closestPt, pCenter);
-        if (perpDist < 0.36) {
-          closestDist = proj;
-          hitPlayer = true;
-          hitNpc = null;
-        } else if (perpDist < 2.2) {
-          nearMissPlayer = true;
+      let hitNpc: NpcSoldier | null = null;
+      const npcDmg = isAk ? 24 : 18;
+      for (const other of npcSoldiers) {
+        if (other.status === 'dead' || hitNpcSet.has(other)) continue;
+        const isDown = other.status !== 'active';
+        const chest = isDown
+          ? new Vector3(other.x, other.y + 0.18, other.z)
+          : new Vector3(other.x, other.y + 1.15 - (other.crouching ? 0.29 : 0), other.z);
+        const t = rayIntersectSegmentSphere(segOrigin, curDir, chest, 0.30, closestDist);
+        if (t !== null) {
+          closestDist = t;
+          hitNpc = other;
         }
       }
-    }
 
-    const impactPoint = muzzlePos.add(shotDir.scale(closestDist));
-    spawnTracer(muzzlePos, impactPoint);
-
-    if (hitPlayer) {
-      const dmg = isAk ? 18 + Math.floor(Math.random() * 6) : 14 + Math.floor(Math.random() * 5);
-      callbacks?.onPlayerHit?.(dmg, shooter.x, shooter.z);
-      return;
-    }
-
-    if (nearMissPlayer) {
-      audio.playBulletCrack();
-      callbacks?.onPlayerSuppression?.(0.42);
-    }
-
-    if (hitNpc) {
-      applyBulletDamageToNpc(hitNpc, 'torso', npcDmg, impactPoint, shooter.x, shooter.z, false);
-    } else if (worldHitDist !== null) {
-      spawnPermanentWorldDamage(
-        impactPoint,
-        npcWorldHit.normal,
-        npcWorldHit.surface,
-        shotDir,
-        npcWorldHit.treeId,
-        isAk ? 1.0 : 0.78
-      );
-      if (npcWorldHit.surface === 'tree' && npcWorldHit.treeId !== undefined) {
-        world.applyTreeBulletDamage(npcWorldHit.treeId, impactPoint, shotDir, isAk ? 16 : 10);
+      let hitPlayer = false;
+      let nearMissPlayer = false;
+      if (!playerState.isDead) {
+        const pHeight = playerState.isCrouching ? 0.72 : 1.18;
+        const pCenter = new Vector3(playerState.x, playerState.y + pHeight, playerState.z);
+        const toPlayer = pCenter.subtract(segOrigin);
+        const proj = Vector3.Dot(toPlayer, curDir);
+        if (proj > 0.4 && proj < closestDist) {
+          const closestPt = segOrigin.add(curDir.scale(proj));
+          const perpDist = Vector3.Distance(closestPt, pCenter);
+          if (perpDist < 0.36) {
+            closestDist = proj;
+            hitPlayer = true;
+            hitNpc = null;
+          } else if (perpDist < 2.2) {
+            nearMissPlayer = true;
+          }
+        }
       }
-      const impactDist = Math.hypot(
-        impactPoint.x - playerState.x,
-        impactPoint.y - (playerState.y + 1.15),
-        impactPoint.z - playerState.z
-      );
-      if (impactDist < 35) {
-        audio.playMaterialImpact(npcWorldHit.surface, impactDist);
+
+      const impactPoint = segOrigin.add(curDir.scale(closestDist));
+      if (step === 0 || closestDist > 0.25) {
+        spawnTracer(segOrigin, impactPoint);
+      }
+
+      if (hitPlayer) {
+        const baseDmg = isAk ? 18 + Math.floor(Math.random() * 6) : 14 + Math.floor(Math.random() * 5);
+        callbacks?.onPlayerHit?.(Math.max(4, Math.round(baseDmg * dmgMul)), shooter.x, shooter.z);
+        return;
+      }
+
+      if (nearMissPlayer && !nearMissTriggered) {
+        nearMissTriggered = true;
+        audio.playBulletCrack();
+        callbacks?.onPlayerSuppression?.(0.42);
+      }
+
+      if (hitNpc) {
+        hitNpcSet.add(hitNpc);
+        applyBulletDamageToNpc(hitNpc, 'torso', Math.max(5, Math.round(npcDmg * dmgMul)), impactPoint, shooter.x, shooter.z, false);
+        if (penPower > 0.23) {
+          penPower -= 0.20;
+          dmgMul *= 0.55;
+          spawnImpactBurst(impactPoint.add(curDir.scale(0.24)), true, 0.75);
+          segOrigin = impactPoint.add(curDir.scale(0.30));
+          continue;
+        }
+        break;
+      } else if (worldHitDist !== null) {
+        const hitSurf = npcWorldHit.surface;
+        const hitTree = npcWorldHit.treeId;
+        spawnPermanentWorldDamage(
+          impactPoint,
+          npcWorldHit.normal,
+          hitSurf,
+          curDir,
+          hitTree,
+          (isAk ? 1.0 : 0.78) * Math.max(0.55, dmgMul),
+          npcWorldHit.hitRadius,
+          false
+        );
+        if (hitSurf === 'tree' && hitTree !== undefined) {
+          world.applyTreeBulletDamage(hitTree, impactPoint, curDir, (isAk ? 16 : 10) * dmgMul);
+        }
+        const impactDist = Math.hypot(
+          impactPoint.x - playerState.x,
+          impactPoint.y - (playerState.y + 1.15),
+          impactPoint.z - playerState.z
+        );
+        if (impactDist < 35) {
+          audio.playMaterialImpact(hitSurf, impactDist);
+        }
+
+        const exitDist = npcWorldHit.exitDist;
+        const thickness = exitDist !== undefined ? exitDist - worldHitDist : 999;
+        const penCost = thickness * surfacePenResistance(hitSurf);
+        if (thickness > 0.004 && thickness < 1.8 && penCost < penPower) {
+          const exitPoint = segOrigin.add(curDir.scale(exitDist!));
+          if (hitSurf !== 'puddle' && exitPoint.y > world.getGroundHeight(exitPoint.x, exitPoint.z) + 0.03) {
+            spawnPermanentWorldDamage(
+              exitPoint,
+              curDir,
+              hitSurf,
+              curDir,
+              hitTree,
+              (isAk ? 0.92 : 0.72) * Math.max(0.55, dmgMul),
+              npcWorldHit.hitRadius,
+              true
+            );
+          }
+          penPower -= penCost;
+          dmgMul *= Math.max(0.30, 1 - (penCost / (penPower + penCost)) * 0.52);
+          segOrigin = exitPoint.add(curDir.scale(0.03));
+          const defl = hitSurf === 'metal' || hitSurf === 'brick' ? 0.035 : 0.018;
+          curDir = curDir
+            .add(new Vector3((Math.random() - 0.5) * defl, (Math.random() - 0.5) * defl, (Math.random() - 0.5) * defl))
+            .normalize();
+          continue;
+        }
+        break;
+      } else {
+        break;
       }
     }
   };
@@ -14950,7 +15086,6 @@ export function createSoldierSystem(
       metalPunctureMaster.dispose();
       mudCraterMaster.dispose();
       sandbagTearMaster.dispose();
-      treeFiberTuftMaster.dispose();
       concreteRebarMaster.dispose();
       dirtClodMaster.dispose();
       concreteChunkMaster.dispose();

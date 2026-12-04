@@ -9,6 +9,7 @@ import {
   Engine,
   HemisphericLight,
   MaterialPluginBase,
+  Matrix,
   Mesh,
   MeshBuilder,
   ParticleSystem,
@@ -59,6 +60,8 @@ export interface DebrisHit {
   normal: Vector3;
   surface: DebrisSurfaceKind;
   treeId?: number;
+  exitDist?: number;
+  hitRadius?: number;
 }
 
 export interface DebrisFloorSample {
@@ -550,7 +553,7 @@ function buildDeadTreeArchetype(
       diameterTop: baseRadius * 0.26,
       diameterBottom: baseRadius * 2.0,
       height,
-      tessellation: 7,
+      tessellation: 14,
     },
     scene
   );
@@ -730,7 +733,7 @@ function buildCutTreeArchetype(
   const stumpParts: Mesh[] = [];
   const stTrunk = MeshBuilder.CreateCylinder(
     `${name}_stBark`,
-    { diameterTop: baseRadius * 1.72, diameterBottom: baseRadius * 2.18, height: 2.4, tessellation: 8 },
+    { diameterTop: baseRadius * 1.72, diameterBottom: baseRadius * 2.18, height: 2.4, tessellation: 14 },
     scene
   );
   stTrunk.position.y = -1.2;
@@ -770,7 +773,7 @@ function buildCutTreeArchetype(
   const upParts: Mesh[] = [];
   const upTrunk = MeshBuilder.CreateCylinder(
     `${name}_upTrunk`,
-    { diameterTop: baseRadius * 0.26, diameterBottom: baseRadius * 1.72, height: upHeight, tessellation: 7 },
+    { diameterTop: baseRadius * 0.26, diameterBottom: baseRadius * 1.72, height: upHeight, tessellation: 14 },
     scene
   );
   upTrunk.position.y = upHeight * 0.5;
@@ -919,6 +922,10 @@ interface DestructibleTreeState {
   rotZ: number;
   baseRadius: number;
   trunkHeight: number;
+  archHeight: number;
+  archBaseRadius: number;
+  rotMatrix: Matrix;
+  invRotMatrix: Matrix;
   hp: number;
   maxHp: number;
   cutY: number;
@@ -2080,19 +2087,32 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   finalizeTunnelMesh(tunnelOutdoorWoodParts, 'tunnelPortalsMerged', woodMat, false);
   finalizeTunnelMesh(tunnelOutdoorIronParts, 'tunnelPortalCheeksMerged', corrugatedMat, false);
 
-  // 7. Grounded Sandbag Firing Positions (Merged into 1 static mesh + colliders)
+  const isClearOfTrenches = (px: number, pz: number, clearance = 1.8): boolean => {
+    for (const seg of trenches) {
+      if (distToSegment(px, pz, seg.ax, seg.az, seg.bx, seg.bz).dist < seg.halfWidth + clearance) {
+        return false;
+      }
+    }
+    for (const r of ramps) {
+      if (distToSegment(px, pz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + clearance) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // 7. Grounded Sandbag Firing Positions (Set back cleanly on outer parapet rims, never blocking trenches)
   const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
-    { x: -12, z: 3.3, rotY: 0.2, rows: 3 },
-    { x: -4.8, z: 2.5, rotY: -0.12, rows: 3 },
-    { x: 4.5, z: 1.7, rotY: 0.18, rows: 3 },
-    { x: 13.5, z: 2.6, rotY: -0.22, rows: 3 },
-    { x: 4.5, z: 26.2, rotY: 0.1, rows: 3 },
-    { x: -3.5, z: 36.2, rotY: 0.15, rows: 3 },
+    { x: -12.0, z: 4.5, rotY: 0.2, rows: 3 },
+    { x: -4.2, z: 3.8, rotY: -0.14, rows: 3 },
+    { x: 14.5, z: 4.2, rotY: -0.22, rows: 3 },
+    { x: -3.5, z: 35.0, rotY: 0.15, rows: 3 },
   ];
 
   const sandbagParts: Mesh[] = [];
   let sbIdx = 0;
   sandbagClusters.forEach((cl) => {
+    if (!isClearOfTrenches(cl.x, cl.z, 1.75)) return;
     const baseY = minGroundInRadius(cl.x, cl.z, 0.9);
     for (let r = 0; r < cl.rows; r++) {
       for (let k = -1; k <= 1; k++) {
@@ -2112,16 +2132,40 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         sandbagParts.push(bag);
       }
     }
+    const dirX = Math.sin(cl.rotY);
+    const dirZ = Math.cos(cl.rotY);
+    const nx = dirZ;
+    const nz = -dirX;
+    const halfW = 1.15;
+    const halfH = cl.rows * 0.105 + 0.20;
+    const halfD = 0.28;
+    const cy = baseY + halfH - 0.15;
+    debrisObbs.push({
+      cx: cl.x,
+      cy,
+      cz: cl.z,
+      halfW,
+      halfH,
+      halfD,
+      nx,
+      nz,
+      dirX,
+      dirZ,
+      surface: 'sandbag',
+    });
+    const rx = Math.abs(nx) * halfW + Math.abs(dirX) * halfD;
+    const rz = Math.abs(nz) * halfW + Math.abs(dirZ) * halfD;
     pushCollider(
       {
-        minX: cl.x - 1.1,
-        maxX: cl.x + 1.1,
+        minX: cl.x - rx,
+        maxX: cl.x + rx,
         minY: baseY - 0.3,
         maxY: baseY + cl.rows * 0.21 + 0.1,
-        minZ: cl.z - 0.45,
-        maxZ: cl.z + 0.45,
+        minZ: cl.z - rz,
+        maxZ: cl.z + rz,
       },
-      'sandbag'
+      'sandbag',
+      true
     );
   });
   if (sandbagParts.length > 0) {
@@ -2376,6 +2420,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       true
     );
     const maxHp = Math.round(105 * scaleW);
+    const rotQ = Quaternion.RotationYawPitchRoll(rotY, rotX, rotZ);
+    const rotMatrix = new Matrix();
+    Matrix.FromQuaternionToRef(rotQ, rotMatrix);
+    const invRotMatrix = Matrix.Invert(rotMatrix);
     trees.push({
       id: placedTrees,
       x: tx,
@@ -2388,6 +2436,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       rotZ,
       baseRadius: baseR * scaleW,
       trunkHeight: (baseH - 0.8) * scaleH,
+      archHeight: baseH,
+      archBaseRadius: baseR,
+      rotMatrix,
+      invRotMatrix,
       hp: maxHp,
       maxHp,
       cutY: ty + 1.05,
@@ -2446,9 +2498,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     let cy: number;
     let pitch = 0;
     if (isTrenchBridge) {
-      // Rest securely on parapet mounds above the trench walkway (underside >= 0.28m so standing players pass freely)
-      const bankTop = Math.max(endGroundA, endGroundB, 0.06);
-      cy = bankTop + radius + 0.24;
+      // High overhead bridge spanning bank-to-bank so standing/jumping players pass cleanly underneath
+      const bankTop = Math.max(endGroundA, endGroundB, 0.12);
+      cy = bankTop + radius + 0.56;
       pitch = 0;
     } else {
       const midG = getGroundHeight(cx, cz);
@@ -2586,19 +2638,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  // 6 Fallen trees spanning overhead across trench sections (great cover & atmosphere!)
-  addFallenTreeCover(0.0, -3.1, Math.PI * 0.5 + 0.14, 6.8, 0.21, true);
+  // 2 High Fallen Trees Spanning Trench Flanks (never obstructing spawn/main corridors)
   addFallenTreeCover(-13.5, 2.0, 0.22, 7.2, 0.22, true);
   addFallenTreeCover(14.0, 1.5, -0.30, 7.0, 0.21, true);
-  addFallenTreeCover(0.85, 6.2, Math.PI * 0.5 - 0.18, 6.6, 0.20, true);
-  addFallenTreeCover(20.1, 8.8, Math.PI * 0.5 + 0.16, 6.8, 0.21, true);
-  addFallenTreeCover(-11.8, 38.4, 0.12, 7.4, 0.22, true);
 
-  // 4 Grounded fallen cover logs in craters / No Man's Land
+  // 3 Grounded Fallen Logs in No Man's Land
   addFallenTreeCover(-7.6, 17.6, 1.24, 5.6, 0.23, false);
   addFallenTreeCover(7.4, 16.4, -1.12, 5.4, 0.22, false);
   addFallenTreeCover(-15.2, 29.0, 0.65, 5.8, 0.23, false);
-  addFallenTreeCover(16.6, 11.4, -0.78, 5.2, 0.21, false);
 
   if (fallenBarkParts.length > 0) {
     const fallenTreesMerged = Mesh.MergeMeshes(fallenBarkParts, true, true, undefined, false, false)!;
@@ -2632,7 +2679,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     disposableNodes.push(fallenChocksMerged);
   }
 
-  // 10C. New War Assets: Concrete Jersey Barriers, Armored Gun-Shields, Czech Hedgehogs, Ammo Crates, Fuel Drums & Artillery/Armor Wrecks
+  // 10C. Minimal Grounded Military Ammo Crates (placed strictly outside trenches for unobstructed movement)
   const concreteParts: Mesh[] = [];
   const armorParts: Mesh[] = [];
   const ammoCrateParts: Mesh[] = [];
@@ -2693,171 +2740,20 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  // Reinforced Concrete Jersey Barriers (stepped wide base + upper deflector wall)
-  const jerseyBarriers: Array<[number, number, number]> = [
-    [-2.8, 23.0, 0.14],
-    [1.9, 19.8, -0.25],
-    [14.8, 25.8, -0.18],
-    [-9.5, 21.2, 0.30],
-    [-22.2, 10.6, 0.22],
-    [5.8, 14.5, -0.15],
-    [-0.4, 34.5, 0.08],
-    [11.8, 35.2, -0.26],
-    [-15.5, -16.2, 0.10],
-    [11.0, -16.2, -0.10],
-  ];
-  jerseyBarriers.forEach(([bx, bz, yaw]) => {
-    const baseY = minGroundInRadius(bx, bz, 1.0);
-    pushOrientedBox(concreteParts, 2.35, 0.38, 0.68, bx, baseY + 0.09, bz, yaw, 'concrete', true);
-    pushOrientedBox(concreteParts, 2.25, 0.72, 0.38, bx, baseY + 0.58, bz, yaw, 'concrete', true);
-  });
-
-  // 2 Concrete Firing Pillbox Parapets with wide firing slots
-  [
-    [-5.2, 1.35, 0.16],
-    [16.2, 2.75, -0.24],
-  ].forEach(([px, pz, yaw]) => {
-    const baseY = minGroundInRadius(px, pz, 1.1);
-    const rx = Math.cos(yaw);
-    const rz = -Math.sin(yaw);
-    pushOrientedBox(concreteParts, 2.2, 0.68, 0.48, px, baseY + 0.22, pz, yaw, 'concrete', true);
-    pushOrientedBox(concreteParts, 0.65, 0.62, 0.46, px - rx * 0.78, baseY + 0.84, pz - rz * 0.78, yaw, 'concrete', true);
-    pushOrientedBox(concreteParts, 0.65, 0.62, 0.46, px + rx * 0.78, baseY + 0.84, pz + rz * 0.78, yaw, 'concrete', true);
-    pushOrientedBox(concreteParts, 2.35, 0.24, 0.62, px, baseY + 1.24, pz, yaw, 'concrete', true);
-  });
-
-  // Armored Steel Trench Gun-Shields (left & right armor wings + top brow leaving observation slit!)
-  [
-    [-15.2, 3.15, 0.28],
-    [-6.2, 0.72, -0.15],
-    [3.2, 1.12, 0.18],
-    [12.4, 0.22, -0.22],
-    [2.5, 39.2, 0.12],
-  ].forEach(([sx, sz, yaw]) => {
-    const baseY = minGroundInRadius(sx, sz, 0.7);
-    const rx = Math.cos(yaw);
-    const rz = -Math.sin(yaw);
-    pushOrientedBox(armorParts, 1.48, 0.66, 0.08, sx, baseY + 0.26, sz, yaw, 'metal', true);
-    pushOrientedBox(armorParts, 0.50, 0.56, 0.08, sx - rx * 0.49, baseY + 0.85, sz - rz * 0.49, yaw, 'metal', true);
-    pushOrientedBox(armorParts, 0.50, 0.56, 0.08, sx + rx * 0.49, baseY + 0.85, sz + rz * 0.49, yaw, 'metal', true);
-    pushOrientedBox(armorParts, 1.54, 0.18, 0.16, sx, baseY + 1.18, sz, yaw, 'metal', true);
-  });
-
-  // 6 Czech Anti-Tank Steel Hedgehogs in No Man's Land
-  [
-    [-6.2, 14.8, 0.3],
-    [-3.2, 14.6, 0.9],
-    [3.6, 20.6, 0.5],
-    [-13.8, 25.5, 1.1],
-    [17.4, 29.8, 0.4],
-    [2.2, 43.2, 0.8],
-  ].forEach(([hx, hz, yaw]) => {
-    const baseY = minGroundInRadius(hx, hz, 0.65);
-    const cy = baseY + 0.52;
-    for (let beam = 0; beam < 3; beam++) {
-      const b = MeshBuilder.CreateBox(`hog_${warSeq++}`, { width: 0.12, height: 1.55, depth: 0.12 }, scene);
-      b.position.set(hx, cy, hz);
-      b.rotation.set(0.78, yaw + (beam * Math.PI * 2) / 3, 0.42);
-      b.computeWorldMatrix(true);
-      steelPropParts.push(b);
-    }
-    pushCollider(
-      {
-        minX: hx - 0.58,
-        maxX: hx + 0.58,
-        minY: baseY - 0.2,
-        maxY: baseY + 1.1,
-        minZ: hz - 0.58,
-        maxZ: hz + 0.58,
-      },
-      'metal'
-    );
-  });
-
-  // Military Wooden Ammo Crates & Mortar Shell Boxes
+  // Military Wooden Ammo Crates tucked strictly outside all trenches & walkways
   const crateStacks: Array<[number, number, number, number]> = [
-    [-9.4, -17.6, 0.22, 2],
-    [1.3, -15.6, -0.12, 2],
-    [-11.0, 2.8, 0.34, 2],
-    [12.6, 1.8, -0.28, 2],
     [7.4, 29.8, 0.45, 2],
-    [-5.4, 37.8, -0.18, 2],
-    [1.4, 20.3, 0.4, 1],
-    [-2.1, 22.7, -0.2, 1],
+    [-1.5, -20.6, 0.14, 2],
+    [2.8, 19.8, -0.22, 1],
   ];
   crateStacks.forEach(([cx, cz, yaw, levels]) => {
-    const baseY = getGroundHeight(cx, cz);
+    if (!isClearOfTrenches(cx, cz, 1.5)) return;
+    const baseY = minGroundInRadius(cx, cz, 0.55);
     pushOrientedBox(ammoCrateParts, 0.96, 0.46, 0.58, cx, baseY + 0.21, cz, yaw, 'wood', true);
     if (levels > 1) {
       pushOrientedBox(ammoCrateParts, 0.72, 0.38, 0.46, cx + 0.06, baseY + 0.62, cz - 0.04, yaw + 0.22, 'wood', true);
     }
   });
-
-  // Ribbed 55-Gallon Steel Fuel Drums
-  const drumPlacements: Array<[number, number, boolean]> = [
-    [-4.3, -17.3, false],
-    [-1.4, 1.1, false],
-    [8.2, -0.8, true],
-    [13.4, 25.4, false],
-    [-10.2, 21.6, true],
-    [-0.9, 34.2, false],
-    [10.2, 14.4, false],
-    [-2.8, 28.4, true],
-  ];
-  drumPlacements.forEach(([dx, dz, tipped]) => {
-    const gy = minGroundInRadius(dx, dz, 0.35);
-    const drum = MeshBuilder.CreateCylinder(`drum_${warSeq++}`, { diameter: 0.60, height: 0.92, tessellation: 12 }, scene);
-    if (tipped) {
-      drum.position.set(dx, gy + 0.29, dz);
-      drum.rotation.set(Math.PI * 0.5, dx * 0.5, 0);
-      drum.computeWorldMatrix(true);
-      armorParts.push(drum);
-      pushCollider(
-        { minX: dx - 0.46, maxX: dx + 0.46, minY: gy - 0.1, maxY: gy + 0.60, minZ: dz - 0.46, maxZ: dz + 0.46 },
-        'metal'
-      );
-    } else {
-      drum.position.set(dx, gy + 0.44, dz);
-      drum.computeWorldMatrix(true);
-      armorParts.push(drum);
-      pushCollider(
-        { minX: dx - 0.32, maxX: dx + 0.32, minY: gy - 0.1, maxY: gy + 0.90, minZ: dz - 0.32, maxZ: dz + 0.32 },
-        'metal'
-      );
-    }
-  });
-
-  // Wrecked Armored Field Artillery Gun + Carriage at (-2.2, 28.8)
-  {
-    const gx = -2.2;
-    const gz = 28.8;
-    const gy = minGroundInRadius(gx, gz, 1.3);
-    const gunYaw = 0.26;
-    pushOrientedBox(armorParts, 1.85, 1.15, 0.14, gx, gy + 0.72, gz, gunYaw, 'metal', true);
-    pushOrientedBox(armorParts, 0.46, 0.44, 1.55, gx, gy + 0.62, gz - 0.35, gunYaw, 'metal', true);
-    const barrel = MeshBuilder.CreateCylinder('artilleryBarrel', { diameterTop: 0.13, diameterBottom: 0.21, height: 3.1, tessellation: 10 }, scene);
-    barrel.position.set(gx + Math.sin(gunYaw) * 0.85, gy + 1.05, gz + Math.cos(gunYaw) * 0.85);
-    barrel.rotation.set(Math.PI * 0.5 - 0.18, gunYaw, 0);
-    barrel.computeWorldMatrix(true);
-    steelPropParts.push(barrel);
-    for (const side of [-0.98, 0.98]) {
-      const wheel = MeshBuilder.CreateCylinder(`gunWheel_${side}`, { diameter: 1.02, height: 0.18, tessellation: 14 }, scene);
-      wheel.position.set(gx + Math.cos(gunYaw) * side, gy + 0.50, gz - Math.sin(gunYaw) * side);
-      wheel.rotation.set(0, gunYaw, Math.PI * 0.5);
-      wheel.computeWorldMatrix(true);
-      steelPropParts.push(wheel);
-    }
-  }
-
-  // Half-Buried Wrecked Armored Scout Hull at (11.4, 14.8)
-  {
-    const vx = 11.4;
-    const vz = 14.8;
-    const vy = minGroundInRadius(vx, vz, 1.6);
-    const vyaw = -0.42;
-    pushOrientedBox(armorParts, 2.15, 0.88, 3.35, vx, vy + 0.36, vz, vyaw, 'metal', true);
-    pushOrientedBox(armorParts, 1.55, 0.44, 1.65, vx + 0.12, vy + 0.98, vz - 0.15, vyaw + 0.35, 'metal', true);
-  }
 
   const finalizeWarGroup = (parts: Mesh[], name: string, mat: PBRMaterial) => {
     if (parts.length === 0) return;
@@ -3336,6 +3232,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     outHit: DebrisHit
   ): boolean => {
     let bestT = maxDist;
+    let bestExitT: number | undefined;
+    let bestRadius: number | undefined;
     let hitFound = false;
     let hitNx = 0;
     let hitNy = 1;
@@ -3351,7 +3249,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const dz = dir.z;
     const minT = 0.0002;
 
-    // 1. Static AABB colliders (ruins, sandbags, bunker, tunnel walls/ceilings, crates, drums)
+    // 1. Static AABB colliders (ruins, bunker, tunnel walls/ceilings)
     for (let i = 0; i < colliders.length; i++) {
       const b = colliders[i];
       if (b.disabled) continue;
@@ -3413,6 +3311,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const tmax = Math.min(txMax, tyMax, tzMax);
       if (tmax >= Math.max(minT, tmin) && tmin >= minT && tmin < bestT) {
         bestT = tmin;
+        bestExitT = tmax;
+        bestRadius = undefined;
         hitFound = true;
         hitSurface = meta ? meta.surface : 'brick';
         hitTreeId = undefined;
@@ -3432,43 +3332,117 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
-    // 1b. Tapered vertical cylinder raycast for standing destructible trees + stumps
-    const xzDirSq = dx * dx + dz * dz;
-    if (xzDirSq > 1e-8) {
-      for (let i = 0; i < trees.length; i++) {
-        const tr = trees[i];
-        const baseY = tr.y - 0.15;
-        const topY = tr.fallState === 'standing' ? tr.y + tr.trunkHeight * 0.86 : tr.cutY;
-        const rx = ox - tr.x;
-        const rz = oz - tr.z;
-        const bDot = rx * dx + rz * dz;
-        const maxR = tr.baseRadius * 1.05;
-        const cBroad = rx * rx + rz * rz - maxR * maxR;
-        const disc = bDot * bDot - xzDirSq * cBroad;
-        if (disc < 0) continue;
-        const tRough = (-bDot - Math.sqrt(disc)) / xzDirSq;
-        if (tRough < minT || tRough >= bestT) continue;
-        const hitY = oy + dy * tRough;
-        if (hitY < baseY || hitY > topY) continue;
+    // 1b. Exact tilted, scaled tapered-cone raycast for standing destructible trees + stumps
+    for (let i = 0; i < trees.length; i++) {
+      const tr = trees[i];
+      const basePosY = tr.y + 0.1;
+      const rxW = ox - tr.x;
+      const ryW = oy - basePosY;
+      const rzW = oz - tr.z;
 
-        const frac = Math.max(0, Math.min(1, (hitY - baseY) / Math.max(1, tr.trunkHeight)));
-        const rAtY = tr.baseRadius * (1 - 0.68 * frac);
-        const cExact = rx * rx + rz * rz - rAtY * rAtY;
-        const discExact = bDot * bDot - xzDirSq * cExact;
-        const tFinal = discExact >= 0 ? (-bDot - Math.sqrt(discExact)) / xzDirSq : tRough;
-        if (tFinal >= minT && tFinal < bestT) {
-          bestT = tFinal;
-          hitFound = true;
-          hitSurface = 'tree';
-          hitTreeId = tr.id;
-          const hx = ox + dx * tFinal - tr.x;
-          const hz = oz + dz * tFinal - tr.z;
-          const nLen = Math.hypot(hx, hz) || 1;
-          hitNx = hx / nLen;
-          hitNy = 0.04;
-          hitNz = hz / nLen;
-        }
+      // Broad-phase horizontal distance check before transforming into tree space
+      const bDotW = rxW * dx + rzW * dz;
+      const maxR = tr.baseRadius * 1.45 + 0.35;
+      const xzSqW = dx * dx + dz * dz;
+      if (xzSqW > 1e-8) {
+        const tClosest = Math.max(0, -bDotW / xzSqW);
+        if (tClosest > bestT + maxR) continue;
+        const cx = rxW + dx * tClosest;
+        const cz = rzW + dz * tClosest;
+        if (cx * cx + cz * cz > maxR * maxR * 4) continue;
       }
+
+      // Transform origin & direction into exact archetype local space (unrotated, unscaled)
+      const invM = tr.invRotMatrix.m;
+      const invSW = 1 / tr.scaleW;
+      const invSH = 1 / tr.scaleH;
+      const lox = (rxW * invM[0] + ryW * invM[4] + rzW * invM[8]) * invSW;
+      const loy = (rxW * invM[1] + ryW * invM[5] + rzW * invM[9]) * invSH;
+      const loz = (rxW * invM[2] + ryW * invM[6] + rzW * invM[10]) * invSW;
+
+      const ldx = (dx * invM[0] + dy * invM[4] + dz * invM[8]) * invSW;
+      const ldy = (dx * invM[1] + dy * invM[5] + dz * invM[9]) * invSH;
+      const ldz = (dx * invM[2] + dy * invM[6] + dz * invM[10]) * invSW;
+
+      // Exact cone geometry matching buildDeadTreeArchetype (y from -0.8 to archHeight - 0.8)
+      const rBase = tr.archBaseRadius;
+      const mSlope = (-0.87 * rBase) / tr.archHeight;
+      const rAtZero = rBase + mSlope * 0.8;
+      const minLocalY = -0.85;
+      const maxLocalY =
+        tr.fallState === 'standing'
+          ? tr.archHeight - 0.8
+          : Math.min(tr.archHeight - 0.8, (tr.cutY - basePosY) * invSH);
+      if (maxLocalY <= minLocalY) continue;
+
+      const rLin = rAtZero + mSlope * loy;
+      const kSlope = mSlope * ldy;
+      const aCoef = ldx * ldx + ldz * ldz - kSlope * kSlope;
+      const bCoef = lox * ldx + loz * ldz - rLin * kSlope;
+      const cCoef = lox * lox + loz * loz - rLin * rLin;
+
+      let tEntry = -1;
+      let tExit = -1;
+      const isValidConeT = (tVal: number) => {
+        if (tVal < minT) return false;
+        const ly = loy + ldy * tVal;
+        return ly >= minLocalY && ly <= maxLocalY && rAtZero + mSlope * ly > 0.005;
+      };
+      if (Math.abs(aCoef) > 1e-8) {
+        const disc = bCoef * bCoef - aCoef * cCoef;
+        if (disc < 0) continue;
+        const sqrtDisc = Math.sqrt(disc);
+        const t1 = (-bCoef - sqrtDisc) / aCoef;
+        const t2 = (-bCoef + sqrtDisc) / aCoef;
+        const tLo = Math.min(t1, t2);
+        const tHi = Math.max(t1, t2);
+        if (isValidConeT(tLo)) {
+          tEntry = tLo;
+          tExit = isValidConeT(tHi) ? tHi : tLo + 0.18;
+        } else if (isValidConeT(tHi)) {
+          tEntry = tHi;
+          tExit = tHi + 0.18;
+        } else {
+          continue;
+        }
+      } else if (Math.abs(bCoef) > 1e-8) {
+        const tc = -cCoef / (2 * bCoef);
+        if (!isValidConeT(tc)) continue;
+        tEntry = tc;
+        tExit = tc + 0.16;
+      } else {
+        continue;
+      }
+
+      if (tEntry < minT || tEntry >= bestT) continue;
+      const hitLocalY = loy + ldy * tEntry;
+
+      // Local cone normal -> transform back via inverse-transpose scaling + rotMatrix
+      const hxL = lox + ldx * tEntry;
+      const hzL = loz + ldz * tEntry;
+      const rHitLocal = Math.max(0.01, rAtZero + mSlope * hitLocalY);
+      const lnx = (hxL / rHitLocal) * invSW;
+      const lny = -mSlope * invSH;
+      const lnz = (hzL / rHitLocal) * invSW;
+
+      const rotM = tr.rotMatrix.m;
+      let wnx = lnx * rotM[0] + lny * rotM[4] + lnz * rotM[8];
+      let wny = lnx * rotM[1] + lny * rotM[5] + lnz * rotM[9];
+      let wnz = lnx * rotM[2] + lny * rotM[6] + lnz * rotM[10];
+      const wnLen = Math.hypot(wnx, wny, wnz) || 1;
+      wnx /= wnLen;
+      wny /= wnLen;
+      wnz /= wnLen;
+
+      bestT = tEntry;
+      bestExitT = tExit > tEntry ? tExit : tEntry + rHitLocal * tr.scaleW * 2;
+      bestRadius = rHitLocal * tr.scaleW;
+      hitFound = true;
+      hitSurface = 'tree';
+      hitTreeId = tr.id;
+      hitNx = wnx;
+      hitNy = wny;
+      hitNz = wnz;
     }
 
     // 1c. Exact cylinder-segment raycast for fallen trench-bridge trees, crater logs & felled trees
@@ -3503,7 +3477,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const cCoef = wpx * wpx + wpy * wpy + wpz * wpz - cap.radius * cap.radius;
       const disc = bCoef * bCoef - a * cCoef;
       if (disc < 0) continue;
-      const tHit = (-bCoef - Math.sqrt(disc)) / a;
+      const sqrtDisc = Math.sqrt(disc);
+      const tHit = (-bCoef - sqrtDisc) / a;
+      const tExit = (-bCoef + sqrtDisc) / a;
       if (tHit < minT || tHit >= bestT) continue;
       const hitPx = ox + dx * tHit - cap.ax;
       const hitPy = oy + dy * tHit - cap.ay;
@@ -3512,6 +3488,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       if (axial < -0.05 || axial > uLen + 0.05) continue;
 
       bestT = tHit;
+      bestExitT = tExit;
+      bestRadius = cap.radius;
       hitFound = true;
       hitSurface = 'tree';
       hitTreeId = cap.treeId;
@@ -3524,7 +3502,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       hitNz = nZ / nL;
     }
 
-    // 2. Oriented duckboards, trench shoring posts, corrugated revetments, tunnel floor slabs & angled covers
+    // 2. Oriented trench shoring posts, corrugated revetments, sandbags, tunnel floor slabs & ammo crates
     for (let i = 0; i < debrisObbs.length; i++) {
       const ob = debrisObbs[i];
       const rx = ox - ob.cx;
@@ -3594,6 +3572,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const tmax = Math.min(txMax, tyMax, tzMax);
       if (tmax >= Math.max(minT, tmin) && tmin >= minT && tmin < bestT) {
         bestT = tmin;
+        bestExitT = tmax;
+        bestRadius = undefined;
         hitFound = true;
         hitSurface = ob.surface;
         hitTreeId = undefined;
@@ -3625,6 +3605,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           const hz = oz + dz * tPd - pd.z;
           if (hx * hx + hz * hz <= pd.rSq) {
             bestT = tPd;
+            bestExitT = undefined;
+            bestRadius = undefined;
             hitFound = true;
             hitNx = 0;
             hitNy = 1;
@@ -3674,6 +3656,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           }
           if (hi < bestT) {
             bestT = hi;
+            bestExitT = undefined;
+            // Check if grazing a thin mud trench berm lip (< 0.45m chord)
+            for (let probeStep = 0.06; probeStep <= 0.46; probeStep += 0.05) {
+              const pt = hi + probeStep;
+              const emx = ox + dx * pt;
+              const emy = oy + dy * pt;
+              const emz = oz + dz * pt;
+              if (emy > getGroundHeight(emx, emz) + 0.015) {
+                bestExitT = pt;
+                break;
+              }
+            }
+            bestRadius = undefined;
             hitFound = true;
             terrainHit = true;
             hitSurface = 'mud';
@@ -3707,6 +3702,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         const sz = oz + dz * tSkirt;
         if (Math.abs(sx) > TERRAIN_HALF || Math.abs(sz) > TERRAIN_HALF) {
           bestT = tSkirt;
+          bestExitT = undefined;
+          bestRadius = undefined;
           hitFound = true;
           hitNx = 0;
           hitNy = 1;
@@ -3722,6 +3719,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     outHit.normal.set(hitNx, hitNy, hitNz);
     outHit.surface = hitSurface;
     outHit.treeId = hitTreeId;
+    outHit.exitDist = bestExitT;
+    outHit.hitRadius = bestRadius;
     return true;
   };
 
@@ -3789,8 +3788,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     if (!tr.woundsGroup) {
       const wg = new TransformNode(`treeWounds_${tr.id}`, scene);
       wg.position.set(tr.x, tr.y + 0.1, tr.z);
-      wg.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
-      wg.rotationQuaternion = Quaternion.FromEulerAngles(tr.rotX, tr.rotY, tr.rotZ);
+      wg.rotationQuaternion = Quaternion.RotationYawPitchRoll(tr.rotY, tr.rotX, tr.rotZ);
       tr.woundsGroup = wg;
     }
     return tr.woundsGroup;
@@ -3945,8 +3943,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       if (!tr.upperWoundsGroup) {
         const uw = new TransformNode(`treeUpWounds_${tr.id}`, scene);
         uw.position.set(tr.x, tr.y + 0.1, tr.z);
-        uw.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
-        uw.rotationQuaternion = Quaternion.FromEulerAngles(tr.rotX, tr.rotY, tr.rotZ);
+        uw.rotationQuaternion = Quaternion.RotationYawPitchRoll(tr.rotY, tr.rotX, tr.rotZ);
         tr.upperWoundsGroup = uw;
       }
       tr.upperWoundsGroup.computeWorldMatrix(true);
@@ -4052,11 +4049,25 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             tr.shudderAmp *= Math.exp(-9.5 * clampedDt);
             const sway = Math.sin(tr.shudderPhase) * tr.shudderAmp;
             tr.standingMesh.unfreezeWorldMatrix();
-            tr.standingMesh.rotation.set(tr.rotX + sway, tr.rotY, tr.rotZ + sway * 0.7);
+            const sx = tr.rotX + sway;
+            const sz = tr.rotZ + sway * 0.7;
+            tr.standingMesh.rotation.set(sx, tr.rotY, sz);
+            if (tr.woundsGroup?.rotationQuaternion) {
+              Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.woundsGroup.rotationQuaternion);
+            }
+            if (tr.upperWoundsGroup?.rotationQuaternion) {
+              Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.upperWoundsGroup.rotationQuaternion);
+            }
             if (tr.shudderAmp <= 0.0005) {
               tr.shudderAmp = 0;
               tr.standingMesh.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
               tr.standingMesh.freezeWorldMatrix();
+              if (tr.woundsGroup?.rotationQuaternion) {
+                Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.woundsGroup.rotationQuaternion);
+              }
+              if (tr.upperWoundsGroup?.rotationQuaternion) {
+                Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.upperWoundsGroup.rotationQuaternion);
+              }
             }
           }
           continue;
