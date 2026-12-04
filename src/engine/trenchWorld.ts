@@ -32,10 +32,26 @@ export interface ColliderBox {
   maxZ: number;
 }
 
+export type DebrisSurfaceKind = 'mud' | 'wood' | 'metal' | 'brick';
+
+export interface DebrisHit {
+  dist: number;
+  normal: Vector3;
+  surface: DebrisSurfaceKind;
+}
+
+export interface DebrisFloorSample {
+  y: number;
+  normal: Vector3;
+  surface: DebrisSurfaceKind;
+}
+
 export interface TrenchWorld {
   colliders: ColliderBox[];
   getGroundHeight: (x: number, z: number) => number;
   raycast: (origin: Vector3, dir: Vector3, maxDist: number) => number | null;
+  raycastSurface: (origin: Vector3, dir: Vector3, maxDist: number, outHit: DebrisHit) => boolean;
+  getFloorSurface: (x: number, z: number, refY: number, outFloor: DebrisFloorSample) => void;
   isOnDuckboard: (x: number, z: number) => boolean;
   getTunnelDarkness: (x: number, z: number, y?: number) => number;
   setOutdoorLightsExcluded: (meshes: AbstractMesh[], excluded: boolean) => void;
@@ -442,8 +458,30 @@ function buildBarbedWireUnit(
   return merged;
 }
 
+interface OrientedDebrisBox {
+  cx: number;
+  cy: number;
+  cz: number;
+  halfW: number;
+  halfH: number;
+  halfD: number;
+  nx: number;
+  nz: number;
+  dirX: number;
+  dirZ: number;
+  surface: DebrisSurfaceKind;
+  isDuckboard?: boolean;
+  pitch?: number;
+}
+
 export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const colliders: ColliderBox[] = [];
+  const colliderMeta: Array<{ surface: DebrisSurfaceKind; skipDebris?: boolean }> = [];
+  const debrisObbs: OrientedDebrisBox[] = [];
+  const pushCollider = (box: ColliderBox, surface: DebrisSurfaceKind, skipDebris = false) => {
+    colliders.push(box);
+    colliderMeta.push({ surface, skipDebris });
+  };
   const disposableNodes: Mesh[] = [];
   const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
   let baseBunkerIntensity = 5;
@@ -855,10 +893,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   dryGrassMat.backFaceCulling = false;
 
   // Perimeter Boundary Barriers
-  colliders.push({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: 52, maxZ: 58 });
-  colliders.push({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: -46 });
-  colliders.push({ minX: 48, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: 56 });
-  colliders.push({ minX: -54, maxX: -48, minY: -5, maxY: 10, minZ: -52, maxZ: 56 });
+  pushCollider({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: 52, maxZ: 58 }, 'mud');
+  pushCollider({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: -46 }, 'mud');
+  pushCollider({ minX: 48, maxX: 54, minY: -5, maxY: 10, minZ: -52, maxZ: 56 }, 'mud');
+  pushCollider({ minX: -54, maxX: -48, minY: -5, maxY: 10, minZ: -52, maxZ: 56 }, 'mud');
 
   const addSolidBox = (
     name: string,
@@ -874,14 +912,25 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ): Mesh => {
     const box = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
     box.position.set(x, yCenter, z);
-    colliders.push({
-      minX: x - w / 2,
-      maxX: x + w / 2,
-      minY: yCenter - h / 2,
-      maxY: yCenter + h / 2,
-      minZ: z - d / 2,
-      maxZ: z + d / 2,
-    });
+    const surf: DebrisSurfaceKind =
+      mat === brickMat
+        ? 'brick'
+        : mat === woodMat
+          ? 'wood'
+          : mat === corrugatedMat || mat === rustySteelMat
+            ? 'metal'
+            : 'mud';
+    pushCollider(
+      {
+        minX: x - w / 2,
+        maxX: x + w / 2,
+        minY: yCenter - h / 2,
+        maxY: yCenter + h / 2,
+        minZ: z - d / 2,
+        maxZ: z + d / 2,
+      },
+      surf
+    );
     if (mergeCollector) {
       box.computeWorldMatrix(true);
       mergeCollector.push(box);
@@ -977,15 +1026,32 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
       // Anchor duckboard plank flush to floor so trench path stays completely flat & unobstructed
       if (Math.abs(hFront - hBack) < 0.22) {
+        const plankY = Math.min(hCenter, hFront, hBack) + 0.018;
+        const plankPitch = Math.atan2(hBack - hFront, 1.1);
         const plank = MeshBuilder.CreateBox(
           `db_${dbIdx++}`,
           { width: 0.92, height: 0.05, depth: 1.36 },
           scene
         );
-        plank.position.set(px, Math.min(hCenter, hFront, hBack) + 0.018, pz);
-        plank.rotation.set(Math.atan2(hBack - hFront, 1.1), angle, 0);
+        plank.position.set(px, plankY, pz);
+        plank.rotation.set(plankPitch, angle, 0);
         plank.computeWorldMatrix(true);
         duckboardParts.push(plank);
+        debrisObbs.push({
+          cx: px,
+          cy: plankY,
+          cz: pz,
+          halfW: 0.46,
+          halfH: 0.025,
+          halfD: 0.68,
+          nx: dirZ,
+          nz: -dirX,
+          dirX,
+          dirZ,
+          surface: 'wood',
+          isDuckboard: true,
+          pitch: plankPitch,
+        });
       }
 
       // Place wall posts + corrugated revetment flush OUTSIDE walkway width
@@ -1004,6 +1070,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           postL.rotation.y = angle;
           postL.computeWorldMatrix(true);
           postParts.push(postL);
+          debrisObbs.push({
+            cx: lx,
+            cy: ly + 0.34,
+            cz: lz,
+            halfW: 0.065,
+            halfH: 0.975,
+            halfD: 0.065,
+            nx: dirZ,
+            nz: -dirX,
+            dirX,
+            dirZ,
+            surface: 'wood',
+          });
         }
         if (i % 3 === 1) {
           const revL = MeshBuilder.CreateBox(
@@ -1015,6 +1094,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           revL.rotation.y = angle;
           revL.computeWorldMatrix(true);
           revetmentParts.push(revL);
+          debrisObbs.push({
+            cx: lx + nx * 0.04,
+            cy: hCenter + 0.62,
+            cz: lz + nz * 0.04,
+            halfW: 0.03,
+            halfH: 0.725,
+            halfD: 0.725,
+            nx: dirZ,
+            nz: -dirX,
+            dirX,
+            dirZ,
+            surface: 'metal',
+          });
         }
       }
 
@@ -1032,6 +1124,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           postR.rotation.y = angle;
           postR.computeWorldMatrix(true);
           postParts.push(postR);
+          debrisObbs.push({
+            cx: rx,
+            cy: ry + 0.34,
+            cz: rz,
+            halfW: 0.065,
+            halfH: 0.975,
+            halfD: 0.065,
+            nx: dirZ,
+            nz: -dirX,
+            dirX,
+            dirZ,
+            surface: 'wood',
+          });
         }
         if (i % 3 === 2) {
           const revR = MeshBuilder.CreateBox(
@@ -1043,6 +1148,19 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           revR.rotation.y = angle;
           revR.computeWorldMatrix(true);
           revetmentParts.push(revR);
+          debrisObbs.push({
+            cx: rx - nx * 0.04,
+            cy: hCenter + 0.62,
+            cz: rz - nz * 0.04,
+            halfW: 0.03,
+            halfH: 0.725,
+            halfD: 0.725,
+            nx: dirZ,
+            nz: -dirX,
+            dirX,
+            dirZ,
+            surface: 'metal',
+          });
         }
       }
     }
@@ -1154,15 +1272,26 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const tunnelOutdoorWoodParts: Mesh[] = [];
   let tunSeq = 0;
 
-  const addTunnelColliderOnly = (w: number, h: number, d: number, x: number, yCenter: number, z: number) => {
-    colliders.push({
-      minX: x - w / 2,
-      maxX: x + w / 2,
-      minY: yCenter - h / 2,
-      maxY: yCenter + h / 2,
-      minZ: z - d / 2,
-      maxZ: z + d / 2,
-    });
+  const addTunnelColliderOnly = (
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    yCenter: number,
+    z: number,
+    surface: DebrisSurfaceKind = 'wood'
+  ) => {
+    pushCollider(
+      {
+        minX: x - w / 2,
+        maxX: x + w / 2,
+        minY: yCenter - h / 2,
+        maxY: yCenter + h / 2,
+        minZ: z - d / 2,
+        maxZ: z + d / 2,
+      },
+      surface
+    );
   };
 
   const pushPart = (
@@ -1180,7 +1309,22 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     b.computeWorldMatrix(true);
     collector.push(b);
     if (withCollider) {
-      addTunnelColliderOnly(w, h, d, x, yCenter, z);
+      addTunnelColliderOnly(w, h, d, x, yCenter, z, collector === tunnelIronParts ? 'metal' : 'wood');
+    } else if (collector === tunnelDirtParts) {
+      debrisObbs.push({
+        cx: x,
+        cy: yCenter,
+        cz: z,
+        halfW: w * 0.5,
+        halfH: h * 0.5,
+        halfD: d * 0.5,
+        nx: 1,
+        nz: 0,
+        dirX: 0,
+        dirZ: 1,
+        surface: 'mud',
+        isDuckboard: true,
+      });
     }
   };
 
@@ -1337,14 +1481,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         sandbagParts.push(bag);
       }
     }
-    colliders.push({
-      minX: cl.x - 1.1,
-      maxX: cl.x + 1.1,
-      minY: baseY - 0.3,
-      maxY: baseY + cl.rows * 0.21 + 0.1,
-      minZ: cl.z - 0.45,
-      maxZ: cl.z + 0.45,
-    });
+    pushCollider(
+      {
+        minX: cl.x - 1.1,
+        maxX: cl.x + 1.1,
+        minY: baseY - 0.3,
+        maxY: baseY + cl.rows * 0.21 + 0.1,
+        minZ: cl.z - 0.45,
+        maxZ: cl.z + 0.45,
+      },
+      'mud'
+    );
   });
   if (sandbagParts.length > 0) {
     const sandbagsMerged = Mesh.MergeMeshes(sandbagParts, true, true, undefined, false, false)!;
@@ -1561,14 +1708,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       shadowGen.addShadowCaster(tree, false);
     }
 
-    colliders.push({
-      minX: tx - 0.24 * scaleW,
-      maxX: tx + 0.24 * scaleW,
-      minY: ty - 0.5,
-      maxY: ty + 4.0,
-      minZ: tz - 0.24 * scaleW,
-      maxZ: tz + 0.24 * scaleW,
-    });
+    pushCollider(
+      {
+        minX: tx - 0.24 * scaleW,
+        maxX: tx + 0.24 * scaleW,
+        minY: ty - 0.5,
+        maxY: ty + 4.0,
+        minZ: tz - 0.24 * scaleW,
+        maxZ: tz + 0.24 * scaleW,
+      },
+      'wood'
+    );
     placedTrees++;
   }
 
@@ -1644,14 +1794,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     wInst.freezeWorldMatrix();
     shadowGen.addShadowCaster(wInst, false);
 
-    colliders.push({
-      minX: wp.x - 0.78,
-      maxX: wp.x + 0.78,
-      minY: wy - 0.3,
-      maxY: wy + 0.88,
-      minZ: wp.z - 0.48,
-      maxZ: wp.z + 0.48,
-    });
+    pushCollider(
+      {
+        minX: wp.x - 0.78,
+        maxX: wp.x + 0.78,
+        minY: wy - 0.3,
+        maxY: wy + 0.88,
+        minZ: wp.z - 0.48,
+        maxZ: wp.z + 0.48,
+      },
+      'metal',
+      true
+    );
   });
 
   // 13. Subtle Drifting Ash & Dust Motes
@@ -1928,6 +2082,329 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return hitFound ? bestT : null;
   };
 
+  const raycastSurface = (
+    origin: Vector3,
+    dir: Vector3,
+    maxDist: number,
+    outHit: DebrisHit
+  ): boolean => {
+    let bestT = maxDist;
+    let hitFound = false;
+    let hitNx = 0;
+    let hitNy = 1;
+    let hitNz = 0;
+    let hitSurface: DebrisSurfaceKind = 'mud';
+
+    const ox = origin.x;
+    const oy = origin.y;
+    const oz = origin.z;
+    const dx = dir.x;
+    const dy = dir.y;
+    const dz = dir.z;
+    const minT = 0.0002;
+
+    // 1. Static AABB colliders (ruins, sandbags, bunker, tunnel walls/ceilings, trees)
+    for (let i = 0; i < colliders.length; i++) {
+      const meta = colliderMeta[i];
+      if (meta?.skipDebris) continue;
+      const b = colliders[i];
+
+      let txMin: number;
+      let txMax: number;
+      if (Math.abs(dx) < 1e-8) {
+        if (ox < b.minX || ox > b.maxX) continue;
+        txMin = -1e9;
+        txMax = 1e9;
+      } else {
+        const inv = 1 / dx;
+        const a = (b.minX - ox) * inv;
+        const b2 = (b.maxX - ox) * inv;
+        txMin = a < b2 ? a : b2;
+        txMax = a > b2 ? a : b2;
+      }
+
+      let tyMin: number;
+      let tyMax: number;
+      if (Math.abs(dy) < 1e-8) {
+        if (oy < b.minY || oy > b.maxY) continue;
+        tyMin = -1e9;
+        tyMax = 1e9;
+      } else {
+        const inv = 1 / dy;
+        const a = (b.minY - oy) * inv;
+        const b2 = (b.maxY - oy) * inv;
+        tyMin = a < b2 ? a : b2;
+        tyMax = a > b2 ? a : b2;
+      }
+
+      let tzMin: number;
+      let tzMax: number;
+      if (Math.abs(dz) < 1e-8) {
+        if (oz < b.minZ || oz > b.maxZ) continue;
+        tzMin = -1e9;
+        tzMax = 1e9;
+      } else {
+        const inv = 1 / dz;
+        const a = (b.minZ - oz) * inv;
+        const b2 = (b.maxZ - oz) * inv;
+        tzMin = a < b2 ? a : b2;
+        tzMax = a > b2 ? a : b2;
+      }
+
+      let tmin = txMin;
+      let hitAxis = 0;
+      if (tyMin > tmin) {
+        tmin = tyMin;
+        hitAxis = 1;
+      }
+      if (tzMin > tmin) {
+        tmin = tzMin;
+        hitAxis = 2;
+      }
+      const tmax = Math.min(txMax, tyMax, tzMax);
+      if (tmax >= Math.max(minT, tmin) && tmin >= minT && tmin < bestT) {
+        bestT = tmin;
+        hitFound = true;
+        hitSurface = meta ? meta.surface : 'brick';
+        if (hitAxis === 0) {
+          hitNx = dx >= 0 ? -1 : 1;
+          hitNy = 0;
+          hitNz = 0;
+        } else if (hitAxis === 1) {
+          hitNx = 0;
+          hitNy = dy >= 0 ? -1 : 1;
+          hitNz = 0;
+        } else {
+          hitNx = 0;
+          hitNy = 0;
+          hitNz = dz >= 0 ? -1 : 1;
+        }
+      }
+    }
+
+    // 2. Oriented duckboards, trench shoring posts, corrugated revetments & tunnel floor slabs
+    for (let i = 0; i < debrisObbs.length; i++) {
+      const ob = debrisObbs[i];
+      const rx = ox - ob.cx;
+      const rz = oz - ob.cz;
+      const boundR = ob.halfW + ob.halfD + bestT + 0.15;
+      if (rx * rx + rz * rz > boundR * boundR) continue;
+
+      const lx = rx * ob.nx + rz * ob.nz;
+      const ly = oy - ob.cy;
+      const lz = rx * ob.dirX + rz * ob.dirZ;
+      const ldx = dx * ob.nx + dz * ob.nz;
+      const ldy = dy;
+      const ldz = dx * ob.dirX + dz * ob.dirZ;
+
+      let txMin: number;
+      let txMax: number;
+      if (Math.abs(ldx) < 1e-8) {
+        if (lx < -ob.halfW || lx > ob.halfW) continue;
+        txMin = -1e9;
+        txMax = 1e9;
+      } else {
+        const inv = 1 / ldx;
+        const a = (-ob.halfW - lx) * inv;
+        const b2 = (ob.halfW - lx) * inv;
+        txMin = a < b2 ? a : b2;
+        txMax = a > b2 ? a : b2;
+      }
+
+      let tyMin: number;
+      let tyMax: number;
+      if (Math.abs(ldy) < 1e-8) {
+        if (ly < -ob.halfH || ly > ob.halfH) continue;
+        tyMin = -1e9;
+        tyMax = 1e9;
+      } else {
+        const inv = 1 / ldy;
+        const a = (-ob.halfH - ly) * inv;
+        const b2 = (ob.halfH - ly) * inv;
+        tyMin = a < b2 ? a : b2;
+        tyMax = a > b2 ? a : b2;
+      }
+
+      let tzMin: number;
+      let tzMax: number;
+      if (Math.abs(ldz) < 1e-8) {
+        if (lz < -ob.halfD || lz > ob.halfD) continue;
+        tzMin = -1e9;
+        tzMax = 1e9;
+      } else {
+        const inv = 1 / ldz;
+        const a = (-ob.halfD - lz) * inv;
+        const b2 = (ob.halfD - lz) * inv;
+        tzMin = a < b2 ? a : b2;
+        tzMax = a > b2 ? a : b2;
+      }
+
+      let tmin = txMin;
+      let hitAxis = 0;
+      if (tyMin > tmin) {
+        tmin = tyMin;
+        hitAxis = 1;
+      }
+      if (tzMin > tmin) {
+        tmin = tzMin;
+        hitAxis = 2;
+      }
+      const tmax = Math.min(txMax, tyMax, tzMax);
+      if (tmax >= Math.max(minT, tmin) && tmin >= minT && tmin < bestT) {
+        bestT = tmin;
+        hitFound = true;
+        hitSurface = ob.surface;
+        if (hitAxis === 0) {
+          const lnx = ldx >= 0 ? -1 : 1;
+          hitNx = lnx * ob.nx;
+          hitNy = 0;
+          hitNz = lnx * ob.nz;
+        } else if (hitAxis === 1) {
+          hitNx = 0;
+          hitNy = ldy >= 0 ? -1 : 1;
+          hitNz = 0;
+        } else {
+          const lnz = ldz >= 0 ? -1 : 1;
+          hitNx = lnz * ob.dirX;
+          hitNy = 0;
+          hitNz = lnz * ob.dirZ;
+        }
+      }
+    }
+
+    // 3. Fine heightfield march (trench mud walls, craters, berms, trench floor)
+    let t = 0.001;
+    let prevT = 0.0;
+    while (t < bestT) {
+      const px = ox + dx * t;
+      const py = oy + dy * t;
+      const pz = oz + dz * t;
+      if (py > 1.8 && dy >= 0) break;
+
+      if (Math.abs(px) > TERRAIN_HALF || Math.abs(pz) > TERRAIN_HALF) {
+        if (dy < -1e-4) {
+          const tSkirt = (-0.05 - oy) / dy;
+          if (tSkirt >= prevT && tSkirt < bestT) {
+            bestT = tSkirt;
+            hitFound = true;
+            hitNx = 0;
+            hitNy = 1;
+            hitNz = 0;
+            hitSurface = 'mud';
+            break;
+          }
+        }
+        prevT = t;
+        t += 0.5;
+        continue;
+      }
+
+      const gy = getGroundHeight(px, pz);
+      const diff = py - gy;
+      if (diff <= 0) {
+        let lo = prevT;
+        let hi = t;
+        for (let iter = 0; iter < 6; iter++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = ox + dx * mid;
+          const mz = oz + dz * mid;
+          if (oy + dy * mid <= getGroundHeight(mx, mz)) {
+            hi = mid;
+          } else {
+            lo = mid;
+          }
+        }
+        if (hi < bestT) {
+          bestT = hi;
+          hitFound = true;
+          hitSurface = 'mud';
+          const hx = ox + dx * hi;
+          const hz = oz + dz * hi;
+          const eps = 0.08;
+          const hL = getGroundHeight(hx - eps, hz);
+          const hR = getGroundHeight(hx + eps, hz);
+          const hB = getGroundHeight(hx, hz - eps);
+          const hF = getGroundHeight(hx, hz + eps);
+          const gnx = hL - hR;
+          const gny = eps * 2;
+          const gnz = hB - hF;
+          const invL = 1 / Math.hypot(gnx, gny, gnz);
+          hitNx = gnx * invL;
+          hitNy = gny * invL;
+          hitNz = gnz * invL;
+        }
+        break;
+      }
+      prevT = t;
+      t += Math.max(0.025, Math.min(0.28, diff * 0.45));
+    }
+
+    if (!hitFound) return false;
+    outHit.dist = bestT;
+    outHit.normal.set(hitNx, hitNy, hitNz);
+    outHit.surface = hitSurface;
+    return true;
+  };
+
+  const getFloorSurface = (x: number, z: number, refY: number, outFloor: DebrisFloorSample): void => {
+    let bestY = getGroundHeight(x, z);
+    const eps = 0.10;
+    const hL = getGroundHeight(x - eps, z);
+    const hR = getGroundHeight(x + eps, z);
+    const hB = getGroundHeight(x, z - eps);
+    const hF = getGroundHeight(x, z + eps);
+    const gnx = hL - hR;
+    const gny = eps * 2;
+    const gnz = hB - hF;
+    const invL = 1 / Math.hypot(gnx, gny, gnz);
+    let bestNx = gnx * invL;
+    let bestNy = gny * invL;
+    let bestNz = gnz * invL;
+    let bestSurf: DebrisSurfaceKind = 'mud';
+
+    for (let i = 0; i < colliders.length; i++) {
+      const meta = colliderMeta[i];
+      if (meta?.skipDebris) continue;
+      const b = colliders[i];
+      if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) {
+        if (b.maxY <= refY + 0.16 && b.maxY > bestY) {
+          bestY = b.maxY;
+          bestNx = 0;
+          bestNy = 1;
+          bestNz = 0;
+          bestSurf = meta ? meta.surface : 'brick';
+        }
+      }
+    }
+
+    for (let i = 0; i < debrisObbs.length; i++) {
+      const ob = debrisObbs[i];
+      if (!ob.isDuckboard) continue;
+      const rx = x - ob.cx;
+      const rz = z - ob.cz;
+      if (rx * rx + rz * rz > (ob.halfW + ob.halfD + 0.05) ** 2) continue;
+      const lx = rx * ob.nx + rz * ob.nz;
+      const lz = rx * ob.dirX + rz * ob.dirZ;
+      if (Math.abs(lx) <= ob.halfW && Math.abs(lz) <= ob.halfD) {
+        const pitch = ob.pitch ?? 0;
+        const topY = ob.cy + ob.halfH - lz * Math.sin(pitch);
+        if (topY <= refY + 0.16 && topY > bestY) {
+          bestY = topY;
+          const sinP = Math.sin(pitch);
+          const cosP = Math.cos(pitch);
+          bestNx = ob.dirX * sinP;
+          bestNy = cosP;
+          bestNz = ob.dirZ * sinP;
+          bestSurf = ob.surface;
+        }
+      }
+    }
+
+    outFloor.y = bestY;
+    outFloor.normal.set(bestNx, bestNy, bestNz);
+    outFloor.surface = bestSurf;
+  };
+
   const getTunnelDarkness = (x: number, z: number, y?: number): number => {
     if (y !== undefined && y > -0.75) return 0;
     // Deep pitch-black dogleg & central chamber
@@ -1945,6 +2422,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     colliders,
     getGroundHeight,
     raycast,
+    raycastSurface,
+    getFloorSurface,
     isOnDuckboard,
     getTunnelDarkness,
     setOutdoorLightsExcluded,

@@ -49,6 +49,7 @@ export interface PlayerBodyState {
   isAiming: boolean;
   flashlightOn: boolean;
   isDead: boolean;
+  suppression: number;
 }
 
 export interface PlayerControllerHandle {
@@ -1200,6 +1201,7 @@ export function createPlayerController(
         isAiming: !isDead && pointerLocked && (mouseAimHeld || virtualAimToggled),
         flashlightOn,
         isDead,
+        suppression,
       };
     },
     dispose() {

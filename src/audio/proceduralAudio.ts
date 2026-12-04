@@ -42,6 +42,7 @@ export class ProceduralAudio {
   private windSource: AudioBufferSourceNode | null = null;
   private enabled = true;
   private artilleryTimer: number | null = null;
+  private lastShellSoundMs = 0;
 
   constructor() {
     this.prefetchSample('glock');
@@ -766,6 +767,65 @@ export class ProceduralAudio {
     gain.connect(this.ctx.destination);
     osc.start(now);
     osc.stop(now + 0.02);
+  }
+
+  public playShellCasingBounce(
+    surface: 'mud' | 'wood' | 'metal' | 'brick',
+    impactSpeed: number,
+    distanceM = 0
+  ): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (distanceM > 10 || impactSpeed < 0.4) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastShellSoundMs < 24) return;
+    this.lastShellSoundMs = nowMs;
+
+    const now = this.ctx.currentTime;
+    const atten = 1.0 / (1.0 + distanceM * 0.45);
+    const speedAmp = Math.min(1.0, Math.max(0.2, (impactSpeed - 0.3) / 2.6));
+    const amp = atten * speedAmp;
+
+    if (surface === 'mud') {
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1600 + Math.random() * 600, now);
+      bp.Q.setValueAtTime(1.8, now);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.001, now);
+      ng.gain.linearRampToValueAtTime(0.024 * amp, now + 0.002);
+      ng.gain.exponentialRampToValueAtTime(0.0005, now + 0.028);
+      n.connect(bp);
+      bp.connect(ng);
+      ng.connect(this.ctx.destination);
+      n.start(now, Math.random() * 0.5, 0.035);
+      return;
+    }
+
+    const baseFreq =
+      surface === 'metal'
+        ? 4400 + Math.random() * 900
+        : surface === 'brick'
+          ? 3700 + Math.random() * 850
+          : 2550 + Math.random() * 650;
+    const ringDur = surface === 'metal' ? 0.085 : surface === 'brick' ? 0.068 : 0.045;
+    const ringGainPeak = (surface === 'metal' ? 0.055 : surface === 'brick' ? 0.042 : 0.034) * amp;
+
+    [1.0, 1.47].forEach((mult, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq * mult, now);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(idx === 0 ? ringGainPeak : ringGainPeak * 0.55, now + 0.0015);
+      g.gain.exponentialRampToValueAtTime(0.0004, now + (idx === 0 ? ringDur : ringDur * 0.65));
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + ringDur + 0.01);
+    });
   }
 
   public playBulletCrack(): void {
