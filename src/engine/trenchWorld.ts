@@ -18,6 +18,7 @@ import {
   RenderTargetTexture,
   Scene,
   ShadowGenerator,
+  SpotLight,
   StandardMaterial,
   Texture,
   Vector3,
@@ -654,7 +655,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   // 1. Lighting Rig + Procedural Overcast IBL Environment for realistic soldier PBR shading
   const hemiLight = new HemisphericLight('hemiFill', new Vector3(0.05, 1, -0.15), scene);
+  hemiLight.renderPriority = 100;
   const sunLight = new DirectionalLight('sunKey', new Vector3(-0.52, -0.76, 0.36).normalize(), scene);
+  sunLight.renderPriority = 95;
   sunLight.position = new Vector3(34, 58, -26);
 
   const envSize = 8;
@@ -1465,6 +1468,37 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   bunkerLight.diffuse = new Color3(1.0, 0.70, 0.34);
   bunkerLight.range = 14;
   bunkerLight.intensity = 5;
+  bunkerLight.renderPriority = 60;
+
+  // Natural daylight spill lights shining through both open tunnel portals (fade smoothly before inner doglegs)
+  const northPortalLight = new SpotLight(
+    'northPortalDaylight',
+    new Vector3(6.5, -0.74, -1.05),
+    new Vector3(0, -0.32, -0.95).normalize(),
+    1.95,
+    1.25,
+    scene
+  );
+  northPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
+  northPortalLight.specular = new Color3(0.65, 0.68, 0.72);
+  northPortalLight.range = 6.2;
+  northPortalLight.intensity = 18;
+  northPortalLight.renderPriority = 50;
+
+  const southPortalLight = new SpotLight(
+    'southPortalDaylight',
+    new Vector3(6.5, -0.74, -17.15),
+    new Vector3(0, -0.32, 0.95).normalize(),
+    1.95,
+    1.25,
+    scene
+  );
+  southPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
+  southPortalLight.specular = new Color3(0.65, 0.68, 0.72);
+  southPortalLight.range = 6.2;
+  southPortalLight.intensity = 18;
+  southPortalLight.renderPriority = 50;
+  scene.sortLightsByPriority();
 
   // 6b. Pitch-Black Crouch-Only Underground Trench (Sealed Blackout Interior + Exterior Earth Mound)
   const tunnelDirtMat = new PBRMaterial('tunnelDirtMat', scene);
@@ -1512,6 +1546,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         if (si >= 0) sunLight.excludedMeshes.splice(si, 1);
         const bi = bunkerLight.excludedMeshes.indexOf(m);
         if (bi >= 0) bunkerLight.excludedMeshes.splice(bi, 1);
+        // Rebuild mesh light list in priority order so hemiLight & sunLight return to slots 0..1
+        (m as unknown as { _resyncLightSources?: () => void })._resyncLightSources?.();
       }
     }
   };
@@ -1521,6 +1557,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const tunnelIronParts: Mesh[] = [];
   const tunnelOutdoorSandParts: Mesh[] = [];
   const tunnelOutdoorWoodParts: Mesh[] = [];
+  const tunnelOutdoorIronParts: Mesh[] = [];
   let tunSeq = 0;
 
   const addTunnelColliderOnly = (
@@ -1591,12 +1628,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   pushPart(tunnelIronParts, 0.36, 1.74, 3.41, 5.48, -1.48, -14.945, true); // South Branch West
   pushPart(tunnelIronParts, 0.36, 1.74, 5.45, 7.52, -1.48, -13.925, true); // South Branch East
 
-  // Blackout mud floor slabs (visual cap just above terrain -2.15m so fog/hemi never lights the floor)
-  pushPart(tunnelDirtParts, 1.88, 0.04, 3.90, 6.50, -2.155, -4.15, false);
+  // Deep blackout mud floor slabs (starts past doorway ramp so portal ramps receive real outdoor light & shadows)
+  pushPart(tunnelDirtParts, 1.88, 0.04, 3.50, 6.50, -2.155, -4.35, false);
   pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -5.80, false);
   pushPart(tunnelDirtParts, 1.88, 0.04, 8.20, 3.60, -2.155, -9.10, false);
   pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -12.40, false);
-  pushPart(tunnelDirtParts, 1.88, 0.04, 3.90, 6.50, -2.155, -13.95, false);
+  pushPart(tunnelDirtParts, 1.88, 0.04, 3.50, 6.50, -2.155, -13.75, false);
 
   // Dark timber shoring ribs & low plank ceiling (minY = -0.72 -> 1.43m crouch-only headroom)
   pushPart(tunnelWoodParts, 2.75, 0.14, 4.50, 6.50, -0.65, -4.90, false);
@@ -1616,15 +1653,15 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   addTunnelColliderOnly(2.60, 0.76, 0.55, 6.50, -0.20, -15.825); // South Portal Lintel 2 (minY=-0.58)
   addTunnelColliderOnly(2.60, 0.70, 0.55, 6.50, -0.09, -16.375); // South Portal Lintel 1 (minY=-0.44)
 
-  // Blackout portal ceiling steps & side cheek fillers (unlit interior underside on the entry ramps)
-  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -1.85, false);
+  // Portal ceiling steps & side cheek fillers (outer lip lit by daylight, inner step shaded into tunnel)
+  pushPart(tunnelOutdoorWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -1.85, false);
   pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -2.40, false);
-  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -16.35, false);
+  pushPart(tunnelOutdoorWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -16.35, false);
   pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -15.80, false);
-  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -2.00, true);
-  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -2.00, true);
-  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -16.20, true);
-  pushPart(tunnelIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -16.20, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -2.00, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -2.00, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -16.20, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -16.20, true);
 
   // Dark interior floor duckboard ties & vertical shoring frames inside the tunnel
   const ribPositions: Array<[number, number, number]> = [
@@ -1693,6 +1730,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   finalizeTunnelMesh(tunnelIronParts, 'tunnelWallsMerged', tunnelIronMat, true);
   finalizeTunnelMesh(tunnelOutdoorSandParts, 'tunnelRoofMoundMerged', sandbagMat, false);
   finalizeTunnelMesh(tunnelOutdoorWoodParts, 'tunnelPortalsMerged', woodMat, false);
+  finalizeTunnelMesh(tunnelOutdoorIronParts, 'tunnelPortalCheeksMerged', corrugatedMat, false);
 
   // 7. Grounded Sandbag Firing Positions (Merged into 1 static mesh + colliders)
   const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
@@ -2208,6 +2246,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       scene.environmentIntensity = 0.42;
       baseBunkerIntensity = 5;
       bunkerLampMat.emissiveColor = new Color3(0.9, 0.5, 0.14);
+      northPortalLight.intensity = 18;
+      northPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
+      southPortalLight.intensity = 18;
+      southPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
     } else if (preset === 'dusk') {
       scene.clearColor = new Color4(0.28, 0.23, 0.22, 1.0);
       scene.fogColor = new Color3(0.30, 0.24, 0.23);
@@ -2221,6 +2263,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       scene.environmentIntensity = 0.28;
       baseBunkerIntensity = 11;
       bunkerLampMat.emissiveColor = new Color3(1.0, 0.58, 0.18);
+      northPortalLight.intensity = 10.5;
+      northPortalLight.diffuse = new Color3(0.92, 0.56, 0.38);
+      southPortalLight.intensity = 10.5;
+      southPortalLight.diffuse = new Color3(0.92, 0.56, 0.38);
     } else {
       // Pitch-dark Night Ops: cold moonlight + dark mist, requiring tactical flashlights
       scene.clearColor = new Color4(0.006, 0.009, 0.017, 1.0);
@@ -2235,6 +2281,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       scene.environmentIntensity = 0.018;
       baseBunkerIntensity = 1.4;
       bunkerLampMat.emissiveColor = new Color3(0.35, 0.18, 0.05);
+      northPortalLight.intensity = 0.65;
+      northPortalLight.diffuse = new Color3(0.28, 0.40, 0.68);
+      southPortalLight.intensity = 0.65;
+      southPortalLight.diffuse = new Color3(0.28, 0.40, 0.68);
     }
     sunLight.position = sunLight.direction.scale(-68);
   };
@@ -2843,13 +2893,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   const getTunnelDarkness = (x: number, z: number, y?: number): number => {
     if (y !== undefined && y > -0.75) return 0;
-    // Deep pitch-black dogleg & central chamber
+    // Deep pitch-black doglegs & central chamber
     if (x >= 2.5 && x <= 4.7 && z >= -13.5 && z <= -4.7) return 1;
     if (x >= 4.4 && x <= 7.6 && ((z >= -6.9 && z <= -4.7) || (z >= -13.5 && z <= -11.3))) return 1;
     if (x >= 5.4 && x <= 7.6) {
-      if (z <= -2.35 && z >= -15.75) return 1;
-      if (z > -2.35 && z < -1.45) return (-1.45 - z) / 0.90;
-      if (z < -15.75 && z > -16.65) return (z - -16.65) / 0.90;
+      // Deep center of tunnel stays dark; entrance corridors ease smoothly from sunlit doorway -> dark dogleg
+      if (z <= -5.15 && z >= -13.05) return 1;
+      if (z > -5.15 && z < -1.85) return smoothstep(-1.85, -5.15, z);
+      if (z < -13.05 && z > -16.35) return smoothstep(-16.35, -13.05, z);
     }
     return 0;
   };
@@ -2885,6 +2936,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     dispose() {
       worldDisposed = true;
       ashParticles.dispose();
+      northPortalLight.dispose();
+      southPortalLight.dispose();
       shadowGen.dispose();
       envCubeTex.dispose();
       mudAlbedo.dispose();

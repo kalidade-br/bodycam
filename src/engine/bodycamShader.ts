@@ -411,38 +411,38 @@ const BODYCAM_FRAGMENT_SHADER = `
       color *= 1.0 - edgeMask * 0.22 * pulse;
     }
 
-    // 6. Optical Red Laser Reflection Glare (blinding eye/CMOS lens scatter, starburst & sensor smear)
+    // 6. Optical Red Laser Reflection Glare (controlled CMOS lens scatter, starburst & subtle flare)
     if (uLaserGlareIntensity > 0.002) {
-      float gInt = clamp(uLaserGlareIntensity, 0.0, 1.35);
+      float gInt = clamp(uLaserGlareIntensity, 0.0, 0.72);
       vec2 gDelta = (vUV - uLaserGlarePos) * vec2(uAspect, 1.0);
       float gDist = length(gDelta);
       float gAng = atan(gDelta.y, gDelta.x);
 
-      // Blinding overexposed laser core (650nm crimson -> hot pink-white saturation)
-      float hotCore = exp(-gDist * 62.0) * 1.40 + exp(-gDist * 20.0) * 0.78;
-      // Tight corona + wide full-lens optical red scatter
-      float corona = exp(-gDist * 6.2) * 0.96;
-      float wideSpread = exp(-gDist * 1.65) * 0.68 + 0.26 / (1.0 + gDist * gDist * 2.5);
+      // Crisp reflected laser core (650nm crimson -> controlled hot core)
+      float hotCore = exp(-gDist * 68.0) * 0.78 + exp(-gDist * 22.0) * 0.42;
+      // Tight corona + moderate localized lens scatter
+      float corona = exp(-gDist * 7.5) * 0.56;
+      float wideSpread = exp(-gDist * 2.35) * 0.34 + 0.11 / (1.0 + gDist * gDist * 4.2);
 
       // Coherent laser speckle shimmer + aperture/corneal diffraction spikes
       float rayFine =
         0.55 +
         0.45 * sin(gAng * 37.0 + uTime * 3.2) * cos(gAng * 23.0 - uTime * 2.5);
       float rayCoarse =
-        pow(abs(cos(gAng * 3.0 + 0.35)), 15.0) * 0.90 +
-        pow(abs(cos(gAng * 6.0 - 0.55)), 26.0) * 0.52 +
-        pow(abs(sin(gAng * 11.0 + 0.9)), 18.0) * 0.30;
-      float spikes = rayCoarse * exp(-gDist * 2.55) * (0.74 + 0.26 * rayFine);
+        pow(abs(cos(gAng * 3.0 + 0.35)), 16.0) * 0.62 +
+        pow(abs(cos(gAng * 6.0 - 0.55)), 28.0) * 0.36 +
+        pow(abs(sin(gAng * 11.0 + 0.9)), 20.0) * 0.20;
+      float spikes = rayCoarse * exp(-gDist * 3.4) * (0.74 + 0.26 * rayFine);
 
-      // CMOS sensor horizontal/vertical smear + microlens flare
-      float horizSmear = exp(-abs(gDelta.y) * 54.0) * exp(-abs(gDelta.x) * 1.55) * 0.72;
-      float vertSmear = exp(-abs(gDelta.x) * 80.0) * exp(-abs(gDelta.y) * 3.2) * 0.30;
+      // Subtle CMOS sensor horizontal/vertical smear + microlens flare
+      float horizSmear = exp(-abs(gDelta.y) * 62.0) * exp(-abs(gDelta.x) * 2.2) * 0.38;
+      float vertSmear = exp(-abs(gDelta.x) * 86.0) * exp(-abs(gDelta.y) * 4.2) * 0.16;
 
-      // Micro-scratched / dusty front lens element scatter around beam
+      // Micro-scratched / dusty front lens element scatter around reflection
       float lensGrain = hash12(vUV * 420.0 + vec2(fract(uTime * 1.7) * 19.0));
       float speckleRing =
-        smoothstep(0.015, 0.14, gDist) *
-        exp(-gDist * 2.3) *
+        smoothstep(0.015, 0.12, gDist) *
+        exp(-gDist * 3.1) *
         (0.68 + 0.52 * lensGrain) *
         (0.65 + 0.35 * rayFine);
 
@@ -453,37 +453,37 @@ const BODYCAM_FRAGMENT_SHADER = `
       float dGhost1 = length((vUV - ghost1Pos) * vec2(uAspect, 1.0));
       float dGhost2 = length((vUV - ghost2Pos) * vec2(uAspect, 1.0));
       float ghost1 =
-        smoothstep(0.115, 0.015, dGhost1) * 0.24 +
-        exp(-abs(dGhost1 - 0.088) * 66.0) * 0.16;
-      float ghost2 = smoothstep(0.068, 0.008, dGhost2) * 0.18;
+        smoothstep(0.095, 0.015, dGhost1) * 0.14 +
+        exp(-abs(dGhost1 - 0.075) * 72.0) * 0.09;
+      float ghost2 = smoothstep(0.055, 0.008, dGhost2) * 0.10;
 
       float redEnergy =
-        (corona * 0.94 +
-          wideSpread * 0.88 +
-          spikes * 1.08 +
+        (corona * 0.72 +
+          wideSpread * 0.58 +
+          spikes * 0.76 +
           horizSmear +
           vertSmear +
-          speckleRing * 0.44 +
+          speckleRing * 0.28 +
           ghost1 +
           ghost2) *
         gInt;
       float coreEnergy = hotCore * gInt;
 
-      // Veiling glare washes out dark areas into glowing crimson across the lens
-      float veil = clamp((wideSpread * 0.62 + 0.24) * gInt, 0.0, 0.85);
-      color = mix(color, color * vec3(1.16, 0.42, 0.40) + vec3(0.48, 0.018, 0.022), veil);
+      // Gentle localized veiling glare without blinding the entire frame
+      float veil = clamp((wideSpread * 0.24 + 0.06) * gInt, 0.0, 0.28);
+      color = mix(color, color * vec3(1.06, 0.74, 0.72) + vec3(0.22, 0.012, 0.014), veil);
 
-      vec3 laserCrimson = vec3(1.0, 0.025, 0.032);
-      vec3 laserHotCore = vec3(1.0, 0.84, 0.88);
+      vec3 laserCrimson = vec3(1.0, 0.032, 0.038);
+      vec3 laserHotCore = vec3(1.0, 0.78, 0.82);
       if (uIrMode > 0.5) {
         laserCrimson = mix(laserCrimson, vec3(1.0, 0.38, 0.42), 0.35);
       }
       color += laserCrimson * redEnergy;
-      color += mix(laserCrimson, laserHotCore, clamp(coreEnergy * 0.72, 0.0, 1.0)) * coreEnergy;
+      color += mix(laserCrimson, laserHotCore, clamp(coreEnergy * 0.65, 0.0, 1.0)) * coreEnergy;
 
-      // Outer lens housing rim illumination when dazzled
-      float edgeScatter = smoothstep(0.30, 1.05, vigRadius) * clamp(gInt - 0.20, 0.0, 1.0);
-      color += vec3(0.58, 0.014, 0.02) * edgeScatter * 0.46;
+      // Subtle outer lens housing rim tint on direct specular glint
+      float edgeScatter = smoothstep(0.35, 1.05, vigRadius) * clamp(gInt - 0.18, 0.0, 1.0);
+      color += vec3(0.32, 0.010, 0.014) * edgeScatter * 0.24;
     }
 
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);

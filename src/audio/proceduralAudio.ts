@@ -1298,6 +1298,56 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, 0.2);
   }
 
+  public playNpcAgonyGasp(distanceM: number, isDeathExhale = false): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (distanceM > 16) return;
+    const now = this.ctx.currentTime;
+    const atten = Math.max(0.05, 1.0 / (1.0 + distanceM * 0.22));
+    const dur = isDeathExhale ? 0.55 : 0.34 + Math.random() * 0.16;
+
+    // Breathy vocal-tract noise formant (choked gasp / raspy groan)
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(isDeathExhale ? 340 : 480 + Math.random() * 140, now);
+    bp.frequency.exponentialRampToValueAtTime(isDeathExhale ? 210 : 320, now + dur);
+    bp.Q.setValueAtTime(2.6, now);
+
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.0008, now);
+    nGain.gain.linearRampToValueAtTime((isDeathExhale ? 0.065 : 0.052) * atten, now + 0.06);
+    nGain.gain.exponentialRampToValueAtTime(0.0005, now + dur);
+
+    noise.connect(bp);
+    bp.connect(nGain);
+    this.routeToAcousticBus(nGain, 0.85, 0.24);
+    noise.start(now, Math.random() * 0.8, dur + 0.04);
+
+    // Subtle low muffled chest groan
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sawtooth';
+    const basePitch = isDeathExhale ? 92 + Math.random() * 16 : 112 + Math.random() * 28;
+    osc.frequency.setValueAtTime(basePitch, now);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(58, basePitch * (isDeathExhale ? 0.68 : 0.82)), now + dur);
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(isDeathExhale ? 290 : 380, now);
+    lp.Q.setValueAtTime(1.2, now);
+
+    const oGain = this.ctx.createGain();
+    oGain.gain.setValueAtTime(0.0005, now);
+    oGain.gain.linearRampToValueAtTime((isDeathExhale ? 0.022 : 0.026) * atten, now + 0.07);
+    oGain.gain.exponentialRampToValueAtTime(0.0004, now + dur);
+
+    osc.connect(lp);
+    lp.connect(oGain);
+    this.routeToAcousticBus(oGain, 0.84, 0.22);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }
+
   public playPlayerHit(): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;

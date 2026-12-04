@@ -143,6 +143,8 @@ export function createPlayerController(
   flashlight.specular = new Color3(0.94, 0.97, 1.0);
   flashlight.intensity = 0;
   flashlight.range = 60;
+  flashlight.renderPriority = 85;
+  scene.sortLightsByPriority();
 
   // Physical state (feet position inside main frontline trench)
   const pos = new Vector3(0, spawnY, -6);
