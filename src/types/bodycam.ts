@@ -90,6 +90,26 @@ export interface OpticsConfig {
   selectedWeapon: WeaponId;
 }
 
+export const LOADING_SCREEN_IMAGE_URL =
+  '/assets/aistudio/eac544a21dcc96696c3245b96f993811882d401d_c52c6d51.jpg';
+
+export type AssetStageStatus = 'loading' | 'ready' | 'error';
+
+export interface BootLoadProgress {
+  ready: boolean;
+  hasError: boolean;
+  percent: number;
+  stageLabel: string;
+  stages: {
+    world: 'loading' | 'ready';
+    audio: 'loading' | 'ready';
+    enemies: AssetStageStatus;
+    ak: AssetStageStatus;
+    glock: AssetStageStatus;
+    shaders: 'loading' | 'ready';
+  };
+}
+
 export interface FaceBlurBox {
   u: number;
   v: number;

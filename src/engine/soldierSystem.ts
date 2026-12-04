@@ -51,7 +51,11 @@ function ensureGltfLoaderRegistered(): void {
 
 ensureGltfLoaderRegistered();
 
-async function fetchGlbBytes(url: string, timeoutMs = 45000): Promise<Uint8Array> {
+async function fetchGlbBytes(
+  url: string,
+  onProgress?: (fraction: number) => void,
+  timeoutMs = 45000
+): Promise<Uint8Array> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeoutId = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
   try {
@@ -62,8 +66,36 @@ async function fetchGlbBytes(url: string, timeoutMs = 45000): Promise<Uint8Array
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} fetching ${url}`);
     }
-    const buf = await res.arrayBuffer();
-    const bytes = new Uint8Array(buf);
+
+    const contentLengthHeader = res.headers.get('content-length');
+    const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
+    let bytes: Uint8Array;
+
+    if (res.body && typeof res.body.getReader === 'function' && totalBytes > 0) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          received += value.byteLength;
+          onProgress?.(Math.min(0.95, received / totalBytes));
+        }
+      }
+      bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      bytes = new Uint8Array(buf);
+    }
+
+    onProgress?.(0.98);
     const isGlbMagic =
       bytes.byteLength >= 20 &&
       bytes[0] === 0x67 &&
@@ -85,7 +117,8 @@ async function fetchGlbBytes(url: string, timeoutMs = 45000): Promise<Uint8Array
 async function loadGlbAssetContainer(
   assetUrl: string,
   scene: Scene,
-  isAborted: () => boolean
+  isAborted: () => boolean,
+  onProgress?: (fraction: number) => void
 ): Promise<AssetContainer> {
   ensureGltfLoaderRegistered();
   const candidates = getPublicAssetCandidates(assetUrl);
@@ -98,11 +131,13 @@ async function loadGlbAssetContainer(
         throw new Error(`Aborted loading ${assetUrl}`);
       }
       try {
-        const bytes = await fetchGlbBytes(url);
+        const bytes = await fetchGlbBytes(url, onProgress);
         if (isAborted()) {
           throw new Error(`Aborted loading ${assetUrl}`);
         }
-        return await SceneLoader.LoadAssetContainerAsync('', bytes, scene, undefined, '.glb', fileName);
+        const container = await SceneLoader.LoadAssetContainerAsync('', bytes, scene, undefined, '.glb', fileName);
+        onProgress?.(1);
+        return container;
       } catch (err) {
         lastError = err;
         if (attempt === 0 && !isAborted()) {
@@ -117,7 +152,9 @@ async function loadGlbAssetContainer(
     try {
       const file = url.split('/').pop() || fileName;
       const rootUrl = url.slice(0, url.length - file.length);
-      return await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene, undefined, '.glb');
+      const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene, undefined, '.glb');
+      onProgress?.(1);
+      return container;
     } catch (err) {
       lastError = err;
     }
@@ -483,6 +520,16 @@ interface ActiveBurst {
   isBloodBurst?: boolean;
 }
 
+export interface SoldierAssetProgressSnapshot {
+  enemies: 'loading' | 'ready' | 'error';
+  ak: 'loading' | 'ready' | 'error';
+  glock: 'loading' | 'ready' | 'error';
+  enemiesProgress: number;
+  akProgress: number;
+  glockProgress: number;
+  actorsBuilt: boolean;
+}
+
 export interface CombatCallbacks {
   onPlayerHit?: (damage: number, fromX: number, fromZ: number) => void;
   onPlayerSuppression?: (amount: number) => void;
@@ -493,6 +540,7 @@ export interface CombatCallbacks {
     climbFraction?: number
   ) => void;
   onPlayerFlashlightPose?: (pos: Vector3, dir: Vector3) => void;
+  onAssetProgress?: (snapshot: SoldierAssetProgressSnapshot) => void;
 }
 
 export interface SoldierSystemHandle {
@@ -7543,6 +7591,18 @@ export function createSoldierSystem(
   let loadRunSeq = 0;
   let autoRetryTimer: number | null = null;
   let autoRetryAttempts = 0;
+  const assetProgress: SoldierAssetProgressSnapshot = {
+    enemies: 'loading',
+    ak: 'loading',
+    glock: 'loading',
+    enemiesProgress: 0,
+    akProgress: 0,
+    glockProgress: 0,
+    actorsBuilt: false,
+  };
+  const emitAssetProgress = () => {
+    callbacks?.onAssetProgress?.({ ...assetProgress });
+  };
 
   const startAssetLoad = (resetRetryBudget: boolean, notifyLoading: boolean) => {
     if (disposed) return;
@@ -7561,9 +7621,32 @@ export function createSoldierSystem(
       onLoadStateChange?.('loading');
     }
 
+    if (!enemyContainer) {
+      assetProgress.enemies = 'loading';
+      assetProgress.enemiesProgress = 0;
+    }
+    if (!weaponContainers.has('ak')) {
+      assetProgress.ak = 'loading';
+      assetProgress.akProgress = 0;
+    }
+    if (!weaponContainers.has('glock')) {
+      assetProgress.glock = 'loading';
+      assetProgress.glockProgress = 0;
+    }
+    emitAssetProgress();
+
     const loadEnemyTask = async (): Promise<AssetContainer | null> => {
-      if (enemyContainer) return enemyContainer;
-      const container = await loadGlbAssetContainer(ENEMY_MODEL_URL, scene, isAborted);
+      if (enemyContainer) {
+        assetProgress.enemies = 'ready';
+        assetProgress.enemiesProgress = 1;
+        emitAssetProgress();
+        return enemyContainer;
+      }
+      const container = await loadGlbAssetContainer(ENEMY_MODEL_URL, scene, isAborted, (f) => {
+        if (isAborted()) return;
+        assetProgress.enemiesProgress = Math.max(assetProgress.enemiesProgress, f * 0.96);
+        emitAssetProgress();
+      });
       if (isAborted()) {
         container.dispose();
         return null;
@@ -7575,6 +7658,9 @@ export function createSoldierSystem(
       } catch {
         // Texture pre-cache is optional
       }
+      assetProgress.enemies = 'ready';
+      assetProgress.enemiesProgress = 1;
+      emitAssetProgress();
       return container;
     };
 
@@ -7582,13 +7668,28 @@ export function createSoldierSystem(
       wp: (typeof WEAPON_PROFILES)[number]
     ): Promise<{ id: WeaponId; container: AssetContainer } | null> => {
       const existing = weaponContainers.get(wp.id);
-      if (existing) return { id: wp.id, container: existing };
-      const container = await loadGlbAssetContainer(wp.url, scene, isAborted);
+      if (existing) {
+        assetProgress[wp.id] = 'ready';
+        if (wp.id === 'ak') assetProgress.akProgress = 1;
+        else assetProgress.glockProgress = 1;
+        emitAssetProgress();
+        return { id: wp.id, container: existing };
+      }
+      const container = await loadGlbAssetContainer(wp.url, scene, isAborted, (f) => {
+        if (isAborted()) return;
+        if (wp.id === 'ak') assetProgress.akProgress = Math.max(assetProgress.akProgress, f * 0.96);
+        else assetProgress.glockProgress = Math.max(assetProgress.glockProgress, f * 0.96);
+        emitAssetProgress();
+      });
       if (isAborted()) {
         container.dispose();
         return null;
       }
       tuneWeaponMaterials(container, scene);
+      assetProgress[wp.id] = 'ready';
+      if (wp.id === 'ak') assetProgress.akProgress = 1;
+      else assetProgress.glockProgress = 1;
+      emitAssetProgress();
       return { id: wp.id, container };
     };
 
@@ -7606,8 +7707,11 @@ export function createSoldierSystem(
           enemyContainer = enemyRes.value;
           loadedAnythingNew = true;
         }
+        assetProgress.enemies = 'ready';
+        assetProgress.enemiesProgress = 1;
       } else {
         anyFailed = true;
+        assetProgress.enemies = 'error';
         console.error(`Failed to load enemy model (${ENEMY_MODEL_URL}):`, enemyRes.reason);
       }
 
@@ -7618,8 +7722,12 @@ export function createSoldierSystem(
             weaponContainers.set(res.value.id, res.value.container);
             loadedAnythingNew = true;
           }
+          assetProgress[wp.id] = 'ready';
+          if (wp.id === 'ak') assetProgress.akProgress = 1;
+          else assetProgress.glockProgress = 1;
         } else {
           anyFailed = true;
+          assetProgress[wp.id] = 'error';
           console.error(`Failed to load weapon model (${wp.url}):`, res.reason);
         }
       });
@@ -7631,6 +7739,9 @@ export function createSoldierSystem(
         if (loadedAnythingNew) {
           rebuildActors();
         }
+        assetProgress.actorsBuilt =
+          Boolean(enemyContainer) && weaponContainers.has('ak') && weaponContainers.has('glock');
+        emitAssetProgress();
         if (anyFailed && autoRetryAttempts < 2) {
           autoRetryAttempts++;
           autoRetryTimer = window.setTimeout(() => startAssetLoad(false, false), 2500);
@@ -7638,6 +7749,7 @@ export function createSoldierSystem(
       } else {
         loadState = 'error';
         onLoadStateChange?.('error');
+        emitAssetProgress();
         if (autoRetryAttempts < 2) {
           autoRetryAttempts++;
           autoRetryTimer = window.setTimeout(() => startAssetLoad(false, true), 2500);

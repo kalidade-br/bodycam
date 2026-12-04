@@ -3,9 +3,19 @@ import { useEffect, useRef } from 'react';
 import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess, type BodycamPostProcessHandle } from '../engine/bodycamShader';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
-import { createSoldierSystem, type SoldierSystemHandle } from '../engine/soldierSystem';
+import {
+  createSoldierSystem,
+  type SoldierAssetProgressSnapshot,
+  type SoldierSystemHandle,
+} from '../engine/soldierSystem';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
-import type { ControlSettings, OpticsConfig, ResolutionPreset, TelemetryState } from '../types/bodycam';
+import type {
+  BootLoadProgress,
+  ControlSettings,
+  OpticsConfig,
+  ResolutionPreset,
+  TelemetryState,
+} from '../types/bodycam';
 
 interface BodycamViewportProps {
   optics: OpticsConfig;
@@ -14,6 +24,7 @@ interface BodycamViewportProps {
   onLockChange: (locked: boolean) => void;
   onTelemetry: (telemetry: TelemetryState) => void;
   onSoldierLoadState: (state: 'loading' | 'ready' | 'error') => void;
+  onBootProgress?: (progress: BootLoadProgress) => void;
   onToggleWeapon: () => void;
   onOpenMenu: () => void;
   resetSignal: number;
@@ -51,6 +62,7 @@ export function BodycamViewport({
   onLockChange,
   onTelemetry,
   onSoldierLoadState,
+  onBootProgress,
   onToggleWeapon,
   onOpenMenu,
   resetSignal,
@@ -65,6 +77,7 @@ export function BodycamViewport({
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
   const onSoldierLoadStateRef = useRef(onSoldierLoadState);
+  const onBootProgressRef = useRef(onBootProgress);
   const onToggleWeaponRef = useRef(onToggleWeapon);
   const onOpenMenuRef = useRef(onOpenMenu);
 
@@ -74,6 +87,7 @@ export function BodycamViewport({
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
   onSoldierLoadStateRef.current = onSoldierLoadState;
+  onBootProgressRef.current = onBootProgress;
   onToggleWeaponRef.current = onToggleWeapon;
   onOpenMenuRef.current = onOpenMenu;
 
@@ -123,6 +137,126 @@ export function BodycamViewport({
     );
     controller.setPointerLocked(isLockedRef.current);
 
+    let effectDisposed = false;
+    let worldReady = false;
+    let audioReady = false;
+    let shadersReady = false;
+    let shaderWarmupStarted = false;
+    let maxReportedPercent = 4;
+    let soldierSnap: SoldierAssetProgressSnapshot = {
+      enemies: 'loading',
+      ak: 'loading',
+      glock: 'loading',
+      enemiesProgress: 0,
+      akProgress: 0,
+      glockProgress: 0,
+      actorsBuilt: false,
+    };
+
+    const emitBootProgress = () => {
+      if (effectDisposed) return;
+      const hasError =
+        soldierSnap.enemies === 'error' ||
+        soldierSnap.ak === 'error' ||
+        soldierSnap.glock === 'error';
+
+      const rawPercent =
+        (worldReady ? 10 : 3) +
+        (audioReady ? 10 : 2) +
+        (soldierSnap.enemies === 'ready' ? 20 : soldierSnap.enemiesProgress * 19) +
+        (soldierSnap.ak === 'ready' ? 25 : soldierSnap.akProgress * 24) +
+        (soldierSnap.glock === 'ready' ? 25 : soldierSnap.glockProgress * 24) +
+        (shadersReady ? 10 : shaderWarmupStarted ? 5 : 0);
+
+      const ready =
+        worldReady &&
+        audioReady &&
+        soldierSnap.enemies === 'ready' &&
+        soldierSnap.ak === 'ready' &&
+        soldierSnap.glock === 'ready' &&
+        soldierSnap.actorsBuilt &&
+        shadersReady;
+
+      const percent = ready
+        ? 100
+        : Math.min(99, Math.max(maxReportedPercent, Math.round(rawPercent)));
+      maxReportedPercent = percent;
+
+      let stageLabel = 'Inicializando simulação tática 3D...';
+      if (hasError) {
+        stageLabel = 'Falha ao baixar modelos 3D — verifique a conexão e tente novamente';
+      } else if (ready) {
+        stageLabel = 'Todos os recursos prontos';
+      } else if (!worldReady) {
+        stageLabel = 'Carregando terreno, trincheiras e iluminação...';
+      } else if (soldierSnap.enemies !== 'ready') {
+        stageLabel = 'Carregando soldados inimigos 3D...';
+      } else if (soldierSnap.ak !== 'ready' || soldierSnap.glock !== 'ready') {
+        stageLabel = 'Carregando armamentos 3D (AK-74 e Glock 19)...';
+      } else if (!audioReady) {
+        stageLabel = 'Carregando efeitos sonoros táticos...';
+      } else if (!shadersReady) {
+        stageLabel = 'Compilando shaders e preparando cena 3D...';
+      }
+
+      onBootProgressRef.current?.({
+        ready,
+        hasError,
+        percent,
+        stageLabel,
+        stages: {
+          world: worldReady ? 'ready' : 'loading',
+          audio: audioReady ? 'ready' : 'loading',
+          enemies: soldierSnap.enemies,
+          ak: soldierSnap.ak,
+          glock: soldierSnap.glock,
+          shaders: shadersReady ? 'ready' : 'loading',
+        },
+      });
+    };
+
+    const maybeStartShaderWarmup = () => {
+      if (
+        effectDisposed ||
+        shaderWarmupStarted ||
+        !worldReady ||
+        !audioReady ||
+        !soldierSnap.actorsBuilt ||
+        soldierSnap.enemies !== 'ready' ||
+        soldierSnap.ak !== 'ready' ||
+        soldierSnap.glock !== 'ready'
+      ) {
+        return;
+      }
+      shaderWarmupStarted = true;
+      emitBootProgress();
+
+      const finishShaders = () => {
+        if (effectDisposed || shadersReady) return;
+        shadersReady = true;
+        emitBootProgress();
+      };
+
+      const fallbackTimer = window.setTimeout(finishShaders, 3000);
+      scene.executeWhenReady(() => {
+        if (effectDisposed) {
+          window.clearTimeout(fallbackTimer);
+          return;
+        }
+        let frames = 0;
+        const obs = scene.onAfterRenderObservable.add(() => {
+          frames++;
+          if (frames >= 2) {
+            scene.onAfterRenderObservable.remove(obs);
+            window.clearTimeout(fallbackTimer);
+            finishShaders();
+          }
+        });
+      });
+    };
+
+    emitBootProgress();
+
     const postProcess = createBodycamPostProcess(controller.camera, scene, opticsRef.current);
     const soldiers = createSoldierSystem(
       scene,
@@ -136,8 +270,27 @@ export function BodycamViewport({
         onPlayerRecoil: (pitchKick, yawKick, rollKick, climbFraction) =>
           controller.addWeaponRecoil(pitchKick, yawKick, rollKick, climbFraction),
         onPlayerFlashlightPose: (pos, dir) => controller.setFlashlightTransform(pos, dir),
+        onAssetProgress: (snap) => {
+          soldierSnap = snap;
+          emitBootProgress();
+          maybeStartShaderWarmup();
+        },
       }
     );
+
+    void world.whenReady().then(() => {
+      if (effectDisposed) return;
+      worldReady = true;
+      emitBootProgress();
+      maybeStartShaderWarmup();
+    });
+
+    void audio.whenSamplesPrefetched().then(() => {
+      if (effectDisposed) return;
+      audioReady = true;
+      emitBootProgress();
+      maybeStartShaderWarmup();
+    });
 
     controller.setReloadHandler(() => soldiers.triggerReload());
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
@@ -177,6 +330,15 @@ export function BodycamViewport({
       engine.resize();
     };
 
+    const onWebglContextLost = (event: Event) => {
+      event.preventDefault();
+    };
+    const onWebglContextRestored = () => {
+      engine.resize();
+    };
+
+    canvas.addEventListener('webglcontextlost', onWebglContextLost);
+    canvas.addEventListener('webglcontextrestored', onWebglContextRestored);
     document.addEventListener('pointerlockchange', onPointerLockChange);
     window.addEventListener('resize', onResize);
 
@@ -249,6 +411,9 @@ export function BodycamViewport({
     });
 
     return () => {
+      effectDisposed = true;
+      canvas.removeEventListener('webglcontextlost', onWebglContextLost);
+      canvas.removeEventListener('webglcontextrestored', onWebglContextRestored);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       window.removeEventListener('resize', onResize);
       engine.stopRenderLoop();

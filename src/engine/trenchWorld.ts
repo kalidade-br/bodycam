@@ -67,6 +67,7 @@ export interface TrenchWorld {
   update: (elapsedSec: number) => void;
   applyLightingPreset: (preset: LightingPreset) => void;
   applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
+  whenReady: () => Promise<void>;
   dispose: () => void;
 }
 
@@ -263,12 +264,13 @@ function createMudTexture(
   scene: Scene,
   isDisposed: () => boolean,
   isMobile: boolean
-): { albedo: Texture; groundBump: DynamicTexture; propBump: DynamicTexture } {
+): { albedo: Texture; groundBump: DynamicTexture; propBump: DynamicTexture; readyPromise: Promise<void> } {
   const uScale = 42;
   const vScale = 42;
 
   let albedo: Texture;
   let mobileAlbedoDyn: DynamicTexture | null = null;
+  let texLoadPromise: Promise<void>;
   if (isMobile) {
     mobileAlbedoDyn = new DynamicTexture('mudAlbedoTex', { width: 1024, height: 1024 }, scene, true);
     const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
@@ -276,9 +278,21 @@ function createMudTexture(
     actx.fillRect(0, 0, 1024, 1024);
     mobileAlbedoDyn.update();
     albedo = mobileAlbedoDyn;
+    texLoadPromise = Promise.resolve();
   } else {
     albedo = new Texture(GROUND_TEXTURE_URL, scene, false, true, Texture.TRILINEAR_SAMPLINGMODE);
     albedo.name = 'mudAlbedoTex';
+    texLoadPromise = new Promise<void>((resolve) => {
+      if (albedo.isReady()) {
+        resolve();
+        return;
+      }
+      const timeoutId = window.setTimeout(resolve, 6000);
+      albedo.onLoadObservable.addOnce(() => {
+        window.clearTimeout(timeoutId);
+        resolve();
+      });
+    });
   }
   albedo.wrapU = Texture.WRAP_ADDRESSMODE;
   albedo.wrapV = Texture.WRAP_ADDRESSMODE;
@@ -300,61 +314,76 @@ function createMudTexture(
   groundBump.anisotropicFilteringLevel = isMobile ? 2 : 8;
 
   // Derive seamless wrap-around tangent-space normal map from soil photo luminance
-  const img = new Image();
-  img.crossOrigin = 'anonymous';
-  img.onload = () => {
-    if (isDisposed()) return;
-    if (mobileAlbedoDyn) {
-      const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
-      actx.drawImage(img, 0, 0, 1024, 1024);
-      mobileAlbedoDyn.update();
-    }
-    const offscreen = document.createElement('canvas');
-    offscreen.width = bumpW;
-    offscreen.height = bumpH;
-    const octx = offscreen.getContext('2d');
-    if (!octx) return;
-    octx.drawImage(img, 0, 0, bumpW, bumpH);
-    const src = octx.getImageData(0, 0, bumpW, bumpH).data;
-    const lum = new Float32Array(bumpW * bumpH);
-    for (let i = 0; i < lum.length; i++) {
-      const p = i * 4;
-      lum[i] = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) / 255;
-    }
-
-    const outImg = gctx.createImageData(bumpW, bumpH);
-    const out = outImg.data;
-    const strength = isMobile ? 2.4 : 3.0;
-    const sampleL = (x: number, y: number) => {
-      const wx = ((x % bumpW) + bumpW) % bumpW;
-      const wy = ((y % bumpH) + bumpH) % bumpH;
-      return lum[wy * bumpW + wx];
+  const imgLoadPromise = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      resolve();
     };
+    const timeoutId = window.setTimeout(finish, 6000);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        if (isDisposed()) return;
+        if (mobileAlbedoDyn) {
+          const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
+          actx.drawImage(img, 0, 0, 1024, 1024);
+          mobileAlbedoDyn.update();
+        }
+        const offscreen = document.createElement('canvas');
+        offscreen.width = bumpW;
+        offscreen.height = bumpH;
+        const octx = offscreen.getContext('2d');
+        if (!octx) return;
+        octx.drawImage(img, 0, 0, bumpW, bumpH);
+        const src = octx.getImageData(0, 0, bumpW, bumpH).data;
+        const lum = new Float32Array(bumpW * bumpH);
+        for (let i = 0; i < lum.length; i++) {
+          const p = i * 4;
+          lum[i] = (0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2]) / 255;
+        }
 
-    for (let y = 0; y < bumpH; y++) {
-      for (let x = 0; x < bumpW; x++) {
-        const dx =
-          sampleL(x + 1, y - 1) + 2 * sampleL(x + 1, y) + sampleL(x + 1, y + 1) -
-          (sampleL(x - 1, y - 1) + 2 * sampleL(x - 1, y) + sampleL(x - 1, y + 1));
-        const dy =
-          sampleL(x - 1, y + 1) + 2 * sampleL(x, y + 1) + sampleL(x + 1, y + 1) -
-          (sampleL(x - 1, y - 1) + 2 * sampleL(x, y - 1) + sampleL(x + 1, y - 1));
+        const outImg = gctx.createImageData(bumpW, bumpH);
+        const out = outImg.data;
+        const strength = isMobile ? 2.4 : 3.0;
+        const sampleL = (x: number, y: number) => {
+          const wx = ((x % bumpW) + bumpW) % bumpW;
+          const wy = ((y % bumpH) + bumpH) % bumpH;
+          return lum[wy * bumpW + wx];
+        };
 
-        const nx = -dx * strength;
-        const ny = -dy * strength;
-        const nz = 1.0;
-        const invLen = 1 / Math.hypot(nx, ny, nz);
-        const p = (y * bumpW + x) * 4;
-        out[p] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
-        out[p + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
-        out[p + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
-        out[p + 3] = 255;
+        for (let y = 0; y < bumpH; y++) {
+          for (let x = 0; x < bumpW; x++) {
+            const dx =
+              sampleL(x + 1, y - 1) + 2 * sampleL(x + 1, y) + sampleL(x + 1, y + 1) -
+              (sampleL(x - 1, y - 1) + 2 * sampleL(x - 1, y) + sampleL(x - 1, y + 1));
+            const dy =
+              sampleL(x - 1, y + 1) + 2 * sampleL(x, y + 1) + sampleL(x + 1, y + 1) -
+              (sampleL(x - 1, y - 1) + 2 * sampleL(x, y - 1) + sampleL(x + 1, y - 1));
+
+            const nx = -dx * strength;
+            const ny = -dy * strength;
+            const nz = 1.0;
+            const invLen = 1 / Math.hypot(nx, ny, nz);
+            const p = (y * bumpW + x) * 4;
+            out[p] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+            out[p + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+            out[p + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+            out[p + 3] = 255;
+          }
+        }
+        gctx.putImageData(outImg, 0, 0);
+        groundBump.update();
+      } finally {
+        finish();
       }
-    }
-    gctx.putImageData(outImg, 0, 0);
-    groundBump.update();
-  };
-  img.src = GROUND_TEXTURE_URL;
+    };
+    img.onerror = finish;
+    img.src = GROUND_TEXTURE_URL;
+  });
 
   const propSize = 256;
   const propBump = new DynamicTexture('mudBumpTex', { width: propSize, height: propSize }, scene, true);
@@ -374,7 +403,12 @@ function createMudTexture(
   propBump.uScale = 20;
   propBump.vScale = 20;
 
-  return { albedo, groundBump, propBump };
+  return {
+    albedo,
+    groundBump,
+    propBump,
+    readyPromise: Promise.all([texLoadPromise, imgLoadPromise]).then(() => undefined),
+  };
 }
 
 function createWoodTexture(scene: Scene): DynamicTexture {
@@ -934,7 +968,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   }
 
-  const { albedo: mudAlbedo, groundBump, propBump: mudBump } = createMudTexture(
+  const { albedo: mudAlbedo, groundBump, propBump: mudBump, readyPromise: mudReadyPromise } = createMudTexture(
     scene,
     () => worldDisposed,
     IS_MOBILE
@@ -2751,6 +2785,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     },
     applyLightingPreset: applyLightingPresetTracked,
     applyGraphicsQuality,
+    whenReady: () => mudReadyPromise,
     dispose() {
       worldDisposed = true;
       ashParticles.dispose();

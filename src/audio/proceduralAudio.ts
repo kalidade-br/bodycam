@@ -46,17 +46,28 @@ export class ProceduralAudio {
   private artilleryTimer: number | null = null;
   private lastShellSoundMs = 0;
 
+  private prefetchPromises: Promise<void>[] = [];
+
   constructor() {
-    this.prefetchSample('glock');
-    this.prefetchSample('ak');
-    this.prefetchSample('headshot');
+    this.prefetchPromises = [
+      this.prefetchSample('glock'),
+      this.prefetchSample('ak'),
+      this.prefetchSample('headshot'),
+    ];
   }
 
-  private prefetchSample(key: 'glock' | 'ak' | 'headshot'): void {
+  public whenSamplesPrefetched(): Promise<void> {
+    if (this.prefetchPromises.length === 0) return Promise.resolve();
+    const allSamples = Promise.all(this.prefetchPromises).then(() => undefined);
+    const timeout = new Promise<void>((resolve) => window.setTimeout(resolve, 10000));
+    return Promise.race([allSamples, timeout]);
+  }
+
+  private prefetchSample(key: 'glock' | 'ak' | 'headshot'): Promise<void> {
     const slot = this.samples[key];
-    if (slot.fetchStarted || typeof fetch !== 'function') return;
+    if (slot.fetchStarted || typeof fetch !== 'function') return Promise.resolve();
     slot.fetchStarted = true;
-    void fetch(slot.url)
+    return fetch(slot.url)
       .then((res) => (res.ok ? res.arrayBuffer() : null))
       .then((buf) => {
         if (!buf) return;
