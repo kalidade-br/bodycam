@@ -295,6 +295,7 @@ export function PauseOpticsOverlay({
   const fingerRippleRef = useRef<HTMLDivElement | null>(null);
   const latestInvHomographyRef = useRef<HomographyResult['inv'] | null>(null);
   const lastFingerUvRef = useRef<{ u: number; v: number }>({ u: 0.5, v: 0.5 });
+  const lastTapAtRef = useRef<number>(0);
 
   const clientToTabletUv = useCallback((clientX: number, clientY: number): { u: number; v: number } => {
     const host = stageHostRef.current;
@@ -398,13 +399,16 @@ export function PauseOpticsOverlay({
   };
 
   const handleTabletPointerDownCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
+    lastTapAtRef.current = performance.now();
     const { u, v } = clientToTabletUv(e.clientX, e.clientY);
     const target = e.target as HTMLElement | null;
     const isAction = Boolean(target?.closest('button, select, input'));
     onTapTablet(u, v, isAction);
   };
 
-  const handleTabletPointerLeave = () => {
+  const handleTabletPointerLeave = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (performance.now() - lastTapAtRef.current < 1600) return;
     onPointerTablet(lastFingerUvRef.current.u, lastFingerUvRef.current.v, false);
   };
 

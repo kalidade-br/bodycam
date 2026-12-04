@@ -39,7 +39,7 @@ export interface ColliderBox {
   maxZ: number;
 }
 
-export type DebrisSurfaceKind = 'mud' | 'wood' | 'metal' | 'brick';
+export type DebrisSurfaceKind = 'mud' | 'wood' | 'metal' | 'brick' | 'puddle';
 
 export interface DebrisHit {
   dist: number;
@@ -1202,31 +1202,38 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters, Potholes & Low Trench Hollows
   const puddleParts: Mesh[] = [];
+  const puddleDiscs: Array<{ x: number; y: number; z: number; rSq: number }> = [];
   craters.forEach((c, idx) => {
     if (!c.hasPuddle) return;
     const centerY = getGroundHeight(c.x, c.z);
+    const rad = c.radius * 0.42;
+    const py = centerY + 0.08;
     const puddle = MeshBuilder.CreateDisc(
       `puddle_${idx}`,
-      { radius: c.radius * 0.42, tessellation: 16 },
+      { radius: rad, tessellation: 16 },
       scene
     );
     puddle.rotation.x = Math.PI / 2;
-    puddle.position.set(c.x, centerY + 0.08, c.z);
+    puddle.position.set(c.x, py, c.z);
     puddle.computeWorldMatrix(true);
     puddleParts.push(puddle);
+    puddleDiscs.push({ x: c.x, y: py, z: c.z, rSq: rad * rad });
   });
   smallPits.forEach((p, idx) => {
     if (!p.hasPuddle) return;
     const centerY = getGroundHeight(p.x, p.z);
+    const rad = p.r * 0.44;
+    const py = centerY + 0.035;
     const puddle = MeshBuilder.CreateDisc(
       `pitPuddle_${idx}`,
-      { radius: p.r * 0.44, tessellation: 12 },
+      { radius: rad, tessellation: 12 },
       scene
     );
     puddle.rotation.x = Math.PI / 2;
-    puddle.position.set(p.x, centerY + 0.035, p.z);
+    puddle.position.set(p.x, py, p.z);
     puddle.computeWorldMatrix(true);
     puddleParts.push(puddle);
+    puddleDiscs.push({ x: p.x, y: py, z: p.z, rSq: rad * rad });
   });
   // Shallow standing rainwater puddles in bare muddy trench low spots
   const trenchPuddleCoords: Array<[number, number, number]> = [
@@ -1241,15 +1248,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ];
   trenchPuddleCoords.forEach(([px, pz, rad], idx) => {
     const floorY = getGroundHeight(px, pz);
+    const py = floorY + 0.018;
     const puddle = MeshBuilder.CreateDisc(
       `trenchPuddle_${idx}`,
       { radius: rad, tessellation: 14 },
       scene
     );
     puddle.rotation.x = Math.PI / 2;
-    puddle.position.set(px, floorY + 0.018, pz);
+    puddle.position.set(px, py, pz);
     puddle.computeWorldMatrix(true);
     puddleParts.push(puddle);
+    puddleDiscs.push({ x: px, y: py, z: pz, rSq: rad * rad });
   });
 
   if (puddleParts.length > 0) {
@@ -2372,52 +2381,62 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
-    // 2. Adaptive heightfield raymarch + 5-step binary refinement
-    let t = 0.08;
-    let prevT = 0.08;
-    while (t < bestT) {
-      const px = ox + dx * t;
-      const py = oy + dy * t;
-      const pz = oz + dz * t;
-      if (py > 1.7 && dy >= 0) break;
+    // 2. Adaptive heightfield raymarch bounded strictly inside [-TERRAIN_HALF, TERRAIN_HALF] + O(1) outer ground plane
+    const txA = (-TERRAIN_HALF - ox) * invX;
+    const txB = (TERRAIN_HALF - ox) * invX;
+    const tzA = (-TERRAIN_HALF - oz) * invZ;
+    const tzB = (TERRAIN_HALF - oz) * invZ;
+    const tBoxEnter = Math.max(Math.min(txA, txB), Math.min(tzA, tzB));
+    const tBoxExit = Math.min(Math.max(txA, txB), Math.max(tzA, tzB));
 
-      if (Math.abs(px) > TERRAIN_HALF || Math.abs(pz) > TERRAIN_HALF) {
-        if (dy < -1e-4) {
-          const tSkirt = (-0.05 - oy) / dy;
-          if (tSkirt >= prevT && tSkirt < bestT) {
-            bestT = tSkirt;
-            hitFound = true;
-            break;
+    let terrainHit = false;
+    if (tBoxExit >= 0.08 && tBoxEnter <= tBoxExit) {
+      let t = Math.max(0.08, tBoxEnter);
+      let prevT = t;
+      const marchLimit = Math.min(bestT, tBoxExit);
+      while (t < marchLimit) {
+        const px = ox + dx * t;
+        const py = oy + dy * t;
+        const pz = oz + dz * t;
+        if (py > 1.7 && dy >= 0) break;
+
+        const gy = getGroundHeight(px, pz);
+        const diff = py - gy;
+        if (diff <= 0) {
+          let lo = prevT;
+          let hi = t;
+          for (let iter = 0; iter < 5; iter++) {
+            const mid = (lo + hi) * 0.5;
+            const mx = ox + dx * mid;
+            const mz = oz + dz * mid;
+            if (oy + dy * mid <= getGroundHeight(mx, mz)) {
+              hi = mid;
+            } else {
+              lo = mid;
+            }
           }
+          if (hi < bestT) {
+            bestT = hi;
+            hitFound = true;
+            terrainHit = true;
+          }
+          break;
         }
         prevT = t;
-        t += 1.0;
-        continue;
+        t += Math.max(0.28, Math.min(1.15, diff * 0.65));
       }
+    }
 
-      const gy = getGroundHeight(px, pz);
-      const diff = py - gy;
-      if (diff <= 0) {
-        let lo = prevT;
-        let hi = t;
-        for (let iter = 0; iter < 5; iter++) {
-          const mid = (lo + hi) * 0.5;
-          const mx = ox + dx * mid;
-          const mz = oz + dz * mid;
-          if (oy + dy * mid <= getGroundHeight(mx, mz)) {
-            hi = mid;
-          } else {
-            lo = mid;
-          }
-        }
-        if (hi < bestT) {
-          bestT = hi;
+    if (!terrainHit && dy < -1e-5) {
+      const tSkirt = (-0.05 - oy) / dy;
+      if (tSkirt >= 0.08 && tSkirt < bestT) {
+        const sx = ox + dx * tSkirt;
+        const sz = oz + dz * tSkirt;
+        if (Math.abs(sx) > TERRAIN_HALF || Math.abs(sz) > TERRAIN_HALF) {
+          bestT = tSkirt;
           hitFound = true;
         }
-        break;
       }
-      prevT = t;
-      t += Math.max(0.28, Math.min(1.15, diff * 0.65));
     }
 
     return hitFound ? bestT : null;
@@ -2613,71 +2632,103 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
-    // 3. Fine heightfield march (trench mud walls, craters, berms, trench floor)
-    let t = 0.001;
-    let prevT = 0.0;
-    while (t < bestT) {
-      const px = ox + dx * t;
-      const py = oy + dy * t;
-      const pz = oz + dz * t;
-      if (py > 1.8 && dy >= 0) break;
-
-      if (Math.abs(px) > TERRAIN_HALF || Math.abs(pz) > TERRAIN_HALF) {
-        if (dy < -1e-4) {
-          const tSkirt = (-0.05 - oy) / dy;
-          if (tSkirt >= prevT && tSkirt < bestT) {
-            bestT = tSkirt;
+    // 2b. Standing rainwater puddle discs (specular reflective water surfaces)
+    if (dy < -1e-4) {
+      for (let i = 0; i < puddleDiscs.length; i++) {
+        const pd = puddleDiscs[i];
+        const tPd = (pd.y - oy) / dy;
+        if (tPd >= minT && tPd < bestT) {
+          const hx = ox + dx * tPd - pd.x;
+          const hz = oz + dz * tPd - pd.z;
+          if (hx * hx + hz * hz <= pd.rSq) {
+            bestT = tPd;
             hitFound = true;
             hitNx = 0;
             hitNy = 1;
             hitNz = 0;
-            hitSurface = 'mud';
-            break;
+            hitSurface = 'puddle';
           }
+        }
+      }
+    }
+
+    // 3. Fine heightfield march bounded strictly inside [-TERRAIN_HALF, TERRAIN_HALF] + O(1) outer ground plane
+    const invDx = Math.abs(dx) > 1e-8 ? 1 / dx : 1e9;
+    const invDz = Math.abs(dz) > 1e-8 ? 1 / dz : 1e9;
+    const txA = (-TERRAIN_HALF - ox) * invDx;
+    const txB = (TERRAIN_HALF - ox) * invDx;
+    const tzA = (-TERRAIN_HALF - oz) * invDz;
+    const tzB = (TERRAIN_HALF - oz) * invDz;
+    const tBoxEnter = Math.max(Math.min(txA, txB), Math.min(tzA, tzB));
+    const tBoxExit = Math.min(Math.max(txA, txB), Math.max(tzA, tzB));
+
+    let terrainHit = false;
+    if (tBoxExit >= minT && tBoxEnter <= tBoxExit) {
+      let t = Math.max(0.001, tBoxEnter);
+      let prevT = t;
+      const marchLimit = Math.min(bestT, tBoxExit);
+      while (t < marchLimit) {
+        const px = ox + dx * t;
+        const py = oy + dy * t;
+        const pz = oz + dz * t;
+        if (py > 1.8 && dy >= 0) break;
+
+        const gy = getGroundHeight(px, pz);
+        const diff = py - gy;
+        if (diff <= 0) {
+          let lo = prevT;
+          let hi = t;
+          for (let iter = 0; iter < 6; iter++) {
+            const mid = (lo + hi) * 0.5;
+            const mx = ox + dx * mid;
+            const mz = oz + dz * mid;
+            if (oy + dy * mid <= getGroundHeight(mx, mz)) {
+              hi = mid;
+            } else {
+              lo = mid;
+            }
+          }
+          if (hi < bestT) {
+            bestT = hi;
+            hitFound = true;
+            terrainHit = true;
+            hitSurface = 'mud';
+            const hx = ox + dx * hi;
+            const hz = oz + dz * hi;
+            const eps = 0.06;
+            const hL = getGroundHeight(hx - eps, hz);
+            const hR = getGroundHeight(hx + eps, hz);
+            const hB = getGroundHeight(hx, hz - eps);
+            const hF = getGroundHeight(hx, hz + eps);
+            const gnx = hL - hR;
+            const gny = eps * 2;
+            const gnz = hB - hF;
+            const invL = 1 / Math.hypot(gnx, gny, gnz);
+            hitNx = gnx * invL;
+            hitNy = gny * invL;
+            hitNz = gnz * invL;
+          }
+          break;
         }
         prevT = t;
-        t += 0.5;
-        continue;
+        t += Math.max(0.018, Math.min(0.22, diff * 0.42));
       }
+    }
 
-      const gy = getGroundHeight(px, pz);
-      const diff = py - gy;
-      if (diff <= 0) {
-        let lo = prevT;
-        let hi = t;
-        for (let iter = 0; iter < 6; iter++) {
-          const mid = (lo + hi) * 0.5;
-          const mx = ox + dx * mid;
-          const mz = oz + dz * mid;
-          if (oy + dy * mid <= getGroundHeight(mx, mz)) {
-            hi = mid;
-          } else {
-            lo = mid;
-          }
-        }
-        if (hi < bestT) {
-          bestT = hi;
+    if (!terrainHit && dy < -1e-5) {
+      const tSkirt = (-0.05 - oy) / dy;
+      if (tSkirt >= minT && tSkirt < bestT) {
+        const sx = ox + dx * tSkirt;
+        const sz = oz + dz * tSkirt;
+        if (Math.abs(sx) > TERRAIN_HALF || Math.abs(sz) > TERRAIN_HALF) {
+          bestT = tSkirt;
           hitFound = true;
+          hitNx = 0;
+          hitNy = 1;
+          hitNz = 0;
           hitSurface = 'mud';
-          const hx = ox + dx * hi;
-          const hz = oz + dz * hi;
-          const eps = 0.06;
-          const hL = getGroundHeight(hx - eps, hz);
-          const hR = getGroundHeight(hx + eps, hz);
-          const hB = getGroundHeight(hx, hz - eps);
-          const hF = getGroundHeight(hx, hz + eps);
-          const gnx = hL - hR;
-          const gny = eps * 2;
-          const gnz = hB - hF;
-          const invL = 1 / Math.hypot(gnx, gny, gnz);
-          hitNx = gnx * invL;
-          hitNy = gny * invL;
-          hitNz = gnz * invL;
         }
-        break;
       }
-      prevT = t;
-      t += Math.max(0.018, Math.min(0.22, diff * 0.42));
     }
 
     if (!hitFound) return false;

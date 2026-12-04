@@ -304,6 +304,7 @@ interface FirstPersonWeaponRig {
   updateAnim: (dt: number, aimBlend?: number, flashlightOn?: boolean, leanAmount?: number) => void;
   setDeviceMode: (mode: TacticalDeviceMode, animateSwap?: boolean) => void;
   getSwapMotion: () => number;
+  setCameraAdjustProgress: (progress01: number | null) => void;
   setHidden: (hidden: boolean) => void;
   setTunnelDarkness: (darkness: number, flashlightOn: boolean, world: TrenchWorld) => void;
   getMuzzleWorld: (outPos: Vector3, outFwd: Vector3) => void;
@@ -559,6 +560,7 @@ export interface CombatCallbacks {
     climbFraction?: number
   ) => void;
   onPlayerFlashlightPose?: (pos: Vector3, dir: Vector3) => void;
+  onCameraHandAdjust?: () => void;
   onAssetProgress?: (snapshot: SoldierAssetProgressSnapshot) => void;
 }
 
@@ -831,6 +833,16 @@ const _laserTmpNormal = new Vector3(0, 1, 0);
 const _laserMidPos = new Vector3();
 const _laserBeamQuat = new Quaternion();
 const _laserNpcCenter = new Vector3();
+const _laserAimOrigin = new Vector3();
+const _laserAimDir = new Vector3();
+const _laserWUp = new Vector3();
+const _laserReflectOrigin = new Vector3();
+const _laserReflectDir = new Vector3();
+const _laserReflectHitPos = new Vector3();
+const _laserReflectNormal = new Vector3(0, 1, 0);
+const _laserReflectMid = new Vector3();
+const _laserReflectQuat = new Quaternion();
+const _laserDroppedCenter = new Vector3();
 const _npcRPole = new Vector3();
 const _npcLPole = new Vector3();
 const _npcLocalA = new Vector3();
@@ -2422,6 +2434,7 @@ function createFirstPersonWeaponRig(
   const lPoleAkReloadCam = new Vector3(-0.38, -0.48, -0.08);
   const rPoleCam = new Vector3(0.36, -0.34, 0.04);
   let akReloadBlend = 0;
+  let cameraAdjustProgress: number | null = null;
 
   const _fpShWorld = new Vector3();
   const _fpPoleWorld = new Vector3();
@@ -2454,6 +2467,15 @@ function createFirstPersonWeaponRig(
   const _fpLeanLPole = new Vector3();
   const _fpLeanRSh = new Vector3();
   const _fpLeanRPole = new Vector3();
+  const _fpCamAdjSh = new Vector3();
+  const _fpCamAdjPole = new Vector3();
+  const _fpCamAdjWristLocal = new Vector3();
+  const _fpCamAdjWristWorld = new Vector3();
+  const _fpCamRight = new Vector3();
+  const _fpCamUp = new Vector3();
+  const _fpCamRotQ1 = new Quaternion();
+  const _fpCamRotQ2 = new Quaternion();
+  const _fpCamRotMat = new Matrix();
   const _fpLocalMat = new Matrix();
 
   const applyLeanShoulderOffset = (baseCam: Vector3, lean: number, aim: number, out: Vector3) => {
@@ -2545,7 +2567,9 @@ function createFirstPersonWeaponRig(
     foreRef: Vector3,
     wristRef: Vector3,
     maxReachFrac = 0.985,
-    animElbowWeight = 0.25
+    animElbowWeight = 0.25,
+    camAdjustWeight = 0,
+    camAdjustPhase = 0
   ) => {
     if (!arm.parent) return;
     elbow.computeWorldMatrix(true);
@@ -2553,6 +2577,31 @@ function createFirstPersonWeaponRig(
     wrist.computeWorldMatrix(true);
     _fpTgtWristPos.copyFrom(wrist.absolutePosition);
     _fpTgtWristWM.copyFrom(wrist.getWorldMatrix());
+
+    if (camAdjustWeight > 0.001) {
+      const nudgePhase =
+        camAdjustPhase >= 0.22 && camAdjustPhase <= 0.76 ? (camAdjustPhase - 0.22) / 0.54 : 0;
+      const nudgeEnv = Math.sin(nudgePhase * Math.PI);
+      const nudgeOsc = Math.sin(nudgePhase * Math.PI * 2.5);
+      _fpCamAdjWristLocal.set(
+        -0.088 + nudgeEnv * (0.015 * nudgeOsc),
+        -0.056 + nudgeEnv * (0.022 + 0.012 * nudgeOsc),
+        0.168 - nudgeEnv * 0.022
+      );
+      Vector3.TransformCoordinatesToRef(_fpCamAdjWristLocal, camWM, _fpCamAdjWristWorld);
+      Vector3.LerpToRef(_fpTgtWristPos, _fpCamAdjWristWorld, camAdjustWeight, _fpTgtWristPos);
+
+      const wm = camWM.m;
+      _fpCamRight.set(wm[0], wm[1], wm[2]).normalize();
+      _fpCamUp.set(wm[4], wm[5], wm[6]).normalize();
+      Quaternion.RotationAxisToRef(_fpCamRight, -0.58 * camAdjustWeight, _fpCamRotQ1);
+      Quaternion.RotationAxisToRef(_fpCamUp, 0.56 * camAdjustWeight, _fpCamRotQ2);
+      _fpCamRotQ2.multiplyToRef(_fpCamRotQ1, _fpCamRotQ1);
+      _fpCamRotQ1.toRotationMatrix(_fpCamRotMat);
+      _fpTgtWristWM.multiplyToRef(_fpCamRotMat, _fpLocalMat);
+      _fpTgtWristWM.copyFrom(_fpLocalMat);
+    }
+
     Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
     if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
 
@@ -2661,6 +2710,32 @@ function createFirstPersonWeaponRig(
         shCam = _fpLeanLSh;
         poleCam = _fpLeanLPole;
       }
+      let camAdjustWeight = 0;
+      let camAdjustPhase = 0;
+      if (cameraAdjustProgress !== null) {
+        camAdjustPhase = Math.max(0, Math.min(1, cameraAdjustProgress));
+        const smoothIn =
+          camAdjustPhase < 0.26 ? Math.sin((camAdjustPhase / 0.26) * Math.PI * 0.5) : 1;
+        const smoothOut =
+          camAdjustPhase > 0.74 ? Math.cos(((camAdjustPhase - 0.74) / 0.26) * Math.PI * 0.5) : 1;
+        camAdjustWeight = Math.max(0, Math.min(1, smoothIn * smoothOut));
+        if (camAdjustWeight > 0.001) {
+          _fpCamAdjSh.set(
+            shCam.x + 0.015 * camAdjustWeight,
+            shCam.y + 0.045 * camAdjustWeight,
+            shCam.z + 0.055 * camAdjustWeight
+          );
+          _fpCamAdjPole.set(
+            poleCam.x - 0.05 * camAdjustWeight,
+            poleCam.y + 0.04 * camAdjustWeight,
+            poleCam.z + 0.06 * camAdjustWeight
+          );
+          shCam = _fpCamAdjSh;
+          poleCam = _fpCamAdjPole;
+          maxReach = Math.max(maxReach, 0.98);
+          animElbBlend = animElbBlend * (1 - camAdjustWeight);
+        }
+      }
       solvePinnedArmChain(
         lArmNode,
         lElbowNode,
@@ -2674,7 +2749,9 @@ function createFirstPersonWeaponRig(
         lForeRefLocal,
         lWristRefLocal,
         maxReach,
-        animElbBlend
+        animElbBlend,
+        camAdjustWeight,
+        camAdjustPhase
       );
     }
     if (canPinRightArm && rArmNode && rElbowNode && rWristNode && rArmRestPos) {
@@ -3116,6 +3193,9 @@ function createFirstPersonWeaponRig(
       if (deviceSwapTimer <= 0) return 0;
       const p = 1 - deviceSwapTimer / DEVICE_SWAP_DURATION;
       return Math.sin(p * Math.PI);
+    },
+    setCameraAdjustProgress(progress01: number | null) {
+      cameraAdjustProgress = progress01;
     },
     updateAnim(dt: number, aimBlend = 0, flashlightOn = false, leanAmount = 0) {
       currentAimBlend = Math.max(0, Math.min(1, aimBlend));
@@ -3625,6 +3705,9 @@ function createFirstPersonTabletRig(
   let pointerActive = false;
   let pointerIdleTimer = 0;
   let touchReachBlend = 0;
+  let pendingTapStrike = false;
+  let tapGlideBoostTimer = 0;
+  let tapHoldTimer = 0;
   let tapPress = 0;
   let tapPressVel = 0;
   let tapPushZ = 0;
@@ -3636,10 +3719,10 @@ function createFirstPersonTabletRig(
   let tapRoll = 0;
   let tapRollVel = 0;
 
-  const _tabShL = new Vector3(-0.20, -0.22, -0.10);
-  const _tabPoleL = new Vector3(-0.44, -0.46, 0.02);
-  const _tabShR = new Vector3(0.19, -0.22, -0.10);
-  const _tabPoleR = new Vector3(0.46, -0.46, 0.02);
+  const _tabShL = new Vector3(-0.21, -0.24, -0.13);
+  const _tabPoleL = new Vector3(-0.46, -0.44, -0.02);
+  const _tabShR = new Vector3(0.21, -0.24, -0.13);
+  const _tabPoleR = new Vector3(0.46, -0.44, -0.02);
 
   const _tShW = new Vector3();
   const _tPoleW = new Vector3();
@@ -3658,18 +3741,19 @@ function createFirstPersonTabletRig(
   const _tForeTwist = new Vector3();
   const _tInv = new Matrix();
 
-  const _lGripWristLocal = new Vector3(-0.206, -0.056, -0.036);
-  const _lGripHandFwdLocal = new Vector3(0.40, 0.36, 0.84).normalize();
-  const _lGripThumbUpLocal = new Vector3(0.54, 0.76, -0.36).normalize();
+  // Left & Right hands wrap cleanly around the horizontal rugged side grips with thumbs resting on outer front bumper
+  const _lGripWristLocal = new Vector3(-0.222, -0.098, -0.056);
+  const _lGripHandFwdLocal = new Vector3(0.22, 0.72, 0.65).normalize();
+  const _lGripThumbUpLocal = new Vector3(0.55, 0.35, -0.76).normalize();
 
-  const _rGripWristLocal = new Vector3(0.206, -0.056, -0.036);
-  const _rGripHandFwdLocal = new Vector3(-0.40, 0.36, 0.84).normalize();
-  const _rGripThumbUpLocal = new Vector3(-0.54, 0.76, -0.36).normalize();
+  const _rGripWristLocal = new Vector3(0.222, -0.098, -0.048);
+  const _rGripHandFwdLocal = new Vector3(-0.18, 0.68, 0.71).normalize();
+  const _rGripThumbUpLocal = new Vector3(-0.55, 0.35, -0.76).normalize();
 
   const _rTouchWristLocal = new Vector3();
   const _rTouchTipLocal = new Vector3();
   const _rTouchHandFwdLocal = new Vector3();
-  const _rTouchThumbUpLocal = new Vector3(-0.42, 0.85, -0.30).normalize();
+  const _rTouchThumbUpLocal = new Vector3(-0.35, 0.86, -0.36).normalize();
 
   const _lWristW = new Vector3();
   const _lHandFwdW = new Vector3();
@@ -3678,6 +3762,7 @@ function createFirstPersonTabletRig(
   const _rHandFwdW = new Vector3();
   const _rThumbUpW = new Vector3();
   const _rTipW = new Vector3();
+  const _rTipErrW = new Vector3();
 
   const _pDir1 = new Vector3();
   const _pDir2 = new Vector3();
@@ -3788,24 +3873,38 @@ function createFirstPersonTabletRig(
       if (active) {
         targetU = Math.max(0, Math.min(1, u));
         targetV = Math.max(0, Math.min(1, v));
+        if (touchReachBlend < 0.25) {
+          smoothU = targetU;
+          smoothV = targetV;
+        }
         pointerActive = true;
-        pointerIdleTimer = 3.2;
-      } else {
+        pointerIdleTimer = Math.max(pointerIdleTimer, 3.6);
+      } else if (tapHoldTimer <= 0 && !pendingTapStrike) {
         pointerActive = false;
       }
     },
     triggerTap(u: number, v: number) {
       targetU = Math.max(0, Math.min(1, u));
       targetV = Math.max(0, Math.min(1, v));
+      if (touchReachBlend < 0.35) {
+        smoothU = targetU;
+        smoothV = targetV;
+      }
       pointerActive = true;
-      pointerIdleTimer = 3.6;
-      tapPressVel = 15.5;
-      tapPushZVel += 0.24;
-      const dx = targetU - 0.5;
-      const dy = targetV - 0.5;
-      tapPitchVel += dy * 1.45;
-      tapYawVel -= dx * 1.45;
-      tapRollVel += dx * 1.15;
+      pointerIdleTimer = 5.2;
+      tapGlideBoostTimer = 0.38;
+      pendingTapStrike = true;
+      if (touchReachBlend >= 0.72 && Math.hypot(smoothU - targetU, smoothV - targetV) < 0.08) {
+        pendingTapStrike = false;
+        tapHoldTimer = 0.16;
+        tapPressVel = 16.5;
+        tapPushZVel += 0.24;
+        const dx = targetU - 0.5;
+        const dy = targetV - 0.5;
+        tapPitchVel += dy * 1.45;
+        tapYawVel -= dx * 1.45;
+        tapRollVel += dx * 1.15;
+      }
     },
     setTunnelDarkness(darkness: number, world: TrenchWorld) {
       fpExclusionWorld = world;
@@ -3828,23 +3927,49 @@ function createFirstPersonTabletRig(
     ): TabletScreenProjection {
       const clampedDt = Math.min(0.05, Math.max(0.001, dt));
 
+      if (tapGlideBoostTimer > 0) {
+        tapGlideBoostTimer = Math.max(0, tapGlideBoostTimer - clampedDt);
+      }
+      if (tapHoldTimer > 0) {
+        tapHoldTimer = Math.max(0, tapHoldTimer - clampedDt);
+      }
       if (pointerIdleTimer > 0) {
         pointerIdleTimer = Math.max(0, pointerIdleTimer - clampedDt);
         if (pointerIdleTimer <= 0) pointerActive = false;
       }
 
       const touchTarget = pointerActive ? 1 : 0;
-      const reachRate = pointerActive ? 13 : 5.2;
+      const reachRate = pointerActive ? (tapGlideBoostTimer > 0 ? 19.5 : 14.5) : 4.8;
       touchReachBlend += (touchTarget - touchReachBlend) * (1 - Math.exp(-reachRate * clampedDt));
       if (Math.abs(touchTarget - touchReachBlend) < 0.002) touchReachBlend = touchTarget;
 
-      const ptrRate = 1 - Math.exp(-19 * clampedDt);
+      const ptrRate = 1 - Math.exp(-(tapGlideBoostTimer > 0 ? 28 : 21) * clampedDt);
       smoothU += (targetU - smoothU) * ptrRate;
       smoothV += (targetV - smoothV) * ptrRate;
 
+      // Fire the physical glass press the instant the finger arrives at the clicked coordinate
+      if (
+        pendingTapStrike &&
+        touchReachBlend >= 0.72 &&
+        Math.hypot(smoothU - targetU, smoothV - targetV) < 0.08
+      ) {
+        pendingTapStrike = false;
+        tapHoldTimer = 0.16;
+        tapPressVel = 16.5;
+        tapPushZVel += 0.24;
+        const dx = targetU - 0.5;
+        const dy = targetV - 0.5;
+        tapPitchVel += dy * 1.45;
+        tapYawVel -= dx * 1.45;
+        tapRollVel += dx * 1.15;
+      }
+
       // Damped springs for physical glass tap + tablet chassis tilt recoil
-      tapPressVel += (-260 * tapPress - 22.0 * tapPressVel) * clampedDt;
+      tapPressVel += (-240 * tapPress - 21.0 * tapPressVel) * clampedDt;
       tapPress = Math.max(0, Math.min(1.2, tapPress + tapPressVel * clampedDt));
+      if (tapHoldTimer > 0) {
+        tapPress = Math.max(tapPress, 0.94);
+      }
       tapPushZVel += (-220 * tapPushZ - 18.0 * tapPushZVel) * clampedDt;
       tapPushZ = Math.max(-0.01, Math.min(0.025, tapPushZ + tapPushZVel * clampedDt));
       tapPitchVel += (-185 * tapPitch - 15.0 * tapPitchVel) * clampedDt;
@@ -3863,11 +3988,12 @@ function createFirstPersonTabletRig(
       const edgeScale = 1.0 / (1.0 + kDistort * (0.25 * aspect * aspect + 0.25) * 0.42);
       const centerZoom = 1.0 / Math.max(0.45, edgeScale);
 
+      // Frame tablet close to the chest/bodycam lens so text & controls fill the view cleanly
       const halfScreenH = 0.0637 * TABLET_SCALE * centerZoom;
       const halfBezelW = 0.151 * TABLET_SCALE * centerZoom;
-      const distByHeight = halfScreenH / (0.305 * tanHalfFov);
-      const distByWidth = halfBezelW / (0.465 * tanHalfFov * Math.max(0.52, aspect));
-      const baseDist = Math.max(0.20, Math.min(0.42, Math.max(distByHeight, distByWidth)));
+      const distByHeight = halfScreenH / (0.43 * tanHalfFov);
+      const distByWidth = halfBezelW / (0.50 * tanHalfFov * Math.max(0.56, aspect));
+      const baseDist = Math.max(0.16, Math.min(0.245, Math.max(distByHeight, distByWidth)));
 
       // Smooth raise/stow arc from chest level up to eye-level tactical inspection
       const raiseEase = menuBlend * menuBlend * (3 - 2 * menuBlend);
@@ -3876,24 +4002,24 @@ function createFirstPersonTabletRig(
       const stowPitch = 0.62 * (1 - raiseEase);
       const stowRoll = -0.22 * (1 - raiseEase);
 
-      const breathX = Math.sin(elapsedSec * 1.12) * 0.0022;
-      const breathY = Math.cos(elapsedSec * 2.05) * 0.0024;
-      const breathPitch = Math.sin(elapsedSec * 1.45) * 0.011;
-      const breathYaw = Math.cos(elapsedSec * 0.92) * 0.012;
-      const breathRoll = Math.sin(elapsedSec * 1.25 + 0.9) * 0.014;
+      const breathX = Math.sin(elapsedSec * 1.12) * 0.002;
+      const breathY = Math.cos(elapsedSec * 2.05) * 0.0022;
+      const breathPitch = Math.sin(elapsedSec * 1.45) * 0.009;
+      const breathYaw = Math.cos(elapsedSec * 0.92) * 0.01;
+      const breathRoll = Math.sin(elapsedSec * 1.25 + 0.9) * 0.011;
 
-      const hoverPitch = (smoothV - 0.5) * 0.048 * touchReachBlend;
-      const hoverYaw = (smoothU - 0.5) * -0.058 * touchReachBlend;
+      const hoverPitch = (smoothV - 0.5) * 0.042 * touchReachBlend;
+      const hoverYaw = (smoothU - 0.5) * -0.052 * touchReachBlend;
 
       if (root.parent !== camera) {
         root.parent = camera;
       }
-      root.position.set(breathX, 0.004 + breathY + stowDropY, baseDist + stowBackZ);
+      root.position.set(breathX, 0.006 + breathY + stowDropY, baseDist + stowBackZ);
       root.rotation.set(0, 0, 0);
 
       tiltNode.position.set(0, 0, tapPushZ);
       tiltNode.rotation.set(
-        -0.06 + breathPitch + hoverPitch + tapPitch + stowPitch,
+        -0.05 + breathPitch + hoverPitch + tapPitch + stowPitch,
         breathYaw + hoverYaw + tapYaw,
         breathRoll + tapRoll + stowRoll
       );
@@ -3932,35 +4058,36 @@ function createFirstPersonTabletRig(
         );
         for (let i = 0; i < lGripFingers.length; i++) {
           const fb = lGripFingers[i];
-          Quaternion.RotationAxisToRef(Vector3.Up(), -0.58 * fb.weight, _curlQ);
+          Quaternion.RotationAxisToRef(Vector3.Up(), -0.56 * fb.weight, _curlQ);
           if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
           fb.rest.multiplyToRef(_curlQ, fb.node.rotationQuaternion);
         }
         for (let i = 0; i < lGripThumbs.length; i++) {
           const tb = lGripThumbs[i];
-          Quaternion.RotationAxisToRef(Vector3.Right(), 0.18 * tb.weight, _curlQ);
+          Quaternion.RotationAxisToRef(Vector3.Right(), 0.16 * tb.weight, _curlQ);
           if (!tb.node.rotationQuaternion) tb.node.rotationQuaternion = new Quaternion();
           tb.rest.multiplyToRef(_curlQ, tb.node.rotationQuaternion);
         }
       }
 
-      // 2. Solve Right Hand gliding smoothly between side grip & interactive screen fingertip
+      // 2. Solve Right Hand gliding smoothly between side grip & exact fingertip placement on screen
       if (rArm && rElbow && rWrist && rMiddle1) {
         const scrX = (SCR_X_L + (SCR_X_R - SCR_X_L) * smoothU) * TABLET_SCALE;
         const scrY = (SCR_Y_T + (SCR_Y_B - SCR_Y_T) * smoothV) * TABLET_SCALE;
         const scrZ = SCR_Z * TABLET_SCALE;
-        const hoverLift = 0.0155 * (1 - Math.min(1, tapPress)) + 0.0018;
+        const pressAmt = Math.min(1, tapPress);
+        const hoverLift = 0.0135 * (1 - pressAmt) + 0.0005;
         _rTouchTipLocal.set(scrX, scrY, scrZ - hoverLift);
 
-        // Keep right palm anchored diagonally lower-right of the fingertip so UI text stays readable
+        // Ergonomic pullback so palm stays below-right & clear of the glass while fingertip arches onto (scrX, scrY, scrZ)
         _rTouchWristLocal.set(
-          Math.max(scrX + 0.090, scrX + 0.105 - (1 - smoothU) * 0.014),
-          scrY - 0.092,
-          scrZ - 0.068 - 0.007 * Math.min(1, tapPress)
+          scrX + 0.068,
+          scrY - 0.075,
+          scrZ - 0.122 - 0.004 * pressAmt
         );
         _rTouchTipLocal.subtractToRef(_rTouchWristLocal, _rTouchHandFwdLocal);
         if (_rTouchHandFwdLocal.lengthSquared() > 1e-6) _rTouchHandFwdLocal.normalize();
-        else _rTouchHandFwdLocal.set(-0.6, 0.55, 0.55).normalize();
+        else _rTouchHandFwdLocal.set(-0.4, 0.45, 0.78).normalize();
 
         Vector3.LerpToRef(_rGripWristLocal, _rTouchWristLocal, touchReachBlend, _blendVecA);
         Vector3.TransformCoordinatesToRef(_blendVecA, tiltWM, _rWristW);
@@ -3975,101 +4102,117 @@ function createFirstPersonTabletRig(
         Vector3.TransformNormalToRef(_blendVecA, tiltWM, _rThumbUpW);
         _rThumbUpW.normalize();
 
-        solveTabletArmIK(
-          rArm,
-          rElbow,
-          rWrist,
-          rMiddle1,
-          _tabShR,
-          _tabPoleR,
-          camWM,
-          _rWristW,
-          _rHandFwdW,
-          _rThumbUpW,
-          rUpperLen,
-          rLowerLen,
-          rArmRefLocal,
-          rForeRefLocal,
-          rThumbRefLocal
-        );
-
-        // Curl non-index right fingers naturally (+Up curls right-hand fingers)
-        const gripCurl = 0.58 * (1 - touchReachBlend) + 0.72 * touchReachBlend;
-        for (let i = 0; i < rAuxFingers.length; i++) {
-          const fb = rAuxFingers[i];
-          Quaternion.RotationAxisToRef(Vector3.Up(), gripCurl * fb.weight, _curlQ);
-          if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
-          fb.rest.multiplyToRef(_curlQ, fb.node.rotationQuaternion);
-        }
-        for (let i = 0; i < rThumbs.length; i++) {
-          const tb = rThumbs[i];
-          Quaternion.RotationAxisToRef(Vector3.Right(), (0.18 + 0.14 * touchReachBlend) * tb.weight, _curlQ);
-          if (!tb.node.rotationQuaternion) tb.node.rotationQuaternion = new Quaternion();
-          tb.rest.multiplyToRef(_curlQ, tb.node.rotationQuaternion);
-        }
-
-        // Aim right index finger (R_point1 -> R_point2 -> R_point3 -> Joint_3_7) smoothly at P_tip!
-        if (touchReachBlend > 0.08 && rPoint1 && rPoint2 && rPoint3 && rPointTip) {
-          rWrist.computeWorldMatrix(true);
-          Vector3.TransformCoordinatesToRef(_rTouchTipLocal, tiltWM, _rTipW);
-
-          if (!rPoint1.rotationQuaternion) rPoint1.rotationQuaternion = new Quaternion();
-          if (!rPoint2.rotationQuaternion) rPoint2.rotationQuaternion = new Quaternion();
-          if (!rPoint3.rotationQuaternion) rPoint3.rotationQuaternion = new Quaternion();
-
-          const gripP1 = rPoint1.rotationQuaternion.clone();
-          const gripP2 = rPoint2.rotationQuaternion.clone();
-          const gripP3 = rPoint3.rotationQuaternion.clone();
-
-          rPoint1.rotationQuaternion.copyFrom(rPoint1BindRest);
-          rPoint2.rotationQuaternion.copyFrom(rPoint2BindRest);
-          rPoint3.rotationQuaternion.copyFrom(rPoint3BindRest);
-          rPoint1.computeWorldMatrix(true);
-          rPoint2.computeWorldMatrix(true);
-          rPoint3.computeWorldMatrix(true);
-
-          // Knuckle arch lift slightly toward camera before dipping onto the screen
-          _rTipW.subtractToRef(rPoint1.absolutePosition, _pDir1);
-          _pDir1.addInPlaceFromFloats(
-            -_camFwdW.x * 0.022,
-            -_camFwdW.y * 0.022 + 0.008,
-            -_camFwdW.z * 0.022
+        const gripCurl = 0.46 * (1 - touchReachBlend) + 0.72 * touchReachBlend;
+        const solveRightWithFinger = () => {
+          solveTabletArmIK(
+            rArm!,
+            rElbow!,
+            rWrist!,
+            rMiddle1!,
+            _tabShR,
+            _tabPoleR,
+            camWM,
+            _rWristW,
+            _rHandFwdW,
+            _rThumbUpW,
+            rUpperLen,
+            rLowerLen,
+            rArmRefLocal,
+            rForeRefLocal,
+            rThumbRefLocal
           );
-          if (_pDir1.lengthSquared() > 1e-6) {
-            orientBoneToWorldDir(rPoint1, rPoint2, _pDir1);
+
+          for (let i = 0; i < rAuxFingers.length; i++) {
+            const fb = rAuxFingers[i];
+            Quaternion.RotationAxisToRef(Vector3.Up(), gripCurl * fb.weight, _curlQ);
+            if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
+            fb.rest.multiplyToRef(_curlQ, fb.node.rotationQuaternion);
+          }
+          for (let i = 0; i < rThumbs.length; i++) {
+            const tb = rThumbs[i];
+            Quaternion.RotationAxisToRef(Vector3.Right(), (0.16 + 0.14 * touchReachBlend) * tb.weight, _curlQ);
+            if (!tb.node.rotationQuaternion) tb.node.rotationQuaternion = new Quaternion();
+            tb.rest.multiplyToRef(_curlQ, tb.node.rotationQuaternion);
           }
 
-          _rTipW.subtractToRef(rPoint2.absolutePosition, _pDir2);
-          _pDir2.addInPlaceFromFloats(
-            -_camFwdW.x * 0.008,
-            -_camFwdW.y * 0.008,
-            -_camFwdW.z * 0.008
-          );
-          if (_pDir2.lengthSquared() > 1e-6) {
-            orientBoneToWorldDir(rPoint2, rPoint3, _pDir2);
-          }
+          if (touchReachBlend > 0.08 && rPoint1 && rPoint2 && rPoint3 && rPointTip) {
+            rWrist!.computeWorldMatrix(true);
+            Vector3.TransformCoordinatesToRef(_rTouchTipLocal, tiltWM, _rTipW);
 
-          _rTipW.subtractToRef(rPoint3.absolutePosition, _pDir3);
-          if (_pDir3.lengthSquared() > 1e-6) {
-            orientBoneToWorldDir(rPoint3, rPointTip, _pDir3);
-          }
+            if (!rPoint1.rotationQuaternion) rPoint1.rotationQuaternion = new Quaternion();
+            if (!rPoint2.rotationQuaternion) rPoint2.rotationQuaternion = new Quaternion();
+            if (!rPoint3.rotationQuaternion) rPoint3.rotationQuaternion = new Quaternion();
 
-          if (touchReachBlend < 0.995) {
-            Quaternion.SlerpToRef(gripP1, rPoint1.rotationQuaternion, touchReachBlend, rPoint1.rotationQuaternion);
-            Quaternion.SlerpToRef(gripP2, rPoint2.rotationQuaternion, touchReachBlend, rPoint2.rotationQuaternion);
-            Quaternion.SlerpToRef(gripP3, rPoint3.rotationQuaternion, touchReachBlend, rPoint3.rotationQuaternion);
-          }
-          rPoint1.markAsDirty();
-          rPoint2.markAsDirty();
-          rPoint3.markAsDirty();
-        } else {
-          for (let i = 0; i < rGripFingers.length; i++) {
-            const fb = rGripFingers[i];
-            if (/point/i.test(fb.node.name)) {
-              Quaternion.RotationAxisToRef(Vector3.Up(), 0.56 * fb.weight, _curlQ);
-              if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
-              fb.rest.multiplyToRef(_curlQ, fb.node.rotationQuaternion);
+            const gripP1 = rPoint1.rotationQuaternion.clone();
+            const gripP2 = rPoint2.rotationQuaternion.clone();
+            const gripP3 = rPoint3.rotationQuaternion.clone();
+
+            rPoint1.rotationQuaternion.copyFrom(rPoint1BindRest);
+            rPoint2.rotationQuaternion.copyFrom(rPoint2BindRest);
+            rPoint3.rotationQuaternion.copyFrom(rPoint3BindRest);
+            rPoint1.computeWorldMatrix(true);
+            rPoint2.computeWorldMatrix(true);
+            rPoint3.computeWorldMatrix(true);
+
+            _rTipW.subtractToRef(rPoint1.absolutePosition, _pDir1);
+            _pDir1.addInPlaceFromFloats(
+              -_camFwdW.x * 0.018,
+              -_camFwdW.y * 0.018 + 0.006,
+              -_camFwdW.z * 0.018
+            );
+            if (_pDir1.lengthSquared() > 1e-6) {
+              orientBoneToWorldDir(rPoint1, rPoint2, _pDir1);
             }
+
+            _rTipW.subtractToRef(rPoint2.absolutePosition, _pDir2);
+            _pDir2.addInPlaceFromFloats(
+              -_camFwdW.x * 0.005,
+              -_camFwdW.y * 0.005,
+              -_camFwdW.z * 0.005
+            );
+            if (_pDir2.lengthSquared() > 1e-6) {
+              orientBoneToWorldDir(rPoint2, rPoint3, _pDir2);
+            }
+
+            _rTipW.subtractToRef(rPoint3.absolutePosition, _pDir3);
+            if (_pDir3.lengthSquared() > 1e-6) {
+              orientBoneToWorldDir(rPoint3, rPointTip, _pDir3);
+            }
+
+            if (touchReachBlend < 0.995) {
+              Quaternion.SlerpToRef(gripP1, rPoint1.rotationQuaternion, touchReachBlend, rPoint1.rotationQuaternion);
+              Quaternion.SlerpToRef(gripP2, rPoint2.rotationQuaternion, touchReachBlend, rPoint2.rotationQuaternion);
+              Quaternion.SlerpToRef(gripP3, rPoint3.rotationQuaternion, touchReachBlend, rPoint3.rotationQuaternion);
+            }
+            rPoint1.markAsDirty();
+            rPoint2.markAsDirty();
+            rPoint3.markAsDirty();
+          } else {
+            for (let i = 0; i < rGripFingers.length; i++) {
+              const fb = rGripFingers[i];
+              if (/point/i.test(fb.node.name)) {
+                Quaternion.RotationAxisToRef(Vector3.Up(), 0.46 * fb.weight, _curlQ);
+                if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
+                fb.rest.multiplyToRef(_curlQ, fb.node.rotationQuaternion);
+              }
+            }
+          }
+        };
+
+        solveRightWithFinger();
+        // Feedback IK refinement so Joint_3_7 fingertip lands within <1mm of the exact clicked glass coordinate
+        if (touchReachBlend > 0.25 && rPointTip) {
+          for (let pass = 0; pass < 2; pass++) {
+            rPointTip.computeWorldMatrix(true);
+            _rTipW.subtractToRef(rPointTip.absolutePosition, _rTipErrW);
+            const errSq = _rTipErrW.lengthSquared();
+            if (errSq < 1e-7 || errSq > 0.025) break;
+            _rWristW.addInPlaceFromFloats(
+              _rTipErrW.x * touchReachBlend,
+              _rTipErrW.y * touchReachBlend,
+              _rTipErrW.z * touchReachBlend
+            );
+            solveRightWithFinger();
           }
         }
       }
@@ -4988,7 +5131,7 @@ function animateSoldierPose(
   const blendRate = 1 - Math.exp(-12 * dt);
   inst.crouchBlend += ((isCrouching && !isDown ? 1 : 0) - inst.crouchBlend) * blendRate;
   inst.slideBlend += ((isSliding && !isDown ? 1 : 0) - inst.slideBlend) * blendRate;
-  const targetDownRate = status === 'dead' ? 11.5 : 7.5;
+  const targetDownRate = status === 'dead' ? 7.2 : 7.5;
   inst.downBlend += ((isDown ? 1 : 0) - inst.downBlend) * (1 - Math.exp(-targetDownRate * dt));
 
   const cb = inst.crouchBlend;
@@ -5000,7 +5143,7 @@ function animateSoldierPose(
   const fallSign = impulse?.fallPitchDir ?? 1;
   const deathStyle = impulse?.deathStyle ?? 'supine_sprawl';
   const deadSeed = impulse?.deadSeed ?? 0.35;
-  const deathEndYaw = impulse?.deathEndYaw ?? deathDir * (0.14 + deadSeed * 0.22);
+  const deathEndYaw = impulse?.deathEndYaw ?? deathDir * (0.12 + deadSeed * 0.16);
   const startPitch = impulse?.deathStartPitch ?? 0;
   const startYaw = impulse?.deathStartYaw ?? 0;
   const startRoll = impulse?.deathStartRoll ?? 0;
@@ -5013,26 +5156,28 @@ function animateSoldierPose(
   const limbImpL = impulse?.limbOffL ?? 0;
   const limbImpR = impulse?.limbOffR ?? 0;
 
-  // Multi-stage ballistic death-fall curves (knee buckle -> gravity drop -> staggered soft ragdoll settle)
-  const buckle = Math.min(1, dp / 0.28);
+  // Smooth gravity-accelerated inverted-pendulum death collapse (balance break -> gravity acceleration -> soft mud cushion)
+  const buckle = Math.min(1, dp / 0.36);
   const buckleSmooth = buckle * buckle * (3 - 2 * buckle);
-  const dropNorm = Math.max(0, Math.min(1, (dp - 0.10) / 0.66));
-  const gravityDrop = Math.pow(dropNorm, 1.80);
-  const kneeStageRaw = Math.min(1, dp / 0.42);
+  const dropNorm = Math.max(0, Math.min(1, (dp - 0.08) / 0.76));
+  const gravityDropRaw = Math.pow(dropNorm, 2.05) * (1.18 - 0.18 * dropNorm);
+  const kneeStageRaw = Math.min(1, dp / 0.44);
   const kneeStage = kneeStageRaw * kneeStageRaw * (3 - 2 * kneeStageRaw);
-  const tipStageRaw = Math.max(0, Math.min(1, (dp - 0.46) / 0.46));
-  const tipStage = Math.pow(tipStageRaw, 1.55);
-  const headDropNorm = Math.max(0, Math.min(1, (dp - 0.16) / 0.72));
-  const headGravity = Math.pow(headDropNorm, 1.45);
-  const thudNorm = dp > 0.74 ? (dp - 0.74) / 0.26 : 0;
-  // Soft damped secondary flesh/gear settle bounce (no rigid robotic snap)
-  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.038 * (1 - thudNorm * 0.65) : 0;
-  const headThudNorm = dp > 0.80 ? (dp - 0.80) / 0.20 : 0;
+  const tipStageRaw = Math.max(0, Math.min(1, (dp - 0.38) / 0.50));
+  const tipStage = Math.pow(tipStageRaw, 1.85) * (1.15 - 0.15 * tipStageRaw);
+  const headDropNorm = Math.max(0, Math.min(1, (dp - 0.14) / 0.76));
+  const headGravityRaw = Math.pow(headDropNorm, 1.55);
+  const thudNorm = dp > 0.80 ? (dp - 0.80) / 0.20 : 0;
+  const thudBounce = thudNorm > 0 ? Math.sin(thudNorm * Math.PI) * 0.018 * (1 - thudNorm * 0.75) : 0;
+  const headThudNorm = dp > 0.82 ? (dp - 0.82) / 0.18 : 0;
   const headFlopBounce =
-    headThudNorm > 0 ? Math.sin(headThudNorm * Math.PI * 1.35) * 0.12 * (1 - headThudNorm) : 0;
+    headThudNorm > 0 ? Math.sin(headThudNorm * Math.PI) * 0.055 * (1 - headThudNorm * 0.7) : 0;
   const wasAlreadyGrounded = Math.abs(startPitch) > 0.20 || startHipDrop > 0.52;
-  const contBlend = wasAlreadyGrounded ? Math.min(1, dp / 0.45) : 1;
+  const contBlend = wasAlreadyGrounded ? Math.min(1, dp / 0.42) : 1;
   const contSmooth = contBlend * contBlend * (3 - 2 * contBlend);
+  // Keep grounded finisher transitions continuous from the downed/crawling pose instead of snapping back to 0
+  const gravityDrop = wasAlreadyGrounded ? Math.max(gravityDropRaw, 0.88 + 0.12 * contSmooth) : gravityDropRaw;
+  const headGravity = wasAlreadyGrounded ? Math.max(headGravityRaw, 0.84 + 0.16 * contSmooth) : headGravityRaw;
 
   // Heavy agonized breathing on downed/crawling soldiers; motionless when dead unless hit
   const heavyPant =
@@ -5070,7 +5215,7 @@ function animateSoldierPose(
         const slumpCurve = dp * dp * (3 - 2 * dp);
         const endPitch = -(0.40 + deadSeed * 0.18);
         const endRoll = deathDir * (0.28 + deadSeed * 0.18);
-        const endYaw = deathDir * (0.14 + deadSeed * 0.15);
+        const endYaw = wasAlreadyGrounded ? startYaw : deathDir * (0.14 + deadSeed * 0.15);
         curPivotPitch = startPitch + (endPitch - startPitch) * slumpCurve;
         curPivotYaw = startYaw + (endYaw - startYaw) * slumpCurve;
         curPivotRoll = startRoll + (endRoll - startRoll) * slumpCurve;
@@ -5082,21 +5227,11 @@ function animateSoldierPose(
           inst.basePivotPos.z
         );
       } else if (wasAlreadyGrounded) {
-        // Finishing shot on downed or crawling soldier: seamless in-place collapse (ZERO flip/teleport!)
-        const endPitch =
-          deathStyle === 'prone_sprawl' || deathStyle === 'knee_drop_forward'
-            ? 1.56
-            : deathStyle === 'supine_sprawl' || deathStyle === 'blown_back'
-              ? -1.56
-              : Math.sign(startPitch || fallSign) * 1.54;
-        const endRoll =
-          deathStyle === 'side_crumple'
-            ? deathDir * (0.95 + deadSeed * 0.20)
-            : deathStyle === 'spin_collapse'
-              ? deathDir * (0.45 + deadSeed * 0.25)
-              : deathDir * (0.10 + deadSeed * 0.12);
+        // Finishing shot on downed or crawling soldier: keep yaw/roll locked in place so the body relaxes straight down with ZERO lateral teleport
+        const endPitch = startPitch >= 0 ? 1.56 : -1.56;
+        const endRoll = startRoll * 0.92 + Math.sign(startRoll || deathDir) * 0.04;
         curPivotPitch = startPitch + (endPitch - startPitch) * contSmooth;
-        curPivotYaw = startYaw + (deathEndYaw * 0.5 - startYaw) * contSmooth;
+        curPivotYaw = startYaw;
         curPivotRoll = startRoll + (endRoll - startRoll) * contSmooth;
         composeLyingPivotQuat(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
@@ -5106,21 +5241,21 @@ function animateSoldierPose(
           inst.basePivotPos.z
         );
       } else if (deathStyle === 'knee_drop_forward') {
-        // Two-stage realistic collapse: softens knees slightly then tips smoothly face-down onto mud
-        const kneelPitch = 0.28 * kneeStage;
+        // Two-stage realistic collapse: softens knees slightly then accelerates smoothly face-down under gravity
+        const kneelPitch = 0.26 * kneeStage;
         const finalPitch = 1.56;
         curPivotPitch = kneelPitch * (1 - tipStage) + finalPitch * tipStage - thudBounce;
-        curPivotRoll = deathDir * (0.12 + deadSeed * 0.14) * tipStage;
-        curPivotYaw = deathEndYaw * (0.25 * kneeStage + 0.75 * tipStage);
+        curPivotRoll = deathDir * (0.10 + deadSeed * 0.10) * tipStage;
+        curPivotYaw = deathEndYaw * (0.20 * kneeStage + 0.80 * tipStage);
         composeLyingPivotQuat(curPivotPitch, curPivotYaw, curPivotRoll, _poseQuat);
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
-          inst.basePivotPos.y + thudBounce * 0.04,
+          inst.basePivotPos.y + thudBounce * 0.025,
           inst.basePivotPos.z
         );
       } else {
-        // Open-ground varied ragdoll sprawl (blown_back, spin_collapse, side_crumple, prone, supine)
+        // Open-ground gravity-accelerated sprawl (blown_back, spin_collapse, side_crumple, prone, supine)
         const fullPitch =
           deathStyle === 'prone_sprawl'
             ? 1.56
@@ -5131,13 +5266,13 @@ function animateSoldierPose(
                 : fallSign * 1.54;
         const targetRoll =
           deathStyle === 'side_crumple'
-            ? deathDir * (0.98 + deadSeed * 0.22)
+            ? deathDir * (0.88 + deadSeed * 0.18)
             : deathStyle === 'spin_collapse'
-              ? deathDir * (0.50 + deadSeed * 0.28)
-              : deathDir * (0.10 + deadSeed * 0.12);
+              ? deathDir * (0.38 + deadSeed * 0.20)
+              : deathDir * (0.08 + deadSeed * 0.10);
         curPivotPitch =
           startPitch * (1 - gravityDrop) +
-          fallSign * (buckleSmooth * 0.14 * (1 - gravityDrop)) +
+          fallSign * (buckleSmooth * 0.12 * (1 - gravityDrop)) +
           fullPitch * gravityDrop -
           Math.sign(fullPitch) * thudBounce;
         curPivotRoll = startRoll * (1 - gravityDrop) + targetRoll * gravityDrop;
@@ -5146,7 +5281,7 @@ function animateSoldierPose(
         inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
         inst.pivot.position.set(
           inst.basePivotPos.x,
-          inst.basePivotPos.y + thudBounce * 0.04,
+          inst.basePivotPos.y + thudBounce * 0.025,
           inst.basePivotPos.z
         );
       }
@@ -5195,20 +5330,21 @@ function animateSoldierPose(
       : 0;
   // Positive downward drop along spine/leg axis (matched to knee buckle so feet stay grounded, never levitating!)
   const crouchDropM = 0.46 * cb * (1 - sb) + 0.56 * sb;
+  const wasFromCrawling = wasAlreadyGrounded && startHipDrop > 0.50;
   const deadHipDropTarget =
     deathStyle === 'wall_slump'
       ? 0.78
-      : startHipDrop > 0.50 && deathStyle === 'supine_sprawl'
-        ? Math.max(0.58, startHipDrop * 0.82)
+      : wasFromCrawling
+        ? startHipDrop * 0.86
         : 0.015;
-  const bucklePhaseDrop = startHipDrop + (Math.max(startHipDrop, 0.12) - startHipDrop) * buckleSmooth;
+  const bucklePhaseDrop = startHipDrop + (Math.max(startHipDrop, 0.16) - startHipDrop) * buckleSmooth;
   const deadHipDropM =
     wasAlreadyGrounded
       ? startHipDrop + (deadHipDropTarget - startHipDrop) * contSmooth
       : deathStyle === 'wall_slump'
         ? startHipDrop + (0.78 - startHipDrop) * dp
         : deathStyle === 'knee_drop_forward'
-          ? (0.78 * kneeStage * (1 - tipStage) + 0.015 * tipStage) * db
+          ? (0.76 * kneeStage * (1 - tipStage) + 0.015 * tipStage) * db
           : (bucklePhaseDrop * (1 - gravityDrop) + 0.015 * gravityDrop) * db;
   const downDropM =
     status === 'crawling'
@@ -5481,25 +5617,43 @@ function animateSoldierPose(
   }
 
   const legCollapseCurve =
-    deathStyle === 'wall_slump'
-      ? dp
-      : deathStyle === 'knee_drop_forward'
-        ? tipStage
-        : gravityDrop;
+    wasAlreadyGrounded
+      ? 0.88 + 0.12 * contSmooth
+      : deathStyle === 'wall_slump'
+        ? dp
+        : deathStyle === 'knee_drop_forward'
+          ? tipStage
+          : gravityDrop;
   const earlyBuckle =
-    deathStyle === 'wall_slump'
+    wasAlreadyGrounded || deathStyle === 'wall_slump'
       ? 0
       : deathStyle === 'knee_drop_forward'
         ? kneeStage * (1 - tipStage)
         : buckleSmooth * (1 - gravityDrop);
   const buckleThighAmt = deathStyle === 'knee_drop_forward' ? 0.62 : 0.48;
   const buckleKneeAmt = deathStyle === 'knee_drop_forward' ? 1.15 : 0.82;
-  const deadThighL = buckleThighAmt * earlyBuckle + settledDeadThighL * legCollapseCurve + limbImpL;
-  const deadThighR = buckleThighAmt * 0.92 * earlyBuckle + settledDeadThighR * legCollapseCurve + limbImpR;
+  const deadThighBaseL = buckleThighAmt * earlyBuckle + settledDeadThighL * legCollapseCurve;
+  const deadThighBaseR = buckleThighAmt * 0.92 * earlyBuckle + settledDeadThighR * legCollapseCurve;
+  const deadKneeBaseL = buckleKneeAmt * earlyBuckle + settledDeadKneeL * legCollapseCurve;
+  const deadKneeBaseR = buckleKneeAmt * 0.94 * earlyBuckle + settledDeadKneeR * legCollapseCurve;
+  const deadThighL =
+    (wasFromCrawling
+      ? crawlThighL + (settledDeadThighL + 0.14 - crawlThighL) * contSmooth
+      : deadThighBaseL) + limbImpL;
+  const deadThighR =
+    (wasFromCrawling
+      ? crawlThighR + (settledDeadThighR + 0.14 - crawlThighR) * contSmooth
+      : deadThighBaseR) + limbImpR;
   const deadKneeL =
-    buckleKneeAmt * earlyBuckle + settledDeadKneeL * legCollapseCurve + Math.abs(limbImpL) * 0.5;
+    (wasFromCrawling
+      ? crawlKneeL + (settledDeadKneeL + 0.22 - crawlKneeL) * contSmooth
+      : deadKneeBaseL) +
+    Math.abs(limbImpL) * 0.5;
   const deadKneeR =
-    buckleKneeAmt * 0.94 * earlyBuckle + settledDeadKneeR * legCollapseCurve + Math.abs(limbImpR) * 0.5;
+    (wasFromCrawling
+      ? crawlKneeR + (settledDeadKneeR + 0.22 - crawlKneeR) * contSmooth
+      : deadKneeBaseR) +
+    Math.abs(limbImpR) * 0.5;
 
   const downThighL =
     status === 'crawling'
@@ -5526,29 +5680,43 @@ function animateSoldierPose(
         ? deadKneeR
         : 0.18 + Math.sin(elapsedSec * 3.1 + phaseOffset) * 0.05 + Math.abs(limbImpR) * 0.5;
 
+  const crawlOutL = (hurtLeft ? 0.22 : 0.08) * db;
+  const crawlOutR = (hurtLeft ? 0.08 : 0.22) * db;
+  const crawlTwistL = (hurtLeft ? 0.34 : 0.08) * db;
+  const crawlTwistR = (hurtLeft ? 0.08 : 0.34) * db;
   const thighOutL =
     status === 'crawling'
-      ? (hurtLeft ? 0.22 : 0.08) * db
+      ? crawlOutL
       : status === 'dead'
-        ? deadThighOutL * legCollapseCurve
+        ? wasFromCrawling
+          ? crawlOutL + (deadThighOutL - crawlOutL) * contSmooth
+          : deadThighOutL * legCollapseCurve
         : 0.14 * db;
   const thighOutR =
     status === 'crawling'
-      ? (hurtLeft ? 0.08 : 0.22) * db
+      ? crawlOutR
       : status === 'dead'
-        ? deadThighOutR * legCollapseCurve
+        ? wasFromCrawling
+          ? crawlOutR + (deadThighOutR - crawlOutR) * contSmooth
+          : deadThighOutR * legCollapseCurve
         : 0.14 * db;
   const thighTwistL =
     status === 'crawling'
-      ? (hurtLeft ? 0.34 : 0.08) * db
+      ? crawlTwistL
       : status === 'dead'
-        ? deadThighTwistL * legCollapseCurve + limbImpL * 0.4
+        ? (wasFromCrawling
+            ? crawlTwistL + (deadThighTwistL - crawlTwistL) * contSmooth
+            : deadThighTwistL * legCollapseCurve) +
+          limbImpL * 0.4
         : 0.22 * db;
   const thighTwistR =
     status === 'crawling'
-      ? (hurtLeft ? 0.08 : 0.34) * db
+      ? crawlTwistR
       : status === 'dead'
-        ? deadThighTwistR * legCollapseCurve + limbImpR * 0.4
+        ? (wasFromCrawling
+            ? crawlTwistR + (deadThighTwistR - crawlTwistR) * contSmooth
+            : deadThighTwistR * legCollapseCurve) +
+          limbImpR * 0.4
         : 0.22 * db;
 
   applyJointRotation(
@@ -6364,8 +6532,11 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   const j = inst.joints;
   const isWallSlump = npc.status === 'dead' && npc.deathStyle === 'wall_slump';
 
-  // 1. Keep fallen/dying/crawling body gently clear of walls & steep embankments (capped micro-steps: NEVER teleport!)
-  if (db > 0.35) {
+  // 1. Keep fallen/dying/crawling body gently clear of walls & steep embankments (never displace settled/grounded finishers sideways!)
+  const skipLateralPush =
+    npc.status === 'dead' &&
+    (npc.deathProgress >= 0.82 || Math.abs(npc.deathStartPitch) > 0.20 || npc.deathStartHipDropM > 0.52);
+  if (db > 0.35 && !skipLateralPush) {
     const prevX = npc.x;
     const prevZ = npc.z;
     if (isWallSlump) {
@@ -6638,13 +6809,23 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
   }
 
   if (sampledCount > 0 && Number.isFinite(maxDeficit)) {
+    const dpNow = npc.status === 'dead' ? npc.deathProgress : db;
+    const bodyIsHorizontal =
+      (npc.status === 'dead' && (dpNow >= 0.66 || Math.abs(npc.deathStartPitch) > 0.20 || npc.deathStartHipDropM > 0.52)) ||
+      (npc.status === 'downed' && db >= 0.72);
     if (maxDeficit > 0.002) {
       inst.pivot.position.y += Math.min(0.45, maxDeficit);
       inst.root.computeWorldMatrix(true);
-    } else if (db > 0.40 && maxDeficit < -0.004) {
-      // Gravity-settle any floating torso/pelvis/head firmly down onto mud/duckboard
-      inst.pivot.position.y += Math.max(-0.65, maxDeficit);
-      inst.root.computeWorldMatrix(true);
+    } else if (bodyIsHorizontal && maxDeficit < -0.004) {
+      // Only settle downward onto mud AFTER gravity has tipped the torso horizontal (never yank standing/mid-fall bodies down!)
+      const settleFactor =
+        npc.status === 'dead' && Math.abs(npc.deathStartPitch) <= 0.20 && npc.deathStartHipDropM <= 0.52
+          ? Math.min(1, Math.max(0, (dpNow - 0.66) / 0.20))
+          : 1;
+      if (settleFactor > 0.01) {
+        inst.pivot.position.y += Math.max(-0.65, maxDeficit) * settleFactor;
+        inst.root.computeWorldMatrix(true);
+      }
     }
   }
 }
@@ -6755,7 +6936,8 @@ export function createSoldierSystem(
   let deviceSwapMidClickTimer = -1;
   let playerGunshotRevealTimer = 0;
   let menuOpenState = false;
-  let menuBlend = 0;
+  let tabletRaiseBlend = 0;
+  let weaponHideBlend = 0;
   let latestTabletProjection: TabletScreenProjection | null = null;
   let disposed = false;
 
@@ -6826,6 +7008,11 @@ export function createSoldierSystem(
   const ammoByWeapon: Record<WeaponId, number> = { ak: 30, glock: 17 };
   let playerFireCooldown = 0;
   let prevWantsFire = false;
+  let continuousMagShots = 0;
+  let lastPlayerShotElapsed = -999;
+  let cameraAdjustTimer = -1;
+  let cameraAdjustNudgeFired = false;
+  const CAMERA_ADJUST_DURATION = 0.88;
 
   const muzzleLight = new PointLight('muzzleFlashLight', new Vector3(0, -100, 0), scene);
   muzzleLight.diffuse = new Color3(1.0, 0.72, 0.34);
@@ -6833,7 +7020,7 @@ export function createSoldierSystem(
   muzzleLight.intensity = 0;
   let muzzleLightTimer = 0;
 
-  // Red Tactical Laser Beam + Surface Red Dot + Subtle Dot Bounce Light
+  // Red Tactical Laser Dot + Specular Reflection Beam/Bounce (only reflects off puddles, iron/metal & helmets)
   const laserBeamMat = new StandardMaterial('tacLaserBeamMat', scene);
   laserBeamMat.emissiveColor = new Color3(1.0, 0.06, 0.06);
   laserBeamMat.alpha = 0.16;
@@ -6851,6 +7038,23 @@ export function createSoldierSystem(
   laserBeamMesh.alwaysSelectAsActiveMesh = true;
   laserBeamMesh.rotationQuaternion = new Quaternion();
 
+  const laserReflectBeamMat = new StandardMaterial('tacLaserReflectBeamMat', scene);
+  laserReflectBeamMat.emissiveColor = new Color3(1.0, 0.08, 0.08);
+  laserReflectBeamMat.alpha = 0.28;
+  laserReflectBeamMat.alphaMode = Engine.ALPHA_ADD;
+  laserReflectBeamMat.disableLighting = true;
+
+  const laserReflectBeamMesh = MeshBuilder.CreateCylinder(
+    'tacLaserReflectBeam',
+    { height: 1, diameter: 0.0032, tessellation: 6 },
+    scene
+  );
+  laserReflectBeamMesh.material = laserReflectBeamMat;
+  laserReflectBeamMesh.isPickable = false;
+  laserReflectBeamMesh.isVisible = false;
+  laserReflectBeamMesh.alwaysSelectAsActiveMesh = true;
+  laserReflectBeamMesh.rotationQuaternion = new Quaternion();
+
   const laserDotMat = new StandardMaterial('tacLaserDotMat', scene);
   laserDotMat.emissiveColor = new Color3(1.0, 0.12, 0.10);
   laserDotMat.disableLighting = true;
@@ -6864,6 +7068,16 @@ export function createSoldierSystem(
   laserDotMesh.isPickable = false;
   laserDotMesh.isVisible = false;
   laserDotMesh.alwaysSelectAsActiveMesh = true;
+
+  const laserReflectDotMesh = MeshBuilder.CreateSphere(
+    'tacLaserReflectDot',
+    { diameter: 0.016, segments: 6 },
+    scene
+  );
+  laserReflectDotMesh.material = laserDotMat;
+  laserReflectDotMesh.isPickable = false;
+  laserReflectDotMesh.isVisible = false;
+  laserReflectDotMesh.alwaysSelectAsActiveMesh = true;
 
   const laserHaloTex = new DynamicTexture('tacLaserHaloTex', { width: 64, height: 64 }, scene, true);
   laserHaloTex.hasAlpha = true;
@@ -6891,6 +7105,13 @@ export function createSoldierSystem(
   laserHaloMesh.isPickable = false;
   laserHaloMesh.isVisible = false;
   laserHaloMesh.alwaysSelectAsActiveMesh = true;
+
+  const laserReflectHaloMesh = MeshBuilder.CreatePlane('tacLaserReflectHalo', { size: 0.075 }, scene);
+  laserReflectHaloMesh.material = laserHaloMat;
+  laserReflectHaloMesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  laserReflectHaloMesh.isPickable = false;
+  laserReflectHaloMesh.isVisible = false;
+  laserReflectHaloMesh.alwaysSelectAsActiveMesh = true;
 
   const laserDotLight = new PointLight('tacLaserDotLight', new Vector3(0, -100, 0), scene);
   laserDotLight.diffuse = new Color3(1.0, 0.07, 0.07);
@@ -8022,11 +8243,11 @@ export function createSoldierSystem(
     const delta = end.subtract(start);
     const rawDist = delta.length();
     if (rawDist < 0.2) return;
-    const dist = Math.min(rawDist, 65);
+    const dist = Math.min(rawDist, 6000);
     const dir = delta.scale(1 / rawDist);
     const rot = Quaternion.FromLookDirectionLH(dir, Vector3.Up());
 
-    const boltSpeed = Math.max(92, Math.min(185, dist / 0.14));
+    const boltSpeed = Math.max(115, Math.min(920, dist / 0.12));
     const flightTime = dist / boltSpeed;
     const maxAge = Math.max(0.20, flightTime + 0.085);
 
@@ -8678,6 +8899,9 @@ export function createSoldierSystem(
     if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0) return;
     const maxMag = selectedWeapon === 'ak' ? 30 : 17;
     if (ammoByWeapon[selectedWeapon] >= maxMag) return;
+    continuousMagShots = 0;
+    cameraAdjustTimer = -1;
+    playerWeapon.setCameraAdjustProgress(null);
     reloadDuration = playerWeapon.weaponId === 'ak' ? 4.35 : 3.70;
     reloadTimer = 0;
     reloadCatchFired = false;
@@ -8697,6 +8921,8 @@ export function createSoldierSystem(
   const rebuildPlayerWeapon = () => {
     if (disposed || loadState !== 'ready') return;
     reloadTimer = -1;
+    continuousMagShots = 0;
+    cameraAdjustTimer = -1;
     reloadBumpX = 0;
     reloadBumpXVel = 0;
     reloadBumpY = 0;
@@ -8725,6 +8951,7 @@ export function createSoldierSystem(
     vmClimbYaw = 0;
     vmClimbDelay = 0;
     recoilHeat = 0;
+    playerFireCooldown = 0;
     playerWeapon?.dispose();
     playerWeapon = null;
     weaponMount?.dispose();
@@ -8735,7 +8962,7 @@ export function createSoldierSystem(
       weaponMount = new TransformNode('fpWeaponMount', scene);
       playerWeapon = createFirstPersonWeaponRig(selectedWeapon, wc, scene);
       playerWeapon.setDeviceMode(tacticalDevice, false);
-      playerWeapon.setHidden(menuBlend > 0.72);
+      playerWeapon.setHidden(weaponHideBlend > 0.96);
       playerWeapon.root.parent = weaponMount;
     }
   };
@@ -8746,7 +8973,7 @@ export function createSoldierSystem(
     const glockC = weaponContainers.get('glock');
     if (tabletContainer && glockC) {
       playerTablet = createFirstPersonTabletRig(tabletContainer, glockC, scene);
-      playerTablet.setVisible(menuOpenState || menuBlend > 0.008);
+      playerTablet.setVisible(tabletRaiseBlend > 0.008);
     }
   };
 
@@ -9236,7 +9463,9 @@ export function createSoldierSystem(
     }
 
     npc.settledDead = false;
-    npc.deathDir = Math.abs(bLocalRight) > 0.18 ? (bLocalRight > 0 ? 1 : -1) : isLeftSide ? -1 : 1;
+    if (npc.status === 'active') {
+      npc.deathDir = Math.abs(bLocalRight) > 0.18 ? (bLocalRight > 0 ? 1 : -1) : isLeftSide ? -1 : 1;
+    }
     npc.flinchTimer = 0.34;
     npc.alertTimer = 8.0;
     npc.lastThreatX = attackerX;
@@ -9254,58 +9483,34 @@ export function createSoldierSystem(
       npc.deathStartHipDropM = npc.instance.lastHipDropM;
       npc.hitSlideVx = 0;
       npc.hitSlideVz = 0;
-      npc.hitHeadVelP = Math.max(-2.2, Math.min(2.2, npc.hitHeadVelP));
-      npc.hitHeadVelR = Math.max(-2.2, Math.min(2.2, npc.hitHeadVelR));
-      npc.hitTorsoVelP = Math.max(-1.4, Math.min(1.4, npc.hitTorsoVelP));
-      npc.hitTorsoVelR = Math.max(-1.4, Math.min(1.4, npc.hitTorsoVelR));
-      npc.hitLimbVelL = Math.max(-1.8, Math.min(1.8, npc.hitLimbVelL));
-      npc.hitLimbVelR = Math.max(-1.8, Math.min(1.8, npc.hitLimbVelR));
+      npc.hitHeadVelP = Math.max(-2.0, Math.min(2.0, npc.hitHeadVelP));
+      npc.hitHeadVelR = Math.max(-2.0, Math.min(2.0, npc.hitHeadVelR));
+      npc.hitTorsoVelP = Math.max(-1.2, Math.min(1.2, npc.hitTorsoVelP));
+      npc.hitTorsoVelR = Math.max(-1.2, Math.min(1.2, npc.hitTorsoVelR));
+      npc.hitLimbVelL = Math.max(-1.5, Math.min(1.5, npc.hitLimbVelL));
+      npc.hitLimbVelR = Math.max(-1.5, Math.min(1.5, npc.hitLimbVelR));
       npc.wallTargetX = npc.x;
       npc.wallTargetZ = npc.z;
-      npc.deathEndYaw = npc.deathDir * (0.14 + Math.random() * 0.42);
+      npc.deathEndYaw = npc.deathDir * (0.08 + Math.random() * 0.22);
       if (npc.fatalZone !== 'head') {
         npc.fatalZone = zone;
       }
 
       if (prevStatus === 'downed') {
-        // Already lying face-down/downed -> relax straight into place without rolling over or moving!
+        // Already lying face-down/downed -> relax straight down in place without rotating yaw or shifting sideways!
         npc.deathStyle = 'prone_sprawl';
         npc.fallPitchDir = 1;
-        npc.deathEndYaw = npc.deathDir * (0.08 + Math.random() * 0.16);
+        npc.deathEndYaw = npc.deathStartYaw;
         npc.fallVelX = 0;
         npc.fallVelZ = 0;
         return;
       }
 
       if (prevStatus === 'crawling') {
-        // Already seated on ground facing threat -> slump straight back onto dirt OR rest against immediate rear wall!
-        const backX = -Math.sin(npc.yaw);
-        const backZ = -Math.cos(npc.yaw);
-        let rearWall: { nx: number; nz: number } | null = null;
-        for (const box of world.colliders) {
-          if (npc.y + 0.15 >= box.maxY || npc.y + 0.95 <= box.minY) continue;
-          const cx = Math.max(box.minX, Math.min(npc.x, box.maxX));
-          const cz = Math.max(box.minZ, Math.min(npc.z, box.maxZ));
-          const dx = npc.x - cx;
-          const dz = npc.z - cz;
-          const dist = Math.hypot(dx, dz);
-          if (dist > 0.01 && dist < 0.62) {
-            const nx = dx / dist;
-            const nz = dz / dist;
-            if (nx * backX + nz * backZ < -0.25) {
-              rearWall = { nx, nz };
-              break;
-            }
-          }
-        }
-        if (rearWall) {
-          npc.deathStyle = 'wall_slump';
-          npc.wallNormalX = rearWall.nx;
-          npc.wallNormalZ = rearWall.nz;
-        } else {
-          npc.deathStyle = npc.deadSeed > 0.62 ? 'side_crumple' : 'supine_sprawl';
-          npc.fallPitchDir = -1;
-        }
+        // Already seated on ground -> recline straight back in place along current orientation (zero lateral swing!)
+        npc.deathEndYaw = npc.deathStartYaw;
+        npc.deathStyle = 'supine_sprawl';
+        npc.fallPitchDir = -1;
         npc.fallVelX = 0;
         npc.fallVelZ = 0;
         return;
@@ -9366,29 +9571,29 @@ export function createSoldierSystem(
         npc.fallVelZ = 0;
       } else {
         const roll = Math.random();
-        let knockSpeed = zone === 'head' ? 0.36 : zone === 'torso' ? 0.32 : 0.22;
+        let knockSpeed = zone === 'head' ? 0.18 : zone === 'torso' ? 0.22 : 0.16;
 
         if (bLocalFwd < 0.05) {
-          // Frontal / front-quarter hit: varied realistic falls
+          // Frontal / front-quarter hit: varied smooth gravity falls
           if (roll < 0.26) {
             npc.deathStyle = 'blown_back';
             npc.fallPitchDir = -1;
-            knockSpeed = 0.64;
-            npc.deathEndYaw = npc.deathDir * (0.12 + Math.random() * 0.26);
+            knockSpeed = zone === 'head' ? 0.22 : 0.34;
+            npc.deathEndYaw = npc.deathDir * (0.08 + Math.random() * 0.16);
           } else if (roll < 0.50) {
             npc.deathStyle = 'knee_drop_forward';
             npc.fallPitchDir = 1;
-            knockSpeed = 0.14;
-            npc.deathEndYaw = npc.deathDir * (0.18 + Math.random() * 0.34);
+            knockSpeed = 0.08;
+            npc.deathEndYaw = npc.deathDir * (0.10 + Math.random() * 0.20);
           } else if (roll < 0.70) {
             npc.deathStyle = 'spin_collapse';
             npc.fallPitchDir = -1;
-            knockSpeed = 0.32;
-            npc.deathEndYaw = npc.deathDir * (0.62 + Math.random() * 0.48);
+            knockSpeed = 0.18;
+            npc.deathEndYaw = npc.deathDir * (0.28 + Math.random() * 0.22);
           } else if (roll < 0.86) {
             npc.deathStyle = 'side_crumple';
             npc.fallPitchDir = -1;
-            knockSpeed = 0.28;
+            knockSpeed = 0.16;
           } else {
             npc.deathStyle = 'supine_sprawl';
             npc.fallPitchDir = -1;
@@ -9401,11 +9606,11 @@ export function createSoldierSystem(
           } else if (roll < 0.60) {
             npc.deathStyle = 'knee_drop_forward';
             npc.fallPitchDir = 1;
-            knockSpeed = 0.16;
+            knockSpeed = 0.10;
           } else if (roll < 0.82) {
             npc.deathStyle = 'spin_collapse';
             npc.fallPitchDir = 1;
-            npc.deathEndYaw = npc.deathDir * (0.62 + Math.random() * 0.48);
+            npc.deathEndYaw = npc.deathDir * (0.28 + Math.random() * 0.22);
           } else {
             npc.deathStyle = 'side_crumple';
             npc.fallPitchDir = 1;
@@ -9504,7 +9709,8 @@ export function createSoldierSystem(
     ejectWorldPos: Vector3,
     wRight: Vector3,
     wUp: Vector3,
-    wFwd: Vector3
+    wFwd: Vector3,
+    shotElapsedSec: number
   ) => {
     const isAk = selectedWeapon === 'ak';
     if (ammoByWeapon[selectedWeapon] <= 0) {
@@ -9513,67 +9719,97 @@ export function createSoldierSystem(
       return;
     }
 
-    ammoByWeapon[selectedWeapon] -= 1;
-    // Distinct semi-auto trigger reset & slide cycle delay on Glock 19 vs full-auto AK-74
-    playerFireCooldown = isAk ? 0.098 : 0.28;
-    playerWeapon?.playAnim('fire', false, isAk ? 1.45 : 1.15);
+    if (shotElapsedSec - lastPlayerShotElapsed > 0.65) {
+      continuousMagShots = 0;
+    }
+    continuousMagShots += 1;
+    lastPlayerShotElapsed = shotElapsedSec;
 
-    const adsScale = playerState.isAiming ? 0.36 : 1.0;
+    ammoByWeapon[selectedWeapon] -= 1;
+    if (ammoByWeapon[selectedWeapon] <= 0 && continuousMagShots >= (isAk ? 24 : 13)) {
+      continuousMagShots = 0;
+      cameraAdjustTimer = 0;
+      cameraAdjustNudgeFired = false;
+      audio.playCameraAdjust();
+    }
+    // Zero semi-auto trigger delay on Glock 19; crisp ~667 RPM (0.090s) real-world AK-74 cyclic rate with sub-frame carryover
+    playerFireCooldown = isAk ? Math.max(0.045, 0.090 + playerFireCooldown) : 0;
+    playerWeapon?.playAnim('fire', false, isAk ? 1.65 : 1.75);
+
+    const adsScale = playerState.isAiming ? 0.30 : 1.0;
     const crouchScale = playerState.isCrouching ? 0.82 : 1.0;
-    const heatGain = playerState.isAiming ? (isAk ? 0.10 : 0.14) : (isAk ? 0.17 : 0.23);
+    const heatGain = playerState.isAiming ? (isAk ? 0.065 : 0.08) : (isAk ? 0.11 : 0.14);
     recoilHeat = Math.min(1, recoilHeat + heatGain);
-    const heatMul = 1.0 + recoilHeat * (playerState.isAiming ? 0.28 : 0.48);
+    const heatMul = 1.0 + recoilHeat * (playerState.isAiming ? 0.16 : 0.28);
     recoilRollSign = Math.random() < 0.72 ? -recoilRollSign : recoilRollSign;
 
-    const maxClimbP = playerState.isAiming ? (isAk ? 0.024 : 0.028) : (isAk ? 0.065 : 0.072);
-    const maxClimbY = playerState.isAiming ? 0.009 : 0.028;
+    const maxClimbP = playerState.isAiming ? (isAk ? 0.014 : 0.015) : (isAk ? 0.036 : 0.038);
+    const maxClimbY = playerState.isAiming ? 0.005 : 0.016;
 
     if (isAk) {
-      vmRecoilZ += 0.026 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilZVel += 0.42 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilY += 0.004 * adsScale;
-      vmRecoilYVel += 0.14 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.07 + Math.random() * 0.06) * adsScale;
-      vmRecoilPitch += 0.036 * adsScale;
-      vmRecoilPitchVel += 1.32 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (1.25 + Math.random() * 0.75) * adsScale * heatMul;
-      vmRecoilYawVel += (recoilRollSign * 0.45 + (Math.random() - 0.5) * 0.95) * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0085 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.007 * adsScale));
+      vmRecoilZ += 0.017 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilZVel += 0.28 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilY += 0.0028 * adsScale;
+      vmRecoilYVel += 0.095 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.04 + Math.random() * 0.035) * adsScale;
+      vmRecoilPitch += 0.022 * adsScale;
+      vmRecoilPitchVel += 0.84 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.72 + Math.random() * 0.40) * adsScale * heatMul;
+      vmRecoilYawVel += (recoilRollSign * 0.24 + (Math.random() - 0.5) * 0.48) * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0048 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0038 * adsScale));
     } else {
-      vmRecoilZ += 0.022 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilZVel += 0.36 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilY += 0.005 * adsScale;
-      vmRecoilYVel += 0.16 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.06 + Math.random() * 0.05) * adsScale;
-      vmRecoilPitch += 0.052 * adsScale;
-      vmRecoilPitchVel += 1.68 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (1.40 + Math.random() * 0.75) * adsScale * heatMul;
-      vmRecoilYawVel += (Math.random() - 0.5) * 0.95 * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.011 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.006 * adsScale));
+      vmRecoilZ += 0.014 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilZVel += 0.24 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilY += 0.0032 * adsScale;
+      vmRecoilYVel += 0.105 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.032 + Math.random() * 0.028) * adsScale;
+      vmRecoilPitch += 0.028 * adsScale;
+      vmRecoilPitchVel += 0.92 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.68 + Math.random() * 0.36) * adsScale * heatMul;
+      vmRecoilYawVel += (Math.random() - 0.5) * 0.42 * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0052 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0032 * adsScale));
     }
-    vmClimbDelay = playerState.isAiming ? 0.038 : 0.055;
+    vmClimbDelay = playerState.isAiming ? 0.032 : 0.048;
 
     audio.playGunshot(selectedWeapon, 0);
     playerGunshotRevealTimer = 2.6;
     spawnMuzzleFlash(muzzleWorldPos, isAk ? 26 : 20, wFwd);
     spawnGunSmokeAndShell(muzzleWorldPos, ejectWorldPos, wRight, wUp, wFwd, isAk, camera.position);
 
-    const pitchKick = (isAk ? 0.036 : 0.044) * adsScale * crouchScale * heatMul;
-    const yawKick = (Math.random() - 0.5) * (isAk ? 0.026 : 0.020) * adsScale * heatMul;
-    const rollKick = recoilRollSign * (0.024 + Math.random() * 0.016) * adsScale;
-    callbacks?.onPlayerRecoil?.(pitchKick, yawKick, rollKick, playerState.isAiming ? 0.28 : 0.58);
+    const pitchKick = (isAk ? 0.020 : 0.022) * adsScale * crouchScale * heatMul;
+    const yawKick = (Math.random() - 0.5) * (isAk ? 0.012 : 0.0085) * adsScale * heatMul;
+    const rollKick = recoilRollSign * (0.012 + Math.random() * 0.008) * adsScale;
+    callbacks?.onPlayerRecoil?.(pitchKick, yawKick, rollKick, playerState.isAiming ? 0.22 : 0.42);
 
+    const laserActiveNow =
+      tacticalDevice === 'laser' && playerState.flashlightOn && !(!isAk && reloadTimer >= 0);
     const baseSpread = isAk
       ? playerState.isAiming
-        ? 0.0012
-        : 0.020
+        ? laserActiveNow
+          ? 0.00014
+          : 0.0012
+        : laserActiveNow
+          ? 0.00055
+          : 0.016
       : playerState.isAiming
-        ? 0.0009
-        : 0.015;
-    const heatSpread = recoilHeat * (playerState.isAiming ? (isAk ? 0.0032 : 0.0024) : (isAk ? 0.018 : 0.014));
-    const moveSpread = Math.min(0.028, playerState.speedMs * (playerState.isAiming ? 0.0011 : 0.0040));
+        ? laserActiveNow
+          ? 0.00012
+          : 0.0009
+        : laserActiveNow
+          ? 0.00045
+          : 0.012;
+    const heatSpread =
+      recoilHeat *
+      (playerState.isAiming
+        ? isAk
+          ? 0.0020
+          : 0.0014
+        : (laserActiveNow ? 0.35 : 1.0) * (isAk ? 0.011 : 0.008));
+    const moveSpread =
+      Math.min(0.028, playerState.speedMs * (playerState.isAiming ? 0.0011 : 0.0040)) *
+      (laserActiveNow ? 0.25 : 1.0);
     const crouchMul = playerState.isCrouching ? 0.75 : 1.0;
     const totalSpread = (baseSpread + heatSpread + moveSpread) * crouchMul;
 
@@ -9597,7 +9833,7 @@ export function createSoldierSystem(
         ? camera.position.add(toMuzzle.scale(Math.max(0.05, muzzleBlockDist - 0.02) / toMuzzleLen))
         : muzzleWorldPos.clone();
 
-    const maxRange = 140;
+    const maxRange = 20000;
     const worldHitDist = world.raycast(rayOrigin, shotDir, maxRange);
     let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
     let hitNpc: NpcSoldier | null = null;
@@ -9903,7 +10139,7 @@ export function createSoldierSystem(
       dirNorm.z + (Math.random() - 0.5) * 2 * spread
     ).normalize();
 
-    const maxRange = 90;
+    const maxRange = 2000;
     const worldHitDist = world.raycast(muzzlePos, shotDir, maxRange);
     let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
 
@@ -10003,7 +10239,7 @@ export function createSoldierSystem(
       audio.playTabletTap(isAction);
     },
     getMenuBlurAmount() {
-      const t = Math.max(0, Math.min(1, menuBlend));
+      const t = Math.max(0, Math.min(1, tabletRaiseBlend));
       return t * t * (3 - 2 * t);
     },
     getTabletProjection() {
@@ -10043,6 +10279,10 @@ export function createSoldierSystem(
       vmClimbYaw = 0;
       vmClimbDelay = 0;
       recoilHeat = 0;
+      continuousMagShots = 0;
+      lastPlayerShotElapsed = -999;
+      cameraAdjustTimer = -1;
+      cameraAdjustNudgeFired = false;
       playerGunshotRevealTimer = 0;
       clearVfx();
       if (loadState === 'ready') {
@@ -10099,16 +10339,41 @@ export function createSoldierSystem(
       lensDistortion = 0.34
     ): FaceBlurBox[] {
       const clampedDt = Math.min(dt, 0.05);
-      playerFireCooldown = Math.max(0, playerFireCooldown - clampedDt);
+      // Preserve up to ~1 frame of sub-frame fire interval carryover during full-auto AK bursts, clamp at 0 when idle
+      const rawNextCooldown = playerFireCooldown - clampedDt;
+      const akTriggerActive =
+        selectedWeapon === 'ak' &&
+        wantsFire &&
+        !menuOpenState &&
+        !playerState.isDead &&
+        tabletRaiseBlend < 0.02 &&
+        weaponHideBlend < 0.14;
+      playerFireCooldown = akTriggerActive ? Math.max(-clampedDt, rawNextCooldown) : Math.max(0, rawNextCooldown);
 
-      const targetMenuBlend = menuOpenState && !playerState.isDead ? 1 : 0;
-      const menuLerpRate = targetMenuBlend > menuBlend ? 9.5 : 11.5;
-      menuBlend += (targetMenuBlend - menuBlend) * (1 - Math.exp(-menuLerpRate * clampedDt));
-      if (Math.abs(targetMenuBlend - menuBlend) < 0.002) menuBlend = targetMenuBlend;
-      const menuStowEase = menuBlend * menuBlend * (3 - 2 * menuBlend);
+      const menuWantsOpen = menuOpenState && !playerState.isDead;
+      if (menuWantsOpen) {
+        // Opening menu: first stow weapon down, then raise tablet
+        weaponHideBlend += (1 - weaponHideBlend) * (1 - Math.exp(-15.0 * clampedDt));
+        if (weaponHideBlend > 0.996) weaponHideBlend = 1;
+        if (weaponHideBlend >= 0.85) {
+          tabletRaiseBlend += (1 - tabletRaiseBlend) * (1 - Math.exp(-11.0 * clampedDt));
+          if (tabletRaiseBlend > 0.996) tabletRaiseBlend = 1;
+        }
+      } else {
+        // Closing menu: first drop & hide tablet completely, ONLY THEN draw/raise the weapon
+        tabletRaiseBlend += (0 - tabletRaiseBlend) * (1 - Math.exp(-13.5 * clampedDt));
+        if (tabletRaiseBlend < 0.005) tabletRaiseBlend = 0;
+        if (tabletRaiseBlend <= 0.005) {
+          weaponHideBlend += (0 - weaponHideBlend) * (1 - Math.exp(-10.0 * clampedDt));
+          if (weaponHideBlend < 0.002) weaponHideBlend = 0;
+        } else {
+          weaponHideBlend = 1;
+        }
+      }
+      const menuStowEase = weaponHideBlend * weaponHideBlend * (3 - 2 * weaponHideBlend);
 
-      const effectiveWantsFire = wantsFire && !menuOpenState && menuBlend < 0.12;
-      const effectiveShotTap = hasShotTap && !menuOpenState && menuBlend < 0.12;
+      const effectiveWantsFire = wantsFire && !menuOpenState && tabletRaiseBlend < 0.02 && weaponHideBlend < 0.14;
+      const effectiveShotTap = hasShotTap && !menuOpenState && tabletRaiseBlend < 0.02 && weaponHideBlend < 0.14;
       if (hasShotTap && !effectiveShotTap) {
         onShotTapConsumed?.();
       }
@@ -10602,6 +10867,9 @@ export function createSoldierSystem(
         laserDotMesh.isVisible = false;
         laserHaloMesh.isVisible = false;
         laserDotLight.intensity = 0;
+        laserReflectBeamMesh.isVisible = false;
+        laserReflectDotMesh.isVisible = false;
+        laserReflectHaloMesh.isVisible = false;
       };
 
       if (deviceSwapMidClickTimer > 0) {
@@ -10627,7 +10895,7 @@ export function createSoldierSystem(
           world
         );
 
-        const weaponHiddenByMenu = menuStowEase > 0.72;
+        const weaponHiddenByMenu = weaponHideBlend > 0.96;
         playerWeapon.setHidden(weaponHiddenByMenu);
 
         if (playerState.isDead) {
@@ -10635,6 +10903,10 @@ export function createSoldierSystem(
           if (reloadTimer >= 0) {
             reloadTimer = -1;
             playerWeapon.setReloadPose(null);
+          }
+          if (cameraAdjustTimer >= 0) {
+            cameraAdjustTimer = -1;
+            playerWeapon.setCameraAdjustProgress(null);
           }
           weaponMount.position.set(0.25, -0.85, 0.1);
         } else {
@@ -10983,6 +11255,37 @@ export function createSoldierSystem(
             }
           }
 
+          let camAdjWeaponX = 0;
+          let camAdjWeaponY = 0;
+          let camAdjWeaponZ = 0;
+          let camAdjWeaponPitch = 0;
+          let camAdjWeaponYaw = 0;
+          let camAdjWeaponRoll = 0;
+          if (cameraAdjustTimer >= 0) {
+            cameraAdjustTimer += clampedDt;
+            const camAdjP = Math.min(1, cameraAdjustTimer / CAMERA_ADJUST_DURATION);
+            if (camAdjP >= 0.24 && !cameraAdjustNudgeFired) {
+              cameraAdjustNudgeFired = true;
+              callbacks?.onCameraHandAdjust?.();
+            }
+            const camAdjDip = Math.sin(camAdjP * Math.PI);
+            const camAdjDipSmooth = camAdjDip * camAdjDip;
+            camAdjWeaponX = (isAk ? 0.036 : 0.024) * camAdjDipSmooth;
+            camAdjWeaponY = -0.056 * camAdjDipSmooth;
+            camAdjWeaponZ = -0.018 * camAdjDipSmooth;
+            camAdjWeaponPitch = -0.14 * camAdjDipSmooth;
+            camAdjWeaponYaw = 0.08 * camAdjDipSmooth;
+            camAdjWeaponRoll = (isAk ? 0.22 : 0.14) * camAdjDipSmooth;
+            playerWeapon.setCameraAdjustProgress(camAdjP);
+            if (cameraAdjustTimer >= CAMERA_ADJUST_DURATION) {
+              cameraAdjustTimer = -1;
+              cameraAdjustNudgeFired = false;
+              playerWeapon.setCameraAdjustProgress(null);
+            }
+          } else {
+            playerWeapon.setCameraAdjustProgress(null);
+          }
+
           const reloadSprintDamp = 1 - reloadPoseLock * 0.85;
           const freeWeight = (1 - sprintBlend) * nonReloadWeight;
           const freePivotX =
@@ -10991,7 +11294,7 @@ export function createSoldierSystem(
             -Math.sin(playerState.freeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimBlend) * freeWeight;
 
           const fightLevel = Math.min(1, recoilHeat * 0.85 + vmClimbPitch * 9.0);
-          const fightScale = fightLevel * (1 - aimBlend * 0.80);
+          const fightScale = fightLevel * 0.55 * (1 - aimBlend * 0.85);
           const fightPitch =
             (Math.sin(elapsedSec * 29.0) * 0.0055 + Math.cos(elapsedSec * 43.0) * 0.0032) * fightScale;
           const fightYaw =
@@ -11022,9 +11325,9 @@ export function createSoldierSystem(
           const swapYaw = isAk ? 0.16 * swapMotion : -0.10 * swapMotion;
           const swapRoll = isAk ? -0.34 * swapMotion : 0.18 * swapMotion;
 
-          const menuStowY = -0.34 * menuStowEase;
-          const menuStowZ = -0.08 * menuStowEase;
-          const menuStowPitch = 0.56 * menuStowEase;
+          const menuStowY = -0.36 * menuStowEase;
+          const menuStowZ = -0.09 * menuStowEase;
+          const menuStowPitch = 0.62 * menuStowEase;
 
           if (isAk) {
             const hipX = 0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + hipCantX;
@@ -11033,9 +11336,9 @@ export function createSoldierSystem(
             const hipZ = 0.205 - sprintBlend * reloadSprintDamp * 0.03 + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.14 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.14 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
+              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
             );
 
             const hipRx = sprintBlend * reloadSprintDamp * 0.20 + slideBlendVm * reloadSprintDamp * 0.14 + hipCantPitch;
@@ -11043,9 +11346,9 @@ export function createSoldierSystem(
             const hipRz = sprintBlend * reloadSprintDamp * 0.18;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + menuStowPitch,
-              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw,
-              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll
+              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           } else {
             const hipX = 0.036 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + hipCantX * 0.85;
@@ -11054,9 +11357,9 @@ export function createSoldierSystem(
             const hipZ = 0.165 - sprintBlend * reloadSprintDamp * 0.03 + bobZ + hipCantZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX,
-              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.16 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + vmRecoilX * (1 - aimBlend * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
+              hipY + (adsY - hipY) * aimBlend + vmRecoilZ * (0.16 - aimBlend * 0.06) + vmRecoilY * (1 - aimBlend * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
+              hipZ + (adsZ - hipZ) * aimBlend - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
             );
 
             const hipRx = sprintBlend * reloadSprintDamp * 0.24 + slideBlendVm * reloadSprintDamp * 0.14 + hipCantPitch;
@@ -11064,9 +11367,9 @@ export function createSoldierSystem(
             const hipRz = sprintBlend * reloadSprintDamp * 0.14;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + menuStowPitch,
-              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw,
-              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll
+              hipRx * (1 - aimBlend) + handPitch + swayPitch * nonReloadWeight + playerState.freeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimBlend) + handYaw + swayYaw * nonReloadWeight + playerState.freeAimYaw * freeWeight + vmRecoilYaw * (1 - aimBlend * 0.45) + vmClimbYaw * (1 - aimBlend * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimBlend) + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimBlend) * nonReloadWeight + vmRecoilRoll * (1 - aimBlend * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           }
 
@@ -11099,104 +11402,132 @@ export function createSoldierSystem(
             }
             callbacks?.onPlayerFlashlightPose?.(_pFlashPos, _pFlashDir);
 
-            // Render subtle red tactical laser beam + surface red dot when Laser mode is active
+            // Multi-km bullet-centered tactical red laser: dot-only on matte surfaces, specular reflection off puddles/metal/helmets
             const suppressLaserInSwapOrReload =
               (!isAk && reloadTimer >= 0) || swapMotion > 0.65;
             if (tacticalDevice === 'laser' && !suppressLaserInSwapOrReload) {
-              const maxLaserRange = 65;
+              playerWeapon.getMuzzleWorld(_laserAimOrigin, _laserAimDir);
+              Vector3.TransformNormalToRef(_UNIT_UP, weaponMount.getWorldMatrix(), _laserWUp);
+              _laserWUp.normalize();
+              const zeroUp = playerState.isAiming ? (isAk ? 0.0022 : 0.0007) : 0;
+              _laserAimDir.addInPlace(_laserWUp.scale(zeroUp)).normalize();
+
+              _laserAimOrigin.subtractToRef(camera.position, _pToFlash);
+              const toAimLen = _pToFlash.length();
+              if (toAimLen > 0.05) {
+                _pToFlash.scaleInPlace(1 / toAimLen);
+                const aimBlockDist = world.raycast(camera.position, _pToFlash, toAimLen);
+                if (aimBlockDist !== null && aimBlockDist < toAimLen - 0.02) {
+                  const safeDist = Math.max(0.05, aimBlockDist - 0.02);
+                  _laserAimOrigin.set(
+                    camera.position.x + _pToFlash.x * safeDist,
+                    camera.position.y + _pToFlash.y * safeDist,
+                    camera.position.z + _pToFlash.z * safeDist
+                  );
+                }
+              }
+
+              const maxLaserRange = 20000;
               let bestDist = maxLaserRange;
               let didHitSurface = false;
+              const hitState: { kind: 'none' | 'world' | 'npc' | 'helmet' } = { kind: 'none' };
 
-              if (world.raycastSurface(_pFlashPos, _pFlashDir, maxLaserRange, _debrisHit)) {
+              if (world.raycastSurface(_laserAimOrigin, _laserAimDir, maxLaserRange, _debrisHit)) {
                 bestDist = _debrisHit.dist;
                 _laserHitNormal.copyFrom(_debrisHit.normal);
                 didHitSurface = true;
+                hitState.kind = 'world';
               }
 
-              // Also check NPC soldier bodies/helmets so the red dot rests directly on enemies
-              for (let k = 0; k < npcSoldiers.length; k++) {
-                const npc = npcSoldiers[k];
-                const boundY = npc.status === 'dead' ? npc.y + 0.25 : npc.y + 0.92;
-                const boundR = npc.status === 'dead' ? 1.05 : 1.15;
-                _laserNpcCenter.set(npc.x, boundY, npc.z);
-                if (
-                  rayIntersectSegmentSphere(_pFlashPos, _pFlashDir, _laserNpcCenter, boundR, bestDist) ===
-                  null
-                ) {
-                  continue;
-                }
-                const j = npc.instance.joints;
-                const testSphere = (center: Vector3, radius: number) => {
-                  const tHit = rayIntersectSegmentSphere(
-                    _pFlashPos,
-                    _pFlashDir,
-                    center,
-                    radius,
-                    bestDist
-                  );
-                  if (tHit !== null && tHit < bestDist) {
-                    bestDist = tHit;
-                    didHitSurface = true;
-                    _laserTmpNormal.set(
-                      _pFlashPos.x + _pFlashDir.x * tHit - center.x,
-                      _pFlashPos.y + _pFlashDir.y * tHit - center.y,
-                      _pFlashPos.z + _pFlashDir.z * tHit - center.z
-                    );
-                    if (_laserTmpNormal.lengthSquared() > 1e-6) {
-                      _laserTmpNormal.normalize();
-                      _laserHitNormal.copyFrom(_laserTmpNormal);
+              const testNpcLaserSpheres = (
+                rayOrig: Vector3,
+                rayDir: Vector3,
+                curBest: number,
+                outNormal: Vector3,
+                onHit: (dist: number, isHelmetSphere: boolean) => void
+              ) => {
+                let runningBest = curBest;
+                for (let k = 0; k < npcSoldiers.length; k++) {
+                  const npc = npcSoldiers[k];
+                  const boundY = npc.status === 'dead' ? npc.y + 0.25 : npc.y + 0.92;
+                  const boundR = npc.status === 'dead' ? 1.05 : 1.15;
+                  _laserNpcCenter.set(npc.x, boundY, npc.z);
+                  const testSphere = (center: Vector3, radius: number, isHelmetSphere: boolean) => {
+                    const tHit = rayIntersectSegmentSphere(rayOrig, rayDir, center, radius, runningBest);
+                    if (tHit !== null && tHit < runningBest) {
+                      runningBest = tHit;
+                      _laserTmpNormal.set(
+                        rayOrig.x + rayDir.x * tHit - center.x,
+                        rayOrig.y + rayDir.y * tHit - center.y,
+                        rayOrig.z + rayDir.z * tHit - center.z
+                      );
+                      if (_laserTmpNormal.lengthSquared() > 1e-6) {
+                        _laserTmpNormal.normalize();
+                        outNormal.copyFrom(_laserTmpNormal);
+                      } else {
+                        outNormal.set(-rayDir.x, -rayDir.y, -rayDir.z);
+                      }
+                      onHit(tHit, isHelmetSphere);
+                    }
+                  };
+
+                  if (
+                    rayIntersectSegmentSphere(rayOrig, rayDir, _laserNpcCenter, boundR, runningBest) !== null
+                  ) {
+                    const j = npc.instance.joints;
+                    if (j.head && j.spine && j.hips) {
+                      if (!npc.severedParts.head) {
+                        _laserNpcCenter.copyFrom(j.head.absolutePosition);
+                        _laserNpcCenter.y += 0.11;
+                        testSphere(_laserNpcCenter, npc.hasHelmet ? 0.155 : 0.145, npc.hasHelmet);
+                      }
+                      Vector3.LerpToRef(j.spine.absolutePosition, j.head.absolutePosition, 0.52, _laserNpcCenter);
+                      testSphere(_laserNpcCenter, 0.22, false);
+                      Vector3.LerpToRef(j.hips.absolutePosition, j.spine.absolutePosition, 0.48, _laserNpcCenter);
+                      testSphere(_laserNpcCenter, 0.21, false);
+                      if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
+                        Vector3.LerpToRef(j.leftUpLeg.absolutePosition, j.leftLeg.absolutePosition, 0.5, _laserNpcCenter);
+                        testSphere(_laserNpcCenter, 0.13, false);
+                      }
+                      if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
+                        Vector3.LerpToRef(j.rightUpLeg.absolutePosition, j.rightLeg.absolutePosition, 0.5, _laserNpcCenter);
+                        testSphere(_laserNpcCenter, 0.13, false);
+                      }
                     } else {
-                      _laserHitNormal.set(-_pFlashDir.x, -_pFlashDir.y, -_pFlashDir.z);
+                      _laserNpcCenter.set(npc.x, npc.y + (npc.status === 'active' ? 1.15 : 0.24), npc.z);
+                      testSphere(_laserNpcCenter, 0.26, false);
                     }
                   }
-                };
-                if (j.head && j.spine && j.hips) {
-                  if (!npc.severedParts.head) {
-                    _laserNpcCenter.copyFrom(j.head.absolutePosition);
-                    _laserNpcCenter.y += 0.11;
-                    testSphere(_laserNpcCenter, npc.hasHelmet ? 0.155 : 0.145);
+
+                  const hd = npc.helmetDropState;
+                  if (!npc.hasHelmet && hd) {
+                    _laserDroppedCenter.set(hd.x, hd.y, hd.z);
+                    testSphere(_laserDroppedCenter, 0.125, true);
                   }
-                  Vector3.LerpToRef(j.spine.absolutePosition, j.head.absolutePosition, 0.52, _laserNpcCenter);
-                  testSphere(_laserNpcCenter, 0.22);
-                  Vector3.LerpToRef(j.hips.absolutePosition, j.spine.absolutePosition, 0.48, _laserNpcCenter);
-                  testSphere(_laserNpcCenter, 0.21);
-                  if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
-                    Vector3.LerpToRef(j.leftUpLeg.absolutePosition, j.leftLeg.absolutePosition, 0.5, _laserNpcCenter);
-                    testSphere(_laserNpcCenter, 0.13);
-                  }
-                  if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
-                    Vector3.LerpToRef(j.rightUpLeg.absolutePosition, j.rightLeg.absolutePosition, 0.5, _laserNpcCenter);
-                    testSphere(_laserNpcCenter, 0.13);
-                  }
-                } else {
-                  _laserNpcCenter.set(npc.x, npc.y + (npc.status === 'active' ? 1.15 : 0.24), npc.z);
-                  testSphere(_laserNpcCenter, 0.26);
                 }
-              }
+              };
 
-              const beamLen = didHitSurface ? bestDist : 42;
+              testNpcLaserSpheres(_laserAimOrigin, _laserAimDir, bestDist, _laserHitNormal, (dist, isHelmetSphere) => {
+                bestDist = dist;
+                didHitSurface = true;
+                hitState.kind = isHelmetSphere ? 'helmet' : 'npc';
+              });
+
               const darkVis = nightModeActive ? 1 : Math.min(1, playerTunnelDark * 1.15);
-
-              _laserHitPos.set(
-                _pFlashPos.x + _pFlashDir.x * beamLen,
-                _pFlashPos.y + _pFlashDir.y * beamLen,
-                _pFlashPos.z + _pFlashDir.z * beamLen
-              );
-              _laserMidPos.set(
-                (_pFlashPos.x + _laserHitPos.x) * 0.5,
-                (_pFlashPos.y + _laserHitPos.y) * 0.5,
-                (_pFlashPos.z + _laserHitPos.z) * 0.5
-              );
-
-              Quaternion.FromUnitVectorsToRef(_UNIT_UP, _pFlashDir, _laserBeamQuat);
-              laserBeamMesh.position.copyFrom(_laserMidPos);
-              laserBeamMesh.rotationQuaternion?.copyFrom(_laserBeamQuat);
-              laserBeamMesh.scaling.set(1, Math.max(0.02, beamLen), 1);
-              laserBeamMat.alpha = 0.095 + darkVis * 0.145;
-              laserBeamMesh.isVisible = true;
+              laserBeamMesh.isVisible = false;
 
               if (didHitSurface) {
-                const dotScale = Math.max(0.75, Math.min(3.1, 0.72 + beamLen * 0.068));
+                _laserHitPos.set(
+                  _laserAimOrigin.x + _laserAimDir.x * bestDist,
+                  _laserAimOrigin.y + _laserAimDir.y * bestDist,
+                  _laserAimOrigin.z + _laserAimDir.z * bestDist
+                );
+
+                const isReflectiveHit =
+                  hitState.kind === 'helmet' ||
+                  (hitState.kind === 'world' && (_debrisHit.surface === 'puddle' || _debrisHit.surface === 'metal'));
+
+                const dotScale = Math.max(0.75, Math.min(34, 0.72 + bestDist * 0.048));
                 laserDotMesh.position.set(
                   _laserHitPos.x + _laserHitNormal.x * 0.008,
                   _laserHitPos.y + _laserHitNormal.y * 0.008,
@@ -11220,9 +11551,98 @@ export function createSoldierSystem(
                   _laserHitPos.z + _laserHitNormal.z * 0.08
                 );
                 laserDotLight.intensity = 0.55 + darkVis * 1.85;
+
+                if (isReflectiveHit) {
+                  const dDotN =
+                    _laserAimDir.x * _laserHitNormal.x +
+                    _laserAimDir.y * _laserHitNormal.y +
+                    _laserAimDir.z * _laserHitNormal.z;
+                  _laserReflectDir.set(
+                    _laserAimDir.x - 2 * dDotN * _laserHitNormal.x,
+                    _laserAimDir.y - 2 * dDotN * _laserHitNormal.y,
+                    _laserAimDir.z - 2 * dDotN * _laserHitNormal.z
+                  );
+                  if (_laserReflectDir.lengthSquared() > 1e-6) {
+                    _laserReflectDir.normalize();
+                    _laserReflectOrigin.set(
+                      _laserHitPos.x + _laserHitNormal.x * 0.016,
+                      _laserHitPos.y + _laserHitNormal.y * 0.016,
+                      _laserHitPos.z + _laserHitNormal.z * 0.016
+                    );
+
+                    let reflectDist = maxLaserRange;
+                    let reflectHit = false;
+                    if (world.raycastSurface(_laserReflectOrigin, _laserReflectDir, maxLaserRange, _debrisHit)) {
+                      reflectDist = _debrisHit.dist;
+                      _laserReflectNormal.copyFrom(_debrisHit.normal);
+                      reflectHit = true;
+                    }
+                    testNpcLaserSpheres(
+                      _laserReflectOrigin,
+                      _laserReflectDir,
+                      reflectDist,
+                      _laserReflectNormal,
+                      (dist) => {
+                        reflectDist = dist;
+                        reflectHit = true;
+                      }
+                    );
+
+                    const reflectBeamLen = reflectHit ? Math.min(reflectDist, 240) : 28;
+                    _laserReflectMid.set(
+                      _laserReflectOrigin.x + _laserReflectDir.x * (reflectBeamLen * 0.5),
+                      _laserReflectOrigin.y + _laserReflectDir.y * (reflectBeamLen * 0.5),
+                      _laserReflectOrigin.z + _laserReflectDir.z * (reflectBeamLen * 0.5)
+                    );
+                    Quaternion.FromUnitVectorsToRef(_UNIT_UP, _laserReflectDir, _laserReflectQuat);
+                    laserReflectBeamMesh.position.copyFrom(_laserReflectMid);
+                    laserReflectBeamMesh.rotationQuaternion?.copyFrom(_laserReflectQuat);
+                    laserReflectBeamMesh.scaling.set(1, Math.max(0.02, reflectBeamLen), 1);
+                    laserReflectBeamMat.alpha = Math.min(0.42, 0.22 + darkVis * 0.18);
+                    laserReflectBeamMesh.isVisible = true;
+
+                    if (reflectHit) {
+                      _laserReflectHitPos.set(
+                        _laserReflectOrigin.x + _laserReflectDir.x * reflectDist,
+                        _laserReflectOrigin.y + _laserReflectDir.y * reflectDist,
+                        _laserReflectOrigin.z + _laserReflectDir.z * reflectDist
+                      );
+                      const reflectDotScale = Math.max(0.62, Math.min(26, 0.58 + reflectDist * 0.040));
+                      laserReflectDotMesh.position.set(
+                        _laserReflectHitPos.x + _laserReflectNormal.x * 0.008,
+                        _laserReflectHitPos.y + _laserReflectNormal.y * 0.008,
+                        _laserReflectHitPos.z + _laserReflectNormal.z * 0.008
+                      );
+                      laserReflectDotMesh.scaling.setAll(reflectDotScale);
+                      laserReflectDotMesh.isVisible = true;
+
+                      laserReflectHaloMesh.position.set(
+                        _laserReflectHitPos.x + _laserReflectNormal.x * 0.011,
+                        _laserReflectHitPos.y + _laserReflectNormal.y * 0.011,
+                        _laserReflectHitPos.z + _laserReflectNormal.z * 0.011
+                      );
+                      laserReflectHaloMesh.scaling.setAll(reflectDotScale * (0.85 + darkVis * 0.30));
+                      laserReflectHaloMesh.isVisible = true;
+                    } else {
+                      laserReflectDotMesh.isVisible = false;
+                      laserReflectHaloMesh.isVisible = false;
+                    }
+                  } else {
+                    laserReflectBeamMesh.isVisible = false;
+                    laserReflectDotMesh.isVisible = false;
+                    laserReflectHaloMesh.isVisible = false;
+                  }
+                } else {
+                  laserReflectBeamMesh.isVisible = false;
+                  laserReflectDotMesh.isVisible = false;
+                  laserReflectHaloMesh.isVisible = false;
+                }
               } else {
                 laserDotMesh.isVisible = false;
                 laserHaloMesh.isVisible = false;
+                laserReflectBeamMesh.isVisible = false;
+                laserReflectDotMesh.isVisible = false;
+                laserReflectHaloMesh.isVisible = false;
                 laserDotLight.intensity = 0;
               }
             } else {
@@ -11235,10 +11655,13 @@ export function createSoldierSystem(
           const canTriggerShot = isAk
             ? effectiveWantsFire || effectiveShotTap
             : (effectiveWantsFire && !prevWantsFire) || effectiveShotTap;
-          if (!isAk && effectiveShotTap && playerFireCooldown > 0.06) {
-            onShotTapConsumed?.();
-          }
-          if (canTriggerShot && reloadTimer < 0 && playerFireCooldown <= 0 && !isSprinting) {
+          if (
+            canTriggerShot &&
+            reloadTimer < 0 &&
+            cameraAdjustTimer < 0 &&
+            (isAk ? playerFireCooldown <= 0 : true) &&
+            !isSprinting
+          ) {
             onShotTapConsumed?.();
             const wm = weaponMount.getWorldMatrix();
             const ejectLocal = isAk ? new Vector3(0.017, 0.122, 0.189) : new Vector3(0.014, 0.141, 0.196);
@@ -11248,7 +11671,7 @@ export function createSoldierSystem(
             const ejectWorld = Vector3.TransformCoordinates(ejectLocal, wm);
             const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
             const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
-            firePlayerBullet(camera, playerState, muzzleWorld, ejectWorld, wRight, wUp, wFwd);
+            firePlayerBullet(camera, playerState, muzzleWorld, ejectWorld, wRight, wUp, wFwd, elapsedSec);
           }
           prevWantsFire = effectiveWantsFire;
         }
@@ -11256,7 +11679,8 @@ export function createSoldierSystem(
 
       // 2. Sync First-Person Tactical Tablet Rig + Dual Arms + Fingertip IK
       if (playerTablet) {
-        const tabletVisible = menuBlend > 0.008 && !playerState.isDead;
+        const tabletVisible = tabletRaiseBlend > 0.008 && !playerState.isDead;
+        camera.minZ = tabletVisible ? 0.022 : 0.05;
         playerTablet.setVisible(tabletVisible);
         if (tabletVisible) {
           const playerTunnelDark = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y);
@@ -11264,7 +11688,7 @@ export function createSoldierSystem(
           latestTabletProjection = playerTablet.updatePoseAndProject(
             clampedDt,
             elapsedSec,
-            menuBlend,
+            tabletRaiseBlend,
             camera,
             lensDistortion
           );
@@ -11272,6 +11696,7 @@ export function createSoldierSystem(
           latestTabletProjection = null;
         }
       } else {
+        camera.minZ = 0.05;
         latestTabletProjection = null;
       }
 
@@ -11386,22 +11811,22 @@ export function createSoldierSystem(
         if (npc.status === 'dead') {
           npc.aimPitch = 0;
           const prevDp = npc.deathProgress;
-          // Realistic heavy body collapse duration (no rushed snapping)
+          // Realistic heavy gravity collapse duration (smooth inverted-pendulum acceleration)
           const wasGroundedKill =
             npc.deathStartHipDropM > 0.45 || Math.abs(npc.deathStartPitch) > 0.55;
           const fallSpeed = wasGroundedKill
-            ? 1.45
+            ? 2.15
             : npc.deathStyle === 'knee_drop_forward'
-              ? 0.62
+              ? 0.68
               : npc.deathStyle === 'blown_back'
-                ? 1.04
+                ? 0.92
                 : npc.deathStyle === 'spin_collapse'
                   ? 0.78
                   : npc.fatalZone === 'head'
-                    ? 0.90
-                    : 0.72;
+                    ? 0.84
+                    : 0.74;
           npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * fallSpeed);
-          if (prevDp < 0.78 && npc.deathProgress >= 0.78) {
+          if (prevDp < 0.82 && npc.deathProgress >= 0.82) {
             audio.playLanding(3.8);
           }
 
@@ -12468,7 +12893,11 @@ export function createSoldierSystem(
       laserBeamMesh.dispose();
       laserDotMesh.dispose();
       laserHaloMesh.dispose();
+      laserReflectBeamMesh.dispose();
+      laserReflectDotMesh.dispose();
+      laserReflectHaloMesh.dispose();
       laserBeamMat.dispose();
+      laserReflectBeamMat.dispose();
       laserDotMat.dispose();
       laserHaloMat.dispose();
       laserHaloTex.dispose();

@@ -301,6 +301,7 @@ export function BodycamViewport({
         onPlayerSuppression: (amount) => controller.applySuppression(amount),
         onPlayerRecoil: (pitchKick, yawKick, rollKick, climbFraction) =>
           controller.addWeaponRecoil(pitchKick, yawKick, rollKick, climbFraction),
+        onCameraHandAdjust: () => controller.triggerCameraHandAdjust(),
         onPlayerFlashlightPose: (pos, dir) => controller.setFlashlightTransform(pos, dir),
         onAssetProgress: (snap) => {
           soldierSnap = snap;

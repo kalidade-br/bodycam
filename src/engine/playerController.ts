@@ -81,6 +81,7 @@ export interface PlayerControllerHandle {
   applyIncomingHit: (damage: number, fromX: number, fromZ: number) => void;
   applySuppression: (amount: number) => void;
   addWeaponRecoil: (pitchKick: number, yawKick: number, rollKick?: number, climbFraction?: number) => void;
+  triggerCameraHandAdjust: () => void;
   setCombatStats: (stats: CombatStatsSnapshot) => void;
   setDynamicObstacles: (obstacles: DynamicObstacle[]) => void;
   setReloadHandler: (handler: (() => void) | null) => void;
@@ -112,7 +113,7 @@ export function createPlayerController(
   const spawnY = world.getGroundHeight(0, -6);
   const camera = new UniversalCamera('bodycamRig', new Vector3(0, spawnY + STAND_CAM_OFFSET, -6), scene);
   camera.minZ = 0.05;
-  camera.maxZ = 320;
+  camera.maxZ = 2000;
   camera.fov = (initialOptics.fovDegrees * Math.PI) / 180;
   camera.rotationQuaternion = null;
 
@@ -315,7 +316,9 @@ export function createPlayerController(
     keys.add(code);
 
     const kb = controlSettings.keyBindings;
-    if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
+    if (code === kb.fire) {
+      fireTapBufferTimer = 0.075;
+    } else if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
       doCrouchOrSlide(isActionHeld('sprint'));
     } else if (code === kb.reload) {
       reloadHandler?.();
@@ -689,67 +692,82 @@ export function createPlayerController(
       // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
       // and tracks accumulated offset so operator stance actively recovers back toward original aim
       const rawClimbPitch = -pitchKick * climbFraction;
-      const maxClimbPitch = aimingNow ? -0.10 : -0.24;
+      const maxClimbPitch = aimingNow ? -0.055 : -0.14;
       const nextClimbPitch = Math.max(maxClimbPitch, recoilClimbPitch + rawClimbPitch);
       const appliedClimbPitch = nextClimbPitch - recoilClimbPitch;
 
-      const rawClimbYaw = yawKick * (aimingNow ? 0.16 : 0.32);
-      const maxClimbYaw = aimingNow ? 0.045 : 0.12;
+      const rawClimbYaw = yawKick * (aimingNow ? 0.14 : 0.24);
+      const maxClimbYaw = aimingNow ? 0.024 : 0.065;
       const nextClimbYaw = Math.max(-maxClimbYaw, Math.min(maxClimbYaw, recoilClimbYaw + rawClimbYaw));
       const appliedClimbYaw = nextClimbYaw - recoilClimbYaw;
 
       applyLookInput(appliedClimbYaw, appliedClimbPitch);
       recoilClimbPitch = nextClimbPitch;
       recoilClimbYaw = nextClimbYaw;
-      recoilRecoveryDelay = aimingNow ? 0.045 : 0.065;
+      recoilRecoveryDelay = aimingNow ? 0.032 : 0.048;
 
-      // Occasional heavy bodycam jolt ("às vezes balança muito forte") that knocks the camera crooked
-      const burstFactor = Math.min(1, (burstShotCount - 1) / 5);
-      const heavyChance = (aimingNow ? 0.14 : 0.25) + burstFactor * (aimingNow ? 0.12 : 0.20);
-      const isHeavyJolt = Math.random() < heavyChance || (burstShotCount >= 4 && burstShotCount % 4 === 0);
+      // Controlled bodycam jolt with reduced intensity so rapid shots stay manageable
+      const burstFactor = Math.min(1, (burstShotCount - 1) / 6);
+      const heavyChance = (aimingNow ? 0.05 : 0.10) + burstFactor * (aimingNow ? 0.05 : 0.10);
+      const isHeavyJolt = Math.random() < heavyChance || (burstShotCount >= 6 && burstShotCount % 6 === 0);
 
-      // Snappy underdamped spring kick + rotational bodycam shock
-      const shockScale = aimingNow ? 0.56 : 1.0;
-      recoilPitch -= pitchKick * 0.98 * shockScale;
-      recoilYaw += yawKick * 1.02 * shockScale;
-      recoilRoll += rollKick * 1.05 * shockScale;
-      recoilVelPitch -= pitchKick * 7.8 * shockScale;
-      recoilVelYaw += yawKick * 7.2 * shockScale;
-      recoilVelRoll += rollKick * 9.8 * shockScale;
-      shotShakeAmp = Math.min(1.45, shotShakeAmp + (isHeavyJolt ? 0.72 : 0.28) * shockScale);
+      // Crisp underdamped spring kick + rotational bodycam shock
+      const shockScale = aimingNow ? 0.44 : 0.78;
+      recoilPitch -= pitchKick * 0.85 * shockScale;
+      recoilYaw += yawKick * 0.85 * shockScale;
+      recoilRoll += rollKick * 0.85 * shockScale;
+      recoilVelPitch -= pitchKick * 6.4 * shockScale;
+      recoilVelYaw += yawKick * 5.8 * shockScale;
+      recoilVelRoll += rollKick * 7.6 * shockScale;
+      shotShakeAmp = Math.min(0.95, shotShakeAmp + (isHeavyJolt ? 0.36 : 0.18) * shockScale);
 
-      const skewScale = aimingNow ? 0.46 : 1.0;
+      const skewScale = aimingNow ? 0.38 : 0.72;
       if (isHeavyJolt) {
         const joltSide = Math.random() < 0.5 ? -1 : 1;
-        recoilVelRoll += joltSide * (2.3 + Math.random() * 1.4) * shockScale;
-        recoilVelPitch -= (0.95 + Math.random() * 0.65) * shockScale;
-        recoilVelYaw += (Math.random() - 0.5) * 1.65 * shockScale;
-        landingDipVel -= 0.25 * shockScale;
+        recoilVelRoll += joltSide * (1.0 + Math.random() * 0.6) * shockScale;
+        recoilVelPitch -= (0.42 + Math.random() * 0.28) * shockScale;
+        recoilVelYaw += (Math.random() - 0.5) * 0.75 * shockScale;
+        landingDipVel -= 0.12 * shockScale;
 
         camSkewRoll = Math.max(
-          -0.19,
-          Math.min(0.19, camSkewRoll + joltSide * (0.062 + Math.random() * 0.055) * skewScale)
+          -0.095,
+          Math.min(0.095, camSkewRoll + joltSide * (0.026 + Math.random() * 0.022) * skewScale)
         );
         camSkewPitch = Math.max(
-          -0.085,
-          Math.min(0.085, camSkewPitch - (0.024 + Math.random() * 0.032) * skewScale)
+          -0.045,
+          Math.min(0.045, camSkewPitch - (0.011 + Math.random() * 0.014) * skewScale)
         );
         camSkewYaw = Math.max(
-          -0.065,
-          Math.min(0.065, camSkewYaw + (Math.random() - 0.5) * 0.052 * skewScale)
+          -0.035,
+          Math.min(0.035, camSkewYaw + (Math.random() - 0.5) * 0.024 * skewScale)
         );
-        camSkewX = Math.max(-0.016, Math.min(0.016, camSkewX + joltSide * 0.006 * skewScale));
-        camSkewY = Math.max(-0.018, Math.min(0.018, camSkewY - 0.008 * skewScale));
-        impactBlur = Math.min(1, impactBlur + 0.28 * shockScale);
+        camSkewX = Math.max(-0.009, Math.min(0.009, camSkewX + joltSide * 0.003 * skewScale));
+        camSkewY = Math.max(-0.010, Math.min(0.010, camSkewY - 0.004 * skewScale));
+        impactBlur = Math.min(0.65, impactBlur + 0.14 * shockScale);
       } else {
-        camSkewRoll = Math.max(-0.19, Math.min(0.19, camSkewRoll + rollKick * 0.38 * skewScale));
-        camSkewPitch = Math.max(-0.085, Math.min(0.085, camSkewPitch - pitchKick * 0.20 * skewScale));
-        impactBlur = Math.min(1, impactBlur + Math.min(0.28, pitchKick * (aimingNow ? 2.2 : 3.8)));
+        camSkewRoll = Math.max(-0.095, Math.min(0.095, camSkewRoll + rollKick * 0.24 * skewScale));
+        camSkewPitch = Math.max(-0.045, Math.min(0.045, camSkewPitch - pitchKick * 0.12 * skewScale));
+        impactBlur = Math.min(0.65, impactBlur + Math.min(0.16, pitchKick * (aimingNow ? 1.5 : 2.6)));
       }
 
       adjustPending = true;
-      adjustDelayTimer = aimingNow ? 0.22 : 0.29;
+      adjustDelayTimer = aimingNow ? 0.18 : 0.24;
       adjustPulseStage = 0;
+    },
+    triggerCameraHandAdjust() {
+      if (isDead) return;
+      const fixSign = camSkewRoll !== 0 ? -Math.sign(camSkewRoll) : 1;
+      camSkewRollVel += fixSign * 0.58;
+      camSkewPitchVel += (camSkewPitch < 0 ? 0.36 : -0.32);
+      camSkewYawVel += -Math.sign(camSkewYaw || fixSign) * 0.22;
+      recoilVelRoll += fixSign * 0.65;
+      recoilVelPitch += 0.34;
+      landingDipVel -= 0.24;
+      impactBlur = Math.max(impactBlur, 0.26);
+      recoilRecoveryDelay = 0;
+      adjustPending = true;
+      adjustDelayTimer = 0.08;
+      adjustPulseStage = 1;
     },
     setVirtualFire(firing: boolean) {
       if (firing && !virtualFireHeld) {
@@ -1456,7 +1474,7 @@ export function createPlayerController(
       if (recoilRecoveryDelay > 0) {
         recoilRecoveryDelay = Math.max(0, recoilRecoveryDelay - clampedDt);
       } else if (!isDead && (Math.abs(recoilClimbPitch) > 1e-5 || Math.abs(recoilClimbYaw) > 1e-5)) {
-        const recRate = aimingNow ? 9.8 : 5.8;
+        const recRate = aimingNow ? 11.5 : 7.4;
         const alpha = 1 - Math.exp(-recRate * clampedDt);
         let stepPitch = -recoilClimbPitch * alpha;
         let stepYaw = -recoilClimbYaw * alpha;

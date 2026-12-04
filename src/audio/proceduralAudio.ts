@@ -1114,7 +1114,7 @@ export class ProceduralAudio {
   }
 
   public playShellCasingBounce(
-    surface: 'mud' | 'wood' | 'metal' | 'brick',
+    surface: 'mud' | 'wood' | 'metal' | 'brick' | 'puddle',
     impactSpeed: number,
     distanceM = 0
   ): void {
@@ -1129,21 +1129,24 @@ export class ProceduralAudio {
     const speedAmp = Math.min(1.0, Math.max(0.2, (impactSpeed - 0.3) / 2.6));
     const amp = atten * speedAmp;
 
-    if (surface === 'mud') {
+    if (surface === 'mud' || surface === 'puddle') {
       const n = this.ctx.createBufferSource();
       n.buffer = this.noiseBuffer;
       const bp = this.ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(1600 + Math.random() * 600, now);
-      bp.Q.setValueAtTime(1.8, now);
+      bp.frequency.setValueAtTime(
+        surface === 'puddle' ? 2350 + Math.random() * 850 : 1600 + Math.random() * 600,
+        now
+      );
+      bp.Q.setValueAtTime(surface === 'puddle' ? 2.4 : 1.8, now);
       const ng = this.ctx.createGain();
       ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime(0.024 * amp, now + 0.002);
-      ng.gain.exponentialRampToValueAtTime(0.0005, now + 0.028);
+      ng.gain.linearRampToValueAtTime((surface === 'puddle' ? 0.028 : 0.024) * amp, now + 0.002);
+      ng.gain.exponentialRampToValueAtTime(0.0005, now + (surface === 'puddle' ? 0.042 : 0.028));
       n.connect(bp);
       bp.connect(ng);
       this.routeToAcousticBus(ng, 0.95, 0.14);
-      n.start(now, Math.random() * 0.5, 0.035);
+      n.start(now, Math.random() * 0.5, 0.045);
       return;
     }
 
@@ -1344,6 +1347,59 @@ export class ProceduralAudio {
       this.routeIntimate(g);
       osc.start(now + offset);
       osc.stop(now + offset + 0.16);
+    });
+  }
+
+  public playCameraAdjust(): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    // 1. Tactical glove / sleeve brush approaching chest-rig camera mount
+    const brushSrc = this.ctx.createBufferSource();
+    brushSrc.buffer = this.noiseBuffer;
+    const brushBp = this.ctx.createBiquadFilter();
+    brushBp.type = 'bandpass';
+    brushBp.frequency.setValueAtTime(1150, now + 0.06);
+    brushBp.Q.value = 1.2;
+    const brushGain = this.ctx.createGain();
+    brushGain.gain.setValueAtTime(0.0005, now + 0.06);
+    brushGain.gain.linearRampToValueAtTime(0.095, now + 0.16);
+    brushGain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+    brushSrc.connect(brushBp);
+    brushBp.connect(brushGain);
+    this.routeIntimate(brushGain);
+    brushSrc.start(now + 0.06, Math.random() * 0.4, 0.30);
+
+    // 2. Two soft damped plastic/mount taps as hand re-seats bodycam housing
+    [0.24, 0.42].forEach((delay, idx) => {
+      if (!this.ctx || !this.noiseBuffer) return;
+      const t = now + delay;
+      const thud = this.ctx.createOscillator();
+      const thudG = this.ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime(idx === 0 ? 155 : 132, t);
+      thud.frequency.exponentialRampToValueAtTime(52, t + 0.055);
+      thudG.gain.setValueAtTime(0.001, t);
+      thudG.gain.linearRampToValueAtTime(idx === 0 ? 0.15 : 0.11, t + 0.004);
+      thudG.gain.exponentialRampToValueAtTime(0.001, t + 0.065);
+      thud.connect(thudG);
+      this.routeIntimate(thudG);
+      thud.start(t);
+      thud.stop(t + 0.07);
+
+      const tapNoise = this.ctx.createBufferSource();
+      tapNoise.buffer = this.noiseBuffer;
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(idx === 0 ? 1850 : 1450, t);
+      const nGain = this.ctx.createGain();
+      nGain.gain.setValueAtTime(0.001, t);
+      nGain.gain.linearRampToValueAtTime(0.11, t + 0.003);
+      nGain.gain.exponentialRampToValueAtTime(0.001, t + 0.055);
+      tapNoise.connect(lp);
+      lp.connect(nGain);
+      this.routeIntimate(nGain);
+      tapNoise.start(t, Math.random() * 0.5, 0.065);
     });
   }
 
