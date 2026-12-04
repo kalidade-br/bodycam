@@ -330,6 +330,7 @@ export function BodycamViewport({
     controller.setPauseHandler(() => onOpenMenuRef.current());
     world.applyLightingPreset(opticsRef.current.lightingPreset);
     world.applyGraphicsQuality(opticsRef.current.graphicsQuality, opticsRef.current.shadowQuality);
+    soldiers.setGraphicsQuality(opticsRef.current.graphicsQuality);
     soldiers.setNightMode(opticsRef.current.lightingPreset === 'night');
     soldiers.setTacticalDevice(opticsRef.current.tacticalDevice);
     soldiers.setMenuOpen(isMenuOpenRef.current);
@@ -533,6 +534,7 @@ export function BodycamViewport({
 
   useEffect(() => {
     worldRef.current?.applyGraphicsQuality(optics.graphicsQuality, optics.shadowQuality);
+    soldiersRef.current?.setGraphicsQuality(optics.graphicsQuality);
   }, [optics.graphicsQuality, optics.shadowQuality]);
 
   useEffect(() => {

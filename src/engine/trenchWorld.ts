@@ -1,5 +1,6 @@
 import {
   AbstractMesh,
+  BaseTexture,
   Color3,
   Color4,
   Constants,
@@ -2003,6 +2004,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       tuftIdx++;
     }
   }
+  let grassMergedMesh: Mesh | null = null;
   if (grassParts.length > 0) {
     const grassMerged = Mesh.MergeMeshes(grassParts, true, true, undefined, false, false)!;
     grassMerged.name = 'dryGrassTuftsMerged';
@@ -2011,6 +2013,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     grassMerged.receiveShadows = true;
     grassMerged.doNotSyncBoundingInfo = true;
     grassMerged.freezeWorldMatrix();
+    grassMergedMesh = grassMerged;
     disposableNodes.push(grassMerged);
   }
 
@@ -2238,10 +2241,21 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   let currentLightingPreset: LightingPreset = 'overcast';
   let currentEnvBoost = 1.0;
+  const savedBumpTextures = new Map<PBRMaterial, BaseTexture | null>();
+  staticWorldMats.forEach((m) => {
+    savedBumpTextures.set(m, m.bumpTexture);
+  });
+
+  let appliedShadowQuality: ShadowQuality | null = null;
+  let appliedGraphicsQuality: GraphicsQuality | null = null;
+
   const applyLightingPresetTracked = (preset: LightingPreset) => {
     currentLightingPreset = preset;
     applyLightingPreset(preset);
-    if (preset === 'overcast') {
+    if (appliedGraphicsQuality === 'performance') {
+      scene.environmentIntensity = 0;
+      bunkerLight.setEnabled(preset === 'night');
+    } else if (preset === 'overcast') {
       scene.environmentIntensity = 0.42 * currentEnvBoost;
     } else if (preset === 'dusk') {
       scene.environmentIntensity = 0.28 * currentEnvBoost;
@@ -2260,16 +2274,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     corrugatedMat.albedoTexture as Texture,
   ].filter(Boolean);
 
-  let appliedShadowQuality: ShadowQuality | null = null;
-  let appliedGraphicsQuality: GraphicsQuality | null = null;
-
   const applyGraphicsQuality = (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => {
     if (appliedGraphicsQuality !== graphicsQuality) {
       appliedGraphicsQuality = graphicsQuality;
+      const isPerf = graphicsQuality === 'performance';
       const caps = scene.getEngine().getCaps();
       const maxAniso = Math.max(1, caps.maxAnisotropy || 4);
       const targetAniso =
-        graphicsQuality === 'low'
+        isPerf || graphicsQuality === 'low'
           ? 1
           : graphicsQuality === 'medium'
             ? Math.min(4, maxAniso)
@@ -2280,8 +2292,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         tex.anisotropicFilteringLevel = targetAniso;
       });
 
-      const bumpScale =
-        graphicsQuality === 'low'
+      const bumpScale = isPerf
+        ? 0
+        : graphicsQuality === 'low'
           ? 0.72
           : graphicsQuality === 'medium'
             ? 0.95
@@ -2291,14 +2304,41 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       staticWorldMats.forEach((m) => m.unfreeze());
       groundBump.level = 0.95 * bumpScale;
       mudBump.level = 0.55 * bumpScale;
+      staticWorldMats.forEach((m) => {
+        m.bumpTexture = isPerf ? null : (savedBumpTextures.get(m) ?? null);
+        m.maxSimultaneousLights = isPerf ? 3 : 10;
+      });
+      if (isPerf) {
+        puddleMat.roughness = 0.22;
+        puddleMat.metallic = 0.35;
+      } else {
+        puddleMat.roughness = 0.03;
+        puddleMat.metallic = 0.72;
+      }
       staticWorldMats.forEach((m) => m.freeze());
 
-      currentEnvBoost =
-        graphicsQuality === 'ultra' ? 1.12 : graphicsQuality === 'dlss5' ? 1.18 : 1.0;
-      if (currentLightingPreset === 'overcast') {
-        scene.environmentIntensity = 0.42 * currentEnvBoost;
-      } else if (currentLightingPreset === 'dusk') {
-        scene.environmentIntensity = 0.28 * currentEnvBoost;
+      if (grassMergedMesh) {
+        grassMergedMesh.isVisible = !isPerf;
+      }
+      if (isPerf) {
+        ashParticles.stop();
+        ashParticles.reset();
+        scene.environmentTexture = null;
+        scene.environmentIntensity = 0;
+        bunkerLight.setEnabled(currentLightingPreset === 'night');
+      } else {
+        ashParticles.start();
+        scene.environmentTexture = envCubeTex;
+        bunkerLight.setEnabled(true);
+        currentEnvBoost =
+          graphicsQuality === 'ultra' ? 1.12 : graphicsQuality === 'dlss5' ? 1.18 : 1.0;
+        if (currentLightingPreset === 'overcast') {
+          scene.environmentIntensity = 0.42 * currentEnvBoost;
+        } else if (currentLightingPreset === 'dusk') {
+          scene.environmentIntensity = 0.28 * currentEnvBoost;
+        } else {
+          scene.environmentIntensity = 0.018;
+        }
       }
     }
 
@@ -2308,12 +2348,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const sMap = shadowGen.getShadowMap();
 
       if (shadowQuality === 'off') {
+        scene.shadowsEnabled = false;
         sunLight.shadowEnabled = false;
         if (sMap) sMap.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
         trenchStructureCasters.forEach((m) => setShadowCaster(m, false));
         outerTreeCasters.forEach((m) => setShadowCaster(m, false));
         terrainTileCasters.forEach((m) => setShadowCaster(m, false));
       } else if (shadowQuality === 'low') {
+        scene.shadowsEnabled = true;
         sunLight.shadowEnabled = true;
         shadowGen.mapSize = 512;
         shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
@@ -2324,6 +2366,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         outerTreeCasters.forEach((m) => setShadowCaster(m, false));
         terrainTileCasters.forEach((m) => setShadowCaster(m, false));
       } else if (shadowQuality === 'high') {
+        scene.shadowsEnabled = true;
         sunLight.shadowEnabled = true;
         shadowGen.mapSize = Math.min(2048, maxTex);
         shadowGen.filteringQuality = ShadowGenerator.QUALITY_MEDIUM;
@@ -2335,6 +2378,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         terrainTileCasters.forEach((m) => setShadowCaster(m, false));
       } else {
         // Ultra ("Tudo"): 4K soft shadows casting from ALL trees, trench woodwork/iron, AND full trench/crater terrain
+        scene.shadowsEnabled = true;
         sunLight.shadowEnabled = true;
         shadowGen.mapSize = Math.min(4096, maxTex);
         shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
@@ -2826,6 +2870,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       shadowGen.removeShadowCaster(mesh, false);
     },
     update(elapsedSec: number) {
+      if (!bunkerLight.isEnabled()) return;
       // Subtle eerie electrical bulb flicker inside the timber dugout bunker
       const flicker =
         1.0 +

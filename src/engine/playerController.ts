@@ -757,16 +757,18 @@ export function createPlayerController(
     triggerCameraHandAdjust() {
       if (isDead) return;
       const fixSign = camSkewRoll !== 0 ? -Math.sign(camSkewRoll) : 1;
-      camSkewRollVel += fixSign * 0.58;
-      camSkewPitchVel += (camSkewPitch < 0 ? 0.36 : -0.32);
-      camSkewYawVel += -Math.sign(camSkewYaw || fixSign) * 0.22;
-      recoilVelRoll += fixSign * 0.65;
-      recoilVelPitch += 0.34;
-      landingDipVel -= 0.24;
-      impactBlur = Math.max(impactBlur, 0.26);
+      camSkewRollVel += fixSign * 0.72;
+      camSkewPitchVel += camSkewPitch < 0 ? 0.42 : -0.36;
+      camSkewYawVel += -Math.sign(camSkewYaw || fixSign) * 0.28;
+      camSkewX = Math.max(-0.012, Math.min(0.012, camSkewX + fixSign * 0.004));
+      camSkewY = Math.max(-0.012, Math.min(0.012, camSkewY + 0.004));
+      recoilVelRoll += fixSign * 0.58;
+      recoilVelPitch += 0.28;
+      landingDipVel -= 0.22;
+      impactBlur = Math.max(impactBlur, 0.24);
       recoilRecoveryDelay = 0;
       adjustPending = true;
-      adjustDelayTimer = 0.08;
+      adjustDelayTimer = 0.075;
       adjustPulseStage = 1;
     },
     setVirtualFire(firing: boolean) {

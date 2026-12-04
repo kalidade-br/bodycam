@@ -22,6 +22,7 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uBlurCount;
   uniform float uCamMaxZ;
   uniform float uQualityLevel;
+  uniform float uUseDepth;
   uniform vec2 uTexelSize;
   uniform float uMenuBlur;
   uniform vec4 uTabletBounds;
@@ -169,63 +170,85 @@ const BODYCAM_FRAGMENT_SHADER = `
     float dist = sqrt(distSq);
 
     // Sample linear scene depth so close-up enemies render crisp/clean and fade into gritty bodycam look with distance
-    float farT = 1.0;
+    float farT = 0.50;
     float farSoftT = 0.0;
     float depthM = 12.0;
     #ifdef HAS_DEPTH
-      float depthNorm = clamp(texture2D(uDepthSampler, baseUV).r, 0.0, 1.0);
-      depthM = depthNorm * uCamMaxZ;
-      farT = smoothstep(3.5, 22.0, depthM);
-      farSoftT = smoothstep(9.0, 34.0, depthM);
+      if (uUseDepth > 0.5) {
+        float depthNorm = clamp(texture2D(uDepthSampler, baseUV).r, 0.0, 1.0);
+        depthM = depthNorm * uCamMaxZ;
+        farT = smoothstep(3.5, 22.0, depthM);
+        farSoftT = smoothstep(9.0, 34.0, depthM);
+      }
     #endif
 
-    // 1. Radial Chromatic Aberration (tamed up close for sharp detail, full at distance)
-    float caDepthScale = mix(0.26, 1.0, farT);
-    float caOffset =
-      (0.0014 + 0.0095 * uChromatic) * distSq * caDepthScale +
-      (uImpact * 0.0045 + uSuppression * 0.0075 + uDamage * 0.006) * dist;
-    vec2 dir = normalize(centered + vec2(0.00001));
+    vec3 color;
+    if (uQualityLevel < -0.5 && uImpact < 0.05 && uDamage < 0.05) {
+      // Mobile performance mode: single texture fetch saves 2/3 of screen bandwidth on Adreno 610 / low-end GPUs
+      color = texture2D(textureSampler, baseUV).rgb;
+    } else {
+      // 1. Radial Chromatic Aberration (tamed up close for sharp detail, full at distance)
+      float caDepthScale = mix(0.26, 1.0, farT);
+      float caOffset =
+        (0.0014 + 0.0095 * uChromatic) * distSq * caDepthScale +
+        (uImpact * 0.0045 + uSuppression * 0.0075 + uDamage * 0.006) * dist;
+      vec2 dir = normalize(centered + vec2(0.00001));
 
-    vec2 uvR = clamp(baseUV + dir * caOffset, 0.001, 0.999);
-    vec2 uvB = clamp(baseUV - dir * caOffset, 0.001, 0.999);
+      vec2 uvR = clamp(baseUV + dir * caOffset, 0.001, 0.999);
+      vec2 uvB = clamp(baseUV - dir * caOffset, 0.001, 0.999);
 
-    float r = texture2D(textureSampler, uvR).r;
-    float g = texture2D(textureSampler, baseUV).g;
-    float b = texture2D(textureSampler, uvB).b;
-    vec3 color = vec3(r, g, b);
+      float r = texture2D(textureSampler, uvR).r;
+      float g = texture2D(textureSampler, baseUV).g;
+      float b = texture2D(textureSampler, uvB).b;
+      color = vec3(r, g, b);
+    }
 
     // 1b. Optical Focus Bokeh when operator raises tactical tablet menu in front of bodycam
     if (uMenuBlur > 0.01) {
       float bgMask = uMenuBlur;
-      #ifdef HAS_DEPTH
-        bgMask *= smoothstep(0.44, 0.96, depthM);
-      #else
+      if (uUseDepth > 0.5) {
+        #ifdef HAS_DEPTH
+          bgMask *= smoothstep(0.44, 0.96, depthM);
+        #endif
+      } else {
         vec2 boxCenter = (uTabletBounds.xy + uTabletBounds.zw) * 0.5;
         vec2 boxHalf = max(vec2(0.05), (uTabletBounds.zw - uTabletBounds.xy) * 0.5 + vec2(0.06, 0.08));
         vec2 rel = abs(vUV - boxCenter) - boxHalf;
         float outsideDist = length(max(rel, vec2(0.0)));
         bgMask *= smoothstep(0.0, 0.08, outsideDist);
-      #endif
+      }
       if (bgMask > 0.01) {
-        vec2 blurRad = vec2(uTexelSize.x * 13.5, uTexelSize.y * 13.5) * bgMask;
-        vec3 bokehSum = color;
-        float wSum = 1.0;
-        for (int i = 0; i < 12; i++) {
-          float fi = float(i);
-          float ang = fi * 2.3999632;
-          float rad = sqrt((fi + 0.5) / 12.0);
-          vec2 tapOffset = vec2(cos(ang), sin(ang)) * rad * blurRad;
-          vec2 tapUV = clamp(baseUV + tapOffset, 0.002, 0.998);
-          float tapWeight = 1.0;
-          #ifdef HAS_DEPTH
-            float tapDepth = clamp(texture2D(uDepthSampler, tapUV).r, 0.0, 1.0) * uCamMaxZ;
-            tapWeight = smoothstep(0.42, 0.72, tapDepth);
-          #endif
-          bokehSum += texture2D(textureSampler, tapUV).rgb * tapWeight;
-          wSum += tapWeight;
+        if (uQualityLevel < -0.5) {
+          vec2 bRad = uTexelSize * 6.5 * bgMask;
+          vec3 bSum = color * 0.40;
+          bSum += texture2D(textureSampler, clamp(baseUV + vec2(bRad.x, bRad.y), 0.002, 0.998)).rgb * 0.15;
+          bSum += texture2D(textureSampler, clamp(baseUV + vec2(-bRad.x, bRad.y), 0.002, 0.998)).rgb * 0.15;
+          bSum += texture2D(textureSampler, clamp(baseUV + vec2(bRad.x, -bRad.y), 0.002, 0.998)).rgb * 0.15;
+          bSum += texture2D(textureSampler, clamp(baseUV + vec2(-bRad.x, -bRad.y), 0.002, 0.998)).rgb * 0.15;
+          color = bSum * (1.0 - 0.24 * bgMask);
+        } else {
+          vec2 blurRad = vec2(uTexelSize.x * 13.5, uTexelSize.y * 13.5) * bgMask;
+          vec3 bokehSum = color;
+          float wSum = 1.0;
+          for (int i = 0; i < 12; i++) {
+            float fi = float(i);
+            float ang = fi * 2.3999632;
+            float rad = sqrt((fi + 0.5) / 12.0);
+            vec2 tapOffset = vec2(cos(ang), sin(ang)) * rad * blurRad;
+            vec2 tapUV = clamp(baseUV + tapOffset, 0.002, 0.998);
+            float tapWeight = 1.0;
+            #ifdef HAS_DEPTH
+              if (uUseDepth > 0.5) {
+                float tapDepth = clamp(texture2D(uDepthSampler, tapUV).r, 0.0, 1.0) * uCamMaxZ;
+                tapWeight = smoothstep(0.42, 0.72, tapDepth);
+              }
+            #endif
+            bokehSum += texture2D(textureSampler, tapUV).rgb * tapWeight;
+            wSum += tapWeight;
+          }
+          color = bokehSum / max(1.0, wSum);
+          color *= 1.0 - 0.24 * bgMask;
         }
-        color = bokehSum / max(1.0, wSum);
-        color *= 1.0 - 0.24 * bgMask;
       }
     }
 
@@ -282,7 +305,7 @@ const BODYCAM_FRAGMENT_SHADER = `
 
     // Subtle screen-space depth contact AO in trench crevices, craters & gear (Ultra / DLSS 5)
     #ifdef HAS_DEPTH
-      if (uQualityLevel >= 2.5 && depthM < 28.0) {
+      if (uUseDepth > 0.5 && uQualityLevel >= 2.5 && depthM < 28.0) {
         vec2 aoStep = uTexelSize * (uQualityLevel >= 3.5 ? 2.6 : 2.0);
         float d1 = clamp(texture2D(uDepthSampler, clamp(baseUV + vec2(aoStep.x, 0.0), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
         float d2 = clamp(texture2D(uDepthSampler, clamp(baseUV - vec2(aoStep.x, 0.0), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
@@ -338,8 +361,10 @@ const BODYCAM_FRAGMENT_SHADER = `
     float grainStrength = (0.013 + uGrain * 0.068) * shadowWeight * (1.0 + uIrMode * 0.65) * grainDepthScale;
     color += noise * grainStrength;
 
-    float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.003 * (0.3 + uGrain * 0.7) * grainDepthScale;
-    color -= scan;
+    if (uQualityLevel >= -0.5) {
+      float scan = sin(vUV.y * 720.0 + uTime * 12.0) * 0.003 * (0.3 + uGrain * 0.7) * grainDepthScale;
+      color -= scan;
+    }
 
     // 4b. Strong rectangular eye censor bar across enemy eyes (zero blur elsewhere)
     if (uBlurCount > 0.5) {
@@ -424,6 +449,8 @@ export function createBodycamPostProcess(
   const caps = engine.getCaps();
   const qualityToNum = (q: OpticsConfig['graphicsQuality']): number => {
     switch (q) {
+      case 'performance':
+        return -1;
       case 'low':
         return 0;
       case 'medium':
@@ -439,19 +466,22 @@ export function createBodycamPostProcess(
 
   const targetSamples = (q: OpticsConfig['graphicsQuality']): number => {
     const maxS = Math.max(1, caps.maxSamples || 1);
-    if (q === 'low') return 1;
+    if (q === 'performance' || q === 'low') return 1;
     if (q === 'medium') return Math.min(2, maxS);
     if (q === 'high') return Math.min(4, maxS);
     return Math.min(8, maxS);
   };
 
   const supportsFloatDepth = Boolean(caps.textureHalfFloatRender || caps.textureFloatRender);
-  const enableDepthMap = supportsFloatDepth && (!isMobile || initialConfig.graphicsQuality !== 'low');
-  const depthRenderer = enableDepthMap
+  const depthRenderer = supportsFloatDepth
     ? scene.enableDepthRenderer(camera, false, false, Texture.NEAREST_SAMPLINGMODE, false)
     : null;
+  const shouldUseDepth = (q: OpticsConfig['graphicsQuality']): boolean =>
+    Boolean(depthRenderer) && q !== 'performance' && !(isMobile && q === 'low');
+  let activeUseDepth = shouldUseDepth(initialConfig.graphicsQuality);
   if (depthRenderer) {
     depthRenderer.useOnlyInActiveCamera = true;
+    depthRenderer.enabled = activeUseDepth;
     depthRenderer.getDepthMap().refreshRate = 1;
   }
 
@@ -472,6 +502,7 @@ export function createBodycamPostProcess(
       'uBlurCount',
       'uCamMaxZ',
       'uQualityLevel',
+      'uUseDepth',
       'uTexelSize',
       'uMenuBlur',
       'uTabletBounds',
@@ -512,6 +543,7 @@ export function createBodycamPostProcess(
     effect.setFloat('uBlurCount', blurCount);
     effect.setFloat('uCamMaxZ', Math.max(10, camera.maxZ || 320));
     effect.setFloat('uQualityLevel', qualityToNum(activeConfig.graphicsQuality));
+    effect.setFloat('uUseDepth', activeUseDepth ? 1.0 : 0.0);
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
     effect.setFloat('uMenuBlur', currentMenuBlur);
     effect.setFloat4(
@@ -554,6 +586,13 @@ export function createBodycamPostProcess(
         currentTabletBounds = tabletBounds;
       }
       activeConfig = config;
+      const nextUseDepth = shouldUseDepth(config.graphicsQuality);
+      if (nextUseDepth !== activeUseDepth) {
+        activeUseDepth = nextUseDepth;
+        if (depthRenderer) {
+          depthRenderer.enabled = activeUseDepth;
+        }
+      }
       const desiredSamples = targetSamples(config.graphicsQuality);
       if (desiredSamples !== lastSamples) {
         lastSamples = desiredSamples;

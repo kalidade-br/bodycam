@@ -39,6 +39,7 @@ import {
   TABLET_REMOTE_FALLBACK_URL,
   WEAPON_PROFILES,
   type FaceBlurBox,
+  type GraphicsQuality,
   type TabletScreenPoint,
   type TabletScreenProjection,
   type TacticalDeviceMode,
@@ -567,6 +568,7 @@ export interface CombatCallbacks {
 export interface SoldierSystemHandle {
   setSelection: (weaponId: WeaponId) => void;
   setNightMode: (enabled: boolean) => void;
+  setGraphicsQuality: (quality: GraphicsQuality) => void;
   setTacticalDevice: (mode: TacticalDeviceMode) => void;
   setMenuOpen: (open: boolean) => void;
   setTabletPointer: (u: number, v: number, active: boolean) => void;
@@ -1956,19 +1958,39 @@ function createFirstPersonWeaponRig(
     elbow: TransformNode | null;
     wrist: TransformNode | null;
     thumb1: TransformNode | null;
+    thumb2: TransformNode | null;
+    thumb3: TransformNode | null;
+    point1: TransformNode | null;
     point2: TransformNode | null;
     point3: TransformNode | null;
+    mid1: TransformNode | null;
     mid2: TransformNode | null;
     mid3: TransformNode | null;
+    ring1: TransformNode | null;
+    ring2: TransformNode | null;
+    ring3: TransformNode | null;
+    pink1: TransformNode | null;
+    pink2: TransformNode | null;
+    pink3: TransformNode | null;
   } = {
     arm: null,
     elbow: null,
     wrist: null,
     thumb1: null,
+    thumb2: null,
+    thumb3: null,
+    point1: null,
     point2: null,
     point3: null,
+    mid1: null,
     mid2: null,
     mid3: null,
+    ring1: null,
+    ring2: null,
+    ring3: null,
+    pink1: null,
+    pink2: null,
+    pink3: null,
   };
   const rightArmRig: {
     arm: TransformNode | null;
@@ -2009,10 +2031,20 @@ function createFirstPersonWeaponRig(
       else if (/L_elbow_\d+$/i.test(node.name)) leftArmRig.elbow = node;
       else if (/L_wrist_\d+$/i.test(node.name)) leftArmRig.wrist = node;
       else if (/L_thumb1_\d+$/i.test(node.name)) leftArmRig.thumb1 = node;
+      else if (/L_thumb2_\d+$/i.test(node.name)) leftArmRig.thumb2 = node;
+      else if (/L_thumb3_\d+$/i.test(node.name)) leftArmRig.thumb3 = node;
+      else if (/L_point1_\d+$/i.test(node.name)) leftArmRig.point1 = node;
       else if (/L_point2_\d+$/i.test(node.name)) leftArmRig.point2 = node;
       else if (/L_point3_\d+$/i.test(node.name)) leftArmRig.point3 = node;
+      else if (/L_middle1_\d+$/i.test(node.name)) leftArmRig.mid1 = node;
       else if (/L_middle2_\d+$/i.test(node.name)) leftArmRig.mid2 = node;
       else if (/L_middle3_\d+$/i.test(node.name)) leftArmRig.mid3 = node;
+      else if (/L_ring1_\d+$/i.test(node.name)) leftArmRig.ring1 = node;
+      else if (/L_ring2_\d+$/i.test(node.name)) leftArmRig.ring2 = node;
+      else if (/L_ring3_\d+$/i.test(node.name)) leftArmRig.ring3 = node;
+      else if (/L_pink1_\d+$/i.test(node.name)) leftArmRig.pink1 = node;
+      else if (/L_pink2_\d+$/i.test(node.name)) leftArmRig.pink2 = node;
+      else if (/L_pink3_\d+$/i.test(node.name)) leftArmRig.pink3 = node;
       else if (/R_arm_\d+$/i.test(node.name)) rightArmRig.arm = node;
       else if (/R_elbow_\d+$/i.test(node.name)) rightArmRig.elbow = node;
       else if (/R_wrist_\d+$/i.test(node.name)) rightArmRig.wrist = node;
@@ -2393,6 +2425,31 @@ function createFirstPersonWeaponRig(
   let rForeRefLocal = new Vector3(0, 1, 0);
   let rWristRefLocal = new Vector3(0, 1, 0);
 
+  let lThumbRefLocal = new Vector3(-0.167, 0.663, -0.73).normalize();
+  if (leftArmRig.thumb1 && leftArmRig.thumb1.position.lengthSquared() > 1e-5) {
+    lThumbRefLocal = leftArmRig.thumb1.position.clone().normalize();
+  }
+  const lCamFingerJoints: Array<{ node: TransformNode; weight: number }> = [];
+  const pushCamFinger = (n: TransformNode | null, w: number) => {
+    if (n) lCamFingerJoints.push({ node: n, weight: w });
+  };
+  pushCamFinger(leftArmRig.point1, 0.55);
+  pushCamFinger(leftArmRig.point2, 0.95);
+  pushCamFinger(leftArmRig.point3, 0.85);
+  pushCamFinger(leftArmRig.mid1, 0.6);
+  pushCamFinger(leftArmRig.mid2, 1.0);
+  pushCamFinger(leftArmRig.mid3, 0.9);
+  pushCamFinger(leftArmRig.ring1, 0.65);
+  pushCamFinger(leftArmRig.ring2, 1.0);
+  pushCamFinger(leftArmRig.ring3, 0.85);
+  pushCamFinger(leftArmRig.pink1, 0.65);
+  pushCamFinger(leftArmRig.pink2, 0.95);
+  pushCamFinger(leftArmRig.pink3, 0.8);
+  const lCamThumbJoints: Array<{ node: TransformNode; weight: number }> = [];
+  if (leftArmRig.thumb1) lCamThumbJoints.push({ node: leftArmRig.thumb1, weight: 0.75 });
+  if (leftArmRig.thumb2) lCamThumbJoints.push({ node: leftArmRig.thumb2, weight: 0.9 });
+  if (leftArmRig.thumb3) lCamThumbJoints.push({ node: leftArmRig.thumb3, weight: 0.7 });
+
   if (animGroup) {
     const setupFrame = weaponId === 'ak' ? 398 : 358;
     const setupRange = FP_CLIPS[weaponId].idle;
@@ -2471,11 +2528,15 @@ function createFirstPersonWeaponRig(
   const _fpCamAdjPole = new Vector3();
   const _fpCamAdjWristLocal = new Vector3();
   const _fpCamAdjWristWorld = new Vector3();
-  const _fpCamRight = new Vector3();
-  const _fpCamUp = new Vector3();
-  const _fpCamRotQ1 = new Quaternion();
-  const _fpCamRotQ2 = new Quaternion();
-  const _fpCamRotMat = new Matrix();
+  const _fpCamAdjHandFwdCam = new Vector3();
+  const _fpCamAdjThumbUpCam = new Vector3();
+  const _fpCamAdjHandFwdW = new Vector3();
+  const _fpCamAdjThumbUpW = new Vector3();
+  const _fpCamAdjAnimWristQ = new Quaternion();
+  const _fpCamAdjTargetWristQ = new Quaternion();
+  const _fpCamAdjFingerCurlQ = new Quaternion();
+  const _fpCamAdjThumbCurlQ = new Quaternion();
+  const _fpCamAdjTargetFingerQ = new Quaternion();
   const _fpLocalMat = new Matrix();
 
   const applyLeanShoulderOffset = (baseCam: Vector3, lean: number, aim: number, out: Vector3) => {
@@ -2579,31 +2640,43 @@ function createFirstPersonWeaponRig(
     _fpTgtWristWM.copyFrom(wrist.getWorldMatrix());
 
     if (camAdjustWeight > 0.001) {
-      const nudgePhase =
-        camAdjustPhase >= 0.22 && camAdjustPhase <= 0.76 ? (camAdjustPhase - 0.22) / 0.54 : 0;
-      const nudgeEnv = Math.sin(nudgePhase * Math.PI);
-      const nudgeOsc = Math.sin(nudgePhase * Math.PI * 2.5);
+      const beat1 =
+        camAdjustPhase >= 0.22 && camAdjustPhase <= 0.48
+          ? Math.sin(((camAdjustPhase - 0.22) / 0.26) * Math.PI)
+          : 0;
+      const beat2 =
+        camAdjustPhase >= 0.48 && camAdjustPhase <= 0.76
+          ? Math.sin(((camAdjustPhase - 0.48) / 0.28) * Math.PI)
+          : 0;
+      const pinchAmt = Math.max(beat1, beat2);
+
+      // Place left wrist below-left of the bodycam lens so forearm, knuckles, thumb & fingers visibly reach onto the lens bezel
       _fpCamAdjWristLocal.set(
-        -0.088 + nudgeEnv * (0.015 * nudgeOsc),
-        -0.056 + nudgeEnv * (0.022 + 0.012 * nudgeOsc),
-        0.168 - nudgeEnv * 0.022
+        -0.088 + 0.015 * beat1 + 0.012 * beat2,
+        -0.074 + 0.017 * beat1 + 0.015 * beat2,
+        0.118 - 0.014 * beat1 - 0.011 * beat2
       );
       Vector3.TransformCoordinatesToRef(_fpCamAdjWristLocal, camWM, _fpCamAdjWristWorld);
       Vector3.LerpToRef(_fpTgtWristPos, _fpCamAdjWristWorld, camAdjustWeight, _fpTgtWristPos);
 
-      const wm = camWM.m;
-      _fpCamRight.set(wm[0], wm[1], wm[2]).normalize();
-      _fpCamUp.set(wm[4], wm[5], wm[6]).normalize();
-      Quaternion.RotationAxisToRef(_fpCamRight, -0.58 * camAdjustWeight, _fpCamRotQ1);
-      Quaternion.RotationAxisToRef(_fpCamUp, 0.56 * camAdjustWeight, _fpCamRotQ2);
-      _fpCamRotQ2.multiplyToRef(_fpCamRotQ1, _fpCamRotQ1);
-      _fpCamRotQ1.toRotationMatrix(_fpCamRotMat);
-      _fpTgtWristWM.multiplyToRef(_fpCamRotMat, _fpLocalMat);
-      _fpTgtWristWM.copyFrom(_fpLocalMat);
-    }
+      // Fingers reach UP (+Y), INWARD (+X) and BACK (-Z) onto the upper-left lens rim while thumb braces the lower-left side
+      _fpCamAdjHandFwdCam.set(0.38 + 0.06 * beat2, 0.62 + 0.08 * beat1, -0.68).normalize();
+      _fpCamAdjThumbUpCam.set(-0.74 + 0.1 * beat1, -0.16 + 0.14 * beat2, -0.65).normalize();
+      Vector3.TransformNormalToRef(_fpCamAdjHandFwdCam, camWM, _fpCamAdjHandFwdW);
+      if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
+      Vector3.TransformNormalToRef(_fpCamAdjThumbUpCam, camWM, _fpCamAdjThumbUpW);
+      if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
 
-    Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
-    if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
+      if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      Vector3.LerpToRef(_fpTgtWristUp, _fpCamAdjThumbUpW, camAdjustWeight, _fpTgtWristUp);
+      if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      else _fpTgtWristUp.copyFrom(_fpCamAdjThumbUpW);
+      void pinchAmt;
+    } else {
+      Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
+      if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+    }
 
     Vector3.TransformCoordinatesToRef(shoulderCam, camWM, _fpShWorld);
     Vector3.TransformCoordinatesToRef(poleCam, camWM, _fpPoleWorld);
@@ -2678,7 +2751,68 @@ function createFirstPersonWeaponRig(
     elbow.getWorldMatrix().invertToRef(_fpInvMat);
     _fpTgtWristWM.multiplyToRef(_fpInvMat, _fpLocalMat);
     if (!wrist.rotationQuaternion) wrist.rotationQuaternion = new Quaternion();
-    _fpLocalMat.decompose(undefined, wrist.rotationQuaternion, undefined);
+    _fpLocalMat.decompose(undefined, _fpCamAdjAnimWristQ, undefined);
+
+    if (camAdjustWeight > 0.001 && wrist === lWristNode && leftArmRig.mid1) {
+      wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
+      orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpCamAdjHandFwdW, _fpCamAdjThumbUpW, lThumbRefLocal);
+      _fpCamAdjTargetWristQ.copyFrom(wrist.rotationQuaternion);
+      Quaternion.SlerpToRef(
+        _fpCamAdjAnimWristQ,
+        _fpCamAdjTargetWristQ,
+        camAdjustWeight,
+        wrist.rotationQuaternion
+      );
+
+      const beat1 =
+        camAdjustPhase >= 0.22 && camAdjustPhase <= 0.48
+          ? Math.sin(((camAdjustPhase - 0.22) / 0.26) * Math.PI)
+          : 0;
+      const beat2 =
+        camAdjustPhase >= 0.48 && camAdjustPhase <= 0.76
+          ? Math.sin(((camAdjustPhase - 0.48) / 0.28) * Math.PI)
+          : 0;
+      const pinchAmt = Math.max(beat1, beat2);
+      // Open clenched AK handguard grip into a relaxed bezel C-pinch; slightly pinch Glock fingers & thumb onto rim
+      const baseFingerDelta =
+        weaponId === 'ak'
+          ? 0.34 - 0.16 * pinchAmt
+          : 0.22 * flashPoseBlend - 0.20 * (1 - flashPoseBlend) - 0.14 * pinchAmt;
+      for (let i = 0; i < lCamFingerJoints.length; i++) {
+        const fj = lCamFingerJoints[i];
+        if (!fj.node.rotationQuaternion) continue;
+        Quaternion.RotationAxisToRef(
+          Vector3.Up(),
+          baseFingerDelta * fj.weight * camAdjustWeight,
+          _fpCamAdjFingerCurlQ
+        );
+        fj.node.rotationQuaternion.multiplyToRef(_fpCamAdjFingerCurlQ, _fpCamAdjTargetFingerQ);
+        Quaternion.SlerpToRef(
+          fj.node.rotationQuaternion,
+          _fpCamAdjTargetFingerQ,
+          camAdjustWeight,
+          fj.node.rotationQuaternion
+        );
+        fj.node.markAsDirty();
+      }
+      const thumbDelta = (0.22 + 0.14 * pinchAmt) * camAdjustWeight;
+      for (let i = 0; i < lCamThumbJoints.length; i++) {
+        const tj = lCamThumbJoints[i];
+        if (!tj.node.rotationQuaternion) continue;
+        Quaternion.RotationAxisToRef(Vector3.Right(), thumbDelta * tj.weight, _fpCamAdjThumbCurlQ);
+        tj.node.rotationQuaternion.multiplyToRef(_fpCamAdjThumbCurlQ, _fpCamAdjTargetFingerQ);
+        Quaternion.SlerpToRef(
+          tj.node.rotationQuaternion,
+          _fpCamAdjTargetFingerQ,
+          camAdjustWeight,
+          tj.node.rotationQuaternion
+        );
+        tj.node.markAsDirty();
+      }
+    } else {
+      wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
+    }
+
     arm.markAsDirty();
     elbow.markAsDirty();
     wrist.markAsDirty();
@@ -2715,24 +2849,28 @@ function createFirstPersonWeaponRig(
       if (cameraAdjustProgress !== null) {
         camAdjustPhase = Math.max(0, Math.min(1, cameraAdjustProgress));
         const smoothIn =
-          camAdjustPhase < 0.26 ? Math.sin((camAdjustPhase / 0.26) * Math.PI * 0.5) : 1;
+          camAdjustPhase < 0.22
+            ? Math.sin((camAdjustPhase / 0.22) * Math.PI * 0.5)
+            : 1;
         const smoothOut =
-          camAdjustPhase > 0.74 ? Math.cos(((camAdjustPhase - 0.74) / 0.26) * Math.PI * 0.5) : 1;
+          camAdjustPhase > 0.78
+            ? Math.cos(((camAdjustPhase - 0.78) / 0.22) * Math.PI * 0.5)
+            : 1;
         camAdjustWeight = Math.max(0, Math.min(1, smoothIn * smoothOut));
         if (camAdjustWeight > 0.001) {
           _fpCamAdjSh.set(
-            shCam.x + 0.015 * camAdjustWeight,
-            shCam.y + 0.045 * camAdjustWeight,
-            shCam.z + 0.055 * camAdjustWeight
+            shCam.x + (-0.185 - shCam.x) * camAdjustWeight,
+            shCam.y + (-0.215 - shCam.y) * camAdjustWeight,
+            shCam.z + (-0.145 - shCam.z) * camAdjustWeight
           );
           _fpCamAdjPole.set(
-            poleCam.x - 0.05 * camAdjustWeight,
-            poleCam.y + 0.04 * camAdjustWeight,
-            poleCam.z + 0.06 * camAdjustWeight
+            poleCam.x + (-0.42 - poleCam.x) * camAdjustWeight,
+            poleCam.y + (-0.52 - poleCam.y) * camAdjustWeight,
+            poleCam.z + (-0.05 - poleCam.z) * camAdjustWeight
           );
           shCam = _fpCamAdjSh;
           poleCam = _fpCamAdjPole;
-          maxReach = Math.max(maxReach, 0.98);
+          maxReach = Math.max(maxReach, 0.985);
           animElbBlend = animElbBlend * (1 - camAdjustWeight);
         }
       }
@@ -3228,7 +3366,9 @@ function createFirstPersonWeaponRig(
         const rate = wantLeftFlash ? 16 : currentClip === 'reload' ? 48 : 18;
         flashPoseBlend += (targetBlend - flashPoseBlend) * (1 - Math.exp(-rate * dt));
         if (Math.abs(targetBlend - flashPoseBlend) < 0.002) flashPoseBlend = targetBlend;
-        const showFlashMesh = flashPoseBlend > 0.12 && currentClip !== 'reload';
+        const adjustingCamNow =
+          cameraAdjustProgress !== null && cameraAdjustProgress > 0.08 && cameraAdjustProgress < 0.92;
+        const showFlashMesh = flashPoseBlend > 0.12 && currentClip !== 'reload' && !adjustingCamNow;
         flashMesh.applyState(showFlashMesh, currentDeviceMode, flashlightOn);
       } else {
         flashMesh.applyState(true, currentDeviceMode, flashlightOn);
@@ -7012,7 +7152,9 @@ export function createSoldierSystem(
   let lastPlayerShotElapsed = -999;
   let cameraAdjustTimer = -1;
   let cameraAdjustNudgeFired = false;
-  const CAMERA_ADJUST_DURATION = 0.88;
+  let cameraAdjustSecondNudgeFired = false;
+  const CAMERA_ADJUST_DURATION = 1.08;
+  let performanceMode = false;
 
   const muzzleLight = new PointLight('muzzleFlashLight', new Vector3(0, -100, 0), scene);
   muzzleLight.diffuse = new Color3(1.0, 0.72, 0.34);
@@ -8074,7 +8216,8 @@ export function createSoldierSystem(
   };
 
   const registerGoreNode = (node: TransformNode | Mesh) => {
-    if (settledGoreNodes.length >= 110) {
+    const maxGore = performanceMode ? 24 : 110;
+    while (settledGoreNodes.length >= maxGore) {
       const oldest = settledGoreNodes.shift();
       if (oldest) {
         const idx = activeGoreChunks.findIndex((g) => g.node === oldest);
@@ -8088,7 +8231,8 @@ export function createSoldierSystem(
   };
 
   const pushBurst = (burst: ActiveBurst) => {
-    if (activeBursts.length >= 44) {
+    const maxBursts = performanceMode ? 14 : 44;
+    while (activeBursts.length >= maxBursts) {
       const oldest = activeBursts.shift();
       if (oldest) {
         for (const p of oldest.particles) p.mesh.dispose();
@@ -8152,7 +8296,8 @@ export function createSoldierSystem(
       }
     }
 
-    if (physicalCasings.length >= MAX_PHYSICAL_CASINGS) {
+    const maxCasings = performanceMode ? 16 : MAX_PHYSICAL_CASINGS;
+    while (physicalCasings.length >= maxCasings) {
       let evictIdx = physicalCasings.findIndex((c) => c.settled);
       if (evictIdx < 0) evictIdx = 0;
       const evicted = physicalCasings.splice(evictIdx, 1)[0];
@@ -8214,9 +8359,10 @@ export function createSoldierSystem(
     // 1. Physical bouncing brass shell casing that persists on the ground
     spawnPhysicalCasing(ejectPos, wRight, wUp, wFwd, isAk, safeOrigin);
 
-    // 2. Two rising propellant smoke wisps
+    // 2. Rising propellant smoke wisps (trimmed to 1 wisp in performance mode)
+    const smokeCount = performanceMode ? 1 : 2;
     const smokeParticles: ActiveBurstParticle[] = [];
-    for (let s = 0; s < 2; s++) {
+    for (let s = 0; s < smokeCount; s++) {
       const puff = smokeMaster.createInstance(`sm_${vfxSeq++}`);
       puff.isPickable = false;
       puff.position.copyFrom(muzzlePos.add(wFwd.scale(0.08 + s * 0.09)));
@@ -8278,7 +8424,8 @@ export function createSoldierSystem(
   };
 
   const spawnImpactBurst = (pos: Vector3, isBlood: boolean, countMul = 1) => {
-    const count = Math.min(10, (isBlood ? 5 : 4) * countMul);
+    const rawCount = Math.min(10, (isBlood ? 5 : 4) * countMul);
+    const count = performanceMode ? Math.max(1, Math.ceil(rawCount * 0.45)) : rawCount;
     const particles: ActiveBurstParticle[] = [];
     const master = isBlood ? bloodPuffMaster : dustPuffMaster;
     for (let k = 0; k < count; k++) {
@@ -8901,6 +9048,8 @@ export function createSoldierSystem(
     if (ammoByWeapon[selectedWeapon] >= maxMag) return;
     continuousMagShots = 0;
     cameraAdjustTimer = -1;
+    cameraAdjustNudgeFired = false;
+    cameraAdjustSecondNudgeFired = false;
     playerWeapon.setCameraAdjustProgress(null);
     reloadDuration = playerWeapon.weaponId === 'ak' ? 4.35 : 3.70;
     reloadTimer = 0;
@@ -8923,6 +9072,8 @@ export function createSoldierSystem(
     reloadTimer = -1;
     continuousMagShots = 0;
     cameraAdjustTimer = -1;
+    cameraAdjustNudgeFired = false;
+    cameraAdjustSecondNudgeFired = false;
     reloadBumpX = 0;
     reloadBumpXVel = 0;
     reloadBumpY = 0;
@@ -9730,6 +9881,7 @@ export function createSoldierSystem(
       continuousMagShots = 0;
       cameraAdjustTimer = 0;
       cameraAdjustNudgeFired = false;
+      cameraAdjustSecondNudgeFired = false;
       audio.playCameraAdjust();
     }
     // Zero semi-auto trigger delay on Glock 19; crisp ~667 RPM (0.090s) real-world AK-74 cyclic rate with sub-frame carryover
@@ -10212,6 +10364,31 @@ export function createSoldierSystem(
     setNightMode(enabled: boolean) {
       nightModeActive = enabled;
     },
+    setGraphicsQuality(quality: GraphicsQuality) {
+      const nextPerf = quality === 'performance';
+      if (nextPerf === performanceMode) return;
+      performanceMode = nextPerf;
+      const targetLights = performanceMode ? 3 : 10;
+      [
+        bloodPoolMat,
+        woundHoleMat,
+        goreChunkMat,
+        goreBoneMat,
+        goreBrainMat,
+        goreSleeveMat,
+        goreGloveMat,
+        goreBootMat,
+        brassMat,
+      ].forEach((mat) => {
+        mat.maxSimultaneousLights = targetLights;
+      });
+      if (performanceMode) {
+        laserDotLight.intensity = 0;
+        for (const npc of npcSoldiers) {
+          npc.flashlight.intensity = 0;
+        }
+      }
+    },
     setTacticalDevice(mode: TacticalDeviceMode) {
       if (tacticalDevice === mode) return;
       tacticalDevice = mode;
@@ -10283,6 +10460,7 @@ export function createSoldierSystem(
       lastPlayerShotElapsed = -999;
       cameraAdjustTimer = -1;
       cameraAdjustNudgeFired = false;
+      cameraAdjustSecondNudgeFired = false;
       playerGunshotRevealTimer = 0;
       clearVfx();
       if (loadState === 'ready') {
@@ -10906,6 +11084,8 @@ export function createSoldierSystem(
           }
           if (cameraAdjustTimer >= 0) {
             cameraAdjustTimer = -1;
+            cameraAdjustNudgeFired = false;
+            cameraAdjustSecondNudgeFired = false;
             playerWeapon.setCameraAdjustProgress(null);
           }
           weaponMount.position.set(0.25, -0.85, 0.1);
@@ -11268,18 +11448,23 @@ export function createSoldierSystem(
               cameraAdjustNudgeFired = true;
               callbacks?.onCameraHandAdjust?.();
             }
+            if (camAdjP >= 0.50 && !cameraAdjustSecondNudgeFired) {
+              cameraAdjustSecondNudgeFired = true;
+              callbacks?.onCameraHandAdjust?.();
+            }
             const camAdjDip = Math.sin(camAdjP * Math.PI);
             const camAdjDipSmooth = camAdjDip * camAdjDip;
-            camAdjWeaponX = (isAk ? 0.036 : 0.024) * camAdjDipSmooth;
-            camAdjWeaponY = -0.056 * camAdjDipSmooth;
-            camAdjWeaponZ = -0.018 * camAdjDipSmooth;
-            camAdjWeaponPitch = -0.14 * camAdjDipSmooth;
-            camAdjWeaponYaw = 0.08 * camAdjDipSmooth;
-            camAdjWeaponRoll = (isAk ? 0.22 : 0.14) * camAdjDipSmooth;
+            camAdjWeaponX = (isAk ? 0.052 : 0.036) * camAdjDipSmooth;
+            camAdjWeaponY = -0.088 * camAdjDipSmooth;
+            camAdjWeaponZ = -0.024 * camAdjDipSmooth;
+            camAdjWeaponPitch = 0.19 * camAdjDipSmooth;
+            camAdjWeaponYaw = 0.11 * camAdjDipSmooth;
+            camAdjWeaponRoll = (isAk ? 0.30 : 0.20) * camAdjDipSmooth;
             playerWeapon.setCameraAdjustProgress(camAdjP);
             if (cameraAdjustTimer >= CAMERA_ADJUST_DURATION) {
               cameraAdjustTimer = -1;
               cameraAdjustNudgeFired = false;
+              cameraAdjustSecondNudgeFired = false;
               playerWeapon.setCameraAdjustProgress(null);
             }
           } else {
@@ -11550,7 +11735,7 @@ export function createSoldierSystem(
                   _laserHitPos.y + _laserHitNormal.y * 0.08,
                   _laserHitPos.z + _laserHitNormal.z * 0.08
                 );
-                laserDotLight.intensity = 0.55 + darkVis * 1.85;
+                laserDotLight.intensity = performanceMode ? 0 : 0.55 + darkVis * 1.85;
 
                 if (isReflectiveHit) {
                   const dDotN =
@@ -11680,7 +11865,7 @@ export function createSoldierSystem(
       // 2. Sync First-Person Tactical Tablet Rig + Dual Arms + Fingertip IK
       if (playerTablet) {
         const tabletVisible = tabletRaiseBlend > 0.008 && !playerState.isDead;
-        camera.minZ = tabletVisible ? 0.022 : 0.05;
+        camera.minZ = tabletVisible || cameraAdjustTimer >= 0 ? 0.018 : 0.05;
         playerTablet.setVisible(tabletVisible);
         if (tabletVisible) {
           const playerTunnelDark = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y);
@@ -11696,7 +11881,7 @@ export function createSoldierSystem(
           latestTabletProjection = null;
         }
       } else {
-        camera.minZ = 0.05;
+        camera.minZ = cameraAdjustTimer >= 0 ? 0.018 : 0.05;
         latestTabletProjection = null;
       }
 
@@ -12408,7 +12593,11 @@ export function createSoldierSystem(
                 lz + _npcWFwd.z * 0.05
               );
               npc.flashlight.direction.copyFrom(_npcWFwd);
-              npc.flashlight.intensity = npc.status === 'active' ? 118 : 28;
+              const allowNpcSpot =
+                !performanceMode ||
+                (npc.status === 'active' &&
+                  Math.hypot(npc.x - playerState.x, npc.z - playerState.z) < 16);
+              npc.flashlight.intensity = allowNpcSpot ? (npc.status === 'active' ? 118 : 28) : 0;
 
               _npcToCam.set(
                 camera.position.x - lx,

@@ -18,6 +18,7 @@ import {
   Sun,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
@@ -62,7 +63,12 @@ const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string; shortPx?:
 ];
 
 const GRAPHICS_OPTIONS: Array<{ id: GraphicsQuality; label: string; desc: string }> = [
-  { id: 'low', label: 'Baixo', desc: 'Sem pós-nitidez, MSAA 1x e filtragem 1x para FPS máximo.' },
+  {
+    id: 'performance',
+    label: 'Desempenho',
+    desc: 'Feito para Redmi Note 11 e celulares fracos: corta luzes extras, passadas pesadas e vegetação sem mudar sua resolução.',
+  },
+  { id: 'low', label: 'Baixo', desc: 'Sem pós-nitidez, MSAA 1x e filtragem 1x para FPS alto.' },
   { id: 'medium', label: 'Médio', desc: 'Nitidez básica, bloom leve, MSAA 2x e filtragem 4x.' },
   { id: 'high', label: 'Alto', desc: 'Nitidez adaptativa 4-taps, MSAA 4x e filtragem 8x.' },
   { id: 'ultra', label: 'Ultra', desc: 'Oclusão de contato AO, bloom multi-tap, MSAA máx. e texturas 16x.' },
@@ -1201,6 +1207,56 @@ export function PauseOpticsOverlay({
                 </div>
 
                 <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const isPerfActive = optics.graphicsQuality === 'performance';
+                      if (isPerfActive) {
+                        onChangeOptics({
+                          ...optics,
+                          graphicsQuality: optics.touchControls ? 'medium' : 'low',
+                          shadowQuality: 'low',
+                        });
+                      } else {
+                        onChangeOptics({
+                          ...optics,
+                          graphicsQuality: 'performance',
+                          shadowQuality: 'off',
+                        });
+                      }
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-md border text-left transition-colors cursor-pointer ${
+                      optics.graphicsQuality === 'performance'
+                        ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100'
+                        : 'bg-white/[0.04] border-white/10 text-zinc-200 hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+                        <Zap
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            optics.graphicsQuality === 'performance'
+                              ? 'text-emerald-400'
+                              : 'text-amber-400'
+                          }`}
+                        />
+                        <span className="truncate">Modo Desempenho (Redmi Note 11 / Celular Fraco)</span>
+                      </div>
+                      <p className="text-[9.5px] text-zinc-400 leading-tight mt-0.5">
+                        Otimiza GPU, luzes e efeitos para rodar liso. Mantém sua resolução atual.
+                      </p>
+                    </div>
+                    <span
+                      className={`shrink-0 px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${
+                        optics.graphicsQuality === 'performance'
+                          ? 'bg-emerald-400 text-zinc-950'
+                          : 'bg-white/10 text-zinc-300'
+                      }`}
+                    >
+                      {optics.graphicsQuality === 'performance' ? 'ATIVO' : 'OFF'}
+                    </span>
+                  </button>
+
                   <div>
                     <div className="flex items-center justify-between text-[11px] mb-1">
                       <span className="inline-flex items-center gap-1 font-medium text-zinc-200">
@@ -1208,7 +1264,7 @@ export function PauseOpticsOverlay({
                         Resolução de Renderização
                       </span>
                       <span className="font-mono tabular-nums text-[10px] text-zinc-400">
-                        {formatTargetResolution(optics.resolutionPreset)}
+                        {formatTargetResolution(optics.resolutionPreset)} · manual
                       </span>
                     </div>
                     <div className="grid grid-cols-4 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
@@ -1238,21 +1294,37 @@ export function PauseOpticsOverlay({
                         <Sparkles className="w-3 h-3 text-amber-400" />
                         Qualidade Gráfica
                       </span>
-                      <span className="font-mono text-[10px] text-amber-300">
+                      <span
+                        className={`font-mono text-[10px] ${
+                          optics.graphicsQuality === 'performance'
+                            ? 'text-emerald-300'
+                            : 'text-amber-300'
+                        }`}
+                      >
                         {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.label}
                       </span>
                     </div>
-                    <div className="grid grid-cols-5 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
+                    <div className="grid grid-cols-3 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
                       {GRAPHICS_OPTIONS.map((opt) => {
                         const active = optics.graphicsQuality === opt.id;
                         return (
                           <button
                             key={opt.id}
                             type="button"
-                            onClick={() => updateField('graphicsQuality', opt.id)}
+                            onClick={() => {
+                              if (opt.id === 'performance') {
+                                onChangeOptics({
+                                  ...optics,
+                                  graphicsQuality: 'performance',
+                                  shadowQuality: 'off',
+                                });
+                              } else {
+                                updateField('graphicsQuality', opt.id);
+                              }
+                            }}
                             className={`min-h-[28px] py-1 px-1 text-[10px] font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
                               active
-                                ? opt.id === 'dlss5'
+                                ? opt.id === 'dlss5' || opt.id === 'performance'
                                   ? 'bg-emerald-400 text-zinc-950 font-semibold'
                                   : 'bg-amber-400 text-zinc-950 font-semibold'
                                 : 'text-zinc-300 hover:text-white hover:bg-white/5'

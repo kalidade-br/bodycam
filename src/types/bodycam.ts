@@ -72,7 +72,7 @@ export type ResolutionPreset =
   | '2160p'
   | 'native';
 
-export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra' | 'dlss5';
+export type GraphicsQuality = 'performance' | 'low' | 'medium' | 'high' | 'ultra' | 'dlss5';
 
 export type ShadowQuality = 'off' | 'low' | 'high' | 'ultra';
 
