@@ -21,6 +21,7 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uIrMode;
   uniform float uBlurCount;
   uniform float uCamMaxZ;
+  uniform float uQualityLevel;
   uniform vec2 uTexelSize;
 
   // Up to 8 oriented rectangular eye-censor bars:
@@ -168,9 +169,10 @@ const BODYCAM_FRAGMENT_SHADER = `
     // Sample linear scene depth so close-up enemies render crisp/clean and fade into gritty bodycam look with distance
     float farT = 1.0;
     float farSoftT = 0.0;
+    float depthM = 12.0;
     #ifdef HAS_DEPTH
       float depthNorm = clamp(texture2D(uDepthSampler, baseUV).r, 0.0, 1.0);
-      float depthM = depthNorm * uCamMaxZ;
+      depthM = depthNorm * uCamMaxZ;
       farT = smoothstep(3.5, 22.0, depthM);
       farSoftT = smoothstep(9.0, 34.0, depthM);
     #endif
@@ -190,26 +192,91 @@ const BODYCAM_FRAGMENT_SHADER = `
     float b = texture2D(textureSampler, uvB).b;
     vec3 color = vec3(r, g, b);
 
-    // 2. Close-up high-frequency clarity sharpening vs distant CMOS softness
+    // 2. Graphics Quality & DLSS 5 Neural-style RCAS Edge Reconstruction + Filmic Bloom
     vec2 step1 = uTexelSize * 1.05;
     vec2 step2 = uTexelSize * 5.2;
-    vec3 n1 = texture2D(textureSampler, clamp(baseUV + step1, 0.001, 0.999)).rgb;
-    vec3 n2 = texture2D(textureSampler, clamp(baseUV - step1, 0.001, 0.999)).rgb;
-    vec3 sharpAvg = (n1 + n2) * 0.5;
-    float sharpAmt = mix(0.50, 0.28, farT);
-    color += clamp(color - sharpAvg, vec3(-0.18), vec3(0.18)) * sharpAmt;
-    if (farSoftT > 0.01) {
-      color = mix(color, sharpAvg, farSoftT * 0.26);
+    if (uQualityLevel >= 1.5) {
+      vec3 cN = texture2D(textureSampler, clamp(baseUV + vec2(0.0, uTexelSize.y), 0.001, 0.999)).rgb;
+      vec3 cS = texture2D(textureSampler, clamp(baseUV - vec2(0.0, uTexelSize.y), 0.001, 0.999)).rgb;
+      vec3 cE = texture2D(textureSampler, clamp(baseUV + vec2(uTexelSize.x, 0.0), 0.001, 0.999)).rgb;
+      vec3 cW = texture2D(textureSampler, clamp(baseUV - vec2(uTexelSize.x, 0.0), 0.001, 0.999)).rgb;
+      vec3 crossAvg = (cN + cS + cE + cW) * 0.25;
+
+      vec3 minNb = min(color, min(min(cN, cS), min(cE, cW)));
+      vec3 maxNb = max(color, max(max(cN, cS), max(cE, cW)));
+      float edgeContrast = length(maxNb - minNb);
+
+      if (uQualityLevel >= 3.5) {
+        // DLSS 5 Max: 8-tap directional sub-pixel anti-aliasing + RCAS contrast-adaptive sharpening
+        vec3 cNE = texture2D(textureSampler, clamp(baseUV + uTexelSize * 0.85, 0.001, 0.999)).rgb;
+        vec3 cSW = texture2D(textureSampler, clamp(baseUV - uTexelSize * 0.85, 0.001, 0.999)).rgb;
+        vec3 cNW = texture2D(textureSampler, clamp(baseUV + vec2(-uTexelSize.x, uTexelSize.y) * 0.85, 0.001, 0.999)).rgb;
+        vec3 cSE = texture2D(textureSampler, clamp(baseUV + vec2(uTexelSize.x, -uTexelSize.y) * 0.85, 0.001, 0.999)).rgb;
+        vec3 diagAvg = (cNE + cSW + cNW + cSE) * 0.25;
+
+        // Directional edge alignment reduces stair-stepping on oblique trenches, wires & gear
+        float dirH = dot(abs(cN - cS), vec3(0.333));
+        float dirV = dot(abs(cE - cW), vec3(0.333));
+        vec3 aaBlend = mix((cE + cW) * 0.5, (cN + cS) * 0.5, step(dirH, dirV));
+        float aliasWeight = smoothstep(0.08, 0.42, edgeContrast) * 0.24;
+        color = mix(color, mix(crossAvg, aaBlend, 0.55), aliasWeight);
+
+        // Dual-band RCAS crisp detail reconstruction without halo ringing
+        vec3 wideAvg = crossAvg * 0.62 + diagAvg * 0.38;
+        float rcasGain = mix(0.82, 0.46, smoothstep(0.05, 0.35, edgeContrast)) * mix(1.0, 0.62, farT);
+        vec3 rcasDetail = clamp(color - wideAvg, vec3(-0.22), vec3(0.22)) * rcasGain;
+        color = clamp(color + rcasDetail, minNb * 0.92, maxNb * 1.08);
+      } else {
+        float sharpAmt = (uQualityLevel >= 2.5 ? 0.66 : 0.52) * mix(1.0, 0.58, farT);
+        float antiRing = mix(1.0, 0.45, smoothstep(0.12, 0.48, edgeContrast));
+        color += clamp(color - crossAvg, vec3(-0.19), vec3(0.19)) * sharpAmt * antiRing;
+      }
+
+      if (farSoftT > 0.01 && uQualityLevel < 3.5) {
+        color = mix(color, crossAvg, farSoftT * 0.24);
+      }
+    } else if (uQualityLevel >= 0.5) {
+      vec3 n1 = texture2D(textureSampler, clamp(baseUV + step1, 0.001, 0.999)).rgb;
+      vec3 n2 = texture2D(textureSampler, clamp(baseUV - step1, 0.001, 0.999)).rgb;
+      vec3 sharpAvg = (n1 + n2) * 0.5;
+      float sharpAmt = mix(0.45, 0.24, farT);
+      color += clamp(color - sharpAvg, vec3(-0.16), vec3(0.16)) * sharpAmt;
     }
 
-    // Subtle overcast highlight bloom/halation (mostly on bright distant/sky areas)
-    if (max(color.r, max(color.g, color.b)) > 0.50) {
+    // Subtle screen-space depth contact AO in trench crevices, craters & gear (Ultra / DLSS 5)
+    #ifdef HAS_DEPTH
+      if (uQualityLevel >= 2.5 && depthM < 28.0) {
+        vec2 aoStep = uTexelSize * (uQualityLevel >= 3.5 ? 2.6 : 2.0);
+        float d1 = clamp(texture2D(uDepthSampler, clamp(baseUV + vec2(aoStep.x, 0.0), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
+        float d2 = clamp(texture2D(uDepthSampler, clamp(baseUV - vec2(aoStep.x, 0.0), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
+        float d3 = clamp(texture2D(uDepthSampler, clamp(baseUV + vec2(0.0, aoStep.y), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
+        float d4 = clamp(texture2D(uDepthSampler, clamp(baseUV - vec2(0.0, aoStep.y), 0.001, 0.999)).r, 0.0, 1.0) * uCamMaxZ;
+        float occ = 0.0;
+        occ += smoothstep(0.03, 0.24, depthM - d1) * (1.0 - smoothstep(0.45, 1.45, depthM - d1));
+        occ += smoothstep(0.03, 0.24, depthM - d2) * (1.0 - smoothstep(0.45, 1.45, depthM - d2));
+        occ += smoothstep(0.03, 0.24, depthM - d3) * (1.0 - smoothstep(0.45, 1.45, depthM - d3));
+        occ += smoothstep(0.03, 0.24, depthM - d4) * (1.0 - smoothstep(0.45, 1.45, depthM - d4));
+        float aoFade = 1.0 - smoothstep(10.0, 26.0, depthM);
+        float aoStrength = (uQualityLevel >= 3.5 ? 0.085 : 0.060) * aoFade;
+        color *= 1.0 - clamp(occ * aoStrength, 0.0, 0.30);
+      }
+    #endif
+
+    // Subtle overcast highlight bloom/halation (multi-tap soft glow on Ultra / DLSS 5)
+    if (uQualityLevel >= 0.5 && max(color.r, max(color.g, color.b)) > 0.48) {
       vec3 b1 = texture2D(textureSampler, clamp(baseUV + step2, 0.001, 0.999)).rgb;
       vec3 b2 = texture2D(textureSampler, clamp(baseUV - step2, 0.001, 0.999)).rgb;
       vec3 haloAvg = (b1 + b2) * 0.5;
+      if (uQualityLevel >= 2.5) {
+        vec2 step2Ortho = vec2(-step2.x, step2.y);
+        vec3 b3 = texture2D(textureSampler, clamp(baseUV + step2Ortho, 0.001, 0.999)).rgb;
+        vec3 b4 = texture2D(textureSampler, clamp(baseUV - step2Ortho, 0.001, 0.999)).rgb;
+        haloAvg = (haloAvg + (b3 + b4) * 0.5) * 0.5;
+      }
       float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
-      vec3 bloom = max(haloAvg - vec3(0.64), vec3(0.0)) * smoothstep(0.60, 0.93, haloLuma);
-      color += bloom * (0.14 + 0.10 * farT);
+      vec3 bloom = max(haloAvg - vec3(0.62), vec3(0.0)) * smoothstep(0.58, 0.93, haloLuma);
+      float bloomMul = uQualityLevel >= 3.5 ? 0.19 : uQualityLevel >= 2.5 ? 0.16 : 0.13;
+      color += bloom * (bloomMul + 0.10 * farT);
     }
 
     // 3. Rich crisp tones up close -> bleak desaturated tactical bodycam color grade at distance
@@ -314,8 +381,32 @@ export function createBodycamPostProcess(
   const isMobile = detectTouchDevice();
   const engine = scene.getEngine();
   const caps = engine.getCaps();
-  const supportsFloatDepth = !isMobile && Boolean(caps.textureHalfFloatRender || caps.textureFloatRender);
-  const depthRenderer = supportsFloatDepth
+  const qualityToNum = (q: OpticsConfig['graphicsQuality']): number => {
+    switch (q) {
+      case 'low':
+        return 0;
+      case 'medium':
+        return 1;
+      case 'high':
+        return 2;
+      case 'ultra':
+        return 3;
+      case 'dlss5':
+        return 4;
+    }
+  };
+
+  const targetSamples = (q: OpticsConfig['graphicsQuality']): number => {
+    const maxS = Math.max(1, caps.maxSamples || 1);
+    if (q === 'low') return 1;
+    if (q === 'medium') return Math.min(2, maxS);
+    if (q === 'high') return Math.min(4, maxS);
+    return Math.min(8, maxS);
+  };
+
+  const supportsFloatDepth = Boolean(caps.textureHalfFloatRender || caps.textureFloatRender);
+  const enableDepthMap = supportsFloatDepth && (!isMobile || initialConfig.graphicsQuality !== 'low');
+  const depthRenderer = enableDepthMap
     ? scene.enableDepthRenderer(camera, false, false, Texture.NEAREST_SAMPLINGMODE, false)
     : null;
   if (depthRenderer) {
@@ -339,6 +430,7 @@ export function createBodycamPostProcess(
       'uIrMode',
       'uBlurCount',
       'uCamMaxZ',
+      'uQualityLevel',
       'uTexelSize',
       ...BLUR_SEG_UNIFORMS,
       ...BLUR_META_UNIFORMS,
@@ -352,7 +444,8 @@ export function createBodycamPostProcess(
     depthRenderer ? '#define HAS_DEPTH 1' : null
   );
 
-  postProcess.samples = isMobile ? 1 : Math.min(4, caps.maxSamples || 1);
+  let lastSamples = targetSamples(initialConfig.graphicsQuality);
+  postProcess.samples = lastSamples;
 
   postProcess.onApply = (effect) => {
     const w = Math.max(1, engine.getRenderWidth());
@@ -375,6 +468,7 @@ export function createBodycamPostProcess(
     effect.setFloat('uIrMode', activeConfig.irNightMode ? 1.0 : 0.0);
     effect.setFloat('uBlurCount', blurCount);
     effect.setFloat('uCamMaxZ', Math.max(10, camera.maxZ || 320));
+    effect.setFloat('uQualityLevel', qualityToNum(activeConfig.graphicsQuality));
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
 
     for (let i = 0; i < uploadLimit; i++) {
@@ -403,6 +497,11 @@ export function createBodycamPostProcess(
       currentDamage = damageAmount;
       currentSuppression = suppressionAmount;
       activeConfig = config;
+      const desiredSamples = targetSamples(config.graphicsQuality);
+      if (desiredSamples !== lastSamples) {
+        lastSamples = desiredSamples;
+        postProcess.samples = desiredSamples;
+      }
       if (faceBlurs) {
         activeBlurs = faceBlurs;
       }

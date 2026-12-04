@@ -32,13 +32,29 @@ export type MovementStance =
   | 'SLIDE'
   | 'AIRBORNE';
 
+export type ResolutionPreset =
+  | '240p'
+  | '320p'
+  | '480p'
+  | '720p'
+  | '1080p'
+  | '1440p'
+  | '2160p'
+  | 'native';
+
+export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra' | 'dlss5';
+
+export type ShadowQuality = 'off' | 'low' | 'high' | 'ultra';
+
 export interface OpticsConfig {
   fovDegrees: number;
   lensDistortion: number; // 0.0 to 0.55
   chromaticAberration: number; // 0.0 to 1.0
   sensorGrain: number; // 0.0 to 1.0
   vignette: number; // 0.0 to 1.0
-  resolutionScale: number; // 0.75 | 1.0 | 1.25
+  resolutionPreset: ResolutionPreset;
+  graphicsQuality: GraphicsQuality;
+  shadowQuality: ShadowQuality;
   lightingPreset: LightingPreset;
   showReticle: boolean;
   audioEnabled: boolean;
@@ -99,18 +115,21 @@ export function detectTouchDevice(): boolean {
 }
 
 export function createDefaultOpticsConfig(): OpticsConfig {
+  const isTouch = detectTouchDevice();
   return {
     fovDegrees: 108,
     lensDistortion: 0.34,
     chromaticAberration: 0.48,
     sensorGrain: 0.38,
     vignette: 0.52,
-    resolutionScale: detectTouchDevice() ? 0.75 : 1.0,
+    resolutionPreset: isTouch ? '720p' : 'native',
+    graphicsQuality: isTouch ? 'medium' : 'high',
+    shadowQuality: isTouch ? 'low' : 'high',
     lightingPreset: 'overcast',
     showReticle: false,
     audioEnabled: true,
     irNightMode: false,
-    touchControls: detectTouchDevice(),
+    touchControls: isTouch,
     selectedWeapon: 'ak',
   };
 }

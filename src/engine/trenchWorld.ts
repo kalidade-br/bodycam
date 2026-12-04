@@ -7,6 +7,7 @@ import {
   DynamicTexture,
   Engine,
   HemisphericLight,
+  MaterialPluginBase,
   Mesh,
   MeshBuilder,
   ParticleSystem,
@@ -21,7 +22,12 @@ import {
   Vector3,
   VertexData,
 } from '@babylonjs/core';
-import { detectTouchDevice, type LightingPreset } from '../types/bodycam';
+import {
+  detectTouchDevice,
+  type GraphicsQuality,
+  type LightingPreset,
+  type ShadowQuality,
+} from '../types/bodycam';
 
 export interface ColliderBox {
   minX: number;
@@ -59,6 +65,7 @@ export interface TrenchWorld {
   removeShadowCaster: (mesh: AbstractMesh) => void;
   update: (elapsedSec: number) => void;
   applyLightingPreset: (preset: LightingPreset) => void;
+  applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
   dispose: () => void;
 }
 
@@ -93,8 +100,8 @@ interface RampCut {
 
 const IS_MOBILE = detectTouchDevice();
 const TERRAIN_HALF = 60;
-const CELL_SIZE = IS_MOBILE ? 0.625 : 0.5; // 0.625m on mobile (36% fewer tris), 0.5m on desktop
-const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 192 (mobile) or 240 (desktop) — both divisible by 4
+const CELL_SIZE = IS_MOBILE ? 0.375 : 0.25; // 0.25m desktop / 0.375m mobile for crisp small holes & micro-undulations
+const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 320 (mobile) or 480 (desktop) — both divisible by 8
 
 function distToSegment(
   px: number,
@@ -122,64 +129,183 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 function terrainNoise(x: number, z: number): number {
   const n1 = Math.sin(x * 0.13 + z * 0.10) * Math.cos(z * 0.15 - x * 0.08);
-  const n2 = Math.sin(x * 0.42 - z * 0.36) * 0.32;
-  const n3 = Math.cos(x * 0.82 + z * 0.74) * 0.12;
-  return n1 * 0.20 + n2 * 0.10 + n3 * 0.05;
+  const n2 = Math.sin(x * 0.42 - z * 0.36) * Math.cos(x * 0.29 + z * 0.44);
+  const n3 = Math.cos(x * 1.15 + z * 0.96) * Math.sin(z * 1.24 - x * 0.88);
+  const n4 = Math.sin(x * 2.55 - z * 2.25) * Math.cos(x * 2.10 + z * 2.68);
+  const n5 = Math.sin(x * 4.85 + z * 4.35);
+  return n1 * 0.19 + n2 * 0.095 + n3 * 0.042 + n4 * 0.022 + n5 * 0.011;
 }
 
-const GROUND_TEXTURE_URL = '/assets/aistudio/file_000000002c08820e931e81109970b48a_c4ac40bf.png';
+class WarEarthTerrainPlugin extends MaterialPluginBase {
+  constructor(material: PBRMaterial) {
+    super(material, 'WarEarthTerrainPlugin', 200, { WAR_EARTH_TERRAIN: true }, true, true);
+  }
+
+  getClassName(): string {
+    return 'WarEarthTerrainPlugin';
+  }
+
+  getCustomCode(shaderType: string): { [pointName: string]: string } | null {
+    if (shaderType !== 'fragment') return null;
+    return {
+      CUSTOM_FRAGMENT_DEFINITIONS: `
+        float warHash2(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+        float warNoise2(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          float a = warHash2(i);
+          float b = warHash2(i + vec2(1.0, 0.0));
+          float c = warHash2(i + vec2(0.0, 1.0));
+          float d = warHash2(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }
+        float warFbm2(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+          for (int i = 0; i < 3; i++) {
+            v += a * warNoise2(p);
+            p = rot * p * 2.04 + vec2(17.1, 31.7);
+            a *= 0.5;
+          }
+          return v;
+        }
+      `,
+      CUSTOM_FRAGMENT_UPDATE_ALBEDO: `
+        #ifdef ALBEDO
+          vec2 warUvA = vPositionW.xz * 0.36;
+          mat2 warRotA = mat2(0.829, -0.559, 0.559, 0.829);
+          vec2 warUvB = (warRotA * vPositionW.xz) * 0.145 + vec2(0.37, 0.71);
+          vec2 warUvDetail = vPositionW.xz * 0.88 + vec2(0.19, 0.43);
+
+          float warMacro = warFbm2(vPositionW.xz * 0.17);
+          float warMicro = warFbm2(vPositionW.xz * 0.85);
+          float warBlend = smoothstep(0.24, 0.76, warMacro * 0.68 + warMicro * 0.32);
+
+          vec3 texTopA = texture2D(albedoSampler, warUvA).rgb;
+          vec3 texTopB = texture2D(albedoSampler, warUvB).rgb;
+          vec3 texDetail = texture2D(albedoSampler, warUvDetail).rgb;
+          vec3 topEarth = mix(texTopA, texTopB, warBlend);
+          topEarth = mix(topEarth, topEarth * (0.68 + 0.64 * texDetail), 0.34);
+
+          #ifdef NORMAL
+            vec3 wn = normalize(vNormalW);
+          #else
+            vec3 wn = vec3(0.0, 1.0, 0.0);
+          #endif
+          float wallFactor = smoothstep(0.42, 0.92, 1.0 - abs(wn.y));
+          if (wallFactor > 0.01) {
+            vec3 texWallX = texture2D(albedoSampler, vec2(vPositionW.z * 0.44, vPositionW.y * 0.58 + warMacro * 0.15)).rgb;
+            vec3 texWallZ = texture2D(albedoSampler, vec2(vPositionW.x * 0.44, vPositionW.y * 0.58 + warMicro * 0.15)).rgb;
+            float sideBias = abs(wn.x) / (abs(wn.x) + abs(wn.z) + 0.001);
+            vec3 wallEarth = mix(texWallZ, texWallX, sideBias);
+            float strata = 0.80 + 0.34 * sin(vPositionW.y * 9.5 + warFbm2(vPositionW.xz * 1.4) * 3.8);
+            wallEarth *= clamp(strata, 0.68, 1.10);
+            topEarth = mix(topEarth, wallEarth, wallFactor * 0.88);
+          }
+
+          // Subtle ash, scorched mud & damp clay variation across the battlefield
+          float ashPatch = smoothstep(0.55, 0.88, warFbm2(vPositionW.xz * 0.24 + vec2(11.3, 5.7)));
+          float dampDepth = smoothstep(0.18, -1.45, vPositionW.y);
+          vec3 mudTint = mix(vec3(1.03, 1.00, 0.96), vec3(0.76, 0.72, 0.68), ashPatch * 0.42);
+          mudTint *= mix(1.0, 0.70, dampDepth * (0.45 + 0.55 * warMicro));
+          topEarth *= mudTint;
+
+          #ifdef GAMMAALBEDO
+            surfaceAlbedo = vAlbedoColor.rgb * toLinearSpace(topEarth) * albedoInfos.y;
+          #else
+            surfaceAlbedo = vAlbedoColor.rgb * topEarth * albedoInfos.y;
+          #endif
+          #if defined(VERTEXCOLOR) || defined(INSTANCESCOLOR) && defined(INSTANCES)
+            surfaceAlbedo *= vColor.rgb;
+          #endif
+        #endif
+      `,
+      CUSTOM_FRAGMENT_BEFORE_LIGHTS: `
+        #if defined(NORMAL) && defined(BUMP)
+          vec3 warGeoN = normalize(vNormalW);
+          float wallSlope = smoothstep(0.32, 0.88, 1.0 - abs(warGeoN.y));
+          if (wallSlope > 0.02) {
+            vec2 wallUv = abs(warGeoN.x) > abs(warGeoN.z)
+              ? vec2(vPositionW.z * 0.44, vPositionW.y * 0.58)
+              : vec2(vPositionW.x * 0.44, vPositionW.y * 0.58);
+            vec3 wallBumpSample = texture2D(bumpSampler, wallUv).xyz * 2.0 - 1.0;
+            vec3 tAxis = abs(warGeoN.x) > abs(warGeoN.z) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+            vec3 bAxis = vec3(0.0, 1.0, 0.0);
+            vec3 wallPerturbedN = normalize(warGeoN + (tAxis * wallBumpSample.x + bAxis * wallBumpSample.y) * (vBumpInfos.y * 0.65));
+            normalW = normalize(mix(normalW, wallPerturbedN, wallSlope * 0.85));
+          }
+        #endif
+      `,
+      CUSTOM_FRAGMENT_UPDATE_METALLICROUGHNESS: `
+        #if defined(METALLICWORKFLOW) && defined(NORMAL)
+          float mudWetNoise = warFbm2(vPositionW.xz * 0.92 + vec2(4.2, 9.1));
+          float lowBasin = smoothstep(-0.08, -1.42, vPositionW.y);
+          float puddleMask = smoothstep(0.50, 0.80, mudWetNoise * 0.65 + lowBasin * 0.55);
+          float pitDamp = smoothstep(-0.04, -0.34, vPositionW.y) * smoothstep(0.46, 0.72, mudWetNoise);
+          float wetFactor = clamp(max(puddleMask * 0.85, pitDamp * 0.72), 0.0, 0.92);
+          metallicRoughness.g = mix(0.88, 0.24, wetFactor);
+        #endif
+      `,
+    };
+  }
+}
+
+const GROUND_TEXTURE_URL = '/assets/trench_war_earth.jpg';
 
 function createMudTexture(
   scene: Scene,
   isDisposed: () => boolean,
   isMobile: boolean
 ): { albedo: Texture; groundBump: DynamicTexture; propBump: DynamicTexture } {
-  // Terrain is 120m x 120m; uploaded texture is 1672x941 (~16:9).
-  // Tiling 34x60 (~3.5m x 2.0m per tile) preserves realistic rock, twig & bootprint scale.
-  const uScale = 34;
-  const vScale = 60;
+  const uScale = 42;
+  const vScale = 42;
 
   let albedo: Texture;
   let mobileAlbedoDyn: DynamicTexture | null = null;
   if (isMobile) {
-    // Power-of-two 1024x512 texture with low anisotropy keeps mobile GPU bandwidth fast & mipmaps hardware-native
-    mobileAlbedoDyn = new DynamicTexture('mudAlbedoTex', { width: 1024, height: 512 }, scene, true);
+    mobileAlbedoDyn = new DynamicTexture('mudAlbedoTex', { width: 1024, height: 1024 }, scene, true);
     const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
     actx.fillStyle = '#3c342c';
-    actx.fillRect(0, 0, 1024, 512);
+    actx.fillRect(0, 0, 1024, 1024);
     mobileAlbedoDyn.update();
     albedo = mobileAlbedoDyn;
   } else {
     albedo = new Texture(GROUND_TEXTURE_URL, scene, false, true, Texture.TRILINEAR_SAMPLINGMODE);
     albedo.name = 'mudAlbedoTex';
   }
-  albedo.wrapU = Texture.MIRROR_ADDRESSMODE;
-  albedo.wrapV = Texture.MIRROR_ADDRESSMODE;
+  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
+  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
   albedo.uScale = uScale;
   albedo.vScale = vScale;
-  albedo.anisotropicFilteringLevel = isMobile ? 2 : 4;
+  albedo.anisotropicFilteringLevel = isMobile ? 2 : 8;
 
-  const bumpW = isMobile ? 256 : 512;
-  const bumpH = isMobile ? 144 : 288;
+  const bumpW = isMobile ? 512 : 1024;
+  const bumpH = isMobile ? 512 : 1024;
   const groundBump = new DynamicTexture('groundMudNormalTex', { width: bumpW, height: bumpH }, scene, true);
   const gctx = groundBump.getContext() as unknown as CanvasRenderingContext2D;
   gctx.fillStyle = 'rgb(128, 128, 255)';
   gctx.fillRect(0, 0, bumpW, bumpH);
   groundBump.update();
-  groundBump.wrapU = Texture.MIRROR_ADDRESSMODE;
-  groundBump.wrapV = Texture.MIRROR_ADDRESSMODE;
+  groundBump.wrapU = Texture.WRAP_ADDRESSMODE;
+  groundBump.wrapV = Texture.WRAP_ADDRESSMODE;
   groundBump.uScale = uScale;
   groundBump.vScale = vScale;
-  groundBump.anisotropicFilteringLevel = isMobile ? 2 : 4;
+  groundBump.anisotropicFilteringLevel = isMobile ? 2 : 8;
 
-  // Derive tangent-space normal map from the ground photo luminance so rocks/bootprints catch light
+  // Derive seamless wrap-around tangent-space normal map from soil photo luminance
   const img = new Image();
   img.crossOrigin = 'anonymous';
   img.onload = () => {
     if (isDisposed()) return;
     if (mobileAlbedoDyn) {
       const actx = mobileAlbedoDyn.getContext() as unknown as CanvasRenderingContext2D;
-      actx.drawImage(img, 0, 0, 1024, 512);
+      actx.drawImage(img, 0, 0, 1024, 1024);
       mobileAlbedoDyn.update();
     }
     const offscreen = document.createElement('canvas');
@@ -197,11 +323,11 @@ function createMudTexture(
 
     const outImg = gctx.createImageData(bumpW, bumpH);
     const out = outImg.data;
-    const strength = isMobile ? 2.1 : 2.6;
+    const strength = isMobile ? 2.4 : 3.0;
     const sampleL = (x: number, y: number) => {
-      const cx = Math.max(0, Math.min(bumpW - 1, x));
-      const cy = Math.max(0, Math.min(bumpH - 1, y));
-      return lum[cy * bumpW + cx];
+      const wx = ((x % bumpW) + bumpW) % bumpW;
+      const wy = ((y % bumpH) + bumpH) % bumpH;
+      return lum[wy * bumpW + wx];
     };
 
     for (let y = 0; y < bumpH; y++) {
@@ -483,7 +609,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     colliderMeta.push({ surface, skipDebris });
   };
   const disposableNodes: Mesh[] = [];
-  const duckboardZones: Array<{ ax: number; az: number; bx: number; bz: number; halfWidth: number }> = [];
   let baseBunkerIntensity = 5;
   let worldDisposed = false;
 
@@ -546,7 +671,22 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     shadowMap.refreshRate = IS_MOBILE ? 3 : 1;
   }
   sunLight.shadowMinZ = 4;
-  sunLight.shadowMaxZ = 135;
+  sunLight.shadowMaxZ = 175;
+
+  const activeShadowCasters = new Set<AbstractMesh>();
+  const setShadowCaster = (mesh: AbstractMesh, enabled: boolean) => {
+    const has = activeShadowCasters.has(mesh);
+    if (enabled && !has) {
+      shadowGen.addShadowCaster(mesh, false);
+      activeShadowCasters.add(mesh);
+    } else if (!enabled && has) {
+      shadowGen.removeShadowCaster(mesh, false);
+      activeShadowCasters.delete(mesh);
+    }
+  };
+  const terrainTileCasters: Mesh[] = [];
+  const trenchStructureCasters: Mesh[] = [];
+  const outerTreeCasters: AbstractMesh[] = [];
 
   // 2. Frontline Trench Network
   const trenches: TrenchSegment[] = [
@@ -620,6 +760,53 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     { x: 18, z: 47, radius: 4.0, depth: 0.95 },
   ];
 
+  // Deterministic small mortar craters, boot potholes & micro-pits across the terrain
+  interface SmallPit {
+    x: number;
+    z: number;
+    r: number;
+    depth: number;
+    rim: number;
+    hasPuddle: boolean;
+  }
+  const smallPits: SmallPit[] = [];
+  let pitSeed = 7391;
+  const pitRand = () => {
+    pitSeed = (pitSeed * 16807) % 2147483647;
+    return (pitSeed - 1) / 2147483646;
+  };
+  for (let i = 0; i < 155; i++) {
+    const px = (pitRand() - 0.5) * 96;
+    const pz = -42 + pitRand() * 94;
+    if (px > 3.5 && px < 15.5 && pz > 24.5 && pz < 35.5) continue; // Keep ruins floor clear
+    if (Math.hypot(px + 21, pz - 25) < 3.0) continue; // Keep pylon piers clear
+    let nearTrenchOrRamp = false;
+    for (const seg of trenches) {
+      if (distToSegment(px, pz, seg.ax, seg.az, seg.bx, seg.bz).dist < seg.halfWidth + 1.05) {
+        nearTrenchOrRamp = true;
+        break;
+      }
+    }
+    if (nearTrenchOrRamp) continue;
+    for (const r of ramps) {
+      if (distToSegment(px, pz, r.ax, r.az, r.bx, r.bz).dist < r.halfWidth + 1.05) {
+        nearTrenchOrRamp = true;
+        break;
+      }
+    }
+    if (nearTrenchOrRamp) continue;
+    const radius = 0.36 + pitRand() * 0.84;
+    const depth = 0.11 + pitRand() * 0.27;
+    smallPits.push({
+      x: px,
+      z: pz,
+      r: radius,
+      depth,
+      rim: depth * (0.14 + pitRand() * 0.16),
+      hasPuddle: pitRand() > 0.80 && radius > 0.78 && depth > 0.24,
+    });
+  }
+
   const computeAnalyticalHeight = (x: number, z: number): number => {
     let h = terrainNoise(x, z);
 
@@ -634,17 +821,39 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
+    for (const p of smallPits) {
+      const dx = x - p.x;
+      const dz = z - p.z;
+      const dSq = dx * dx + dz * dz;
+      const outer = p.r * 1.38;
+      if (dSq < outer * outer) {
+        const d = Math.sqrt(dSq);
+        const bowl = 1 - smoothstep(0.08 * p.r, p.r * 0.92, d);
+        const rim = Math.exp(-Math.pow((d - p.r * 1.04) / (p.r * 0.26), 2)) * p.rim;
+        h -= bowl * p.depth;
+        h += rim;
+      }
+    }
+
     let trenchCut = 0;
     let bermLift = 0;
+    let isUndergroundMask = 0;
     for (const seg of trenches) {
       const { dist } = distToSegment(x, z, seg.ax, seg.az, seg.bx, seg.bz);
-      const inner = seg.halfWidth * 0.82;
-      const wallOuter = seg.halfWidth + 0.62;
+      // Organic hand-dug & shell-crumbled wall wobble on open-air trenches
+      const edgeWobble = seg.isUnderground
+        ? 0
+        : Math.sin(x * 1.45 + z * 1.15) * 0.055 + Math.cos(x * 2.9 - z * 2.4) * 0.032;
+      const inner = seg.halfWidth * 0.82 + edgeWobble * 0.65;
+      const wallOuter = seg.halfWidth + 0.62 + edgeWobble;
       if (dist < wallOuter + 1.5) {
         const cut = 1 - smoothstep(inner, wallOuter, dist);
         const targetDepth = seg.depth * cut;
         if (targetDepth > trenchCut) {
           trenchCut = targetDepth;
+        }
+        if (seg.isUnderground && cut > isUndergroundMask) {
+          isUndergroundMask = cut;
         }
         const berm = Math.exp(-Math.pow((dist - (wallOuter + 0.45)) / 0.6, 2)) * 0.34;
         if (berm > bermLift) {
@@ -654,7 +863,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
 
     if (trenchCut > 0.05) {
-      h = h * (1 - Math.min(1, trenchCut / 1.05)) - trenchCut;
+      const floorBlend = Math.min(1, trenchCut / 1.05);
+      // Muddy trench floor ruts & small shallow depressions (attenuated under bunker/underground)
+      const mudFloorRipple =
+        (Math.sin(x * 1.35 + z * 0.95) * 0.022 +
+          Math.cos(x * 2.85 - z * 2.55) * 0.015 +
+          Math.sin(x * 5.1 + z * 4.7) * 0.008) *
+        (1 - isUndergroundMask);
+      h = h * (1 - floorBlend) - trenchCut + mudFloorRipple * floorBlend;
     } else {
       h += bermLift;
     }
@@ -671,7 +887,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return h;
   };
 
-  // 3. Build 0.5m-Resolution Terrain Mesh split into 4x4 (16) Frustum-Culled Tiles + Seamless Normals
+  // 3. High-Resolution Terrain Mesh split into 8x8 (64) Frustum-Culled Tiles + Seamless Normals
   const stride = GRID_RES + 1;
   const heights = new Float32Array(stride * stride);
   const fullNormals = new Float32Array(stride * stride * 3);
@@ -685,10 +901,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const idx = iz * stride + ix;
       heights[idx] = y;
 
-      const mudFactor = smoothstep(-1.35, 0.25, y);
-      fullColors[idx * 4] = 0.54 + mudFactor * 0.42;
-      fullColors[idx * 4 + 1] = 0.49 + mudFactor * 0.40;
-      fullColors[idx * 4 + 2] = 0.44 + mudFactor * 0.36;
+      const mudFactor = smoothstep(-1.42, 0.25, y);
+      const microTone = 0.94 + Math.sin(x * 1.7 + z * 1.3) * 0.04 + Math.cos(x * 3.9 - z * 3.4) * 0.02;
+      fullColors[idx * 4] = (0.48 + mudFactor * 0.48) * microTone;
+      fullColors[idx * 4 + 1] = (0.45 + mudFactor * 0.47) * microTone;
+      fullColors[idx * 4 + 2] = (0.42 + mudFactor * 0.44) * microTone;
       fullColors[idx * 4 + 3] = 1.0;
     }
   }
@@ -723,14 +940,15 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   );
   const terrainMat = new PBRMaterial('terrainMudMat', scene);
   terrainMat.albedoTexture = mudAlbedo;
-  terrainMat.albedoColor = new Color3(1.16, 1.14, 1.12);
+  terrainMat.albedoColor = new Color3(1.0, 0.99, 0.97);
   terrainMat.bumpTexture = groundBump;
-  terrainMat.bumpTexture.level = 0.65;
-  terrainMat.metallic = 0.04;
-  terrainMat.roughness = 0.78;
+  terrainMat.bumpTexture.level = 0.95;
+  terrainMat.metallic = 0.03;
+  terrainMat.roughness = 0.84;
+  new WarEarthTerrainPlugin(terrainMat);
 
-  const TILE_DIVS = 4;
-  const TILE_CELLS = GRID_RES / TILE_DIVS; // 60 x 60 cells per tile
+  const TILE_DIVS = 8;
+  const TILE_CELLS = GRID_RES / TILE_DIVS; // 40 (mobile) or 60 (desktop) cells per tile
   const tileStride = TILE_CELLS + 1;
   for (let tzIdx = 0; tzIdx < TILE_DIVS; tzIdx++) {
     const zStart = tzIdx * TILE_CELLS;
@@ -787,6 +1005,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       tileMesh.cullingStrategy = AbstractMesh.CULLINGSTRATEGY_BOUNDINGSPHERE_ONLY;
       tileMesh.doNotSyncBoundingInfo = true;
       tileMesh.freezeWorldMatrix();
+      terrainTileCasters.push(tileMesh);
       disposableNodes.push(tileMesh);
     }
   }
@@ -946,7 +1165,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return box;
   };
 
-  // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters (Merged single draw call)
+  // 4. Glossy Muddy Rainwater Puddles inside Deep Shell Craters, Potholes & Low Trench Hollows
   const puddleParts: Mesh[] = [];
   craters.forEach((c, idx) => {
     if (!c.hasPuddle) return;
@@ -961,6 +1180,43 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     puddle.computeWorldMatrix(true);
     puddleParts.push(puddle);
   });
+  smallPits.forEach((p, idx) => {
+    if (!p.hasPuddle) return;
+    const centerY = getGroundHeight(p.x, p.z);
+    const puddle = MeshBuilder.CreateDisc(
+      `pitPuddle_${idx}`,
+      { radius: p.r * 0.44, tessellation: 12 },
+      scene
+    );
+    puddle.rotation.x = Math.PI / 2;
+    puddle.position.set(p.x, centerY + 0.035, p.z);
+    puddle.computeWorldMatrix(true);
+    puddleParts.push(puddle);
+  });
+  // Shallow standing rainwater puddles in bare muddy trench low spots
+  const trenchPuddleCoords: Array<[number, number, number]> = [
+    [-1.4, -13.8, 0.56],
+    [-0.1, -1.8, 0.58],
+    [-13.5, 2.0, 0.54],
+    [14.2, 1.5, 0.55],
+    [0.9, 6.2, 0.52],
+    [20.0, 8.6, 0.52],
+    [-11.8, 38.4, 0.58],
+    [14.5, 39.5, 0.56],
+  ];
+  trenchPuddleCoords.forEach(([px, pz, rad], idx) => {
+    const floorY = getGroundHeight(px, pz);
+    const puddle = MeshBuilder.CreateDisc(
+      `trenchPuddle_${idx}`,
+      { radius: rad, tessellation: 14 },
+      scene
+    );
+    puddle.rotation.x = Math.PI / 2;
+    puddle.position.set(px, floorY + 0.018, pz);
+    puddle.computeWorldMatrix(true);
+    puddleParts.push(puddle);
+  });
+
   if (puddleParts.length > 0) {
     const puddlesMerged = Mesh.MergeMeshes(puddleParts, true, true, undefined, false, false)!;
     puddlesMerged.name = 'mudPuddlesMerged';
@@ -972,7 +1228,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     disposableNodes.push(puddlesMerged);
   }
 
-  // 5. Duckboards, Flush Shoring Posts & Corrugated Revetment Walls (Merged into static draw calls)
+  // 5. Bare Mud Trench Floors + Flush Wall Shoring Posts & Corrugated Revetment Walls (All Floor Wood Removed)
   const isInsideOtherTrench = (px: number, pz: number, selfSeg: TrenchSegment): boolean => {
     for (const other of trenches) {
       if (other === selfSeg) continue;
@@ -988,22 +1244,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return false;
   };
 
-  const duckboardParts: Mesh[] = [];
   const postParts: Mesh[] = [];
   const revetmentParts: Mesh[] = [];
-  let dbIdx = 0;
   let postIdx = 0;
   let revIdx = 0;
 
   for (const seg of trenches) {
-    if (!seg.hasDuckboard) continue;
-    duckboardZones.push({
-      ax: seg.ax,
-      az: seg.az,
-      bx: seg.bx,
-      bz: seg.bz,
-      halfWidth: seg.halfWidth * 0.58,
-    });
+    if (seg.isUnderground) continue;
 
     const dx = seg.bx - seg.ax;
     const dz = seg.bz - seg.az;
@@ -1019,40 +1266,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const t = (i + 0.5) / count;
       const px = seg.ax + dx * t;
       const pz = seg.az + dz * t;
-
       const hCenter = getGroundHeight(px, pz);
-      const hFront = getGroundHeight(px + dirX * 0.55, pz + dirZ * 0.55);
-      const hBack = getGroundHeight(px - dirX * 0.55, pz - dirZ * 0.55);
-
-      // Anchor duckboard plank flush to floor so trench path stays completely flat & unobstructed
-      if (Math.abs(hFront - hBack) < 0.22) {
-        const plankY = Math.min(hCenter, hFront, hBack) + 0.018;
-        const plankPitch = Math.atan2(hBack - hFront, 1.1);
-        const plank = MeshBuilder.CreateBox(
-          `db_${dbIdx++}`,
-          { width: 0.92, height: 0.05, depth: 1.36 },
-          scene
-        );
-        plank.position.set(px, plankY, pz);
-        plank.rotation.set(plankPitch, angle, 0);
-        plank.computeWorldMatrix(true);
-        duckboardParts.push(plank);
-        debrisObbs.push({
-          cx: px,
-          cy: plankY,
-          cz: pz,
-          halfW: 0.46,
-          halfH: 0.025,
-          halfD: 0.68,
-          nx: dirZ,
-          nz: -dirX,
-          dirX,
-          dirZ,
-          surface: 'wood',
-          isDuckboard: true,
-          pitch: plankPitch,
-        });
-      }
 
       // Place wall posts + corrugated revetment flush OUTSIDE walkway width
       const offsetW = seg.halfWidth + 0.06;
@@ -1165,16 +1379,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
   }
-
-  if (duckboardParts.length > 0) {
-    const duckboardsMerged = Mesh.MergeMeshes(duckboardParts, true, true, undefined, false, false)!;
-    duckboardsMerged.name = 'duckboardsMerged';
-    duckboardsMerged.material = woodMat;
-    duckboardsMerged.receiveShadows = true;
-    duckboardsMerged.doNotSyncBoundingInfo = true;
-    duckboardsMerged.freezeWorldMatrix();
-    disposableNodes.push(duckboardsMerged);
-  }
   if (postParts.length > 0) {
     const shoringPostsMerged = Mesh.MergeMeshes(postParts, true, true, undefined, false, false)!;
     shoringPostsMerged.name = 'shoringPostsMerged';
@@ -1182,6 +1386,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     shoringPostsMerged.receiveShadows = true;
     shoringPostsMerged.doNotSyncBoundingInfo = true;
     shoringPostsMerged.freezeWorldMatrix();
+    trenchStructureCasters.push(shoringPostsMerged);
     disposableNodes.push(shoringPostsMerged);
   }
   if (revetmentParts.length > 0) {
@@ -1191,6 +1396,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     revetmentsMerged.receiveShadows = true;
     revetmentsMerged.doNotSyncBoundingInfo = true;
     revetmentsMerged.freezeWorldMatrix();
+    trenchStructureCasters.push(revetmentsMerged);
     disposableNodes.push(revetmentsMerged);
   }
 
@@ -1403,12 +1609,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     cap.rotation.y = rotY;
     cap.computeWorldMatrix(true);
     tunnelWoodParts.push(cap);
-
-    const tie = MeshBuilder.CreateBox(`tunTie_${tunSeq++}`, { width: 1.15, height: 0.04, depth: 0.24 }, scene);
-    tie.position.set(rx, -2.12, rz);
-    tie.rotation.y = rotY;
-    tie.computeWorldMatrix(true);
-    tunnelWoodParts.push(tie);
   });
 
   // Exterior earth-and-sandbag bunker roof mound (walkable from surface, seals any light seams)
@@ -1705,7 +1905,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const shadowMinZ = IS_MOBILE ? -16 : -28;
     const shadowMaxZ = IS_MOBILE ? 38 : 46;
     if (Math.abs(tx) < shadowLimX && tz > shadowMinZ && tz < shadowMaxZ) {
-      shadowGen.addShadowCaster(tree, false);
+      setShadowCaster(tree, true);
+    } else {
+      outerTreeCasters.push(tree);
     }
 
     pushCollider(
@@ -1762,7 +1964,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     grassMerged.name = 'dryGrassTuftsMerged';
     grassMerged.material = dryGrassMat;
     grassMerged.isPickable = false;
-    grassMerged.receiveShadows = false;
+    grassMerged.receiveShadows = true;
     grassMerged.doNotSyncBoundingInfo = true;
     grassMerged.freezeWorldMatrix();
     disposableNodes.push(grassMerged);
@@ -1987,18 +2189,122 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       baseBunkerIntensity = 1.4;
       bunkerLampMat.emissiveColor = new Color3(0.35, 0.18, 0.05);
     }
+    sunLight.position = sunLight.direction.scale(-68);
   };
 
-  applyLightingPreset('overcast');
+  let currentLightingPreset: LightingPreset = 'overcast';
+  let currentEnvBoost = 1.0;
+  const applyLightingPresetTracked = (preset: LightingPreset) => {
+    currentLightingPreset = preset;
+    applyLightingPreset(preset);
+    if (preset === 'overcast') {
+      scene.environmentIntensity = 0.42 * currentEnvBoost;
+    } else if (preset === 'dusk') {
+      scene.environmentIntensity = 0.28 * currentEnvBoost;
+    }
+  };
 
-  const isOnDuckboard = (x: number, z: number): boolean => {
-    for (const dz of duckboardZones) {
-      if (distToSegment(x, z, dz.ax, dz.az, dz.bx, dz.bz).dist <= dz.halfWidth) {
-        return true;
+  applyLightingPresetTracked('overcast');
+
+  const worldTextures: Texture[] = [
+    mudAlbedo,
+    groundBump,
+    mudBump,
+    woodMat.albedoTexture as Texture,
+    barkMat.albedoTexture as Texture,
+    brickMat.albedoTexture as Texture,
+    corrugatedMat.albedoTexture as Texture,
+  ].filter(Boolean);
+
+  let appliedShadowQuality: ShadowQuality | null = null;
+  let appliedGraphicsQuality: GraphicsQuality | null = null;
+
+  const applyGraphicsQuality = (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => {
+    if (appliedGraphicsQuality !== graphicsQuality) {
+      appliedGraphicsQuality = graphicsQuality;
+      const caps = scene.getEngine().getCaps();
+      const maxAniso = Math.max(1, caps.maxAnisotropy || 4);
+      const targetAniso =
+        graphicsQuality === 'low'
+          ? 1
+          : graphicsQuality === 'medium'
+            ? Math.min(4, maxAniso)
+            : graphicsQuality === 'high'
+              ? Math.min(8, maxAniso)
+              : Math.min(16, maxAniso);
+      worldTextures.forEach((tex) => {
+        tex.anisotropicFilteringLevel = targetAniso;
+      });
+
+      const bumpScale =
+        graphicsQuality === 'low'
+          ? 0.72
+          : graphicsQuality === 'medium'
+            ? 0.95
+            : graphicsQuality === 'high'
+              ? 1.05
+              : 1.28;
+      staticWorldMats.forEach((m) => m.unfreeze());
+      groundBump.level = 0.95 * bumpScale;
+      mudBump.level = 0.55 * bumpScale;
+      staticWorldMats.forEach((m) => m.freeze());
+
+      currentEnvBoost =
+        graphicsQuality === 'ultra' ? 1.12 : graphicsQuality === 'dlss5' ? 1.18 : 1.0;
+      if (currentLightingPreset === 'overcast') {
+        scene.environmentIntensity = 0.42 * currentEnvBoost;
+      } else if (currentLightingPreset === 'dusk') {
+        scene.environmentIntensity = 0.28 * currentEnvBoost;
       }
     }
-    return false;
+
+    if (appliedShadowQuality !== shadowQuality) {
+      appliedShadowQuality = shadowQuality;
+      const maxTex = Math.max(512, scene.getEngine().getCaps().maxTextureSize || 2048);
+      const sMap = shadowGen.getShadowMap();
+
+      if (shadowQuality === 'off') {
+        sunLight.shadowEnabled = false;
+        if (sMap) sMap.refreshRate = RenderTargetTexture.REFRESHRATE_RENDER_ONCE;
+        trenchStructureCasters.forEach((m) => setShadowCaster(m, false));
+        outerTreeCasters.forEach((m) => setShadowCaster(m, false));
+        terrainTileCasters.forEach((m) => setShadowCaster(m, false));
+      } else if (shadowQuality === 'low') {
+        sunLight.shadowEnabled = true;
+        shadowGen.mapSize = 512;
+        shadowGen.filteringQuality = ShadowGenerator.QUALITY_LOW;
+        shadowGen.bias = 0.0012;
+        shadowGen.normalBias = 0.024;
+        if (sMap) sMap.refreshRate = IS_MOBILE ? 3 : 2;
+        trenchStructureCasters.forEach((m) => setShadowCaster(m, false));
+        outerTreeCasters.forEach((m) => setShadowCaster(m, false));
+        terrainTileCasters.forEach((m) => setShadowCaster(m, false));
+      } else if (shadowQuality === 'high') {
+        sunLight.shadowEnabled = true;
+        shadowGen.mapSize = Math.min(2048, maxTex);
+        shadowGen.filteringQuality = ShadowGenerator.QUALITY_MEDIUM;
+        shadowGen.bias = 0.0007;
+        shadowGen.normalBias = 0.016;
+        if (sMap) sMap.refreshRate = 1;
+        trenchStructureCasters.forEach((m) => setShadowCaster(m, true));
+        outerTreeCasters.forEach((m) => setShadowCaster(m, true));
+        terrainTileCasters.forEach((m) => setShadowCaster(m, false));
+      } else {
+        // Ultra ("Tudo"): 4K soft shadows casting from ALL trees, trench woodwork/iron, AND full trench/crater terrain
+        sunLight.shadowEnabled = true;
+        shadowGen.mapSize = Math.min(4096, maxTex);
+        shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
+        shadowGen.bias = 0.00085;
+        shadowGen.normalBias = 0.019;
+        if (sMap) sMap.refreshRate = 1;
+        trenchStructureCasters.forEach((m) => setShadowCaster(m, true));
+        outerTreeCasters.forEach((m) => setShadowCaster(m, true));
+        terrainTileCasters.forEach((m) => setShadowCaster(m, true));
+      }
+    }
   };
+
+  const isOnDuckboard = (_x: number, _z: number): boolean => false;
 
   const raycast = (origin: Vector3, dir: Vector3, maxDist: number): number | null => {
     let bestT = maxDist;
@@ -2320,7 +2626,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           hitSurface = 'mud';
           const hx = ox + dx * hi;
           const hz = oz + dz * hi;
-          const eps = 0.08;
+          const eps = 0.06;
           const hL = getGroundHeight(hx - eps, hz);
           const hR = getGroundHeight(hx + eps, hz);
           const hB = getGroundHeight(hx, hz - eps);
@@ -2336,7 +2642,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         break;
       }
       prevT = t;
-      t += Math.max(0.025, Math.min(0.28, diff * 0.45));
+      t += Math.max(0.018, Math.min(0.22, diff * 0.42));
     }
 
     if (!hitFound) return false;
@@ -2442,7 +2748,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         (Math.sin(elapsedSec * 3.1) > 0.96 ? -0.38 : 0.0);
       bunkerLight.intensity = Math.max(0.5, baseBunkerIntensity * flicker);
     },
-    applyLightingPreset,
+    applyLightingPreset: applyLightingPresetTracked,
+    applyGraphicsQuality,
     dispose() {
       worldDisposed = true;
       ashParticles.dispose();

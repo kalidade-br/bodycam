@@ -5,7 +5,43 @@ import { createBodycamPostProcess } from '../engine/bodycamShader';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
 import { createSoldierSystem, type SoldierSystemHandle } from '../engine/soldierSystem';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
-import type { OpticsConfig, TelemetryState } from '../types/bodycam';
+import type { OpticsConfig, ResolutionPreset, TelemetryState } from '../types/bodycam';
+
+const RESOLUTION_SHORT_SIDE: Record<Exclude<ResolutionPreset, 'native'>, number> = {
+  '240p': 240,
+  '320p': 320,
+  '480p': 480,
+  '720p': 720,
+  '1080p': 1080,
+  '1440p': 1440,
+  '2160p': 2160,
+};
+
+function computeHardwareScalingLevel(
+  engine: Engine,
+  canvas: HTMLCanvasElement,
+  preset: ResolutionPreset
+): number {
+  const cssW = Math.max(1, canvas.clientWidth || window.innerWidth || 1280);
+  const cssH = Math.max(1, canvas.clientHeight || window.innerHeight || 720);
+  const maxTex = Math.min(4096, engine.getCaps().maxTextureSize || 4096);
+  const maxSide = Math.max(cssW, cssH);
+
+  let level: number;
+  if (preset === 'native') {
+    const dpr = Math.min(2.5, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    level = 1 / dpr;
+  } else {
+    const targetShort = RESOLUTION_SHORT_SIDE[preset];
+    const currentShort = Math.max(1, Math.min(cssW, cssH));
+    level = currentShort / targetShort;
+  }
+
+  if (maxSide / level > maxTex) {
+    level = maxSide / maxTex;
+  }
+  return Math.max(0.18, Math.min(8.0, level));
+}
 
 interface BodycamViewportProps {
   optics: OpticsConfig;
@@ -61,12 +97,15 @@ export function BodycamViewport({
     prevLightingPresetRef.current = optics.lightingPreset;
     if (worldRef.current) {
       worldRef.current.applyLightingPreset(optics.lightingPreset);
+      worldRef.current.applyGraphicsQuality(optics.graphicsQuality, optics.shadowQuality);
     }
     if (optics.lightingPreset === 'night' && prevPreset !== 'night') {
       playerRef.current?.setFlashlight(true);
     }
-    if (engineRef.current) {
-      engineRef.current.setHardwareScalingLevel(1 / optics.resolutionScale);
+    if (engineRef.current && canvasRef.current) {
+      engineRef.current.setHardwareScalingLevel(
+        computeHardwareScalingLevel(engineRef.current, canvasRef.current, optics.resolutionPreset)
+      );
     }
     if (audioRef.current) {
       audioRef.current.setEnabled(optics.audioEnabled);
@@ -75,7 +114,7 @@ export function BodycamViewport({
       soldierSystemRef.current.setSelection(optics.selectedWeapon);
       soldierSystemRef.current.setNightMode(optics.lightingPreset === 'night');
     }
-  }, [optics]);
+  }, [optics, canvasRef]);
 
   useEffect(() => {
     if (resetSignal > 0) {
@@ -106,7 +145,9 @@ export function BodycamViewport({
     }
 
     engineRef.current = engine;
-    engine.setHardwareScalingLevel(1 / opticsRef.current.resolutionScale);
+    engine.setHardwareScalingLevel(
+      computeHardwareScalingLevel(engine, canvas, opticsRef.current.resolutionPreset)
+    );
 
     const scene = new Scene(engine);
     scene.autoClear = true;
@@ -131,6 +172,7 @@ export function BodycamViewport({
 
     const world = buildTrenchWorld(scene);
     world.applyLightingPreset(opticsRef.current.lightingPreset);
+    world.applyGraphicsQuality(opticsRef.current.graphicsQuality, opticsRef.current.shadowQuality);
     worldRef.current = world;
 
     const player = createPlayerController(scene, world, audio, opticsRef.current);
@@ -189,6 +231,9 @@ export function BodycamViewport({
     canvas.addEventListener('webglcontextrestored', handleContextRestored);
 
     const handleResize = () => {
+      engine.setHardwareScalingLevel(
+        computeHardwareScalingLevel(engine, canvas, opticsRef.current.resolutionPreset)
+      );
       engine.resize();
     };
     window.addEventListener('resize', handleResize);

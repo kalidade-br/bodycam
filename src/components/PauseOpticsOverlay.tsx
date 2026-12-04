@@ -1,10 +1,74 @@
-import { Flashlight, Gamepad2, RotateCcw, Shield, Sliders, Volume2, VolumeX } from 'lucide-react';
+import {
+  Flashlight,
+  Gamepad2,
+  Monitor,
+  RotateCcw,
+  Shield,
+  Sliders,
+  Sparkles,
+  Sun,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import {
   createDefaultOpticsConfig,
   WEAPON_PROFILES,
+  type GraphicsQuality,
   type LightingPreset,
   type OpticsConfig,
+  type ResolutionPreset,
+  type ShadowQuality,
 } from '../types/bodycam';
+
+const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string; shortPx?: number }> = [
+  { id: '240p', label: '240p', shortPx: 240 },
+  { id: '320p', label: '320p', shortPx: 320 },
+  { id: '480p', label: '480p', shortPx: 480 },
+  { id: '720p', label: '720p', shortPx: 720 },
+  { id: '1080p', label: '1080p', shortPx: 1080 },
+  { id: '1440p', label: '1440p', shortPx: 1440 },
+  { id: '2160p', label: '4K', shortPx: 2160 },
+  { id: 'native', label: 'Nativo' },
+];
+
+const GRAPHICS_OPTIONS: Array<{ id: GraphicsQuality; label: string; desc: string }> = [
+  { id: 'low', label: 'Baixo', desc: 'Sem pós-nitidez, MSAA 1x e filtragem 1x para FPS máximo.' },
+  { id: 'medium', label: 'Médio', desc: 'Nitidez básica, bloom leve, MSAA 2x e filtragem 4x.' },
+  { id: 'high', label: 'Alto', desc: 'Nitidez adaptativa 4-taps, MSAA 4x e filtragem 8x.' },
+  { id: 'ultra', label: 'Ultra', desc: 'Oclusão de contato AO, bloom multi-tap, MSAA máx. e texturas 16x.' },
+  {
+    id: 'dlss5',
+    label: 'DLSS 5',
+    desc: 'Máximo realista: reconstrução neural de bordas, nitidez RCAS, AO de contato e texturas 16x.',
+  },
+];
+
+const SHADOW_OPTIONS: Array<{ id: ShadowQuality; label: string; desc: string }> = [
+  { id: 'off', label: 'Deslig.', desc: 'Sombras direcionais desativadas para desempenho máximo.' },
+  { id: 'low', label: 'Básicas', desc: '512px apenas em soldados e objetos próximos.' },
+  { id: 'high', label: 'Altas', desc: '2048px em todas as árvores, vigas das trincheiras, ruínas e soldados.' },
+  {
+    id: 'ultra',
+    label: 'Tudo (Ultra)',
+    desc: '4K suaves em tudo: paredes das trincheiras, terreno, todas as árvores, estrados e soldados.',
+  },
+];
+
+function formatTargetResolution(preset: ResolutionPreset): string {
+  if (typeof window === 'undefined') return preset === 'native' ? 'Nativo' : preset;
+  const w = Math.max(1, window.innerWidth);
+  const h = Math.max(1, window.innerHeight);
+  const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+  if (preset === 'native') {
+    return `${Math.round(w * dpr)}×${Math.round(h * dpr)}`;
+  }
+  const opt = RESOLUTION_OPTIONS.find((o) => o.id === preset);
+  const shortTarget = opt?.shortPx ?? 1080;
+  const isLandscape = w >= h;
+  const ratio = isLandscape ? w / h : h / w;
+  const longTarget = Math.min(4096, Math.round(shortTarget * ratio));
+  return isLandscape ? `${longTarget}×${shortTarget}` : `${shortTarget}×${longTarget}`;
+}
 
 interface PauseOpticsOverlayProps {
   optics: OpticsConfig;
@@ -262,7 +326,7 @@ export function PauseOpticsOverlay({
               </label>
 
               {/* Optical Vignette */}
-              <label className="block">
+              <label className="block sm:col-span-2">
                 <div className="flex justify-between text-xs mb-2">
                   <span className="text-zinc-300">Housing Vignette</span>
                   <span className="font-mono tabular-nums text-zinc-400">
@@ -279,29 +343,112 @@ export function PauseOpticsOverlay({
                   className="optics-slider w-full"
                 />
               </label>
+            </div>
 
-              {/* Render Resolution Scale */}
+            {/* Graphics, Resolution & Full-World Shadows */}
+            <div className="pt-4 border-t border-white/10 space-y-4">
+              {/* Target Output Resolution (240p -> 4K / Native) */}
               <div>
-                <div className="flex justify-between text-xs mb-1.5">
-                  <span className="text-zinc-300">Render Scale</span>
-                  <span className="font-mono tabular-nums text-zinc-400">{optics.resolutionScale}x</span>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                    <Monitor className="w-3.5 h-3.5 text-amber-400" />
+                    Resolução de Renderização
+                  </span>
+                  <span className="font-mono tabular-nums text-zinc-400">
+                    {formatTargetResolution(optics.resolutionPreset)}
+                  </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1 p-0.5 bg-white/5 rounded-md border border-white/8">
-                  {[0.6, 0.75, 1.0, 1.25].map((scale) => (
-                    <button
-                      key={scale}
-                      type="button"
-                      onClick={() => updateField('resolutionScale', scale)}
-                      className={`min-h-[38px] py-1.5 text-xs font-mono rounded transition-colors cursor-pointer ${
-                        optics.resolutionScale === scale
-                          ? 'bg-white/15 text-white font-semibold'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {scale}x
-                    </button>
-                  ))}
+                <div className="grid grid-cols-4 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
+                  {RESOLUTION_OPTIONS.map((opt) => {
+                    const active = optics.resolutionPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateField('resolutionPreset', opt.id)}
+                        className={`min-h-[34px] py-1 px-1.5 text-xs font-mono rounded transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-amber-400 text-zinc-950 font-semibold'
+                            : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
+              </div>
+
+              {/* Graphics Quality (Low -> DLSS 5 Neural Max) */}
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                    Qualidade Gráfica
+                  </span>
+                  <span className="font-mono text-[11px] text-amber-300">
+                    {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
+                  {GRAPHICS_OPTIONS.map((opt) => {
+                    const active = optics.graphicsQuality === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateField('graphicsQuality', opt.id)}
+                        className={`min-h-[36px] py-1 px-1 text-[11px] sm:text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? opt.id === 'dlss5'
+                              ? 'bg-emerald-400 text-zinc-950 font-semibold'
+                              : 'bg-amber-400 text-zinc-950 font-semibold'
+                            : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1.5 text-[11px] text-zinc-400 leading-snug">
+                  {GRAPHICS_OPTIONS.find((g) => g.id === optics.graphicsQuality)?.desc}
+                </p>
+              </div>
+
+              {/* Shadow Quality & Coverage (Off -> Ultra All Trees, Trenches & Terrain) */}
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1.5">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                    <Sun className="w-3.5 h-3.5 text-amber-400" />
+                    Sombras Dinâmicas
+                  </span>
+                  <span className="font-mono text-[11px] text-amber-300">
+                    {SHADOW_OPTIONS.find((s) => s.id === optics.shadowQuality)?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1 p-1 bg-white/5 rounded-lg border border-white/8">
+                  {SHADOW_OPTIONS.map((opt) => {
+                    const active = optics.shadowQuality === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateField('shadowQuality', opt.id)}
+                        className={`min-h-[36px] py-1 px-1.5 text-[11px] sm:text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
+                          active
+                            ? 'bg-amber-400 text-zinc-950 font-semibold'
+                            : 'text-zinc-300 hover:text-white hover:bg-white/5'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-1.5 text-[11px] text-zinc-400 leading-snug">
+                  {SHADOW_OPTIONS.find((s) => s.id === optics.shadowQuality)?.desc}
+                </p>
               </div>
             </div>
 
