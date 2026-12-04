@@ -4,6 +4,33 @@ export type WeaponId = 'ak' | 'glock';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
+export function resolvePublicAssetUrl(assetPath: string): string {
+  const cleanRel = assetPath.replace(/^\/+/, '');
+  const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '/');
+  return `${base}${cleanRel}`;
+}
+
+export function getPublicAssetCandidates(assetPath: string): string[] {
+  const cleanRel = assetPath.replace(/^\/+/, '');
+  const candidates: string[] = [];
+  const pushUnique = (u: string) => {
+    if (u && !candidates.includes(u)) {
+      candidates.push(u);
+    }
+  };
+  pushUnique(resolvePublicAssetUrl(cleanRel));
+  if (typeof document !== 'undefined' && document.baseURI) {
+    try {
+      pushUnique(new URL(cleanRel, document.baseURI).toString());
+    } catch {
+      // Ignore malformed baseURI
+    }
+  }
+  pushUnique(`/${cleanRel}`);
+  pushUnique(`./${cleanRel}`);
+  return candidates;
+}
+
 export interface WeaponProfile {
   id: WeaponId;
   name: string;

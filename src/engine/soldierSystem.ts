@@ -1,4 +1,6 @@
 import '@babylonjs/loaders/glTF';
+import { RegisterGLTF2Loader } from '@babylonjs/loaders/glTF/2.0/glTFLoader';
+import { RegisterGLTFFileLoader } from '@babylonjs/loaders/glTF/glTFFileLoader';
 import {
   AbstractMesh,
   AnimationGroup,
@@ -32,6 +34,7 @@ import type { ProceduralAudio } from '../audio/proceduralAudio';
 import {
   detectTouchDevice,
   ENEMY_MODEL_URL,
+  getPublicAssetCandidates,
   WEAPON_PROFILES,
   type FaceBlurBox,
   type WeaponId,
@@ -40,6 +43,88 @@ import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './pl
 import type { DebrisFloorSample, DebrisHit, TrenchWorld } from './trenchWorld';
 
 const IS_MOBILE = detectTouchDevice();
+
+function ensureGltfLoaderRegistered(): void {
+  RegisterGLTF2Loader();
+  RegisterGLTFFileLoader();
+}
+
+ensureGltfLoaderRegistered();
+
+async function fetchGlbBytes(url: string, timeoutMs = 45000): Promise<Uint8Array> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
+  try {
+    const res = await fetch(url, {
+      cache: 'default',
+      signal: controller?.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
+    }
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const isGlbMagic =
+      bytes.byteLength >= 20 &&
+      bytes[0] === 0x67 &&
+      bytes[1] === 0x6c &&
+      bytes[2] === 0x54 &&
+      bytes[3] === 0x46;
+    if (!isGlbMagic) {
+      const contentType = res.headers.get('content-type') || 'unknown';
+      throw new Error(`Invalid GLB header from ${url} (${contentType}, ${bytes.byteLength} bytes)`);
+    }
+    return bytes;
+  } finally {
+    if (timeoutId) {
+      window.clearTimeout(timeoutId);
+    }
+  }
+}
+
+async function loadGlbAssetContainer(
+  assetUrl: string,
+  scene: Scene,
+  isAborted: () => boolean
+): Promise<AssetContainer> {
+  ensureGltfLoaderRegistered();
+  const candidates = getPublicAssetCandidates(assetUrl);
+  const fileName = assetUrl.split('/').pop() || 'model.glb';
+  let lastError: unknown = null;
+
+  for (const url of candidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (isAborted()) {
+        throw new Error(`Aborted loading ${assetUrl}`);
+      }
+      try {
+        const bytes = await fetchGlbBytes(url);
+        if (isAborted()) {
+          throw new Error(`Aborted loading ${assetUrl}`);
+        }
+        return await SceneLoader.LoadAssetContainerAsync('', bytes, scene, undefined, '.glb', fileName);
+      } catch (err) {
+        lastError = err;
+        if (attempt === 0 && !isAborted()) {
+          await new Promise((resolve) => window.setTimeout(resolve, 450));
+        }
+      }
+    }
+  }
+
+  for (const url of candidates) {
+    if (isAborted()) break;
+    try {
+      const file = url.split('/').pop() || fileName;
+      const rootUrl = url.slice(0, url.length - file.length);
+      return await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene, undefined, '.glb');
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(`Unable to load GLB asset: ${assetUrl}`);
+}
 
 interface AxisCalibration {
   axis: Vector3;
@@ -427,6 +512,7 @@ export interface SoldierSystemHandle {
     onShotTapConsumed?: () => void
   ) => FaceBlurBox[];
   getLoadState: () => 'loading' | 'ready' | 'error';
+  retryLoad: () => void;
   dispose: () => void;
 }
 
@@ -7454,47 +7540,113 @@ export function createSoldierSystem(
     });
   };
 
-  Promise.all([
-    (async () => {
-      const file = ENEMY_MODEL_URL.split('/').pop()!;
-      const rootUrl = ENEMY_MODEL_URL.slice(0, ENEMY_MODEL_URL.length - file.length);
-      const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene);
+  let loadRunSeq = 0;
+  let autoRetryTimer: number | null = null;
+  let autoRetryAttempts = 0;
+
+  const startAssetLoad = (resetRetryBudget: boolean, notifyLoading: boolean) => {
+    if (disposed) return;
+    if (resetRetryBudget) {
+      autoRetryAttempts = 0;
+    }
+    if (autoRetryTimer !== null) {
+      window.clearTimeout(autoRetryTimer);
+      autoRetryTimer = null;
+    }
+    const runSeq = ++loadRunSeq;
+    const isAborted = () => disposed || runSeq !== loadRunSeq;
+
+    if (notifyLoading && loadState !== 'ready') {
+      loadState = 'loading';
+      onLoadStateChange?.('loading');
+    }
+
+    const loadEnemyTask = async (): Promise<AssetContainer | null> => {
+      if (enemyContainer) return enemyContainer;
+      const container = await loadGlbAssetContainer(ENEMY_MODEL_URL, scene, isAborted);
+      if (isAborted()) {
+        container.dispose();
+        return null;
+      }
       decimateSoldier1Container(container, scene);
       tuneSoldierMaterials(container, microTex, scene);
-      await cacheContainerTextures(container);
-      return { kind: 'enemy' as const, container };
-    })(),
-    ...WEAPON_PROFILES.map(async (wp) => {
-      const file = wp.url.split('/').pop()!;
-      const rootUrl = wp.url.slice(0, wp.url.length - file.length);
-      const container = await SceneLoader.LoadAssetContainerAsync(rootUrl, file, scene);
-      tuneWeaponMaterials(container, scene);
-      return { kind: 'weapon' as const, id: wp.id, container };
-    }),
-  ])
-    .then((loaded) => {
-      if (disposed) {
-        loaded.forEach((item) => item.container.dispose());
-        return;
+      try {
+        await cacheContainerTextures(container);
+      } catch {
+        // Texture pre-cache is optional
       }
-      loaded.forEach((item) => {
-        if (item.kind === 'enemy') {
-          enemyContainer = item.container;
+      return container;
+    };
+
+    const loadWeaponTask = async (
+      wp: (typeof WEAPON_PROFILES)[number]
+    ): Promise<{ id: WeaponId; container: AssetContainer } | null> => {
+      const existing = weaponContainers.get(wp.id);
+      if (existing) return { id: wp.id, container: existing };
+      const container = await loadGlbAssetContainer(wp.url, scene, isAborted);
+      if (isAborted()) {
+        container.dispose();
+        return null;
+      }
+      tuneWeaponMaterials(container, scene);
+      return { id: wp.id, container };
+    };
+
+    Promise.allSettled([
+      loadEnemyTask(),
+      ...WEAPON_PROFILES.map((wp) => loadWeaponTask(wp)),
+    ]).then(([enemyRes, ...weaponResults]) => {
+      if (isAborted()) return;
+
+      let loadedAnythingNew = false;
+      let anyFailed = false;
+
+      if (enemyRes.status === 'fulfilled') {
+        if (enemyRes.value && !enemyContainer) {
+          enemyContainer = enemyRes.value;
+          loadedAnythingNew = true;
+        }
+      } else {
+        anyFailed = true;
+        console.error(`Failed to load enemy model (${ENEMY_MODEL_URL}):`, enemyRes.reason);
+      }
+
+      weaponResults.forEach((res, idx) => {
+        const wp = WEAPON_PROFILES[idx];
+        if (res.status === 'fulfilled') {
+          if (res.value && !weaponContainers.has(res.value.id)) {
+            weaponContainers.set(res.value.id, res.value.container);
+            loadedAnythingNew = true;
+          }
         } else {
-          weaponContainers.set(item.id, item.container);
+          anyFailed = true;
+          console.error(`Failed to load weapon model (${wp.url}):`, res.reason);
         }
       });
-      loadState = 'ready';
-      onLoadStateChange?.('ready');
-      rebuildActors();
-    })
-    .catch((err) => {
-      console.error('Failed to load 3D soldier/weapon assets:', err);
-      if (!disposed) {
+
+      const hasAnyAsset = Boolean(enemyContainer) || weaponContainers.size > 0;
+      if (hasAnyAsset) {
+        loadState = 'ready';
+        onLoadStateChange?.('ready');
+        if (loadedAnythingNew) {
+          rebuildActors();
+        }
+        if (anyFailed && autoRetryAttempts < 2) {
+          autoRetryAttempts++;
+          autoRetryTimer = window.setTimeout(() => startAssetLoad(false, false), 2500);
+        }
+      } else {
         loadState = 'error';
         onLoadStateChange?.('error');
+        if (autoRetryAttempts < 2) {
+          autoRetryAttempts++;
+          autoRetryTimer = window.setTimeout(() => startAssetLoad(false, true), 2500);
+        }
       }
     });
+  };
+
+  startAssetLoad(true, true);
 
   const applyBulletDamageToNpc = (
     npc: NpcSoldier,
@@ -8395,6 +8547,9 @@ export function createSoldierSystem(
     },
     getLoadState() {
       return loadState;
+    },
+    retryLoad() {
+      startAssetLoad(true, true);
     },
     update(
       dt: number,
@@ -10538,6 +10693,11 @@ export function createSoldierSystem(
     },
     dispose() {
       disposed = true;
+      loadRunSeq++;
+      if (autoRetryTimer !== null) {
+        window.clearTimeout(autoRetryTimer);
+        autoRetryTimer = null;
+      }
       clearVfx();
       muzzleLight.dispose();
       tracerMaster.dispose();

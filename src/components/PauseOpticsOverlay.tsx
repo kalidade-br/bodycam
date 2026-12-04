@@ -149,6 +149,7 @@ interface PauseOpticsOverlayProps {
   onOpenHudCustomizer: () => void;
   onEnterView: () => void;
   onResetPosition: () => void;
+  onRetryModels?: () => void;
 }
 
 const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
@@ -181,6 +182,7 @@ export function PauseOpticsOverlay({
   onOpenHudCustomizer,
   onEnterView,
   onResetPosition,
+  onRetryModels,
 }: PauseOpticsOverlayProps) {
   const [activeTab, setActiveTab] = useState<PauseTab>('optics');
   const [listeningKeyAction, setListeningKeyAction] = useState<KeyAction | null>(null);
@@ -628,13 +630,24 @@ export function PauseOpticsOverlay({
                     <Shield className="w-4 h-4 text-amber-400" />
                     <span>Arma Principal</span>
                   </div>
-                  <span className="font-mono text-[11px] text-zinc-400">
-                    {soldierLoadState === 'loading'
-                      ? 'Carregando 3D...'
-                      : soldierLoadState === 'ready'
-                        ? 'Modelos prontos'
-                        : 'Erro ao carregar'}
-                  </span>
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-zinc-400">
+                    <span>
+                      {soldierLoadState === 'loading'
+                        ? 'Carregando 3D...'
+                        : soldierLoadState === 'ready'
+                          ? 'Modelos prontos'
+                          : 'Erro ao carregar'}
+                    </span>
+                    {soldierLoadState === 'error' && onRetryModels && (
+                      <button
+                        type="button"
+                        onClick={onRetryModels}
+                        className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-300 hover:bg-amber-400/30 cursor-pointer transition-colors"
+                      >
+                        Recarregar
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   {WEAPON_PROFILES.map((wp) => {

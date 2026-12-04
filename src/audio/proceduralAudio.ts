@@ -1,3 +1,5 @@
+import { resolvePublicAssetUrl } from '../types/bodycam';
+
 export type FootstepSurface = 'mud' | 'wood';
 
 interface WeaponSampleSlot {
@@ -14,7 +16,7 @@ export class ProceduralAudio {
   private noiseBuffer: AudioBuffer | null = null;
   private samples: Record<'glock' | 'ak' | 'headshot', WeaponSampleSlot> = {
     glock: {
-      url: '/assets/audio/pistol_shot.mp3',
+      url: resolvePublicAssetUrl('/assets/audio/pistol_shot.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -22,7 +24,7 @@ export class ProceduralAudio {
       decoding: false,
     },
     ak: {
-      url: '/assets/aistudio/sovetsky_rastov72-ak74-sound-effect-351437_5ee165b8.mp3',
+      url: resolvePublicAssetUrl('/assets/aistudio/sovetsky_rastov72-ak74-sound-effect-351437_5ee165b8.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -30,7 +32,7 @@ export class ProceduralAudio {
       decoding: false,
     },
     headshot: {
-      url: '/assets/aistudio/audio_66041527.mp3',
+      url: resolvePublicAssetUrl('/assets/aistudio/audio_66041527.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,

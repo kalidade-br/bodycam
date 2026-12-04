@@ -17,6 +17,7 @@ interface BodycamViewportProps {
   onToggleWeapon: () => void;
   onOpenMenu: () => void;
   resetSignal: number;
+  retryLoadSignal?: number;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
   reticleRef: React.RefObject<HTMLDivElement | null>;
@@ -53,6 +54,7 @@ export function BodycamViewport({
   onToggleWeapon,
   onOpenMenu,
   resetSignal,
+  retryLoadSignal = 0,
   canvasRef,
   controllerRef,
   reticleRef,
@@ -82,6 +84,7 @@ export function BodycamViewport({
   const postProcessRef = useRef<BodycamPostProcessHandle | null>(null);
   const wasPointerLockedRef = useRef(false);
   const lastResetSignalRef = useRef(resetSignal);
+  const lastRetryLoadSignalRef = useRef(retryLoadSignal);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -307,6 +310,12 @@ export function BodycamViewport({
     controllerRef.current?.resetPosition();
     soldiersRef.current?.resetCombat();
   }, [resetSignal, controllerRef]);
+
+  useEffect(() => {
+    if (retryLoadSignal === lastRetryLoadSignalRef.current) return;
+    lastRetryLoadSignalRef.current = retryLoadSignal;
+    soldiersRef.current?.retryLoad();
+  }, [retryLoadSignal]);
 
   return (
     <canvas

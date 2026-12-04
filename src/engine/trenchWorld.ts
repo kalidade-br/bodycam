@@ -24,6 +24,7 @@ import {
 } from '@babylonjs/core';
 import {
   detectTouchDevice,
+  resolvePublicAssetUrl,
   type GraphicsQuality,
   type LightingPreset,
   type ShadowQuality,
@@ -256,7 +257,7 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
   }
 }
 
-const GROUND_TEXTURE_URL = '/assets/trench_war_earth.jpg';
+const GROUND_TEXTURE_URL = resolvePublicAssetUrl('/assets/trench_war_earth.jpg');
 
 function createMudTexture(
   scene: Scene,

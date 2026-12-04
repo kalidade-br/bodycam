@@ -48,6 +48,7 @@ export default function App() {
   const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
   const [resetSignal, setResetSignal] = useState(0);
+  const [retryLoadSignal, setRetryLoadSignal] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
@@ -173,6 +174,7 @@ export default function App() {
         onToggleWeapon={handleToggleWeapon}
         onOpenMenu={handleOpenMenu}
         resetSignal={resetSignal}
+        retryLoadSignal={retryLoadSignal}
         canvasRef={canvasRef}
         controllerRef={controllerRef}
         reticleRef={reticleRef}
@@ -213,6 +215,7 @@ export default function App() {
           onOpenHudCustomizer={() => setIsCustomizingHud(true)}
           onEnterView={handleEnterView}
           onResetPosition={handleResetPosition}
+          onRetryModels={() => setRetryLoadSignal((n) => n + 1)}
         />
       )}
 
