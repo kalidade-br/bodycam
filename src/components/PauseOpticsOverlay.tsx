@@ -173,6 +173,7 @@ interface PauseOpticsOverlayProps {
   onOpenHudCustomizer: () => void;
   onEnterView: () => void;
   onResetPosition: () => void;
+  onReturnToLobby?: () => void;
   onRetryModels?: () => void;
 }
 
@@ -278,6 +279,7 @@ export function PauseOpticsOverlay({
   onOpenHudCustomizer,
   onEnterView,
   onResetPosition,
+  onReturnToLobby,
   onRetryModels,
 }: PauseOpticsOverlayProps) {
   const [activeTab, setActiveTab] = useState<PauseTab>('optics');
@@ -867,6 +869,18 @@ export function PauseOpticsOverlay({
                   <Maximize className="w-3 h-3" />
                 )}
               </button>
+
+              {onReturnToLobby && (
+                <button
+                  type="button"
+                  onClick={onReturnToLobby}
+                  title="Voltar ao Lobby Seguro"
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium text-zinc-200 bg-white/6 hover:bg-white/12 border border-white/10 rounded transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Shield className="w-3 h-3" />
+                  Lobby
+                </button>
+              )}
 
               <button
                 type="button"

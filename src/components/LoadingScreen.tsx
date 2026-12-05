@@ -11,6 +11,7 @@ interface LoadingScreenProps {
   progress: BootLoadProgress;
   isFadingOut: boolean;
   waitingForLandscape?: boolean;
+  hideStages?: boolean;
   onRequestLandscapeFullscreen?: () => void;
   onRetry: () => void;
 }
@@ -36,6 +37,7 @@ export function LoadingScreen({
   progress,
   isFadingOut,
   waitingForLandscape = false,
+  hideStages = false,
   onRequestLandscapeFullscreen,
   onRetry,
 }: LoadingScreenProps) {
@@ -145,29 +147,31 @@ export function LoadingScreen({
                 />
               </div>
 
-              <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-zinc-400">
-                {STAGE_ITEMS.map((item, index) => {
-                  const st = progress.stages[item.key];
-                  const colorClass =
-                    st === 'ready'
-                      ? 'text-zinc-200'
-                      : st === 'error'
-                        ? 'text-red-400'
-                        : 'text-zinc-500';
-                  return (
-                    <span key={item.key} className="inline-flex items-center gap-1.5">
-                      {index > 0 && (
-                        <span className="text-zinc-600" aria-hidden="true">
-                          ·
+              {!hideStages && (
+                <div className="mt-2 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[11px] font-mono text-zinc-400">
+                  {STAGE_ITEMS.map((item, index) => {
+                    const st = progress.stages[item.key];
+                    const colorClass =
+                      st === 'ready'
+                        ? 'text-zinc-200'
+                        : st === 'error'
+                          ? 'text-red-400'
+                          : 'text-zinc-500';
+                    return (
+                      <span key={item.key} className="inline-flex items-center gap-1.5">
+                        {index > 0 && (
+                          <span className="text-zinc-600" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                        <span className={colorClass}>
+                          {item.label}: {statusText(st)}
                         </span>
-                      )}
-                      <span className={colorClass}>
-                        {item.label}: {statusText(st)}
                       </span>
-                    </span>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {progress.hasError && (
                 <div className="mt-3 flex justify-center">

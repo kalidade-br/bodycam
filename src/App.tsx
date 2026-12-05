@@ -8,6 +8,8 @@ import { HudCustomizerOverlay } from './components/HudCustomizerOverlay';
 import { LoadingScreen } from './components/LoadingScreen';
 import { MobileControls } from './components/MobileControls';
 import { PauseOpticsOverlay } from './components/PauseOpticsOverlay';
+import { SafeLobbyScreen } from './components/SafeLobbyScreen';
+import type { LobbyLoadProgress } from './engine/lobbyScene';
 import type { PlayerControllerHandle } from './engine/playerController';
 import {
   DEFAULT_OPTICS_CONFIG,
@@ -111,7 +113,15 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
   },
 };
 
+const INITIAL_LOBBY_PROGRESS: LobbyLoadProgress = {
+  ready: false,
+  hasError: false,
+  percent: 5,
+  stageLabel: 'Preparando lobby seguro 3D...',
+};
+
 export default function App() {
+  const [gamePhase, setGamePhase] = useState<'lobby' | 'combat'>('lobby');
   const [optics, setOptics] = useState<OpticsConfig>(DEFAULT_OPTICS_CONFIG);
   const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
   const [hasStartedLoading, setHasStartedLoading] = useState<boolean>(() => checkIsLandscape());
@@ -119,6 +129,7 @@ export default function App() {
   const [isLocked, setIsLocked] = useState(false);
   const [isCustomizingHud, setIsCustomizingHud] = useState(false);
   const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [lobbyProgress, setLobbyProgress] = useState<LobbyLoadProgress>(INITIAL_LOBBY_PROGRESS);
   const [bootProgress, setBootProgress] = useState<BootLoadProgress>(INITIAL_BOOT_PROGRESS);
   const [showLoadingScreen, setShowLoadingScreen] = useState(true);
   const [loadingFadingOut, setLoadingFadingOut] = useState(false);
@@ -132,6 +143,7 @@ export default function App() {
   const tabletBridgeRef = useRef<TabletInteractionBridge | null>(null);
   const tabletProjectionHandlerRef = useRef<((proj: TabletScreenProjection | null) => void) | null>(null);
   const lastTabletProjectionRef = useRef<TabletScreenProjection | null>(null);
+  const autoEnterCombatRef = useRef(false);
 
   // Start loading only once the viewport reaches landscape orientation
   useEffect(() => {
@@ -209,8 +221,10 @@ export default function App() {
     }
   }, []);
 
+  const activePhaseReady = gamePhase === 'lobby' ? lobbyProgress.ready : bootProgress.ready;
+
   useEffect(() => {
-    if (!hasStartedLoading || !bootProgress.ready) {
+    if (!hasStartedLoading || !activePhaseReady) {
       setShowLoadingScreen(true);
       setLoadingFadingOut(false);
       return;
@@ -225,7 +239,7 @@ export default function App() {
       window.clearTimeout(fadeTimer);
       window.clearTimeout(hideTimer);
     };
-  }, [hasStartedLoading, bootProgress.ready]);
+  }, [hasStartedLoading, activePhaseReady]);
 
   const handleChangeControls = useCallback((next: ControlSettings) => {
     setControls(next);
@@ -308,9 +322,25 @@ export default function App() {
     setIsLocked(false);
   }, []);
 
+  // Auto-enter 1st-person combat as soon as combat world finishes loading after clicking "Entrar em Combate"
+  useEffect(() => {
+    if (gamePhase !== 'combat' || !bootProgress.ready || !autoEnterCombatRef.current) return;
+    autoEnterCombatRef.current = false;
+    handleEnterView();
+  }, [gamePhase, bootProgress.ready, handleEnterView]);
+
   // Allow pressing Start on a USB Gamepad to resume from the pause menu
   useEffect(() => {
-    if (!bootProgress.ready || isLocked || isCustomizingHud || telemetry.isDead || !controls.gamepadEnabled) return;
+    if (
+      gamePhase !== 'combat' ||
+      !bootProgress.ready ||
+      isLocked ||
+      isCustomizingHud ||
+      telemetry.isDead ||
+      !controls.gamepadEnabled
+    ) {
+      return;
+    }
     let wasPressed = true; // require fresh press after opening menu
     const id = window.setInterval(() => {
       const pads = getTargetGamepads(controls.gamepadIndex);
@@ -326,6 +356,7 @@ export default function App() {
     }, 80);
     return () => window.clearInterval(id);
   }, [
+    gamePhase,
     bootProgress.ready,
     isLocked,
     isCustomizingHud,
@@ -335,6 +366,30 @@ export default function App() {
     controls.gamepadBindings.pause,
     handleEnterView,
   ]);
+
+  const handleEnterCombatFromLobby = useCallback(() => {
+    autoEnterCombatRef.current = true;
+    setIsCustomizingHud(false);
+    setIsLocked(false);
+    setTelemetry(INITIAL_TELEMETRY);
+    setBootProgress(INITIAL_BOOT_PROGRESS);
+    setShowLoadingScreen(true);
+    setLoadingFadingOut(false);
+    setGamePhase('combat');
+  }, []);
+
+  const handleReturnToLobby = useCallback(() => {
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    autoEnterCombatRef.current = false;
+    setIsLocked(false);
+    setIsCustomizingHud(false);
+    setLobbyProgress(INITIAL_LOBBY_PROGRESS);
+    setShowLoadingScreen(true);
+    setLoadingFadingOut(false);
+    setGamePhase('lobby');
+  }, []);
 
   const handleResetPosition = useCallback(() => {
     setResetSignal((n) => n + 1);
@@ -392,7 +447,23 @@ export default function App() {
   }, []);
 
   const isTabletMenuOpen =
-    hasStartedLoading && bootProgress.ready && !isLocked && !telemetry.isDead && !isCustomizingHud;
+    gamePhase === 'combat' &&
+    hasStartedLoading &&
+    bootProgress.ready &&
+    !isLocked &&
+    !telemetry.isDead &&
+    !isCustomizingHud;
+
+  const loadingOverlayProgress: BootLoadProgress =
+    gamePhase === 'lobby'
+      ? {
+          ready: lobbyProgress.ready,
+          hasError: lobbyProgress.hasError,
+          percent: lobbyProgress.percent,
+          stageLabel: lobbyProgress.stageLabel,
+          stages: INITIAL_BOOT_PROGRESS.stages,
+        }
+      : bootProgress;
 
   const stageClassName =
     screenMode === 'square'
@@ -405,7 +476,24 @@ export default function App() {
       className="relative w-screen h-[100dvh] overflow-hidden bg-zinc-950 touch-none flex items-center justify-center"
     >
       <div className={stageClassName}>
-        {hasStartedLoading && (
+        {hasStartedLoading && gamePhase === 'lobby' && (
+          <SafeLobbyScreen
+            optics={optics}
+            controls={controls}
+            screenMode={screenMode}
+            isHiddenByEditor={isCustomizingHud}
+            onChangeOptics={setOptics}
+            onChangeControls={handleChangeControls}
+            onChangeScreenMode={handleChangeScreenMode}
+            onToggleFullscreen={handleToggleFullscreen}
+            onOpenHudCustomizer={() => setIsCustomizingHud(true)}
+            onLobbyProgress={setLobbyProgress}
+            onEnterCombat={handleEnterCombatFromLobby}
+            retryLoadSignal={retryLoadSignal}
+          />
+        )}
+
+        {hasStartedLoading && gamePhase === 'combat' && (
           <BodycamViewport
             optics={optics}
             controls={controls}
@@ -427,18 +515,22 @@ export default function App() {
           />
         )}
 
-        {hasStartedLoading && bootProgress.ready && (isLocked || telemetry.isDead) && !isCustomizingHud && (
-          <BodycamHud
-            telemetry={telemetry}
-            optics={optics}
-            controls={controls}
-            isLocked={isLocked}
-            hudLayout={controls.hudLayout}
-            onRedeploy={handleRedeploy}
-            onSelectTacticalDevice={handleSelectTacticalDevice}
-            reticleRef={reticleRef}
-          />
-        )}
+        {gamePhase === 'combat' &&
+          hasStartedLoading &&
+          bootProgress.ready &&
+          (isLocked || telemetry.isDead) &&
+          !isCustomizingHud && (
+            <BodycamHud
+              telemetry={telemetry}
+              optics={optics}
+              controls={controls}
+              isLocked={isLocked}
+              hudLayout={controls.hudLayout}
+              onRedeploy={handleRedeploy}
+              onSelectTacticalDevice={handleSelectTacticalDevice}
+              reticleRef={reticleRef}
+            />
+          )}
 
         {isTabletMenuOpen && (
           <PauseOpticsOverlay
@@ -457,30 +549,37 @@ export default function App() {
             onOpenHudCustomizer={() => setIsCustomizingHud(true)}
             onEnterView={handleEnterView}
             onResetPosition={handleResetPosition}
+            onReturnToLobby={handleReturnToLobby}
             onRetryModels={() => setRetryLoadSignal((n) => n + 1)}
           />
         )}
       </div>
 
-      {hasStartedLoading && bootProgress.ready && isLocked && optics.touchControls && !telemetry.isDead && !isCustomizingHud && (
-        <MobileControls
-          controllerRef={controllerRef}
-          isAiming={telemetry.isAiming}
-          flashlightOn={telemetry.flashlightOn}
-          tacticalDevice={optics.tacticalDevice}
-          isCrouching={telemetry.isCrouching}
-          isSprinting={telemetry.stance === 'SPRINT'}
-          selectedWeapon={optics.selectedWeapon}
-          screenMode={screenMode}
-          hudLayout={controls.hudLayout}
-          onToggleWeapon={handleToggleWeapon}
-          onToggleTacticalDevice={handleToggleTacticalDevice}
-          onOpenMenu={handleOpenMenu}
-          onToggleFullscreen={handleToggleFullscreen}
-        />
-      )}
+      {gamePhase === 'combat' &&
+        hasStartedLoading &&
+        bootProgress.ready &&
+        isLocked &&
+        optics.touchControls &&
+        !telemetry.isDead &&
+        !isCustomizingHud && (
+          <MobileControls
+            controllerRef={controllerRef}
+            isAiming={telemetry.isAiming}
+            flashlightOn={telemetry.flashlightOn}
+            tacticalDevice={optics.tacticalDevice}
+            isCrouching={telemetry.isCrouching}
+            isSprinting={telemetry.stance === 'SPRINT'}
+            selectedWeapon={optics.selectedWeapon}
+            screenMode={screenMode}
+            hudLayout={controls.hudLayout}
+            onToggleWeapon={handleToggleWeapon}
+            onToggleTacticalDevice={handleToggleTacticalDevice}
+            onOpenMenu={handleOpenMenu}
+            onToggleFullscreen={handleToggleFullscreen}
+          />
+        )}
 
-      {hasStartedLoading && bootProgress.ready && isCustomizingHud && (
+      {hasStartedLoading && activePhaseReady && isCustomizingHud && (
         <HudCustomizerOverlay
           hudLayout={controls.hudLayout}
           showTouchControls={optics.touchControls}
@@ -496,9 +595,10 @@ export default function App() {
 
       {showLoadingScreen && (
         <LoadingScreen
-          progress={bootProgress}
+          progress={loadingOverlayProgress}
           isFadingOut={loadingFadingOut}
           waitingForLandscape={!hasStartedLoading}
+          hideStages={gamePhase === 'lobby'}
           onRequestLandscapeFullscreen={handleRequestLandscapeFullscreen}
           onRetry={() => setRetryLoadSignal((n) => n + 1)}
         />
