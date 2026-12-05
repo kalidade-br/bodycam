@@ -60,9 +60,7 @@ export function HudCustomizerOverlay({
   onChangeHudLayout,
   onClose,
 }: HudCustomizerOverlayProps) {
-  const [selectedId, setSelectedId] = useState<HudElementId>(
-    showTouchControls ? 'touchFire' : 'topLeft'
-  );
+  const [selectedId, setSelectedId] = useState<HudElementId>('touchFire');
 
   const dragState = useRef<{
     id: HudElementId;
@@ -146,67 +144,6 @@ export function HudCustomizerOverlay({
         className="pointer-events-none fixed inset-3 sm:inset-6 border border-dashed border-amber-400/25"
         aria-hidden="true"
       />
-
-      {/* Top Left HUD Preview */}
-      <div
-        onPointerDown={(e) => handleDragStart('topLeft', e)}
-        onPointerMove={(e) => handleDragMove('topLeft', e)}
-        onPointerUp={handleDragEnd}
-        onPointerCancel={handleDragEnd}
-        style={elementStyle(hudLayout.topLeft, 'top left')}
-        className={`fixed top-3 left-3 sm:top-6 sm:left-6 z-30 cursor-grab active:cursor-grabbing bg-black/80 border border-white/15 px-3 py-2 rounded-md font-mono text-white will-change-transform ${highlightClass('topLeft')}`}
-      >
-        <div className="text-[11px] text-amber-400 font-semibold">000° N / 12.4m</div>
-        <div className="text-[10px] text-zinc-400">HOSTILE 12</div>
-      </div>
-
-      {/* Top Right HUD Preview */}
-      <div
-        onPointerDown={(e) => handleDragStart('topRight', e)}
-        onPointerMove={(e) => handleDragMove('topRight', e)}
-        onPointerUp={handleDragEnd}
-        onPointerCancel={handleDragEnd}
-        style={elementStyle(hudLayout.topRight, 'top right')}
-        className={`fixed top-3 right-3 sm:top-6 sm:right-6 z-30 cursor-grab active:cursor-grabbing bg-black/80 border border-white/15 px-3 py-2 rounded-md font-mono text-right text-white will-change-transform ${highlightClass('topRight')}`}
-      >
-        <div className="text-[11px] text-red-400 font-semibold">REC · 00:01:24.0</div>
-        <div className="text-[10px] text-zinc-400">BODYCAM AXON-01</div>
-      </div>
-
-      {/* Desktop Bottom HUD Previews */}
-      {!showTouchControls && (
-        <>
-          <div
-            onPointerDown={(e) => handleDragStart('bottomLeft', e)}
-            onPointerMove={(e) => handleDragMove('bottomLeft', e)}
-            onPointerUp={handleDragEnd}
-            onPointerCancel={handleDragEnd}
-            style={elementStyle(hudLayout.bottomLeft, 'bottom left')}
-            className={`fixed bottom-3 left-3 sm:bottom-6 sm:left-6 z-30 cursor-grab active:cursor-grabbing bg-black/80 border border-white/15 px-3.5 py-2.5 rounded-md min-w-[230px] font-mono will-change-transform ${highlightClass('bottomLeft')}`}
-          >
-            <div className="flex justify-between text-xs font-semibold">
-              <span className="text-emerald-300">VITALS 100%</span>
-              <span className="text-amber-400">TACTICAL</span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full bg-white/15 rounded-xs overflow-hidden">
-              <div className="h-full w-4/5 bg-emerald-400" />
-            </div>
-            <div className="mt-1.5 text-[10px] text-zinc-400">LEAN CENTER · LIGHT OFF</div>
-          </div>
-
-          <div
-            onPointerDown={(e) => handleDragStart('bottomRight', e)}
-            onPointerMove={(e) => handleDragMove('bottomRight', e)}
-            onPointerUp={handleDragEnd}
-            onPointerCancel={handleDragEnd}
-            style={elementStyle(hudLayout.bottomRight, 'bottom right')}
-            className={`fixed bottom-3 right-3 sm:bottom-6 sm:right-6 z-30 cursor-grab active:cursor-grabbing bg-black/80 border border-white/15 px-3.5 py-2.5 rounded-md min-w-[210px] text-right font-mono will-change-transform ${highlightClass('bottomRight')}`}
-          >
-            <div className="text-sm font-bold text-white">30 / 30</div>
-            <div className="text-[10px] text-zinc-400">5.45×39 AUTO · HIP READY</div>
-          </div>
-        </>
-      )}
 
       {/* Touch Controls Previews (when Touch Controls enabled or toggled in editor) */}
       {showTouchControls && (
@@ -346,7 +283,9 @@ export function HudCustomizerOverlay({
             <div>
               <h2 className="text-sm font-semibold text-white">Editor de HUD</h2>
               <p className="text-[11px] text-zinc-400">
-                Arraste qualquer botão ou painel na tela para mover
+                {showTouchControls
+                  ? 'Arraste os botões de jogo na tela para mover'
+                  : 'Ative "Botões Touch: On" para editar os controles na tela'}
               </p>
             </div>
           </div>
@@ -375,7 +314,7 @@ export function HudCustomizerOverlay({
           {/* Size Slider */}
           <label className="block">
             <div className="flex justify-between text-xs mb-1.5">
-              <span className="text-zinc-300">Tamanho do Botão / Painel</span>
+              <span className="text-zinc-300">Tamanho do Botão</span>
               <span className="font-mono tabular-nums text-amber-300">
                 {Math.round(selectedTransform.scale * 100)}%
               </span>

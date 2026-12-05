@@ -22,7 +22,6 @@ import {
   type OpticsConfig,
   type ScreenDisplayMode,
   type TabletScreenProjection,
-  type TacticalDeviceMode,
   type TelemetryState,
 } from './types/bodycam';
 
@@ -419,10 +418,6 @@ export default function App() {
     }));
   }, []);
 
-  const handleSelectTacticalDevice = useCallback((mode: TacticalDeviceMode) => {
-    setOptics((prev) => (prev.tacticalDevice === mode ? prev : { ...prev, tacticalDevice: mode }));
-  }, []);
-
   const handleTabletProjectionFrame = useCallback((proj: TabletScreenProjection | null) => {
     lastTabletProjectionRef.current = proj;
     tabletProjectionHandlerRef.current?.(proj);
@@ -523,11 +518,8 @@ export default function App() {
             <BodycamHud
               telemetry={telemetry}
               optics={optics}
-              controls={controls}
               isLocked={isLocked}
-              hudLayout={controls.hudLayout}
               onRedeploy={handleRedeploy}
-              onSelectTacticalDevice={handleSelectTacticalDevice}
               reticleRef={reticleRef}
             />
           )}

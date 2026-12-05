@@ -266,13 +266,13 @@ export function SafeLobbyScreen({
   };
 
   const avgHudScale =
-    (controls.hudLayout.topLeft.scale +
-      controls.hudLayout.topRight.scale +
+    (controls.hudLayout.touchTopBar.scale +
+      controls.hudLayout.touchJoystick.scale +
       controls.hudLayout.touchFire.scale) /
     3;
   const avgHudOpacity =
-    (controls.hudLayout.topLeft.opacity +
-      controls.hudLayout.topRight.opacity +
+    (controls.hudLayout.touchTopBar.opacity +
+      controls.hudLayout.touchJoystick.opacity +
       controls.hudLayout.touchFire.opacity) /
     3;
 

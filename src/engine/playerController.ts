@@ -273,6 +273,11 @@ export function createPlayerController(
   const rigFlashPos = new Vector3();
   const rigFlashDir = new Vector3(0, 0, 1);
   const smoothFlashDir = new Vector3(0, 0, 1);
+  const _pcLocalFlashDir = new Vector3();
+  const _pcLookDir = new Vector3();
+  const _pcFloorCollQuery: ColliderBox[] = [];
+  const _pcMoveCollQuery: ColliderBox[] = [];
+  const _pcLeanCollQuery: ColliderBox[] = [];
 
   let isDragging = false;
   let virtualFireHeld = false;
@@ -529,8 +534,15 @@ export function createPlayerController(
     let floorY = world.getGroundHeight(x, z);
     let ceilingY = 999;
 
-    for (const box of world.colliders) {
-      if (box.disabled) continue;
+    world.queryCollidersInAABB(
+      x - PLAYER_RADIUS,
+      x + PLAYER_RADIUS,
+      z - PLAYER_RADIUS,
+      z + PLAYER_RADIUS,
+      _pcFloorCollQuery
+    );
+    for (let i = 0; i < _pcFloorCollQuery.length; i++) {
+      const box = _pcFloorCollQuery[i];
       if (!overlapsXZ(x, z, PLAYER_RADIUS, box)) continue;
       if (box.maxY <= feetY + 0.42 && box.maxY > floorY) {
         floorY = box.maxY;
@@ -563,8 +575,15 @@ export function createPlayerController(
     }
 
     // Resolve X axis box colliders
-    for (const box of world.colliders) {
-      if (box.disabled) continue;
+    world.queryCollidersInAABB(
+      Math.min(pos.x, rx) - PLAYER_RADIUS,
+      Math.max(pos.x, rx) + PLAYER_RADIUS,
+      pos.z - PLAYER_RADIUS,
+      pos.z + PLAYER_RADIUS,
+      _pcMoveCollQuery
+    );
+    for (let i = 0; i < _pcMoveCollQuery.length; i++) {
+      const box = _pcMoveCollQuery[i];
       if (feetY + 0.35 >= box.maxY || feetY + height <= box.minY) continue;
       if (
         rx + PLAYER_RADIUS > box.minX &&
@@ -599,8 +618,15 @@ export function createPlayerController(
     }
 
     // Resolve Z axis box colliders
-    for (const box of world.colliders) {
-      if (box.disabled) continue;
+    world.queryCollidersInAABB(
+      rx - PLAYER_RADIUS,
+      rx + PLAYER_RADIUS,
+      Math.min(pos.z, rz) - PLAYER_RADIUS,
+      Math.max(pos.z, rz) + PLAYER_RADIUS,
+      _pcMoveCollQuery
+    );
+    for (let i = 0; i < _pcMoveCollQuery.length; i++) {
+      const box = _pcMoveCollQuery[i];
       if (feetY + 0.35 >= box.maxY || feetY + height <= box.minY) continue;
       if (
         rx + PLAYER_RADIUS > box.minX &&
@@ -1374,8 +1400,9 @@ export function createPlayerController(
         const collidesAt = (latDist: number, fwdDist: number) => {
           const testX = pos.x + leanRightX * latDist + leanFwdX * fwdDist;
           const testZ = pos.z + leanRightZ * latDist + leanFwdZ * fwdDist;
-          for (const box of world.colliders) {
-            if (box.disabled) continue;
+          world.queryCollidersInAABB(testX - 0.24, testX + 0.24, testZ - 0.24, testZ + 0.24, _pcLeanCollQuery);
+          for (let i = 0; i < _pcLeanCollQuery.length; i++) {
+            const box = _pcLeanCollQuery[i];
             if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
             if (overlapsXZ(testX, testZ, 0.24, box)) return true;
           }
@@ -1822,17 +1849,17 @@ export function createPlayerController(
       } else {
         const camMat = camera.getWorldMatrix();
         const flCosP = Math.cos(smoothFreePitch);
-        const localFlashDir = new Vector3(
+        _pcLocalFlashDir.set(
           flCosP * Math.sin(smoothFreeYaw),
           -Math.sin(smoothFreePitch),
           flCosP * Math.cos(smoothFreeYaw)
         );
-        const lookDir = Vector3.TransformNormal(localFlashDir, camMat).normalize();
-        smoothFlashDir.copyFrom(lookDir);
+        Vector3.TransformNormalToRef(_pcLocalFlashDir, camMat, _pcLookDir).normalize();
+        smoothFlashDir.copyFrom(_pcLookDir);
         flashlight.position.set(
-          camX + lookDir.x * 0.65,
-          camY - 0.14 + lookDir.y * 0.65,
-          camZ + lookDir.z * 0.65
+          camX + _pcLookDir.x * 0.65,
+          camY - 0.14 + _pcLookDir.y * 0.65,
+          camZ + _pcLookDir.z * 0.65
         );
         flashlight.direction.copyFrom(smoothFlashDir);
       }

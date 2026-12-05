@@ -140,7 +140,15 @@ export function BodycamViewport({
       computeHardwareScalingLevel(opticsRef.current.resolutionPreset, canvas)
     );
 
-    const scene = new Scene(engine);
+    const scene = new Scene(engine, {
+      useGeometryUniqueIdsMap: true,
+      useMaterialMeshMap: true,
+      useClonedMeshMap: true,
+    });
+    scene.collisionsEnabled = false;
+    scene.physicsEnabled = false;
+    scene.skipPointerMovePicking = true;
+    scene.constantlyUpdateMeshUnderPointer = false;
     const instrumentation = new SceneInstrumentation(scene);
     instrumentation.captureFrameTime = false;
     instrumentation.captureRenderTime = false;
@@ -406,6 +414,11 @@ export function BodycamViewport({
     document.addEventListener('pointerlockchange', onPointerLockChange);
     window.addEventListener('resize', onResize);
 
+    const tabletBounds: [number, number, number, number] = [0, 0, 0, 0];
+    let wasTabletProjVisible = false;
+    let lastReticleLeft = '';
+    let lastReticleTop = '';
+
     engine.runRenderLoop(() => {
       const nowMs = performance.now();
       const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTimeMs) / 1000));
@@ -440,13 +453,21 @@ export function BodycamViewport({
       const menuBlurAmount = soldiers.getMenuBlurAmount();
       const tabletProj = soldiers.getTabletProjection();
       const laserGlare = soldiers.getLaserGlareState();
-      let tabletBounds: [number, number, number, number] = [0, 0, 0, 0];
+      const isTabletProjVisible = Boolean(tabletProj && tabletProj.visible);
       if (tabletProj && tabletProj.visible) {
         const minU = Math.min(tabletProj.tl.x, tabletProj.tr.x, tabletProj.bl.x, tabletProj.br.x);
         const maxU = Math.max(tabletProj.tl.x, tabletProj.tr.x, tabletProj.bl.x, tabletProj.br.x);
         const minY = Math.min(tabletProj.tl.y, tabletProj.tr.y, tabletProj.bl.y, tabletProj.br.y);
         const maxY = Math.max(tabletProj.tl.y, tabletProj.tr.y, tabletProj.bl.y, tabletProj.br.y);
-        tabletBounds = [minU - 0.04, 1 - maxY - 0.04, maxU + 0.04, 1 - minY + 0.04];
+        tabletBounds[0] = minU - 0.04;
+        tabletBounds[1] = 1 - maxY - 0.04;
+        tabletBounds[2] = maxU + 0.04;
+        tabletBounds[3] = 1 - minY + 0.04;
+      } else {
+        tabletBounds[0] = 0;
+        tabletBounds[1] = 0;
+        tabletBounds[2] = 0;
+        tabletBounds[3] = 0;
       }
 
       postProcess.update(
@@ -461,7 +482,10 @@ export function BodycamViewport({
         laserGlare
       );
 
-      onTabletProjectionFrameRef.current?.(tabletProj);
+      if (isTabletProjVisible || wasTabletProjVisible) {
+        onTabletProjectionFrameRef.current?.(tabletProj);
+        wasTabletProjVisible = isTabletProjVisible;
+      }
 
       if (reticleRef.current && currentOptics.showReticle && !bodyState.isAiming && !bodyState.isDead) {
         const w = Math.max(1, engine.getRenderWidth());
@@ -476,8 +500,16 @@ export function BodycamViewport({
         const ndcY = dy / dz / tanHalfFov;
         const u = Math.max(0.1, Math.min(0.9, 0.5 + 0.5 * ndcX));
         const v = Math.max(0.1, Math.min(0.9, 0.5 - 0.5 * ndcY));
-        reticleRef.current.style.left = `${(u * 100).toFixed(2)}%`;
-        reticleRef.current.style.top = `${(v * 100).toFixed(2)}%`;
+        const nextLeft = `${(u * 100).toFixed(2)}%`;
+        const nextTop = `${(v * 100).toFixed(2)}%`;
+        if (nextLeft !== lastReticleLeft) {
+          lastReticleLeft = nextLeft;
+          reticleRef.current.style.left = nextLeft;
+        }
+        if (nextTop !== lastReticleTop) {
+          lastReticleTop = nextTop;
+          reticleRef.current.style.top = nextTop;
+        }
       }
 
       scene.render();

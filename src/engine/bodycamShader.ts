@@ -567,6 +567,7 @@ export function createBodycamPostProcess(
   let activeUseDepth = shouldUseDepth(initialConfig.graphicsQuality);
   if (depthRenderer) {
     depthRenderer.useOnlyInActiveCamera = true;
+    depthRenderer.forceDepthWriteTransparentMeshes = false;
     depthRenderer.enabled = activeUseDepth;
     depthRenderer.getDepthMap().refreshRate = 1;
   }

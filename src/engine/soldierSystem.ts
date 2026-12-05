@@ -56,7 +56,7 @@ import {
   type WeaponId,
 } from '../types/bodycam';
 import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './playerController';
-import type { DebrisFloorSample, DebrisHit, DebrisSurfaceKind, TreeCrashEvent, TrenchWorld } from './trenchWorld';
+import type { ColliderBox, DebrisFloorSample, DebrisHit, DebrisSurfaceKind, TreeCrashEvent, TrenchWorld } from './trenchWorld';
 
 const IS_MOBILE = detectTouchDevice();
 
@@ -544,9 +544,15 @@ interface NpcSoldier {
   tunnelClonedMats: Array<{ mat: PBRMaterial; origEnv: number }>;
 }
 
+interface InstancedMeshPool {
+  acquire: () => InstancedMesh;
+  release: (inst: InstancedMesh) => void;
+  disposeAll: () => void;
+}
+
 interface ActiveTracer {
-  mesh: AbstractMesh;
-  trail: AbstractMesh;
+  mesh: InstancedMesh;
+  trail: InstancedMesh;
   start: Vector3;
   dir: Vector3;
   dist: number;
@@ -557,11 +563,12 @@ interface ActiveTracer {
 }
 
 interface ActiveBurstParticle {
-  mesh: AbstractMesh;
+  mesh: InstancedMesh;
+  pool: InstancedMeshPool;
   vel: Vector3;
   angVel?: Vector3;
   gravityScale?: number;
-  mode?: 'fade' | 'smoke' | 'shell' | 'spark';
+  mode?: 'fade' | 'shell' | 'spark';
 }
 
 interface ActiveBurst {
@@ -966,6 +973,30 @@ const _cnfVecB = new Vector3();
 const _wepNormal = new Vector3();
 const _wepSlopeQ = new Quaternion();
 const _wepLocalQ = new Quaternion();
+
+const _npcHandCollQuery: ColliderBox[] = [];
+const _npcFloorCollQuery: ColliderBox[] = [];
+const _npcMoveCollQuery: ColliderBox[] = [];
+const _npcConformCollQuery: ColliderBox[] = [];
+const _npcDeadCollQuery: ColliderBox[] = [];
+
+const _vfxTmp = new Vector3();
+const _vfxDirTmp = new Vector3();
+const _trDelta = new Vector3();
+const _trRot = new Quaternion();
+const _flashRotBase = new Quaternion();
+const _flashRotRoll = new Quaternion();
+const _flashOffset = new Vector3();
+const _treeEvtOrigin = new Vector3();
+const _treeEvtPt = new Vector3();
+const _fireEjectLocal = new Vector3();
+const _fireMuzzleWorld = new Vector3();
+const _fireWFwd = new Vector3();
+const _fireEjectWorld = new Vector3();
+const _fireWRight = new Vector3();
+const _fireWUp = new Vector3();
+const _eyeCamFwd = new Vector3();
+const _eyeViewProj = new Matrix();
 
 /**
  * Exact Babylon LH world-direction bone alignment + twist around bone axis.
@@ -5784,9 +5815,18 @@ function buildBalaclavaFromHeadMesh(
   mesh.setIndices(keptIndices);
 
   mesh.parent = headMesh.parent;
-  mesh.skeleton = headMesh.skeleton;
-  mesh.numBoneInfluencers = headMesh.numBoneInfluencers;
+  mesh.position.copyFrom(headMesh.position);
+  if (headMesh.rotationQuaternion) {
+    mesh.rotationQuaternion = headMesh.rotationQuaternion.clone();
+  } else {
+    mesh.rotation.copyFrom(headMesh.rotation);
+  }
+  mesh.scaling.copyFrom(headMesh.scaling);
+  mesh.skeleton = skeleton;
+  mesh.numBoneInfluencers = headMesh.numBoneInfluencers || 4;
   mesh.alwaysSelectAsActiveMesh = true;
+  mesh.isVisible = true;
+  mesh.setEnabled(true);
   mesh.isPickable = false;
   mesh.receiveShadows = true;
   mesh.material = mat;
@@ -6190,6 +6230,7 @@ function createSoldierInstance(
       dispose: builtLeftFlash.dispose,
     };
   }
+
 
   return {
     root,
@@ -7142,11 +7183,11 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld, elapsedSec: n
   const seed = npc.deadSeed;
 
   const pushHandOutOfWalls = (pos: Vector3) => {
-    for (let bi = 0; bi < world.colliders.length; bi++) {
-      const box = world.colliders[bi];
-      if (box.disabled) continue;
+    const pad = 0.06;
+    world.queryCollidersInAABB(pos.x - pad, pos.x + pad, pos.z - pad, pos.z + pad, _npcHandCollQuery);
+    for (let bi = 0; bi < _npcHandCollQuery.length; bi++) {
+      const box = _npcHandCollQuery[bi];
       if (pos.y >= box.maxY + 0.05 || pos.y + 0.16 <= box.minY) continue;
-      const pad = 0.06;
       if (
         pos.x + pad > box.minX &&
         pos.x - pad < box.maxX &&
@@ -7658,9 +7699,9 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld, elapsedSec: n
 
 function getNpcFloorY(world: TrenchWorld, x: number, z: number, feetY: number, radius = 0.28): number {
   let floorY = world.getGroundHeight(x, z);
-  for (let i = 0; i < world.colliders.length; i++) {
-    const box = world.colliders[i];
-    if (box.disabled) continue;
+  world.queryCollidersInAABB(x - radius, x + radius, z - radius, z + radius, _npcFloorCollQuery);
+  for (let i = 0; i < _npcFloorCollQuery.length; i++) {
+    const box = _npcFloorCollQuery[i];
     if (
       x + radius > box.minX &&
       x - radius < box.maxX &&
@@ -7772,9 +7813,15 @@ function resolveNpcWorldCollision(
     }
   }
 
-  for (let bi = 0; bi < world.colliders.length; bi++) {
-    const box = world.colliders[bi];
-    if (box.disabled) continue;
+  world.queryCollidersInAABB(
+    Math.min(curX, rx) - radius,
+    Math.max(curX, rx) + radius,
+    Math.min(curZ, rz) - radius,
+    Math.max(curZ, rz) + radius,
+    _npcMoveCollQuery
+  );
+  for (let bi = 0; bi < _npcMoveCollQuery.length; bi++) {
+    const box = _npcMoveCollQuery[bi];
     if (feetY + 0.34 >= box.maxY || feetY + bodyHeight <= box.minY) continue;
     if (
       rx + radius > box.minX &&
@@ -7924,8 +7971,15 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
     const prevZ = npc.z;
     if (isWallSlump) {
       const probeRad = 0.17;
-      for (const box of world.colliders) {
-        if (box.disabled) continue;
+      world.queryCollidersInAABB(
+        npc.x - probeRad,
+        npc.x + probeRad,
+        npc.z - probeRad,
+        npc.z + probeRad,
+        _npcConformCollQuery
+      );
+      for (let ci = 0; ci < _npcConformCollQuery.length; ci++) {
+        const box = _npcConformCollQuery[ci];
         if (npc.y + 0.08 >= box.maxY || npc.y + 1.25 <= box.minY) continue;
         if (
           npc.x + probeRad > box.minX &&
@@ -7958,8 +8012,9 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
             npc.z = nz;
           }
         }
-        for (const box of world.colliders) {
-          if (box.disabled) continue;
+        world.queryCollidersInAABB(bp.x - 0.06, bp.x + 0.06, bp.z - 0.06, bp.z + 0.06, _npcConformCollQuery);
+        for (let ci = 0; ci < _npcConformCollQuery.length; ci++) {
+          const box = _npcConformCollQuery[ci];
           if (bp.y >= box.maxY || bp.y + 0.18 <= box.minY) continue;
           if (bp.x > box.minX - 0.06 && bp.x < box.maxX + 0.06 && bp.z > box.minZ - 0.06 && bp.z < box.maxZ + 0.06) {
             const nx = npc.x + npc.wallNormalX * 0.014;
@@ -7991,8 +8046,15 @@ function conformNpcToTerrainAndWalls(npc: NpcSoldier, world: TrenchWorld): void 
         const isCoreBone = bi <= 2;
         if (isCoreBone) {
           const probeRad = 0.16;
-          for (const box of world.colliders) {
-            if (box.disabled) continue;
+          world.queryCollidersInAABB(
+            wp.x - probeRad,
+            wp.x + probeRad,
+            wp.z - probeRad,
+            wp.z + probeRad,
+            _npcConformCollQuery
+          );
+          for (let ci = 0; ci < _npcConformCollQuery.length; ci++) {
+            const box = _npcConformCollQuery[ci];
             if (wp.y + 0.04 >= box.maxY || wp.y + 0.24 <= box.minY) continue;
             if (
               wp.x + probeRad > box.minX &&
@@ -8425,7 +8487,7 @@ export function createSoldierSystem(
   let sniperBoltShellEjected = false;
   let sniperBoltRackPlayed = false;
   let sniperScopeBlend = 0;
-  let latestSniperScopeState: SniperScopeState = {
+  const latestSniperScopeState: SniperScopeState = {
     active: false,
     blend: 0,
     shadowOffsetX: 0,
@@ -8434,6 +8496,9 @@ export function createSoldierSystem(
     dotOffsetY: 0,
     cantDeg: 0,
   };
+  const cachedLaserGlareState: LaserGlareState = { u: 0.5, v: 0.5, intensity: 0 };
+  const cachedBlurBoxes: FaceBlurBox[] = [];
+  const cachedAgonyVoices: NpcAgonyBreathVoiceInput[] = [];
   let prevWantsFire = false;
   let continuousMagShots = 0;
   let lastPlayerShotElapsed = -999;
@@ -8618,47 +8683,47 @@ export function createSoldierSystem(
   bloodPoolMat.roughness = 0.09;
   bloodPoolMat.metallic = 0.04;
   bloodPoolMat.backFaceCulling = false;
-  bloodPoolMat.maxSimultaneousLights = 10;
+  bloodPoolMat.maxSimultaneousLights = 6;
 
   const woundHoleMat = new PBRMaterial('woundHoleMat', scene);
   woundHoleMat.albedoColor = new Color3(0.09, 0.004, 0.004);
   woundHoleMat.emissiveColor = new Color3(0.025, 0.001, 0.001);
   woundHoleMat.roughness = 0.16;
-  woundHoleMat.maxSimultaneousLights = 10;
+  woundHoleMat.maxSimultaneousLights = 4;
 
   const goreChunkMat = new PBRMaterial('goreChunkMat', scene);
   goreChunkMat.albedoColor = new Color3(0.28, 0.018, 0.018);
   goreChunkMat.roughness = 0.22;
   goreChunkMat.metallic = 0.02;
-  goreChunkMat.maxSimultaneousLights = 10;
+  goreChunkMat.maxSimultaneousLights = 4;
 
   const goreBoneMat = new PBRMaterial('goreBoneMat', scene);
   goreBoneMat.albedoColor = new Color3(0.76, 0.71, 0.62);
   goreBoneMat.roughness = 0.50;
   goreBoneMat.metallic = 0.02;
-  goreBoneMat.maxSimultaneousLights = 10;
+  goreBoneMat.maxSimultaneousLights = 4;
 
   const goreBrainMat = new PBRMaterial('goreBrainMat', scene);
   goreBrainMat.albedoColor = new Color3(0.46, 0.12, 0.13);
   goreBrainMat.roughness = 0.18;
   goreBrainMat.metallic = 0.03;
-  goreBrainMat.maxSimultaneousLights = 10;
+  goreBrainMat.maxSimultaneousLights = 4;
 
   const goreSleeveMat = new PBRMaterial('goreSleeveMat', scene);
   goreSleeveMat.albedoColor = new Color3(0.15, 0.16, 0.13);
   goreSleeveMat.roughness = 0.88;
   goreSleeveMat.metallic = 0.04;
-  goreSleeveMat.maxSimultaneousLights = 10;
+  goreSleeveMat.maxSimultaneousLights = 4;
 
   const goreGloveMat = new PBRMaterial('goreGloveMat', scene);
   goreGloveMat.albedoColor = new Color3(0.05, 0.05, 0.05);
   goreGloveMat.roughness = 0.68;
-  goreGloveMat.maxSimultaneousLights = 10;
+  goreGloveMat.maxSimultaneousLights = 4;
 
   const goreBootMat = new PBRMaterial('goreBootMat', scene);
   goreBootMat.albedoColor = new Color3(0.08, 0.06, 0.05);
   goreBootMat.roughness = 0.72;
-  goreBootMat.maxSimultaneousLights = 10;
+  goreBootMat.maxSimultaneousLights = 4;
 
   const dustMat = new StandardMaterial('dustImpactMat', scene);
   dustMat.emissiveColor = new Color3(0.42, 0.36, 0.28);
@@ -8674,12 +8739,7 @@ export function createSoldierSystem(
   brassMat.roughness = 0.26;
   brassMat.emissiveColor = new Color3(0.032, 0.022, 0.006);
   brassMat.directIntensity = 1.35;
-  brassMat.maxSimultaneousLights = 10;
-
-  const smokeMat = new StandardMaterial('gunSmokeMat', scene);
-  smokeMat.diffuseColor = new Color3(0.56, 0.55, 0.52);
-  smokeMat.emissiveColor = new Color3(0.14, 0.14, 0.14);
-  smokeMat.alpha = 0.24;
+  brassMat.maxSimultaneousLights = 6;
 
   // Reusable master VFX meshes (instanced at runtime -> zero GPU buffer allocations during firefights)
   const tracerMaster = MeshBuilder.CreateBox('tracerMaster', { width: 0.022, height: 0.022, depth: 1.0 }, scene);
@@ -8816,11 +8876,6 @@ export function createSoldierSystem(
   const akShellMaster = buildCasingMaster(true);
   const glockShellMaster = buildCasingMaster(false);
 
-  const smokeMaster = MeshBuilder.CreateSphere('gunSmokeMaster', { diameter: 0.085, segments: 4 }, scene);
-  smokeMaster.material = smokeMat;
-  smokeMaster.isPickable = false;
-  smokeMaster.isVisible = false;
-
   const sparkMat = new StandardMaterial('helmetSparkMat', scene);
   sparkMat.emissiveColor = new Color3(1.0, 0.72, 0.22);
   sparkMat.disableLighting = true;
@@ -8829,6 +8884,53 @@ export function createSoldierSystem(
   sparkMaster.material = sparkMat;
   sparkMaster.isPickable = false;
   sparkMaster.isVisible = false;
+
+  const createVfxPool = (master: Mesh, prefix: string, maxKeep = 80): InstancedMeshPool => {
+    const free: InstancedMesh[] = [];
+    return {
+      acquire(): InstancedMesh {
+        while (free.length > 0) {
+          const inst = free.pop()!;
+          if (!inst.isDisposed()) {
+            inst.setEnabled(true);
+            inst.isVisible = true;
+            inst.scaling.set(1, 1, 1);
+            inst.rotation.set(0, 0, 0);
+            if (inst.rotationQuaternion) inst.rotationQuaternion.set(0, 0, 0, 1);
+            return inst;
+          }
+        }
+        const created = master.createInstance(`${prefix}_${vfxSeq++}`);
+        created.isPickable = false;
+        return created;
+      },
+      release(inst: InstancedMesh) {
+        if (inst.isDisposed()) return;
+        inst.isVisible = false;
+        inst.setEnabled(false);
+        if (free.length < maxKeep) {
+          free.push(inst);
+        } else {
+          inst.dispose();
+        }
+      },
+      disposeAll() {
+        for (let i = 0; i < free.length; i++) {
+          if (!free[i].isDisposed()) free[i].dispose();
+        }
+        free.length = 0;
+      },
+    };
+  };
+
+  const tracerPool = createVfxPool(tracerMaster, 'tr', 48);
+  const tracerTrailPool = createVfxPool(tracerTrailMaster, 'trt', 48);
+  const bloodPuffPool = createVfxPool(bloodPuffMaster, 'impB', 96);
+  const dustPuffPool = createVfxPool(dustPuffMaster, 'impD', 96);
+  const bloodDropPool = createVfxPool(bloodDropMaster, 'bd', 64);
+  const flashCorePool = createVfxPool(flashCoreMaster, 'mfc', 24);
+  const flashJetPool = createVfxPool(flashJetMaster, 'mfj', 48);
+  const sparkPool = createVfxPool(sparkMaster, 'hsp', 48);
 
   const npcFlashLensTex = new DynamicTexture('npcFlashLensTex', { width: 128, height: 128 }, scene, true);
   npcFlashLensTex.hasAlpha = true;
@@ -8858,10 +8960,17 @@ export function createSoldierSystem(
     tracerMat.freeze();
     tracerTrailMat.freeze();
     bloodMat.freeze();
+    bloodPoolMat.freeze();
+    woundHoleMat.freeze();
+    goreChunkMat.freeze();
+    goreBoneMat.freeze();
+    goreBrainMat.freeze();
+    goreSleeveMat.freeze();
+    goreGloveMat.freeze();
+    goreBootMat.freeze();
     dustMat.freeze();
     muzzleFlashMat.freeze();
     brassMat.freeze();
-    smokeMat.freeze();
     sparkMat.freeze();
     npcFlashLensMat.freeze();
   });
@@ -9055,7 +9164,7 @@ export function createSoldierSystem(
     mat.roughness = roughness;
     mat.metallic = metallic;
     mat.backFaceCulling = false;
-    mat.maxSimultaneousLights = performanceMode ? 3 : 10;
+    mat.maxSimultaneousLights = performanceMode ? 3 : 4;
     return mat;
   };
 
@@ -9253,37 +9362,54 @@ export function createSoldierSystem(
   rawSplinterMat.albedoColor = new Color3(0.76, 0.58, 0.34);
   rawSplinterMat.roughness = 0.80;
   rawSplinterMat.metallic = 0.01;
-  rawSplinterMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawSplinterMat.maxSimultaneousLights = performanceMode ? 3 : 4;
 
   const rawBarkFlakeMat = new PBRMaterial('rawBarkFlakeMat', scene);
   rawBarkFlakeMat.albedoColor = new Color3(0.22, 0.19, 0.17);
   rawBarkFlakeMat.roughness = 0.92;
   rawBarkFlakeMat.metallic = 0.01;
-  rawBarkFlakeMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawBarkFlakeMat.maxSimultaneousLights = performanceMode ? 3 : 4;
 
   const rawConcreteChunkMat = new PBRMaterial('rawConcreteChunkMat', scene);
   rawConcreteChunkMat.albedoColor = new Color3(0.56, 0.54, 0.50);
   rawConcreteChunkMat.roughness = 0.91;
   rawConcreteChunkMat.metallic = 0.02;
-  rawConcreteChunkMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawConcreteChunkMat.maxSimultaneousLights = performanceMode ? 3 : 4;
 
   const rawBrickChipMat = new PBRMaterial('rawBrickChipMat', scene);
   rawBrickChipMat.albedoColor = new Color3(0.36, 0.34, 0.31);
   rawBrickChipMat.roughness = 0.90;
   rawBrickChipMat.metallic = 0.02;
-  rawBrickChipMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawBrickChipMat.maxSimultaneousLights = performanceMode ? 3 : 4;
 
   const rawDirtClodMat = new PBRMaterial('rawDirtClodMat', scene);
   rawDirtClodMat.albedoColor = new Color3(0.30, 0.23, 0.16);
   rawDirtClodMat.roughness = 0.95;
   rawDirtClodMat.metallic = 0.01;
-  rawDirtClodMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawDirtClodMat.maxSimultaneousLights = performanceMode ? 3 : 4;
 
   const rawRebarMat = new PBRMaterial('rawRebarMat', scene);
   rawRebarMat.albedoColor = new Color3(0.54, 0.50, 0.47);
   rawRebarMat.roughness = 0.42;
   rawRebarMat.metallic = 0.78;
-  rawRebarMat.maxSimultaneousLights = performanceMode ? 3 : 10;
+  rawRebarMat.maxSimultaneousLights = performanceMode ? 3 : 4;
+
+  scene.executeWhenReady(() => {
+    if (disposed) return;
+    treeWoundMat.freeze();
+    woodHoleMat.freeze();
+    concreteSpallMat.freeze();
+    brickSpallMat.freeze();
+    metalPunctureMat.freeze();
+    mudCraterMat.freeze();
+    sandbagTearMat.freeze();
+    rawSplinterMat.freeze();
+    rawBarkFlakeMat.freeze();
+    rawConcreteChunkMat.freeze();
+    rawBrickChipMat.freeze();
+    rawDirtClodMat.freeze();
+    rawRebarMat.freeze();
+  });
 
   const concreteRebarMaster = MeshBuilder.CreateCylinder(
     'concreteRebarMaster',
@@ -10260,17 +10386,19 @@ export function createSoldierSystem(
 
     const particles: ActiveBurstParticle[] = [];
     for (let k = 0; k < 14; k++) {
-      const sp = sparkMaster.createInstance(`hsp_${vfxSeq++}`);
-      sp.isPickable = false;
+      const sp = sparkPool.acquire();
       sp.position.copyFrom(pos);
       const spd = 4.6 + Math.random() * 4.8;
       const rx = -shotDir.x * 0.55 + (Math.random() - 0.5) * 1.75;
       const ry = 0.35 + Math.random() * 1.15;
       const rz = -shotDir.z * 0.55 + (Math.random() - 0.5) * 1.75;
       const vel = new Vector3(rx, ry, rz).normalize().scale(spd);
-      sp.rotationQuaternion = Quaternion.FromLookDirectionLH(vel.clone().normalize(), Vector3.Up());
+      _vfxDirTmp.copyFrom(vel).normalize();
+      if (!sp.rotationQuaternion) sp.rotationQuaternion = new Quaternion();
+      Quaternion.FromLookDirectionLHToRef(_vfxDirTmp, _UNIT_UP, sp.rotationQuaternion);
       particles.push({
         mesh: sp,
+        pool: sparkPool,
         vel,
         gravityScale: 0.72,
         mode: 'spark',
@@ -10336,7 +10464,7 @@ export function createSoldierSystem(
     while (activeBursts.length >= maxBursts) {
       const oldest = activeBursts.shift();
       if (oldest) {
-        for (const p of oldest.particles) p.mesh.dispose();
+        for (const p of oldest.particles) p.pool.release(p.mesh);
       }
     }
     activeBursts.push(burst);
@@ -10347,25 +10475,29 @@ export function createSoldierSystem(
     muzzleLight.intensity = intensity;
     muzzleLightTimer = 0.044;
 
-    const core = flashCoreMaster.createInstance(`mfc_${vfxSeq++}`);
+    const core = flashCorePool.acquire();
     core.position.copyFrom(pos);
-    core.isPickable = false;
     const sc = 0.85 + Math.random() * 0.45;
     core.scaling.setAll(sc);
 
     const particles: ActiveBurstParticle[] = [
-      { mesh: core, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' },
+      { mesh: core, pool: flashCorePool, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' },
     ];
 
     if (fwdDir) {
+      Quaternion.FromLookDirectionLHToRef(fwdDir, _UNIT_UP, _flashRotBase);
+      fwdDir.scaleToRef(0.05, _flashOffset);
       for (let j = 0; j < 2; j++) {
-        const jet = flashJetMaster.createInstance(`mfj_${vfxSeq++}`);
-        jet.position.copyFrom(pos.add(fwdDir.scale(0.05)));
-        jet.isPickable = false;
-        jet.rotationQuaternion = Quaternion.FromLookDirectionLH(fwdDir, Vector3.Up()).multiply(
-          Quaternion.RotationAxis(Vector3.Forward(), j * (Math.PI * 0.5) + Math.random() * 0.6)
+        const jet = flashJetPool.acquire();
+        pos.addToRef(_flashOffset, jet.position);
+        if (!jet.rotationQuaternion) jet.rotationQuaternion = new Quaternion();
+        Quaternion.RotationAxisToRef(
+          Vector3.Forward(),
+          j * (Math.PI * 0.5) + Math.random() * 0.6,
+          _flashRotRoll
         );
-        particles.push({ mesh: jet, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' });
+        _flashRotBase.multiplyToRef(_flashRotRoll, jet.rotationQuaternion);
+        particles.push({ mesh: jet, pool: flashJetPool, vel: new Vector3(0, 0, 0), gravityScale: 0, mode: 'fade' });
       }
     }
 
@@ -10449,7 +10581,7 @@ export function createSoldierSystem(
   };
 
   const spawnGunSmokeAndShell = (
-    muzzlePos: Vector3,
+    _muzzlePos: Vector3,
     ejectPos: Vector3,
     wRight: Vector3,
     wUp: Vector3,
@@ -10457,58 +10589,35 @@ export function createSoldierSystem(
     isAk: boolean,
     safeOrigin?: Vector3
   ) => {
-    // 1. Physical bouncing brass shell casing that persists on the ground
+    // Physical bouncing brass shell casing that persists on the ground (gun smoke removed for clarity & FPS)
     spawnPhysicalCasing(ejectPos, wRight, wUp, wFwd, isAk, safeOrigin);
-
-    // 2. Rising propellant smoke wisps (trimmed to 1 wisp in performance mode)
-    const smokeCount = performanceMode ? 1 : 2;
-    const smokeParticles: ActiveBurstParticle[] = [];
-    for (let s = 0; s < smokeCount; s++) {
-      const puff = smokeMaster.createInstance(`sm_${vfxSeq++}`);
-      puff.isPickable = false;
-      puff.position.copyFrom(muzzlePos.add(wFwd.scale(0.08 + s * 0.09)));
-      puff.scaling.setAll(0.45);
-      const puffVel = wFwd
-        .scale(0.55 + Math.random() * 0.35)
-        .add(wUp.scale(0.32 + Math.random() * 0.25))
-        .add(wRight.scale((Math.random() - 0.5) * 0.24));
-      smokeParticles.push({
-        mesh: puff,
-        vel: puffVel,
-        gravityScale: -0.055,
-        mode: 'smoke',
-      });
-    }
-    pushBurst({
-      particles: smokeParticles,
-      age: 0,
-      maxAge: 0.38,
-    });
   };
 
   const spawnTracer = (start: Vector3, end: Vector3) => {
-    const delta = end.subtract(start);
-    const rawDist = delta.length();
+    end.subtractToRef(start, _trDelta);
+    const rawDist = _trDelta.length();
     if (rawDist < 0.2) return;
     const dist = Math.min(rawDist, 6000);
-    const dir = delta.scale(1 / rawDist);
-    const rot = Quaternion.FromLookDirectionLH(dir, Vector3.Up());
+    const dir = _trDelta.scale(1 / rawDist);
+    Quaternion.FromLookDirectionLHToRef(dir, _UNIT_UP, _trRot);
 
     const boltSpeed = Math.max(115, Math.min(920, dist / 0.12));
     const flightTime = dist / boltSpeed;
     const maxAge = Math.max(0.20, flightTime + 0.085);
 
-    const tracer = tracerMaster.createInstance(`tr_${vfxSeq++}`);
-    tracer.isPickable = false;
-    tracer.rotationQuaternion = rot.clone();
     const initialLen = Math.min(dist, 0.9);
-    tracer.position.copyFrom(start).addInPlace(dir.scale(initialLen * 0.5));
+    dir.scaleToRef(initialLen * 0.5, _vfxTmp);
+
+    const tracer = tracerPool.acquire();
+    if (!tracer.rotationQuaternion) tracer.rotationQuaternion = new Quaternion();
+    tracer.rotationQuaternion.copyFrom(_trRot);
+    start.addToRef(_vfxTmp, tracer.position);
     tracer.scaling.set(1, 1, initialLen);
 
-    const trail = tracerTrailMaster.createInstance(`trt_${vfxSeq++}`);
-    trail.isPickable = false;
-    trail.rotationQuaternion = rot;
-    trail.position.copyFrom(start).addInPlace(dir.scale(initialLen * 0.5));
+    const trail = tracerTrailPool.acquire();
+    if (!trail.rotationQuaternion) trail.rotationQuaternion = new Quaternion();
+    trail.rotationQuaternion.copyFrom(_trRot);
+    start.addToRef(_vfxTmp, trail.position);
     trail.scaling.set(1, 1, initialLen);
 
     activeTracers.push({
@@ -10528,15 +10637,14 @@ export function createSoldierSystem(
     const rawCount = Math.min(10, (isBlood ? 5 : 4) * countMul);
     const count = performanceMode ? Math.max(1, Math.ceil(rawCount * 0.45)) : rawCount;
     const particles: ActiveBurstParticle[] = [];
-    const master = isBlood ? bloodPuffMaster : dustPuffMaster;
+    const pool = isBlood ? bloodPuffPool : dustPuffPool;
     for (let k = 0; k < count; k++) {
-      const m = master.createInstance(`imp_${vfxSeq++}`);
-      m.isPickable = false;
+      const m = pool.acquire();
       m.position.copyFrom(pos);
       const vx = (Math.random() - 0.5) * (isBlood ? 3.4 : 2.6);
       const vy = (isBlood ? 0.5 : 0.8) + Math.random() * 2.4;
       const vz = (Math.random() - 0.5) * (isBlood ? 3.4 : 2.6);
-      particles.push({ mesh: m, vel: new Vector3(vx, vy, vz), gravityScale: 1.0, mode: 'fade' });
+      particles.push({ mesh: m, pool, vel: new Vector3(vx, vy, vz), gravityScale: 1.0, mode: 'fade' });
     }
     pushBurst({ particles, age: 0, maxAge: isBlood ? 0.40 : 0.28, isBloodBurst: isBlood });
   };
@@ -10995,12 +11103,12 @@ export function createSoldierSystem(
 
   const clearVfx = () => {
     for (const tr of activeTracers) {
-      tr.mesh.dispose();
-      tr.trail.dispose();
+      tracerPool.release(tr.mesh);
+      tracerTrailPool.release(tr.trail);
     }
     activeTracers.length = 0;
     for (const b of activeBursts) {
-      for (const p of b.particles) p.mesh.dispose();
+      for (const p of b.particles) p.pool.release(p.mesh);
     }
     activeBursts.length = 0;
     for (const d of staticGroundBlood) d.dispose();
@@ -11768,8 +11876,9 @@ export function createSoldierSystem(
     let bestScore = -Infinity;
     let bestWall: { nx: number; nz: number } | null = null;
 
-    for (const box of world.colliders) {
-      if (box.disabled) continue;
+    world.queryCollidersInAABB(npc.x - 0.68, npc.x + 0.68, npc.z - 0.68, npc.z + 0.68, _npcDeadCollQuery);
+    for (let bi = 0; bi < _npcDeadCollQuery.length; bi++) {
+      const box = _npcDeadCollQuery[bi];
       if (npc.y + 0.24 >= box.maxY || npc.y + 1.35 <= box.minY) continue;
       const cx = Math.max(box.minX, Math.min(npc.x, box.maxX));
       const cz = Math.max(box.minZ, Math.min(npc.z, box.maxZ));
@@ -12878,15 +12987,13 @@ export function createSoldierSystem(
         sniperBoltSliceUsesSample = false;
         audio.stopSniperBoltSlice();
         sniperScopeBlend = 0;
-        latestSniperScopeState = {
-          active: false,
-          blend: 0,
-          shadowOffsetX: 0,
-          shadowOffsetY: 0,
-          dotOffsetX: 0,
-          dotOffsetY: 0,
-          cantDeg: 0,
-        };
+        latestSniperScopeState.active = false;
+        latestSniperScopeState.blend = 0;
+        latestSniperScopeState.shadowOffsetX = 0;
+        latestSniperScopeState.shadowOffsetY = 0;
+        latestSniperScopeState.dotOffsetX = 0;
+        latestSniperScopeState.dotOffsetY = 0;
+        latestSniperScopeState.cantDeg = 0;
         rebuildPlayerWeapon();
         if (!menuOpenState) {
           // Subtle physical shoulder raise/settle impulse on weapon draw
@@ -12904,9 +13011,17 @@ export function createSoldierSystem(
       const nextPerf = quality === 'performance';
       if (nextPerf === performanceMode) return;
       performanceMode = nextPerf;
-      const targetLights = performanceMode ? 3 : 10;
+      const smallMatLights = performanceMode ? 3 : 4;
+      const midMatLights = performanceMode ? 3 : 6;
+      const setMatLights = (mat: PBRMaterial, lights: number) => {
+        const wasFrozen = mat.isFrozen;
+        if (wasFrozen) mat.unfreeze();
+        mat.maxSimultaneousLights = lights;
+        if (wasFrozen) mat.freeze();
+      };
+      setMatLights(bloodPoolMat, midMatLights);
+      setMatLights(brassMat, midMatLights);
       [
-        bloodPoolMat,
         woundHoleMat,
         goreChunkMat,
         goreBoneMat,
@@ -12914,7 +13029,6 @@ export function createSoldierSystem(
         goreSleeveMat,
         goreGloveMat,
         goreBootMat,
-        brassMat,
         treeWoundMat,
         woodHoleMat,
         concreteSpallMat,
@@ -12929,7 +13043,7 @@ export function createSoldierSystem(
         rawDirtClodMat,
         rawRebarMat,
       ].forEach((mat) => {
-        mat.maxSimultaneousLights = targetLights;
+        setMatLights(mat, smallMatLights);
       });
       if (performanceMode) {
         laserDotLight.intensity = 0;
@@ -12972,11 +13086,10 @@ export function createSoldierSystem(
       return latestTabletProjection;
     },
     getLaserGlareState(): LaserGlareState {
-      return {
-        u: laserGlareU,
-        v: laserGlareV,
-        intensity: laserGlareIntensity,
-      };
+      cachedLaserGlareState.u = laserGlareU;
+      cachedLaserGlareState.v = laserGlareV;
+      cachedLaserGlareState.intensity = laserGlareIntensity;
+      return cachedLaserGlareState;
     },
     getSniperScopeState(): SniperScopeState {
       return latestSniperScopeState;
@@ -12997,15 +13110,13 @@ export function createSoldierSystem(
       sniperBoltTimer = -1;
       sniperBoltSliceUsesSample = false;
       sniperScopeBlend = 0;
-      latestSniperScopeState = {
-        active: false,
-        blend: 0,
-        shadowOffsetX: 0,
-        shadowOffsetY: 0,
-        dotOffsetX: 0,
-        dotOffsetY: 0,
-        cantDeg: 0,
-      };
+      latestSniperScopeState.active = false;
+      latestSniperScopeState.blend = 0;
+      latestSniperScopeState.shadowOffsetX = 0;
+      latestSniperScopeState.shadowOffsetY = 0;
+      latestSniperScopeState.dotOffsetX = 0;
+      latestSniperScopeState.dotOffsetY = 0;
+      latestSniperScopeState.cantDeg = 0;
       reloadBumpX = 0;
       reloadBumpXVel = 0;
       reloadBumpY = 0;
@@ -13174,8 +13285,8 @@ export function createSoldierSystem(
         const tr = activeTracers[i];
         tr.age += clampedDt;
         if (tr.age >= tr.maxAge) {
-          tr.mesh.dispose();
-          tr.trail.dispose();
+          tracerPool.release(tr.mesh);
+          tracerTrailPool.release(tr.trail);
           activeTracers.splice(i, 1);
           continue;
         }
@@ -13186,7 +13297,8 @@ export function createSoldierSystem(
           const segLen = Math.max(0.08, headDist - tailDist);
           const midDist = (headDist + tailDist) * 0.5;
           const thick = 1.0 + Math.min(1.5, midDist * 0.032);
-          tr.mesh.position.copyFrom(tr.start).addInPlace(tr.dir.scale(midDist));
+          tr.dir.scaleToRef(midDist, _vfxTmp);
+          tr.start.addToRef(_vfxTmp, tr.mesh.position);
           tr.mesh.scaling.set(thick, thick, segLen);
         } else {
           tr.mesh.isVisible = false;
@@ -13195,7 +13307,8 @@ export function createSoldierSystem(
         const fadeT = tr.age / tr.maxAge;
         const trailThick = Math.max(0.01, (1 - fadeT) * (1 - fadeT)) * (1.0 + Math.min(1.1, tr.dist * 0.02));
         const trailLen = Math.max(0.12, headDist);
-        tr.trail.position.copyFrom(tr.start).addInPlace(tr.dir.scale(trailLen * 0.5));
+        tr.dir.scaleToRef(trailLen * 0.5, _vfxTmp);
+        tr.start.addToRef(_vfxTmp, tr.trail.position);
         tr.trail.scaling.set(trailThick, trailThick, trailLen);
         if (fadeT > 0.96) {
           tr.trail.isVisible = false;
@@ -13205,30 +13318,29 @@ export function createSoldierSystem(
         const b = activeBursts[i];
         b.age += clampedDt;
         if (b.age >= b.maxAge) {
-          for (const p of b.particles) p.mesh.dispose();
+          for (const p of b.particles) p.pool.release(p.mesh);
           activeBursts.splice(i, 1);
         } else {
           const lifeFrac = b.age / b.maxAge;
           for (const p of b.particles) {
             const gScale = p.gravityScale ?? 1.0;
             p.vel.y -= 9.8 * gScale * clampedDt;
-            p.mesh.position.addInPlace(p.vel.scale(clampedDt));
+            p.vel.scaleToRef(clampedDt, _vfxTmp);
+            p.mesh.position.addInPlace(_vfxTmp);
             if (p.angVel) {
               p.mesh.rotation.x += p.angVel.x * clampedDt;
               p.mesh.rotation.y += p.angVel.y * clampedDt;
               p.mesh.rotation.z += p.angVel.z * clampedDt;
             }
-            if (p.mode === 'smoke') {
-              const s = lifeFrac < 0.55 ? 0.45 + lifeFrac * 2.5 : Math.max(0.05, (1 - lifeFrac) * 4.0);
-              p.mesh.scaling.setAll(s);
-            } else if (p.mode === 'shell') {
+            if (p.mode === 'shell') {
               p.mesh.scaling.setAll(lifeFrac > 0.8 ? Math.max(0.1, (1 - lifeFrac) * 5) : 1);
             } else if (p.mode === 'spark') {
               const fade = Math.max(0.05, 1 - lifeFrac);
               p.mesh.scaling.set(fade, fade, Math.max(0.25, fade * 1.15));
               if (p.vel.lengthSquared() > 1e-4) {
                 if (!p.mesh.rotationQuaternion) p.mesh.rotationQuaternion = new Quaternion();
-                Quaternion.FromLookDirectionLHToRef(p.vel.clone().normalize(), Vector3.Up(), p.mesh.rotationQuaternion);
+                _vfxDirTmp.copyFrom(p.vel).normalize();
+                Quaternion.FromLookDirectionLHToRef(_vfxDirTmp, _UNIT_UP, p.mesh.rotationQuaternion);
               }
             } else {
               const fade = Math.max(0.05, 1 - lifeFrac);
@@ -13521,23 +13633,22 @@ export function createSoldierSystem(
       const treeEvents: TreeCrashEvent[] = world.consumeTreeEvents();
       for (let ei = 0; ei < treeEvents.length; ei++) {
         const ev = treeEvents[ei];
-        const eventOrigin = new Vector3(ev.x, ev.y, ev.z);
-        const distM = Vector3.Distance(camera.position, eventOrigin);
+        _treeEvtOrigin.set(ev.x, ev.y, ev.z);
+        const distM = Vector3.Distance(camera.position, _treeEvtOrigin);
         if (ev.kind === 'creak') {
           audio.playTreeCreakCrack(distM);
-          spawnFlyingSurfaceDebris(eventOrigin, _UNIT_UP, 'tree', 6, 0.85);
+          spawnFlyingSurfaceDebris(_treeEvtOrigin, _UNIT_UP, 'tree', 6, 0.85);
         } else {
           audio.playTreeCrash(distM);
-          const impactNorm = new Vector3(0, 1, 0);
           const steps = 3;
           for (let s = 1; s <= steps; s++) {
             const distAlong = (s / (steps + 0.3)) * Math.max(2.5, ev.length);
             const sx = ev.x + ev.dirX * distAlong;
             const sz = ev.z + ev.dirZ * distAlong;
             const sy = world.getGroundHeight(sx, sz) + 0.14;
-            const pt = new Vector3(sx, sy, sz);
-            spawnImpactBurst(pt, false, 1.5);
-            spawnFlyingSurfaceDebris(pt, impactNorm, s === 1 ? 'tree' : 'mud', 3, 1.05);
+            _treeEvtPt.set(sx, sy, sz);
+            spawnImpactBurst(_treeEvtPt, false, 1.5);
+            spawnFlyingSurfaceDebris(_treeEvtPt, _UNIT_UP, s === 1 ? 'tree' : 'mud', 3, 1.05);
           }
         }
       }
@@ -13808,15 +13919,13 @@ export function createSoldierSystem(
           sniperScopeBlend = 0;
           playerWeapon.setScopeFade?.(0);
           playerWeapon.setBoltCycleProgress?.(null);
-          latestSniperScopeState = {
-            active: false,
-            blend: 0,
-            shadowOffsetX: 0,
-            shadowOffsetY: 0,
-            dotOffsetX: 0,
-            dotOffsetY: 0,
-            cantDeg: 0,
-          };
+          latestSniperScopeState.active = false;
+          latestSniperScopeState.blend = 0;
+          latestSniperScopeState.shadowOffsetX = 0;
+          latestSniperScopeState.shadowOffsetY = 0;
+          latestSniperScopeState.dotOffsetX = 0;
+          latestSniperScopeState.dotOffsetY = 0;
+          latestSniperScopeState.cantDeg = 0;
           if (reloadTimer >= 0) {
             reloadTimer = -1;
             akReloadUsesSample = false;
@@ -15024,14 +15133,22 @@ export function createSoldierSystem(
           ) {
             onShotTapConsumed?.();
             const wm = weaponMount.getWorldMatrix();
-            const ejectLocal = isAk ? new Vector3(0.017, 0.122, 0.189) : new Vector3(0.014, 0.141, 0.196);
-            const muzzleWorld = new Vector3();
-            const wFwd = new Vector3();
-            playerWeapon.getMuzzleWorld(muzzleWorld, wFwd);
-            const ejectWorld = Vector3.TransformCoordinates(ejectLocal, wm);
-            const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
-            const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
-            firePlayerBullet(camera, playerState, muzzleWorld, ejectWorld, wRight, wUp, wFwd, elapsedSec);
+            if (isAk) _fireEjectLocal.set(0.017, 0.122, 0.189);
+            else _fireEjectLocal.set(0.014, 0.141, 0.196);
+            playerWeapon.getMuzzleWorld(_fireMuzzleWorld, _fireWFwd);
+            Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
+            Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
+            Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
+            firePlayerBullet(
+              camera,
+              playerState,
+              _fireMuzzleWorld,
+              _fireEjectWorld,
+              _fireWRight,
+              _fireWUp,
+              _fireWFwd,
+              elapsedSec
+            );
           }
 
           // Animate sniper bolt-action cycle & delayed .308 brass casing ejection synced to real MP3 bolt slice
@@ -15096,11 +15213,12 @@ export function createSoldierSystem(
             if (boltElapsed >= 0.455 && !sniperBoltShellEjected) {
               sniperBoltShellEjected = true;
               const wm = weaponMount.getWorldMatrix();
-              const ejectWorld = Vector3.TransformCoordinates(new Vector3(0.019, 0.128, 0.165), wm);
-              const wRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
-              const wUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
-              const wFwd = Vector3.TransformNormal(Vector3.Forward(), wm).normalize();
-              spawnPhysicalCasing(ejectWorld, wRight, wUp, wFwd, true, camera.position);
+              _fireEjectLocal.set(0.019, 0.128, 0.165);
+              Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
+              Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
+              Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
+              Vector3.TransformNormalToRef(Vector3.Forward(), wm, _fireWFwd).normalize();
+              spawnPhysicalCasing(_fireEjectWorld, _fireWRight, _fireWUp, _fireWFwd, true, camera.position);
               reloadBumpZVel -= 0.16;
               reloadBumpRollVel -= 0.34;
             }
@@ -15149,25 +15267,21 @@ export function createSoldierSystem(
           if (isSniper && sniperScopeBlend > 0.03) {
             const rawShadowX = Math.max(-0.24, Math.min(0.24, swayYaw * 4.5 + bobX * 14.0 + idlePosX * 26));
             const rawShadowY = Math.max(-0.24, Math.min(0.24, -swayPitch * 4.5 - bobY * 14.0 - idlePosY * 26));
-            latestSniperScopeState = {
-              active: true,
-              blend: sniperScopeBlend,
-              shadowOffsetX: rawShadowX,
-              shadowOffsetY: rawShadowY,
-              dotOffsetX: 0,
-              dotOffsetY: 0,
-              cantDeg: (cantRoll * 180) / Math.PI * 0.25,
-            };
+            latestSniperScopeState.active = true;
+            latestSniperScopeState.blend = sniperScopeBlend;
+            latestSniperScopeState.shadowOffsetX = rawShadowX;
+            latestSniperScopeState.shadowOffsetY = rawShadowY;
+            latestSniperScopeState.dotOffsetX = 0;
+            latestSniperScopeState.dotOffsetY = 0;
+            latestSniperScopeState.cantDeg = (cantRoll * 180) / Math.PI * 0.25;
           } else {
-            latestSniperScopeState = {
-              active: false,
-              blend: 0,
-              shadowOffsetX: 0,
-              shadowOffsetY: 0,
-              dotOffsetX: 0,
-              dotOffsetY: 0,
-              cantDeg: 0,
-            };
+            latestSniperScopeState.active = false;
+            latestSniperScopeState.blend = 0;
+            latestSniperScopeState.shadowOffsetX = 0;
+            latestSniperScopeState.shadowOffsetY = 0;
+            latestSniperScopeState.dotOffsetX = 0;
+            latestSniperScopeState.dotOffsetY = 0;
+            latestSniperScopeState.cantDeg = 0;
           }
 
           prevWantsFire = effectiveWantsFire;
@@ -15216,14 +15330,13 @@ export function createSoldierSystem(
             if (w.dripAccum >= dripInterval) {
               w.dripAccum = 0;
               w.anchor.computeWorldMatrix(true);
-              const wPos = w.anchor.absolutePosition.clone();
-              const drop = bloodDropMaster.createInstance(`bd_${vfxSeq++}`);
-              drop.isPickable = false;
-              drop.position.copyFrom(wPos);
+              const drop = bloodDropPool.acquire();
+              drop.position.copyFrom(w.anchor.absolutePosition);
               pushBurst({
                 particles: [
                   {
                     mesh: drop,
+                    pool: bloodDropPool,
                     vel: new Vector3(
                       (Math.random() - 0.5) * 0.35,
                       -0.4 - Math.random() * 0.6,
@@ -16237,16 +16350,19 @@ export function createSoldierSystem(
       }
 
       // 4. Real-time Strong Rectangular Eye Censor (zero body/face blur elsewhere)
-      const blurBoxes: FaceBlurBox[] = [];
+      const blurBoxes = cachedBlurBoxes;
+      blurBoxes.length = 0;
       const camPos = camera.position;
-      const camFwd = camera.getDirection(Vector3.Forward());
+      camera.getDirectionToRef(Vector3.Forward(), _eyeCamFwd);
+      const camFwd = _eyeCamFwd;
       camera.getDirectionToRef(Vector3.Right(), _eyeCamRight);
 
       // 3b. Spatialized breathless agony breathing for downed & crawling enemies
       if (playerState.isDead) {
         audio.syncNpcAgonyBreathing([]);
       } else {
-        const agonyVoices: NpcAgonyBreathVoiceInput[] = [];
+        const agonyVoices = cachedAgonyVoices;
+        agonyVoices.length = 0;
         for (let i = 0; i < npcSoldiers.length; i++) {
           const npc = npcSoldiers[i];
           if (npc.team !== 'enemy' || (npc.status !== 'downed' && npc.status !== 'crawling')) {
@@ -16280,7 +16396,8 @@ export function createSoldierSystem(
       const tanHalfFov = Math.tan(camera.fov * 0.5);
       const engine = scene.getEngine();
       const aspect = engine.getRenderWidth() / Math.max(1, engine.getRenderHeight());
-      const viewProj = camera.getViewMatrix(true).multiply(camera.getProjectionMatrix());
+      camera.getViewMatrix(true).multiplyToRef(camera.getProjectionMatrix(), _eyeViewProj);
+      const viewProj = _eyeViewProj;
 
       const distStrength = (d: number) => {
         if (d <= 7.5) return 1.0;
@@ -16305,18 +16422,6 @@ export function createSoldierSystem(
         const npc = npcSoldiers[i];
         const dist = Math.hypot(npc.x - camPos.x, npc.y + 0.9 - camPos.y, npc.z - camPos.z);
         if (dist > 48) continue;
-
-        // Subtle distance-based material fidelity fade on per-NPC headgear/balaclava
-        const nearQ = dist <= 5 ? 1 : dist >= 24 ? 0 : 1 - (dist - 5) / 19;
-        if (npc.instance.balaclavaMat) {
-          if (npc.instance.balaclavaMat.sheen.isEnabled) {
-            npc.instance.balaclavaMat.sheen.intensity = 0.06 + 0.16 * nearQ;
-          }
-          npc.instance.balaclavaMat.directIntensity = 1.06 + 0.10 * nearQ;
-        }
-        if (npc.instance.helmetMat) {
-          npc.instance.helmetMat.directIntensity = 1.06 + 0.12 * nearQ;
-        }
 
         const censorStrength = distStrength(dist);
         if (censorStrength <= 0.02 || npc.severedParts.head) continue;
@@ -16506,6 +16611,14 @@ export function createSoldierSystem(
       laserHaloMat.dispose();
       laserReflectHaloMat.dispose();
       laserHaloTex.dispose();
+      tracerPool.disposeAll();
+      tracerTrailPool.disposeAll();
+      bloodPuffPool.disposeAll();
+      dustPuffPool.disposeAll();
+      bloodDropPool.disposeAll();
+      flashCorePool.disposeAll();
+      flashJetPool.disposeAll();
+      sparkPool.disposeAll();
       tracerMaster.dispose();
       tracerTrailMaster.dispose();
       bloodPuffMaster.dispose();
@@ -16515,7 +16628,6 @@ export function createSoldierSystem(
       flashJetMaster.dispose();
       akShellMaster.dispose();
       glockShellMaster.dispose();
-      smokeMaster.dispose();
       sparkMaster.dispose();
       tracerMat.dispose();
       tracerTrailMat.dispose();
@@ -16532,7 +16644,6 @@ export function createSoldierSystem(
       dustMat.dispose();
       muzzleFlashMat.dispose();
       brassMat.dispose();
-      smokeMat.dispose();
       sparkMat.dispose();
       npcFlashLensTex.dispose();
       npcFlashLensMat.dispose();
@@ -16839,6 +16950,8 @@ export function createLobbyRiggedSoldier(
   const fDir = new Vector3();
   const pDir = new Vector3();
   const localPos = new Vector3();
+  const akRotMat = new Matrix();
+  const cantQ = Quaternion.RotationAxis(Vector3.Forward(), 0.14);
 
   const updatePose = (elapsedSec: number) => {
     const breath = Math.sin(elapsedSec * 1.45);
@@ -16918,16 +17031,11 @@ export function createLobbyRiggedSoldier(
       if (wRight.lengthSquared() < 1e-6) wRight.set(1, 0, 0);
       else wRight.normalize();
       Vector3.CrossToRef(aimDir, wRight, wUp).normalize();
-      const akRotMat = Matrix.FromValues(
-        wRight.x, wRight.y, wRight.z, 0,
-        wUp.x, wUp.y, wUp.z, 0,
-        aimDir.x, aimDir.y, aimDir.z, 0,
-        0, 0, 0, 1
-      );
+      Matrix.FromXYZAxesToRef(wRight, wUp, aimDir, akRotMat);
       if (!held.root.rotationQuaternion) held.root.rotationQuaternion = new Quaternion();
       Quaternion.FromRotationMatrixToRef(akRotMat, held.root.rotationQuaternion);
       // Slight cant so magazine tilts naturally outward away from chest
-      held.root.rotationQuaternion.multiplyInPlace(Quaternion.RotationAxis(Vector3.Forward(), 0.14));
+      held.root.rotationQuaternion.multiplyInPlace(cantQ);
       held.root.computeWorldMatrix(true);
 
       const wMat = held.root.getWorldMatrix();

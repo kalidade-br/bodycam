@@ -214,6 +214,10 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
           }
           return v;
         }
+        float warFbm2Fast(vec2 p) {
+          mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+          return 0.67 * warNoise2(p) + 0.33 * warNoise2(rot * p * 2.04 + vec2(17.1, 31.7));
+        }
       `,
       CUSTOM_FRAGMENT_UPDATE_ALBEDO: `
         #ifdef ALBEDO
@@ -243,13 +247,13 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
             vec3 texWallZ = texture2D(albedoSampler, vec2(vPositionW.x * 0.44, vPositionW.y * 0.58 + warMicro * 0.15)).rgb;
             float sideBias = abs(wn.x) / (abs(wn.x) + abs(wn.z) + 0.001);
             vec3 wallEarth = mix(texWallZ, texWallX, sideBias);
-            float strata = 0.80 + 0.34 * sin(vPositionW.y * 9.5 + warFbm2(vPositionW.xz * 1.4) * 3.8);
+            float strata = 0.80 + 0.34 * sin(vPositionW.y * 9.5 + (warNoise2(vPositionW.xz * 1.4) * 0.65 + warMicro * 0.35) * 3.8);
             wallEarth *= clamp(strata, 0.68, 1.10);
             topEarth = mix(topEarth, wallEarth, wallFactor * 0.88);
           }
 
           // Subtle ash, scorched mud & damp clay variation across the battlefield
-          float ashPatch = smoothstep(0.55, 0.88, warFbm2(vPositionW.xz * 0.24 + vec2(11.3, 5.7)));
+          float ashPatch = smoothstep(0.55, 0.88, warNoise2(vPositionW.xz * 0.24 + vec2(11.3, 5.7)) * 0.65 + warMacro * 0.35);
           float dampDepth = smoothstep(0.18, -2.05, vPositionW.y);
           vec3 mudTint = mix(vec3(1.03, 1.00, 0.96), vec3(0.76, 0.72, 0.68), ashPatch * 0.42);
           mudTint *= mix(1.0, 0.68, dampDepth * (0.45 + 0.55 * warMicro));
@@ -283,7 +287,7 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
       `,
       CUSTOM_FRAGMENT_UPDATE_METALLICROUGHNESS: `
         #if defined(METALLICWORKFLOW) && defined(NORMAL)
-          float mudWetNoise = warFbm2(vPositionW.xz * 0.92 + vec2(4.2, 9.1));
+          float mudWetNoise = warFbm2Fast(vPositionW.xz * 0.92 + vec2(4.2, 9.1));
           float lowBasin = smoothstep(-0.08, -1.98, vPositionW.y);
           float puddleMask = smoothstep(0.50, 0.80, mudWetNoise * 0.65 + lowBasin * 0.55);
           float pitDamp = smoothstep(-0.04, -0.34, vPositionW.y) * smoothstep(0.46, 0.72, mudWetNoise);
@@ -1165,7 +1169,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const toGridIdx = (v: number): number =>
     Math.max(0, Math.min(SPATIAL_DIM - 1, Math.floor((v - SPATIAL_MIN) / SPATIAL_CELL)));
 
-  const ensureStampCapacity = (arr: Int32Array, needed: number): Int32Array => {
+  const ensureStampCapacity = (
+    arr: Int32Array<ArrayBuffer>,
+    needed: number
+  ): Int32Array<ArrayBuffer> => {
     if (needed <= arr.length) return arr;
     const next = new Int32Array(Math.max(needed, arr.length * 2));
     return next;
@@ -2095,40 +2102,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           });
         }
 
-        // Low wooden fire-steps along frontline & contested bays facing No Man's Land (tucked flush against wall)
         const isFrontlineBay = pz > -2 && pz < 8 && Math.abs(px) < 28;
         const isContestedBay = pz > 34 && pz < 44 && Math.abs(px) < 23;
         const isFirelineBay = isFrontlineBay || isContestedBay;
-        const fireStepSide = isFrontlineBay ? 1 : -1;
-        if (isFirelineBay && sideSign === fireStepSide && i % 2 === 0 && stepLen >= 1.2) {
-          const stepX = px + nx * sideSign * (seg.halfWidth - 0.12);
-          const stepZ = pz + nz * sideSign * (seg.halfWidth - 0.12);
-          if (!isInsideOtherTrench(stepX, stepZ, seg)) {
-            const fireStep = MeshBuilder.CreateBox(
-              `fireStep_${wallWoodIdx++}`,
-              { width: 0.26, height: 0.24, depth: Math.min(1.26, panelW * 0.84) },
-              scene
-            );
-            fireStep.position.set(stepX, hCenter + 0.10, stepZ);
-            fireStep.rotation.y = angle;
-            fireStep.computeWorldMatrix(true);
-            trenchWoodWallParts.push(fireStep);
-            debrisObbs.push({
-              cx: stepX,
-              cy: hCenter + 0.10,
-              cz: stepZ,
-              halfW: 0.13,
-              halfH: 0.12,
-              halfD: Math.min(1.26, panelW * 0.84) * 0.5,
-              nx: dirZ,
-              nz: -dirX,
-              dirX,
-              dirZ,
-              surface: 'wood',
-              isDuckboard: true,
-            });
-          }
-        }
 
         // Parapet sandbag lip crowns outside frontline & contested trenches
         const rimX = px + nx * sideSign * (seg.halfWidth + 0.68);
@@ -3413,7 +3389,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   // Freeze static prop & terrain materials once shaders are compiled
   scene.executeWhenReady(() => {
+    if (worldDisposed) return;
     staticWorldMats.forEach((m) => m.freeze());
+    moonMat.freeze();
+    moonHaloMat.freeze();
   });
 
   scene.fogMode = Scene.FOGMODE_EXP2;

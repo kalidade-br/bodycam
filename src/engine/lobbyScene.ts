@@ -485,9 +485,15 @@ export function createLobbyScene(
     computeHardwareScalingLevel(initialOptics.resolutionPreset, canvas)
   );
 
-  const scene = new Scene(engine);
+  const scene = new Scene(engine, {
+    useGeometryUniqueIdsMap: true,
+    useMaterialMeshMap: true,
+    useClonedMeshMap: true,
+  });
   scene.clearColor = new Color4(0, 0, 0, 1);
   scene.fogMode = Scene.FOGMODE_NONE;
+  scene.collisionsEnabled = false;
+  scene.physicsEnabled = false;
   scene.skipPointerMovePicking = true;
   scene.constantlyUpdateMeshUnderPointer = false;
 
@@ -1109,6 +1115,16 @@ export function createLobbyScene(
   const projRightNdc = new Vector3();
   const faceCenterWorld = new Vector3();
   const fallbackHeadCenter = new Vector3(0, 1.62, 0.035);
+  const lobbyViewDir = new Vector3();
+  const lobbyScreenRight = new Vector3();
+  const lobbyTargetVec = new Vector3();
+  const lobbyViewProj = new Matrix();
+  const lobbyCamRight = new Vector3();
+  const lobbyCamFwd = new Vector3();
+  const lobbyToCenter = new Vector3();
+  const lobbyLeftWorld = new Vector3();
+  const lobbyRightWorld = new Vector3();
+  const lobbyTmpScaled = new Vector3();
 
   engine.runRenderLoop(() => {
     if (disposed) return;
@@ -1125,26 +1141,25 @@ export function createLobbyScene(
     camera.beta = INITIAL_PORTRAIT_VIEW.beta;
     camera.radius = INITIAL_PORTRAIT_VIEW.radius;
 
-    const viewDir = baseTarget.subtract(camera.position);
-    viewDir.y = 0;
-    if (viewDir.lengthSquared() < 1e-4) viewDir.set(0, 0, 1);
-    viewDir.normalize();
-    const screenRight = Vector3.Cross(worldUp, viewDir).normalize();
+    baseTarget.subtractToRef(camera.position, lobbyViewDir);
+    lobbyViewDir.y = 0;
+    if (lobbyViewDir.lengthSquared() < 1e-4) lobbyViewDir.set(0, 0, 1);
+    lobbyViewDir.normalize();
+    Vector3.CrossToRef(worldUp, lobbyViewDir, lobbyScreenRight).normalize();
     const shiftMeters = rightPanelFraction * camera.radius * 0.3;
-    camera.setTarget(
-      new Vector3(
-        screenRight.x * shiftMeters,
-        INITIAL_PORTRAIT_VIEW.targetY,
-        screenRight.z * shiftMeters
-      )
+    lobbyTargetVec.set(
+      lobbyScreenRight.x * shiftMeters,
+      INITIAL_PORTRAIT_VIEW.targetY,
+      lobbyScreenRight.z * shiftMeters
     );
+    camera.setTarget(lobbyTargetVec);
     camera.computeWorldMatrix();
 
     // Project full-face box from calibrated headAttach coordinates using fresh viewProj
     breathNode.computeWorldMatrix(true);
-    const viewProj = camera.getViewMatrix(true).multiply(camera.getProjectionMatrix());
-    const camRight = camera.getDirection(Vector3.Right());
-    const camFwd = camera.getDirection(Vector3.Forward());
+    camera.getViewMatrix(true).multiplyToRef(camera.getProjectionMatrix(), lobbyViewProj);
+    camera.getDirectionToRef(Vector3.Right(), lobbyCamRight);
+    camera.getDirectionToRef(Vector3.Forward(), lobbyCamFwd);
 
     if (riggedSoldier?.headAttach) {
       riggedSoldier.headAttach.computeWorldMatrix(true);
@@ -1159,17 +1174,18 @@ export function createLobbyScene(
       faceCenterWorld.copyFrom(fallbackHeadCenter);
     }
 
-    const toCenter = faceCenterWorld.subtract(camera.position);
-    const dCenter = Vector3.Dot(toCenter, camFwd);
+    faceCenterWorld.subtractToRef(camera.position, lobbyToCenter);
+    const dCenter = Vector3.Dot(lobbyToCenter, lobbyCamFwd);
 
     if (dCenter > 0.2) {
       const halfWidthM = 0.122;
       const halfHeightM = 0.106;
-      const leftWorld = faceCenterWorld.subtract(camRight.scale(halfWidthM));
-      const rightWorld = faceCenterWorld.add(camRight.scale(halfWidthM));
+      lobbyCamRight.scaleToRef(halfWidthM, lobbyTmpScaled);
+      faceCenterWorld.subtractToRef(lobbyTmpScaled, lobbyLeftWorld);
+      faceCenterWorld.addToRef(lobbyTmpScaled, lobbyRightWorld);
 
-      Vector3.TransformCoordinatesToRef(leftWorld, viewProj, projLeftNdc);
-      Vector3.TransformCoordinatesToRef(rightWorld, viewProj, projRightNdc);
+      Vector3.TransformCoordinatesToRef(lobbyLeftWorld, lobbyViewProj, projLeftNdc);
+      Vector3.TransformCoordinatesToRef(lobbyRightWorld, lobbyViewProj, projRightNdc);
 
       faceSegU1 = projLeftNdc.x * 0.5 + 0.5;
       faceSegV1 = projLeftNdc.y * 0.5 + 0.5;
