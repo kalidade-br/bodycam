@@ -105,6 +105,7 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
     enemies: 'loading',
     ak: 'loading',
     glock: 'loading',
+    sniper: 'loading',
     tablet: 'loading',
     shaders: 'loading',
   },
@@ -248,6 +249,8 @@ export default function App() {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
         } else if (e.code === controls.keyBindings.weaponSecondary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'glock' }));
+        } else if (e.code === controls.keyBindings.weaponTertiary) {
+          setOptics((prev) => ({ ...prev, selectedWeapon: 'sniper' }));
         } else if (e.code === controls.keyBindings.switchTacticalMode) {
           setOptics((prev) => ({
             ...prev,
@@ -270,6 +273,7 @@ export default function App() {
     isCustomizingHud,
     controls.keyBindings.weaponPrimary,
     controls.keyBindings.weaponSecondary,
+    controls.keyBindings.weaponTertiary,
     controls.keyBindings.switchTacticalMode,
   ]);
 
@@ -344,7 +348,12 @@ export default function App() {
   const handleToggleWeapon = useCallback(() => {
     setOptics((prev) => ({
       ...prev,
-      selectedWeapon: prev.selectedWeapon === 'ak' ? 'glock' : 'ak',
+      selectedWeapon:
+        prev.selectedWeapon === 'ak'
+          ? 'glock'
+          : prev.selectedWeapon === 'glock'
+            ? 'sniper'
+            : 'ak',
     }));
   }, []);
 

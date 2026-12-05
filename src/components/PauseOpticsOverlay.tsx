@@ -108,6 +108,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'switchTacticalMode', label: 'Trocar Lanterna / Laser' },
   { action: 'weaponPrimary', label: 'Arma Primária (AK-74)' },
   { action: 'weaponSecondary', label: 'Arma Secundária (Glock)' },
+  { action: 'weaponTertiary', label: 'Rifle Sniper (M24)' },
 ];
 
 const GAMEPAD_MOVE_ITEMS: Array<{ action: GamepadAction; label: string; prompt: string }> = [
@@ -182,7 +183,7 @@ const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
   { keys: 'Crouch', action: 'Agachar / Deslizar' },
   { keys: '< LEAN >', action: 'Inclinar Analógico' },
   { keys: 'LUZ / LASER', action: 'Trocar Lanterna / Laser' },
-  { keys: 'AK / GLOCK', action: 'Trocar Arma' },
+  { keys: 'AK / GLOCK / SNIPER', action: 'Trocar Arma' },
   { keys: 'Reload', action: 'Recarregar' },
   { keys: 'Jump', action: 'Pular / Escalar' },
 ];
@@ -713,8 +714,8 @@ export function PauseOpticsOverlay({
     { keys: formatInputCode(kb.crouch), action: 'Agachar / Deslizar' },
     { keys: `${formatInputCode(kb.leanLeft)} / ${formatInputCode(kb.leanRight)}`, action: 'Inclinar Esq. / Dir.' },
     {
-      keys: `${formatInputCode(kb.weaponPrimary)} / ${formatInputCode(kb.weaponSecondary)} / ${formatInputCode(kb.reload)}`,
-      action: 'AK-74 / Glock 19 / Recarregar',
+      keys: `${formatInputCode(kb.weaponPrimary)} / ${formatInputCode(kb.weaponSecondary)} / ${formatInputCode(kb.weaponTertiary)} / ${formatInputCode(kb.reload)}`,
+      action: 'AK-74 / Glock 19 / M24 Sniper / Recarregar',
     },
     { keys: formatInputCode(kb.jump), action: 'Pular' },
     { keys: formatInputCode(kb.flashlight), action: 'Ligar Lanterna / Laser' },
@@ -747,7 +748,12 @@ export function PauseOpticsOverlay({
   };
 
   const hpPct = Math.max(0, Math.min(100, Math.round(telemetry.playerHp)));
-  const weaponLabel = optics.selectedWeapon === 'ak' ? 'AK-74' : 'GLOCK 19';
+  const weaponLabel =
+    optics.selectedWeapon === 'ak'
+      ? 'AK-74'
+      : optics.selectedWeapon === 'sniper'
+        ? 'M24 SNIPER'
+        : 'GLOCK 19';
   const headingStr = String(Math.round(((telemetry.headingDeg % 360) + 360) % 360)).padStart(3, '0');
 
   return (
@@ -796,7 +802,14 @@ export function PauseOpticsOverlay({
                 <button
                   type="button"
                   onClick={() =>
-                    updateField('selectedWeapon', optics.selectedWeapon === 'ak' ? 'glock' : 'ak')
+                    updateField(
+                      'selectedWeapon',
+                      optics.selectedWeapon === 'ak'
+                        ? 'glock'
+                        : optics.selectedWeapon === 'glock'
+                          ? 'sniper'
+                          : 'ak'
+                    )
                   }
                   title="Trocar Arma"
                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-zinc-100 cursor-pointer whitespace-nowrap"
@@ -963,7 +976,7 @@ export function PauseOpticsOverlay({
                       )}
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-3 gap-1.5">
                     {WEAPON_PROFILES.map((wp) => {
                       const active = optics.selectedWeapon === wp.id;
                       return (

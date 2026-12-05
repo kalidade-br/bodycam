@@ -129,6 +129,7 @@ export function createPlayerController(
   let pauseHandler: (() => void) | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
   let currentTacticalDevice = initialOptics.tacticalDevice;
+  let currentWeapon = initialOptics.selectedWeapon;
 
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
@@ -395,7 +396,11 @@ export function createPlayerController(
         audio.playFlashlightClick();
       } else if (mouseCode === kb.jump) {
         doJump();
-      } else if (mouseCode === kb.weaponPrimary || mouseCode === kb.weaponSecondary) {
+      } else if (
+        mouseCode === kb.weaponPrimary ||
+        mouseCode === kb.weaponSecondary ||
+        mouseCode === kb.weaponTertiary
+      ) {
         weaponSwitchHandler?.();
       }
     }
@@ -479,7 +484,10 @@ export function createPlayerController(
     const hasLock = document.pointerLockElement !== null;
     if (!hasLock && !isDragging) return;
     const aimingNow = isAimInputHeld();
-    const sensScale = aimingNow ? controlSettings.sensitivity.mouseAds : controlSettings.sensitivity.mouseNormal;
+    const sniperZoomFactor = aimingNow && currentWeapon === 'sniper' ? 0.34 : 1;
+    const sensScale =
+      (aimingNow ? controlSettings.sensitivity.mouseAds : controlSettings.sensitivity.mouseNormal) *
+      sniperZoomFactor;
     const sensitivity = 0.00185 * sensScale;
     const rawDx = Number.isFinite(e.movementX) ? Math.max(-350, Math.min(350, e.movementX)) : 0;
     const rawDy = Number.isFinite(e.movementY) ? Math.max(-350, Math.min(350, e.movementY)) : 0;
@@ -894,7 +902,10 @@ export function createPlayerController(
     addLookDelta(dx: number, dy: number) {
       if (isDead) return;
       const aimingNow = isAimInputHeld();
-      const sensScale = aimingNow ? controlSettings.sensitivity.touchAds : controlSettings.sensitivity.touchNormal;
+      const sniperZoomFactor = aimingNow && currentWeapon === 'sniper' ? 0.34 : 1;
+      const sensScale =
+        (aimingNow ? controlSettings.sensitivity.touchAds : controlSettings.sensitivity.touchNormal) *
+        sniperZoomFactor;
       const sensitivity = 0.0038 * sensScale;
       applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
@@ -999,6 +1010,7 @@ export function createPlayerController(
       const springSteps = clampedDt > 0.02 ? 4 : 2;
       const subDt = clampedDt / springSteps;
       touchControlsActive = optics.touchControls;
+      currentWeapon = optics.selectedWeapon;
 
       timeSinceHit += clampedDt;
       damageFlash = Math.max(0, damageFlash - clampedDt * 0.85);
@@ -1095,9 +1107,11 @@ export function createPlayerController(
 
           if (!isDead && (Math.abs(rx) > 0 || Math.abs(ry) > 0)) {
             const aimingLook = gamepadAimHeld || isActionHeld('aim') || virtualAimToggled;
-            const sens = aimingLook
-              ? controlSettings.sensitivity.gamepadAds
-              : controlSettings.sensitivity.gamepadNormal;
+            const sniperZoomFactor = aimingLook && currentWeapon === 'sniper' ? 0.34 : 1;
+            const sens =
+              (aimingLook
+                ? controlSettings.sensitivity.gamepadAds
+                : controlSettings.sensitivity.gamepadNormal) * sniperZoomFactor;
             const curve = (v: number) =>
               Math.sign(v) * (Math.abs(v) * 0.45 + Math.pow(Math.abs(v), 2.0) * 0.55);
             const yawDelta = curve(rx) * 2.65 * sens * clampedDt;
@@ -1419,7 +1433,7 @@ export function createPlayerController(
         : 0;
       gaitBlend += (targetGait - gaitBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
-      const aimDamp = aimingNow ? 0.34 : 1.0;
+      const aimDamp = aimingNow ? (optics.selectedWeapon === 'sniper' ? 0.24 : 0.34) : 1.0;
       let walkBobY = 0;
       let walkBobX = 0;
       let walkBobRoll = 0;
@@ -1778,7 +1792,11 @@ export function createPlayerController(
 
       // Dynamic velocity & ADS scaled FOV
       const speedFovBoost = stance === 'SPRINT' ? 6.5 : stance === 'SLIDE' ? 8.5 : 0;
-      const baseFov = aimingNow ? optics.fovDegrees * 0.78 : optics.fovDegrees;
+      const baseFov = aimingNow
+        ? optics.selectedWeapon === 'sniper'
+          ? optics.fovDegrees * 0.80
+          : optics.fovDegrees * 0.78
+        : optics.fovDegrees;
       const targetFovRad = ((baseFov + speedFovBoost) * Math.PI) / 180;
       camera.fov += (targetFovRad - camera.fov) * (1 - Math.exp(-9.5 * clampedDt));
 

@@ -998,19 +998,20 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
-  public playGunshot(weapon: 'ak' | 'glock', distanceM = 0): void {
+  public playGunshot(weapon: 'ak' | 'glock' | 'sniper', distanceM = 0): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
     const isPlayerShot = distanceM <= 0.5;
-    const atten = isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.12));
+    const isSniper = weapon === 'sniper';
     const isAk = weapon === 'ak';
+    const atten = isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.12));
 
-    // Distance-aware organic reverb send: player shots keep sharp punch + space bloom; distant shots bloom further across trenches
+    // Distance-aware organic reverb send: sniper carries longest trench valley echo
     const wetSend = isPlayerShot
-      ? (isAk ? 0.36 : 0.30)
-      : Math.min(0.95, (isAk ? 0.42 : 0.36) + Math.min(0.48, distanceM * 0.02));
+      ? (isSniper ? 0.48 : isAk ? 0.36 : 0.30)
+      : Math.min(0.95, (isSniper ? 0.56 : isAk ? 0.42 : 0.36) + Math.min(0.48, distanceM * 0.02));
     const dryScale = isPlayerShot ? 1.0 : Math.max(0.45, 1.0 - Math.min(0.42, distanceM * 0.012));
 
     // Subtle chest-rig sub-pressure transient on own shots
@@ -1018,15 +1019,71 @@ export class ProceduralAudio {
       const punch = this.ctx.createOscillator();
       const punchGain = this.ctx.createGain();
       punch.type = 'sine';
-      punch.frequency.setValueAtTime(isAk ? 96 : 112, now);
-      punch.frequency.exponentialRampToValueAtTime(34, now + (isAk ? 0.055 : 0.042));
+      punch.frequency.setValueAtTime(isSniper ? 82 : isAk ? 96 : 112, now);
+      punch.frequency.exponentialRampToValueAtTime(isSniper ? 26 : 34, now + (isSniper ? 0.095 : isAk ? 0.055 : 0.042));
       punchGain.gain.setValueAtTime(0.001, now);
-      punchGain.gain.linearRampToValueAtTime(isAk ? 0.14 : 0.095, now + 0.002);
-      punchGain.gain.exponentialRampToValueAtTime(0.001, now + (isAk ? 0.062 : 0.048));
+      punchGain.gain.linearRampToValueAtTime(isSniper ? 0.22 : isAk ? 0.14 : 0.095, now + 0.002);
+      punchGain.gain.exponentialRampToValueAtTime(0.001, now + (isSniper ? 0.105 : isAk ? 0.062 : 0.048));
       punch.connect(punchGain);
       this.routeIntimate(punchGain);
       punch.start(now);
-      punch.stop(now + 0.07);
+      punch.stop(now + 0.115);
+    }
+
+    if (isSniper) {
+      // High-caliber .308 Winchester bolt-action crack + concussive shockwave + layered rifle sample
+      const akSlot = this.samples.ak;
+      if (akSlot.buffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = akSlot.buffer;
+        src.playbackRate.value = 0.68 + Math.random() * 0.03;
+
+        const airLp = this.ctx.createBiquadFilter();
+        airLp.type = 'lowpass';
+        airLp.frequency.setValueAtTime(isPlayerShot ? 14500 : Math.max(620, 12000 * Math.exp(-distanceM * 0.04)), now);
+
+        const mainGain = this.ctx.createGain();
+        mainGain.gain.setValueAtTime((isPlayerShot ? 0.92 : 0.82) * atten, now);
+
+        src.connect(airLp);
+        airLp.connect(mainGain);
+        this.routeToAcousticBus(mainGain, dryScale, wetSend);
+        const playDur = Math.min(1.85, Math.max(0.25, akSlot.buffer.duration - akSlot.trimStart));
+        src.start(now, akSlot.trimStart, playDur);
+      }
+
+      // Sharp supersonic whip crack
+      const crackNoise = this.ctx.createBufferSource();
+      crackNoise.buffer = this.noiseBuffer;
+      const crackBp = this.ctx.createBiquadFilter();
+      crackBp.type = 'bandpass';
+      crackBp.frequency.setValueAtTime(isPlayerShot ? 2900 : Math.max(850, 2900 - distanceM * 45), now);
+      crackBp.Q.setValueAtTime(0.85, now);
+      const crackGain = this.ctx.createGain();
+      crackGain.gain.setValueAtTime(0.001, now);
+      crackGain.gain.linearRampToValueAtTime(0.36 * atten, now + 0.002);
+      crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      crackNoise.connect(crackBp);
+      crackBp.connect(crackGain);
+      this.routeToAcousticBus(crackGain, dryScale, wetSend * 0.85);
+      crackNoise.start(now, Math.random() * 0.5, 0.2);
+
+      // Deep booming tail
+      const boomNoise = this.ctx.createBufferSource();
+      boomNoise.buffer = this.noiseBuffer;
+      const boomLp = this.ctx.createBiquadFilter();
+      boomLp.type = 'lowpass';
+      boomLp.frequency.setValueAtTime(1400, now);
+      boomLp.frequency.exponentialRampToValueAtTime(160, now + 0.62);
+      const boomGain = this.ctx.createGain();
+      boomGain.gain.setValueAtTime(0.001, now);
+      boomGain.gain.linearRampToValueAtTime(0.38 * atten, now + 0.004);
+      boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+      boomNoise.connect(boomLp);
+      boomLp.connect(boomGain);
+      this.routeToAcousticBus(boomGain, dryScale, wetSend);
+      boomNoise.start(now, Math.random() * 0.4, 0.7);
+      return;
     }
 
     // Real MP3 weapon gunshot processed in real time with distance absorption & organic convolution space

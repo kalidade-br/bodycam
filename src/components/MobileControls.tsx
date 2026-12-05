@@ -306,7 +306,7 @@ export const MobileControls = memo(function MobileControls({
           aria-label="Switch Held Weapon"
           className="min-w-[44px] min-h-[44px] px-3 flex items-center justify-center rounded-lg bg-black/72 border border-white/15 text-xs font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
         >
-          {selectedWeapon === 'ak' ? 'AK-74' : 'GLOCK'}
+          {selectedWeapon === 'ak' ? 'AK-74' : selectedWeapon === 'sniper' ? 'SNIPER' : 'GLOCK'}
         </button>
       </div>
 

@@ -96,17 +96,30 @@ export function BodycamHud({
 
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const compactTouchHud = optics.touchControls;
-  const lowAmmo = telemetry.ammo <= (optics.selectedWeapon === 'ak' ? 6 : 3);
+  const lowAmmo =
+    telemetry.ammo <= (optics.selectedWeapon === 'sniper' ? 1 : optics.selectedWeapon === 'ak' ? 6 : 3);
   const lowHp = telemetry.playerHp <= 40;
   const isLaserMode = optics.tacticalDevice === 'laser';
   const switchDeviceKey = formatInputCode(controls?.keyBindings.switchTacticalMode ?? 'KeyL');
+  const weaponDisplayName =
+    optics.selectedWeapon === 'ak'
+      ? 'AK-74'
+      : optics.selectedWeapon === 'sniper'
+        ? 'M24 SNIPER'
+        : 'GLOCK 19';
+  const caliberDisplayName =
+    optics.selectedWeapon === 'ak'
+      ? '5.45×39 AUTO'
+      : optics.selectedWeapon === 'sniper'
+        ? '7.62×51 BOLT'
+        : '9×19 SEMI';
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between p-3 sm:p-6 font-mono text-white/90">
       <div className="pointer-events-none absolute inset-3 sm:inset-6 border border-white/[0.04]" aria-hidden="true" />
 
       {/* Top Row: Compass/Squad (Left) & Authentic Bodycam OSD Stamp (Right) */}
-      <div className="flex items-start justify-between gap-2 sm:gap-4">
+      <div className="relative z-10 flex items-start justify-between gap-2 sm:gap-4">
         <div
           className="bg-black/72 border border-white/12 px-2.5 py-2 sm:px-3.5 sm:py-2.5 rounded-md max-w-[46%] sm:max-w-none will-change-transform"
           style={hudPanelStyle(hudLayout.topLeft, 'top left')}
@@ -163,7 +176,7 @@ export function BodycamHud({
           <div className="mt-0.5 text-[10px] sm:text-[11px] text-zinc-400 tracking-wide">
             {compactTouchHud
               ? `E:${telemetry.enemiesRemaining} · ${telemetry.fps} FPS`
-              : `BODYCAM AXON-01 · ${optics.selectedWeapon === 'ak' ? 'AK-74' : 'GLOCK 19'} · ${telemetry.fps} FPS`}
+              : `BODYCAM AXON-01 · ${weaponDisplayName} · ${telemetry.fps} FPS`}
           </div>
         </div>
       </div>
@@ -212,7 +225,7 @@ export function BodycamHud({
 
       {/* Bottom Row (Desktop) */}
       {!compactTouchHud && !telemetry.isDead && (
-        <div className="flex items-end justify-between gap-4">
+        <div className="relative z-10 flex items-end justify-between gap-4">
           {/* Left: Health, Locomotion & Stance */}
           <div
             className="bg-black/72 border border-white/12 px-3.5 py-2.5 rounded-md min-w-[250px] will-change-transform"
@@ -305,7 +318,7 @@ export function BodycamHud({
           >
             <div className="flex items-baseline justify-end gap-2.5 tabular-nums">
               <span className="text-[11px] text-zinc-400">
-                {optics.selectedWeapon === 'ak' ? '5.45×39 AUTO' : '9×19 SEMI'}
+                {caliberDisplayName}
               </span>
               <span className={`text-lg font-bold ${lowAmmo ? 'text-red-400' : 'text-white'}`}>
                 {telemetry.isReloading ? 'RELOAD' : `${telemetry.ammo}`}

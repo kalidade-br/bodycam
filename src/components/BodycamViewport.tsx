@@ -170,10 +170,12 @@ export function BodycamViewport({
       enemies: 'loading',
       ak: 'loading',
       glock: 'loading',
+      sniper: 'loading',
       tablet: 'loading',
       enemiesProgress: 0,
       akProgress: 0,
       glockProgress: 0,
+      sniperProgress: 0,
       tabletProgress: 0,
       actorsBuilt: false,
     };
@@ -184,15 +186,17 @@ export function BodycamViewport({
         soldierSnap.enemies === 'error' ||
         soldierSnap.ak === 'error' ||
         soldierSnap.glock === 'error' ||
+        soldierSnap.sniper === 'error' ||
         soldierSnap.tablet === 'error';
 
       const rawPercent =
-        (worldReady ? 8 : 3) +
-        (audioReady ? 8 : 2) +
-        (soldierSnap.enemies === 'ready' ? 18 : soldierSnap.enemiesProgress * 17) +
-        (soldierSnap.ak === 'ready' ? 22 : soldierSnap.akProgress * 21) +
-        (soldierSnap.glock === 'ready' ? 22 : soldierSnap.glockProgress * 21) +
-        (soldierSnap.tablet === 'ready' ? 12 : soldierSnap.tabletProgress * 11) +
+        (worldReady ? 7 : 2) +
+        (audioReady ? 7 : 2) +
+        (soldierSnap.enemies === 'ready' ? 16 : soldierSnap.enemiesProgress * 15) +
+        (soldierSnap.ak === 'ready' ? 18 : soldierSnap.akProgress * 17) +
+        (soldierSnap.glock === 'ready' ? 18 : soldierSnap.glockProgress * 17) +
+        (soldierSnap.sniper === 'ready' ? 14 : soldierSnap.sniperProgress * 13) +
+        (soldierSnap.tablet === 'ready' ? 10 : soldierSnap.tabletProgress * 9) +
         (shadersReady ? 10 : shaderWarmupStarted ? 5 : 0);
 
       const ready =
@@ -201,6 +205,7 @@ export function BodycamViewport({
         soldierSnap.enemies === 'ready' &&
         soldierSnap.ak === 'ready' &&
         soldierSnap.glock === 'ready' &&
+        soldierSnap.sniper === 'ready' &&
         soldierSnap.tablet === 'ready' &&
         soldierSnap.actorsBuilt &&
         shadersReady;
@@ -219,8 +224,12 @@ export function BodycamViewport({
         stageLabel = 'Carregando terreno, trincheiras e iluminação...';
       } else if (soldierSnap.enemies !== 'ready') {
         stageLabel = 'Carregando soldados inimigos 3D...';
-      } else if (soldierSnap.ak !== 'ready' || soldierSnap.glock !== 'ready') {
-        stageLabel = 'Carregando armamentos 3D (AK-74 e Glock 19)...';
+      } else if (
+        soldierSnap.ak !== 'ready' ||
+        soldierSnap.glock !== 'ready' ||
+        soldierSnap.sniper !== 'ready'
+      ) {
+        stageLabel = 'Carregando armamentos 3D (AK-74, Glock 19 e M24 Sniper)...';
       } else if (soldierSnap.tablet !== 'ready') {
         stageLabel = 'Carregando tablet tático 3D e interface...';
       } else if (!audioReady) {
@@ -240,6 +249,7 @@ export function BodycamViewport({
           enemies: soldierSnap.enemies,
           ak: soldierSnap.ak,
           glock: soldierSnap.glock,
+          sniper: soldierSnap.sniper,
           tablet: soldierSnap.tablet,
           shaders: shadersReady ? 'ready' : 'loading',
         },
@@ -256,6 +266,7 @@ export function BodycamViewport({
         soldierSnap.enemies !== 'ready' ||
         soldierSnap.ak !== 'ready' ||
         soldierSnap.glock !== 'ready' ||
+        soldierSnap.sniper !== 'ready' ||
         soldierSnap.tablet !== 'ready'
       ) {
         return;

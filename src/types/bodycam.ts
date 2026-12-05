@@ -1,6 +1,6 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
-export type WeaponId = 'ak' | 'glock';
+export type WeaponId = 'ak' | 'glock' | 'sniper';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
@@ -50,6 +50,11 @@ export const WEAPON_PROFILES: WeaponProfile[] = [
     id: 'glock',
     name: 'Glock 19',
     url: '/soldado/glock.glb',
+  },
+  {
+    id: 'sniper',
+    name: 'M24 Sniper',
+    url: '/soldado/sniper.glb',
   },
 ];
 
@@ -114,9 +119,20 @@ export interface BootLoadProgress {
     enemies: AssetStageStatus;
     ak: AssetStageStatus;
     glock: AssetStageStatus;
+    sniper: AssetStageStatus;
     tablet: AssetStageStatus;
     shaders: 'loading' | 'ready';
   };
+}
+
+export interface SniperScopeState {
+  active: boolean;
+  blend: number; // 0..1 scope zoom transition
+  shadowOffsetX: number; // -1..1 eye-relief shadow drift from breathing/sway
+  shadowOffsetY: number; // -1..1 eye-relief shadow drift from breathing/sway
+  dotOffsetX: number; // px offset from scope center (always clamped safely inside lens!)
+  dotOffsetY: number; // px offset from scope center (always clamped safely inside lens!)
+  cantDeg: number; // subtle rifle roll degrees
 }
 
 export interface TabletScreenPoint {
@@ -211,6 +227,7 @@ export type KeyAction =
   | 'switchTacticalMode'
   | 'weaponPrimary'
   | 'weaponSecondary'
+  | 'weaponTertiary'
   | 'fire'
   | 'aim';
 
@@ -322,6 +339,7 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     switchTacticalMode: 'KeyL',
     weaponPrimary: 'Digit1',
     weaponSecondary: 'Digit2',
+    weaponTertiary: 'Digit3',
     fire: 'Mouse0',
     aim: 'Mouse2',
   };
