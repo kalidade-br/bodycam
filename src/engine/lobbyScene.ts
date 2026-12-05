@@ -26,7 +26,10 @@ import {
   Vector3,
 } from '@babylonjs/core';
 import '@babylonjs/loaders/glTF';
+import { RegisterGLTF2Loader } from '@babylonjs/loaders/glTF/2.0/glTFLoader';
+import { RegisterGLTFFileLoader } from '@babylonjs/loaders/glTF/glTFFileLoader';
 import {
+  detectTouchDevice,
   ENEMY_MODEL_URL,
   getPublicAssetCandidates,
   type GraphicsQuality,
@@ -123,18 +126,105 @@ function tunePbrMaterials(container: AssetContainer, scene: Scene): void {
     });
     mat.environmentIntensity = 0.82;
     mat.directIntensity = 1.24;
-    mat.maxSimultaneousLights = 8;
+    mat.maxSimultaneousLights = 6;
   });
+}
+
+async function fetchGlbBytes(
+  url: string,
+  onProgress?: (ratio: number) => void,
+  timeoutMs = 45000
+): Promise<Uint8Array> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
+  try {
+    const res = await fetch(url, {
+      cache: 'default',
+      signal: controller?.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
+    }
+    const contentLengthHeader = res.headers.get('content-length');
+    const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : 0;
+    let bytes: Uint8Array;
+    if (res.body && typeof res.body.getReader === 'function' && totalBytes > 0) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          received += value.byteLength;
+          onProgress?.(Math.min(0.95, received / totalBytes));
+        }
+      }
+      bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      bytes = new Uint8Array(buf);
+    }
+    onProgress?.(0.98);
+    const isGlbMagic =
+      bytes.byteLength >= 20 &&
+      bytes[0] === 0x67 &&
+      bytes[1] === 0x6c &&
+      bytes[2] === 0x54 &&
+      bytes[3] === 0x46;
+    if (!isGlbMagic) {
+      throw new Error(`Invalid GLB header from ${url}`);
+    }
+    return bytes;
+  } finally {
+    if (timeoutId) {
+      window.clearTimeout(timeoutId);
+    }
+  }
 }
 
 async function loadAssetWithCandidates(
   assetPath: string,
   scene: Scene,
+  isAborted: () => boolean,
   onProgress?: (ratio: number) => void
 ): Promise<AssetContainer> {
+  RegisterGLTF2Loader();
+  RegisterGLTFFileLoader();
   const candidates = getPublicAssetCandidates(assetPath);
+  const fileName = assetPath.split('/').pop() || 'model.glb';
   let lastError: unknown;
   for (const url of candidates) {
+    if (isAborted()) {
+      throw new Error(`Aborted loading ${assetPath}`);
+    }
+    try {
+      const bytes = await fetchGlbBytes(url, onProgress);
+      if (isAborted()) {
+        throw new Error(`Aborted loading ${assetPath}`);
+      }
+      const container = await SceneLoader.LoadAssetContainerAsync(
+        '',
+        bytes,
+        scene,
+        undefined,
+        '.glb',
+        fileName
+      );
+      onProgress?.(1);
+      return container;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  for (const url of candidates) {
+    if (isAborted()) break;
     try {
       return await SceneLoader.LoadAssetContainerAsync(
         '',
@@ -190,6 +280,8 @@ function buildNormalizedLobbyWeapon(
         node.isPickable = false;
         if (isArmOverlayMesh(node)) {
           node.isVisible = false;
+          node.skeleton = null;
+          node.setEnabled(false);
         } else {
           node.isVisible = true;
           node.receiveShadows = true;
@@ -509,11 +601,27 @@ export function createLobbyScene(
   fillSpot.diffuse = new Color3(0.86, 0.9, 0.98);
   fillSpot.intensity = 2.8;
 
-  let shadowGen: ShadowGenerator | null = new ShadowGenerator(1024, keyLight);
-  shadowGen.usePercentageCloserFiltering = true;
-  shadowGen.filteringQuality = ShadowGenerator.QUALITY_MEDIUM;
-  shadowGen.bias = 0.0005;
-  shadowGen.normalBias = 0.012;
+  const isMobileDevice = detectTouchDevice();
+  const createConfiguredShadowGen = (wantShadows: ShadowQuality): ShadowGenerator | null => {
+    if (wantShadows === 'off') return null;
+    const mapSize = wantShadows === 'ultra' ? 2048 : wantShadows === 'high' ? 1024 : 512;
+    const sg = new ShadowGenerator(mapSize, keyLight);
+    sg.usePercentageCloserFiltering = wantShadows !== 'low';
+    sg.filteringQuality =
+      wantShadows === 'ultra'
+        ? ShadowGenerator.QUALITY_HIGH
+        : wantShadows === 'high'
+          ? ShadowGenerator.QUALITY_MEDIUM
+          : ShadowGenerator.QUALITY_LOW;
+    sg.bias = 0.0005;
+    sg.normalBias = 0.012;
+    return sg;
+  };
+
+  const initialWantShadows: ShadowQuality =
+    initialOptics.graphicsQuality === 'performance' ? 'off' : initialOptics.shadowQuality;
+  let shadowGen: ShadowGenerator | null = createConfiguredShadowGen(initialWantShadows);
+  keyLight.shadowEnabled = initialWantShadows !== 'off';
   keyLight.shadowMinZ = 0.5;
   keyLight.shadowMaxZ = 14;
 
@@ -532,6 +640,13 @@ export function createLobbyScene(
   let faceActive = 0;
   let faceStrength = 0;
 
+  const targetPostSamples = (q: GraphicsQuality): number => {
+    const maxS = Math.max(1, engine.getCaps().maxSamples || 1);
+    if (isMobileDevice || q === 'performance' || q === 'low') return 1;
+    if (q === 'medium') return Math.min(2, maxS);
+    return Math.min(4, maxS);
+  };
+
   const faceMosaicPost = new PostProcess(
     'lobbyFaceMosaic',
     'lobbyFaceMosaic',
@@ -543,7 +658,7 @@ export function createLobbyScene(
     engine,
     false
   );
-  faceMosaicPost.samples = Math.min(4, Math.max(1, engine.getCaps().maxSamples || 1));
+  faceMosaicPost.samples = targetPostSamples(initialOptics.graphicsQuality);
   faceMosaicPost.onApply = (effect) => {
     const w = Math.max(1, engine.getRenderWidth());
     const h = Math.max(1, engine.getRenderHeight());
@@ -558,18 +673,19 @@ export function createLobbyScene(
   kydexMat.albedoColor = new Color3(0.055, 0.06, 0.07);
   kydexMat.metallic = 0.24;
   kydexMat.roughness = 0.44;
-  kydexMat.maxSimultaneousLights = 8;
+  kydexMat.maxSimultaneousLights = 6;
 
   const strapMat = new PBRMaterial('lobbyNylonStrapMat', scene);
   strapMat.albedoColor = new Color3(0.055, 0.06, 0.072);
   strapMat.metallic = 0.05;
   strapMat.roughness = 0.86;
-  strapMat.maxSimultaneousLights = 8;
+  strapMat.maxSimultaneousLights = 6;
 
   const tacHousingMat = new PBRMaterial('lobbyTacBodyMat', scene);
   tacHousingMat.albedoColor = new Color3(0.08, 0.085, 0.095);
   tacHousingMat.metallic = 0.82;
   tacHousingMat.roughness = 0.32;
+  tacHousingMat.maxSimultaneousLights = 6;
 
   const akSpotLight = new SpotLight(
     'lobbyAkFlashlight',
@@ -581,14 +697,17 @@ export function createLobbyScene(
   );
   akSpotLight.diffuse = new Color3(1.0, 0.96, 0.88);
   akSpotLight.intensity = 0;
+  akSpotLight.setEnabled(false);
 
   const akMuzzleFill = new PointLight('lobbyAkBounce', Vector3.Zero(), scene);
   akMuzzleFill.diffuse = new Color3(1.0, 0.94, 0.86);
   akMuzzleFill.range = 4;
   akMuzzleFill.intensity = 0;
+  akMuzzleFill.setEnabled(false);
 
   let disposed = false;
   let loadGeneration = 0;
+  let readyFallbackTimer: number | null = null;
   let currentOptics: OpticsConfig = { ...initialOptics };
   let rightPanelFraction = 0.34;
   let soldierContainer: AssetContainer | null = null;
@@ -630,6 +749,8 @@ export function createLobbyScene(
 
   const applyTacticalDeviceState = (device: TacticalDeviceMode) => {
     const isLaser = device === 'laser';
+    akSpotLight.setEnabled(!isLaser);
+    akMuzzleFill.setEnabled(!isLaser && !isMobileDevice);
     akSpotLight.intensity = isLaser ? 0 : 7.5;
     akMuzzleFill.intensity = isLaser ? 0 : 0.4;
   };
@@ -700,26 +821,31 @@ export function createLobbyScene(
       opts.graphicsQuality === 'performance' ? 'off' : opts.shadowQuality;
     const enableShadows = wantShadows !== 'off';
     keyLight.shadowEnabled = enableShadows;
-    if (shadowGen) {
-      const mapSize = wantShadows === 'ultra' ? 2048 : wantShadows === 'high' ? 1024 : 512;
-      const shadowMap = shadowGen.getShadowMap();
-      if (shadowMap && shadowMap.getSize().width !== mapSize) {
+    if (!enableShadows) {
+      if (shadowGen) {
+        riggedSoldier?.setShadowGenerator(null);
         shadowGen.dispose();
-        shadowGen = new ShadowGenerator(mapSize, keyLight);
-        shadowGen.usePercentageCloserFiltering = wantShadows !== 'low';
-        shadowGen.filteringQuality =
-          wantShadows === 'ultra'
-            ? ShadowGenerator.QUALITY_HIGH
-            : wantShadows === 'high'
-              ? ShadowGenerator.QUALITY_MEDIUM
-              : ShadowGenerator.QUALITY_LOW;
-        shadowGen.bias = 0.0005;
-        shadowGen.normalBias = 0.012;
+        shadowGen = null;
+      }
+    } else {
+      const mapSize = wantShadows === 'ultra' ? 2048 : wantShadows === 'high' ? 1024 : 512;
+      const currentSize = shadowGen?.getShadowMap()?.getSize().width ?? 0;
+      if (!shadowGen || currentSize !== mapSize) {
+        if (shadowGen) {
+          riggedSoldier?.setShadowGenerator(null);
+          shadowGen.dispose();
+        }
+        shadowGen = createConfiguredShadowGen(wantShadows);
         riggedSoldier?.setShadowGenerator(shadowGen);
         glockAttachment?.meshes.forEach((m) => shadowGen?.addShadowCaster(m, false));
         sniperAttachment?.meshes.forEach((m) => shadowGen?.addShadowCaster(m, false));
         extraAccessoryMeshes.forEach((m) => shadowGen?.addShadowCaster(m, false));
       }
+    }
+
+    const desiredSamples = targetPostSamples(opts.graphicsQuality);
+    if (faceMosaicPost.samples !== desiredSamples) {
+      faceMosaicPost.samples = desiredSamples;
     }
 
     const resChanged = engine.getHardwareScalingLevel();
@@ -851,13 +977,18 @@ export function createLobbyScene(
 
   const loadAllAssets = async () => {
     const gen = ++loadGeneration;
+    if (readyFallbackTimer !== null) {
+      window.clearTimeout(readyFallbackTimer);
+      readyFallbackTimer = null;
+    }
     clearLoadedOperator();
 
     const weights = { soldier: 0.52, ak: 0.18, glock: 0.15, sniper: 0.15 };
     const prog = { soldier: 0, ak: 0, glock: 0, sniper: 0 };
+    const isAborted = () => disposed || gen !== loadGeneration;
 
     const emit = (label: string, ready = false, hasError = false) => {
-      if (disposed || gen !== loadGeneration) return;
+      if (isAborted()) return;
       const raw =
         prog.soldier * weights.soldier +
         prog.ak * weights.ak +
@@ -875,25 +1006,25 @@ export function createLobbyScene(
 
     try {
       const [solC, akC, glockC, sniperC] = await Promise.all([
-        loadAssetWithCandidates(ENEMY_MODEL_URL, scene, (r) => {
+        loadAssetWithCandidates(ENEMY_MODEL_URL, scene, isAborted, (r) => {
           prog.soldier = r;
           emit('Carregando operador tático 3D...');
         }),
-        loadAssetWithCandidates('/soldado/ak.glb', scene, (r) => {
+        loadAssetWithCandidates('/soldado/ak.glb', scene, isAborted, (r) => {
           prog.ak = r;
           emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper)...');
         }),
-        loadAssetWithCandidates('/soldado/glock.glb', scene, (r) => {
+        loadAssetWithCandidates('/soldado/glock.glb', scene, isAborted, (r) => {
           prog.glock = r;
           emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper)...');
         }),
-        loadAssetWithCandidates('/soldado/sniper.glb', scene, (r) => {
+        loadAssetWithCandidates('/soldado/sniper.glb', scene, isAborted, (r) => {
           prog.sniper = r;
           emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper)...');
         }),
       ]);
 
-      if (disposed || gen !== loadGeneration) {
+      if (isAborted()) {
         solC.dispose();
         akC.dispose();
         glockC.dispose();
@@ -911,7 +1042,7 @@ export function createLobbyScene(
 
       riggedSoldier = createLobbyRiggedSoldier(solC, akC, scene, shadowGen);
       await riggedSoldier.prepareSwatAppearance();
-      if (disposed || gen !== loadGeneration) return;
+      if (isAborted()) return;
       riggedSoldier.root.parent = breathNode;
       riggedSoldier.updatePose(0);
 
@@ -919,12 +1050,31 @@ export function createLobbyScene(
       applyLightingAndGraphics(currentOptics);
 
       emit('Compilando cena do lobby...', false);
-      scene.executeWhenReady(() => {
-        if (disposed || gen !== loadGeneration) return;
+      let completed = false;
+      const finishLobby = () => {
+        if (completed || isAborted()) return;
+        completed = true;
+        if (readyFallbackTimer !== null) {
+          window.clearTimeout(readyFallbackTimer);
+          readyFallbackTimer = null;
+        }
         emit('Operador pronto no lobby', true);
+      };
+
+      readyFallbackTimer = window.setTimeout(finishLobby, 2500);
+      scene.executeWhenReady(() => {
+        if (isAborted()) return;
+        let frames = 0;
+        const obs = scene.onAfterRenderObservable.add(() => {
+          frames++;
+          if (frames >= 2 || isAborted()) {
+            scene.onAfterRenderObservable.remove(obs);
+            finishLobby();
+          }
+        });
       });
     } catch (err) {
-      if (disposed || gen !== loadGeneration) return;
+      if (isAborted()) return;
       console.error('Erro ao carregar lobby 3D:', err);
       emit('Falha ao carregar modelo 3D do operador', false, true);
     }
@@ -1054,6 +1204,10 @@ export function createLobbyScene(
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (readyFallbackTimer !== null) {
+        window.clearTimeout(readyFallbackTimer);
+        readyFallbackTimer = null;
+      }
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('resize', onResize);

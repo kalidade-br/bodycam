@@ -2,6 +2,14 @@ import { resolvePublicAssetUrl } from '../types/bodycam';
 
 export type FootstepSurface = 'mud' | 'wood';
 
+export interface NpcAgonyBreathVoiceInput {
+  id: number;
+  distanceM: number;
+  pan: number;
+  intensity: number;
+  rate: number;
+}
+
 interface WeaponSampleSlot {
   url: string;
   rawBytes: ArrayBuffer | null;
@@ -11,10 +19,19 @@ interface WeaponSampleSlot {
   decoding: boolean;
 }
 
+type SampleSlotKey =
+  | 'glock'
+  | 'ak'
+  | 'akReload'
+  | 'glockReload'
+  | 'sniperReload'
+  | 'headshot'
+  | 'npcAgonyBreath';
+
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private samples: Record<'glock' | 'ak' | 'akReload' | 'headshot', WeaponSampleSlot> = {
+  private samples: Record<SampleSlotKey, WeaponSampleSlot> = {
     glock: {
       url: resolvePublicAssetUrl('/assets/audio/pistol_shot.mp3'),
       rawBytes: null,
@@ -32,15 +49,39 @@ export class ProceduralAudio {
       decoding: false,
     },
     akReload: {
-      url: resolvePublicAssetUrl('/assets/aistudio/AudioTranscriberAI_Sound_Effect_-_AK-47_Reload_a90c4d42.mp3'),
+      url: resolvePublicAssetUrl('/assets/aistudio/Sound_Effect_-_AK-47_Reload__L_QKiIab_qg__f79312ad.mp3'),
       rawBytes: null,
       buffer: null,
-      trimStart: 1.22,
+      trimStart: 1.24,
+      fetchStarted: false,
+      decoding: false,
+    },
+    glockReload: {
+      url: resolvePublicAssetUrl('/assets/aistudio/AudioTranscriberAI_Csgo_Glock_Reload_sound_effect_3b3a9a35.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0.464,
+      fetchStarted: false,
+      decoding: false,
+    },
+    sniperReload: {
+      url: resolvePublicAssetUrl('/assets/aistudio/AudioTranscriberAI_Blender_Sniper_Reload_Animation_Sound_Design_cdb86fb9.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0.02,
       fetchStarted: false,
       decoding: false,
     },
     headshot: {
       url: resolvePublicAssetUrl('/assets/aistudio/audio_66041527.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    npcAgonyBreath: {
+      url: resolvePublicAssetUrl('/assets/aistudio/01KHVBRQJKX87V2SC8PZFKYH9D_c0187b4f.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -64,6 +105,27 @@ export class ProceduralAudio {
   private windLfo: OscillatorNode | null = null;
   private akReloadSource: AudioBufferSourceNode | null = null;
   private akReloadGain: GainNode | null = null;
+  private akReloadStartedAt = -1;
+  private sniperReloadSource: AudioBufferSourceNode | null = null;
+  private sniperReloadGain: GainNode | null = null;
+  private sniperReloadStartedAt = -1;
+  private sniperBoltSource: AudioBufferSourceNode | null = null;
+  private sniperBoltGain: GainNode | null = null;
+  private sniperBoltStartedAt = -1;
+  private glockStageSources = new Set<AudioBufferSourceNode>();
+  private npcAgonyVoices = new Map<
+    number,
+    {
+      src: AudioBufferSourceNode;
+      hp: BiquadFilterNode;
+      lp: BiquadFilterNode;
+      panner: StereoPannerNode | null;
+      dryGain: GainNode;
+      wetGain: GainNode;
+      stopping: boolean;
+      cleanupTimer: number | null;
+    }
+  >();
 
   private enabled = true;
   private artilleryTimer: number | null = null;
@@ -78,7 +140,10 @@ export class ProceduralAudio {
       this.prefetchSample('glock'),
       this.prefetchSample('ak'),
       this.prefetchSample('akReload'),
+      this.prefetchSample('glockReload'),
+      this.prefetchSample('sniperReload'),
       this.prefetchSample('headshot'),
+      this.prefetchSample('npcAgonyBreath'),
     ];
   }
 
@@ -89,7 +154,7 @@ export class ProceduralAudio {
     return Promise.race([allSamples, timeout]);
   }
 
-  private prefetchSample(key: 'glock' | 'ak' | 'akReload' | 'headshot'): Promise<void> {
+  private prefetchSample(key: SampleSlotKey): Promise<void> {
     const slot = this.samples[key];
     if (slot.fetchStarted || typeof fetch !== 'function') return Promise.resolve();
     slot.fetchStarted = true;
@@ -105,7 +170,7 @@ export class ProceduralAudio {
       });
   }
 
-  private decodeSampleIfReady(key: 'glock' | 'ak' | 'akReload' | 'headshot'): void {
+  private decodeSampleIfReady(key: SampleSlotKey): void {
     const slot = this.samples[key];
     if (!this.ctx || !slot.rawBytes || slot.buffer || slot.decoding) return;
     slot.decoding = true;
@@ -114,13 +179,61 @@ export class ProceduralAudio {
       .decodeAudioData(copy)
       .then((decoded) => {
         slot.buffer = decoded;
-        if (key === 'headshot') {
+        if (key === 'headshot' || key === 'npcAgonyBreath') {
           slot.trimStart = 0;
           return;
         }
         if (key === 'akReload') {
-          // Measured active lead-in starts at 1.22s (0.25s before 1.47s mag-catch click)
-          slot.trimStart = decoded.duration > 4.8 ? 1.22 : 0;
+          // Detect first mechanical mag-catch transient (>0.05) and keep a 0.265s hand-reach lead-in
+          const ch = decoded.getChannelData(0);
+          let firstClickIdx = -1;
+          for (let i = 0; i < ch.length; i++) {
+            if (Math.abs(ch[i]) > 0.05) {
+              firstClickIdx = i;
+              break;
+            }
+          }
+          if (firstClickIdx >= 0) {
+            const firstClickSec = firstClickIdx / decoded.sampleRate;
+            slot.trimStart = Math.max(0, firstClickSec - 0.265);
+          } else {
+            slot.trimStart = decoded.duration > 4.8 ? 1.24 : 0;
+          }
+          return;
+        }
+        if (key === 'sniperReload') {
+          // Anchor 0.058s before first mechanical mag-release transient (~0.078s -> trimStart ~0.020s)
+          const ch = decoded.getChannelData(0);
+          let firstClickIdx = -1;
+          for (let i = 0; i < ch.length; i++) {
+            if (Math.abs(ch[i]) > 0.045) {
+              firstClickIdx = i;
+              break;
+            }
+          }
+          if (firstClickIdx >= 0) {
+            const firstClickSec = firstClickIdx / decoded.sampleRate;
+            slot.trimStart = Math.max(0, firstClickSec - 0.058);
+          } else {
+            slot.trimStart = 0.02;
+          }
+          return;
+        }
+        if (key === 'glockReload') {
+          // Anchor at first mechanical transient (~0.464s) so each cut slice (magOut, magIn, magTap, boltPull, boltRack) aligns cleanly
+          const ch = decoded.getChannelData(0);
+          let firstClickIdx = -1;
+          for (let i = 0; i < ch.length; i++) {
+            if (Math.abs(ch[i]) > 0.03) {
+              firstClickIdx = i;
+              break;
+            }
+          }
+          if (firstClickIdx >= 0) {
+            slot.trimStart = firstClickIdx / decoded.sampleRate;
+          } else {
+            slot.trimStart = decoded.duration > 1.9 ? 0.464 : 0;
+          }
           return;
         }
         const ch = decoded.getChannelData(0);
@@ -145,6 +258,9 @@ export class ProceduralAudio {
     this.enabled = enabled;
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(enabled ? 0.94 : 0.0, this.ctx.currentTime, 0.08);
+    }
+    if (!enabled) {
+      this.stopAllNpcAgonyBreathing();
     }
     if (this.windGain && this.ctx) {
       const tun = Math.max(0, this.lastTunnelAmount);
@@ -202,11 +318,17 @@ export class ProceduralAudio {
     this.prefetchSample('glock');
     this.prefetchSample('ak');
     this.prefetchSample('akReload');
+    this.prefetchSample('glockReload');
+    this.prefetchSample('sniperReload');
     this.prefetchSample('headshot');
+    this.prefetchSample('npcAgonyBreath');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
     this.decodeSampleIfReady('akReload');
+    this.decodeSampleIfReady('glockReload');
+    this.decodeSampleIfReady('sniperReload');
     this.decodeSampleIfReady('headshot');
+    this.decodeSampleIfReady('npcAgonyBreath');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
   }
@@ -832,6 +954,7 @@ export class ProceduralAudio {
     const gain = this.akReloadGain;
     this.akReloadSource = null;
     this.akReloadGain = null;
+    this.akReloadStartedAt = -1;
     if (gain && this.ctx) {
       try {
         const now = this.ctx.currentTime;
@@ -851,8 +974,14 @@ export class ProceduralAudio {
     }
   }
 
+  public getAkReloadElapsedSec(): number | null {
+    if (!this.ctx || !this.akReloadSource || this.akReloadStartedAt < 0) return null;
+    const elapsed = this.ctx.currentTime - this.akReloadStartedAt;
+    return elapsed >= 0 ? elapsed : null;
+  }
+
   public playAkReload(): { played: boolean; durationSec: number } {
-    const AK_RELOAD_ACTIVE_SEC = 3.95;
+    const AK_RELOAD_ACTIVE_SEC = 3.92;
     this.stopAkReload();
     if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
       return { played: false, durationSec: AK_RELOAD_ACTIVE_SEC };
@@ -865,7 +994,7 @@ export class ProceduralAudio {
     const now = this.ctx.currentTime;
     const startOffset = Math.max(0, Math.min(slot.trimStart, slot.buffer.duration - 0.5));
     const availableDur = Math.max(0.2, slot.buffer.duration - startOffset);
-    const playDur = Math.min(availableDur, AK_RELOAD_ACTIVE_SEC + 0.12);
+    const playDur = Math.min(availableDur, AK_RELOAD_ACTIVE_SEC + 0.14);
 
     const src = this.ctx.createBufferSource();
     src.buffer = slot.buffer;
@@ -873,9 +1002,9 @@ export class ProceduralAudio {
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.46, now + 0.008);
+    gain.gain.linearRampToValueAtTime(0.58, now + 0.008);
     if (playDur > 0.25) {
-      gain.gain.setValueAtTime(0.46, now + playDur - 0.14);
+      gain.gain.setValueAtTime(0.58, now + playDur - 0.16);
       gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
     }
 
@@ -886,13 +1015,253 @@ export class ProceduralAudio {
       if (this.akReloadSource === src) {
         this.akReloadSource = null;
         this.akReloadGain = null;
+        this.akReloadStartedAt = -1;
       }
     };
 
     this.akReloadSource = src;
     this.akReloadGain = gain;
+    this.akReloadStartedAt = now;
     src.start(now, startOffset, playDur);
     return { played: true, durationSec: AK_RELOAD_ACTIVE_SEC };
+  }
+
+  public stopSniperReload(): void {
+    const src = this.sniperReloadSource;
+    const gain = this.sniperReloadGain;
+    this.sniperReloadSource = null;
+    this.sniperReloadGain = null;
+    this.sniperReloadStartedAt = -1;
+    if (gain && this.ctx) {
+      try {
+        const now = this.ctx.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0.0001, now + 0.025);
+      } catch {
+        // Ignore gain scheduling errors
+      }
+    }
+    if (src) {
+      try {
+        src.stop(this.ctx ? this.ctx.currentTime + 0.03 : 0);
+      } catch {
+        // Ignore already stopped
+      }
+    }
+  }
+
+  public getSniperReloadElapsedSec(): number | null {
+    if (!this.ctx || !this.sniperReloadSource || this.sniperReloadStartedAt < 0) return null;
+    const elapsed = this.ctx.currentTime - this.sniperReloadStartedAt;
+    return elapsed >= 0 ? elapsed : null;
+  }
+
+  public stopSniperBoltSlice(): void {
+    const src = this.sniperBoltSource;
+    const gain = this.sniperBoltGain;
+    this.sniperBoltSource = null;
+    this.sniperBoltGain = null;
+    this.sniperBoltStartedAt = -1;
+    if (gain && this.ctx) {
+      try {
+        const now = this.ctx.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0.0001, now + 0.02);
+      } catch {
+        // Ignore gain scheduling errors
+      }
+    }
+    if (src) {
+      try {
+        src.stop(this.ctx ? this.ctx.currentTime + 0.025 : 0);
+      } catch {
+        // Ignore already stopped
+      }
+    }
+  }
+
+  public getSniperBoltSliceElapsedSec(): number | null {
+    if (!this.ctx || !this.sniperBoltSource || this.sniperBoltStartedAt < 0) return null;
+    const elapsed = this.ctx.currentTime - this.sniperBoltStartedAt;
+    return elapsed >= 0 ? elapsed : null;
+  }
+
+  public playSniperBoltSlice(): { played: boolean; durationSec: number } {
+    const SNIPER_BOLT_SLICE_SEC = 0.85;
+    this.stopSniperBoltSlice();
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return { played: false, durationSec: SNIPER_BOLT_SLICE_SEC };
+    }
+    const slot = this.samples.sniperReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('sniperReload');
+      return { played: false, durationSec: SNIPER_BOLT_SLICE_SEC };
+    }
+    const now = this.ctx.currentTime;
+    // Exact mechanical bolt-action cycle inside the sniper reload MP3 (3.260s..4.110s -> lift, pull, push, lock)
+    const startOffset = Math.max(0, Math.min(slot.buffer.duration - 0.15, slot.trimStart + 3.24));
+    const availableDur = Math.max(0.12, slot.buffer.duration - startOffset);
+    const playDur = Math.min(availableDur, SNIPER_BOLT_SLICE_SEC + 0.04);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.62, now + 0.008);
+    if (playDur > 0.14) {
+      gain.gain.setValueAtTime(0.62, now + playDur - 0.08);
+      gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+    }
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.18);
+
+    src.onended = () => {
+      if (this.sniperBoltSource === src) {
+        this.sniperBoltSource = null;
+        this.sniperBoltGain = null;
+        this.sniperBoltStartedAt = -1;
+      }
+    };
+
+    this.sniperBoltSource = src;
+    this.sniperBoltGain = gain;
+    this.sniperBoltStartedAt = now;
+    src.start(now, startOffset, playDur);
+    return { played: true, durationSec: SNIPER_BOLT_SLICE_SEC };
+  }
+
+  public playSniperReload(): { played: boolean; durationSec: number } {
+    const SNIPER_RELOAD_ACTIVE_SEC = 4.46;
+    this.stopSniperReload();
+    this.stopSniperBoltSlice();
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return { played: false, durationSec: SNIPER_RELOAD_ACTIVE_SEC };
+    }
+    const slot = this.samples.sniperReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('sniperReload');
+      return { played: false, durationSec: SNIPER_RELOAD_ACTIVE_SEC };
+    }
+    const now = this.ctx.currentTime;
+    const startOffset = Math.max(0, Math.min(slot.trimStart, slot.buffer.duration - 0.5));
+    const availableDur = Math.max(0.2, slot.buffer.duration - startOffset);
+    const playDur = Math.min(availableDur, SNIPER_RELOAD_ACTIVE_SEC + 0.18);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.62, now + 0.008);
+    if (playDur > 0.25) {
+      gain.gain.setValueAtTime(0.62, now + playDur - 0.18);
+      gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+    }
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.16);
+
+    src.onended = () => {
+      if (this.sniperReloadSource === src) {
+        this.sniperReloadSource = null;
+        this.sniperReloadGain = null;
+        this.sniperReloadStartedAt = -1;
+      }
+    };
+
+    this.sniperReloadSource = src;
+    this.sniperReloadGain = gain;
+    this.sniperReloadStartedAt = now;
+    src.start(now, startOffset, playDur);
+    return { played: true, durationSec: SNIPER_RELOAD_ACTIVE_SEC };
+  }
+
+  public stopGlockReload(): void {
+    this.glockStageSources.forEach((src) => {
+      try {
+        src.stop(this.ctx ? this.ctx.currentTime + 0.015 : 0);
+      } catch {
+        // Ignore already stopped
+      }
+    });
+    this.glockStageSources.clear();
+  }
+
+  public playGlockReloadStage(
+    stage:
+      | 'magCatch'
+      | 'magOut'
+      | 'magDrop'
+      | 'magFumble'
+      | 'magIn'
+      | 'magTap'
+      | 'boltPull'
+      | 'boltRack'
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    if (stage === 'magDrop' || stage === 'magFumble') {
+      this.playReloadStage(stage);
+      return;
+    }
+    const slot = this.samples.glockReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('glockReload');
+      this.playReloadStage(stage);
+      return;
+    }
+
+    // Exact cut slices anchored to firstClickSec (0.464s in AudioTranscriberAI_Csgo_Glock_Reload_sound_effect_3b3a9a35.mp3):
+    // - magCatch: 0.456s..0.488s (thumb hits mag release)
+    // - magOut:   0.496s..0.626s (empty mag slides down out of grip)
+    // - magIn:    0.914s..0.958s (fresh mag slides up into magwell)
+    // - magTap:   0.962s..1.014s (palm tap & magazine lock click)
+    // - boltPull: 1.632s..1.692s (left hand grips & pulls slide back)
+    // - boltRack: 1.772s..1.828s (slide slams forward into battery)
+    const sliceMap: Record<
+      'magCatch' | 'magOut' | 'magIn' | 'magTap' | 'boltPull' | 'boltRack',
+      { offset: number; dur: number; gain: number }
+    > = {
+      magCatch: { offset: -0.008, dur: 0.032, gain: 2.1 },
+      magOut: { offset: 0.032, dur: 0.130, gain: 2.2 },
+      magIn: { offset: 0.450, dur: 0.044, gain: 2.3 },
+      magTap: { offset: 0.498, dur: 0.052, gain: 2.4 },
+      boltPull: { offset: 1.168, dur: 0.060, gain: 2.4 },
+      boltRack: { offset: 1.308, dur: 0.056, gain: 2.6 },
+    };
+
+    const slice = sliceMap[stage];
+    const startOffset = Math.max(0, Math.min(slot.buffer.duration - 0.04, slot.trimStart + slice.offset));
+    const playDur = Math.max(0.015, Math.min(slice.dur, slot.buffer.duration - startOffset));
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    const fadeIn = Math.min(0.004, playDur * 0.2);
+    const fadeOut = Math.min(0.008, playDur * 0.25);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(slice.gain, now + fadeIn);
+    gain.gain.setValueAtTime(slice.gain, now + Math.max(fadeIn, playDur - fadeOut));
+    gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.15);
+
+    this.glockStageSources.add(src);
+    src.onended = () => {
+      this.glockStageSources.delete(src);
+    };
+    src.start(now, startOffset, playDur);
   }
 
   public playReloadStage(
@@ -1663,6 +2032,217 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, 0.2);
   }
 
+  public hasNpcAgonyBreathSample(): boolean {
+    return Boolean(this.samples.npcAgonyBreath.buffer);
+  }
+
+  public stopAllNpcAgonyBreathing(): void {
+    const now = this.ctx ? this.ctx.currentTime : 0;
+    this.npcAgonyVoices.forEach((v) => {
+      if (v.cleanupTimer !== null) {
+        window.clearTimeout(v.cleanupTimer);
+        v.cleanupTimer = null;
+      }
+      if (this.ctx) {
+        try {
+          v.dryGain.gain.cancelScheduledValues(now);
+          v.dryGain.gain.setValueAtTime(v.dryGain.gain.value, now);
+          v.dryGain.gain.linearRampToValueAtTime(0.0001, now + 0.04);
+          v.wetGain.gain.cancelScheduledValues(now);
+          v.wetGain.gain.setValueAtTime(v.wetGain.gain.value, now);
+          v.wetGain.gain.linearRampToValueAtTime(0.0001, now + 0.04);
+        } catch {
+          // Ignore gain scheduling errors
+        }
+      }
+      try {
+        v.src.stop(this.ctx ? now + 0.05 : 0);
+      } catch {
+        // Ignore already stopped
+      }
+      try {
+        v.src.disconnect();
+        v.hp.disconnect();
+        v.lp.disconnect();
+        v.panner?.disconnect();
+        v.dryGain.disconnect();
+        v.wetGain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    });
+    this.npcAgonyVoices.clear();
+  }
+
+  public syncNpcAgonyBreathing(voices: readonly NpcAgonyBreathVoiceInput[]): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      if (!this.enabled && this.npcAgonyVoices.size > 0) {
+        this.stopAllNpcAgonyBreathing();
+      }
+      return;
+    }
+    const slot = this.samples.npcAgonyBreath;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('npcAgonyBreath');
+      return;
+    }
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const activeIds = new Set<number>();
+    for (let i = 0; i < voices.length; i++) {
+      activeIds.add(voices[i].id);
+    }
+
+    // Smoothly fade out & dispose any voices whose enemy died, recovered, or moved out of earshot
+    this.npcAgonyVoices.forEach((entry, id) => {
+      if (activeIds.has(id) || entry.stopping) return;
+      entry.stopping = true;
+      try {
+        entry.dryGain.gain.cancelScheduledValues(now);
+        entry.dryGain.gain.setTargetAtTime(0.0001, now, 0.065);
+        entry.wetGain.gain.cancelScheduledValues(now);
+        entry.wetGain.gain.setTargetAtTime(0.0001, now, 0.065);
+        entry.src.stop(now + 0.28);
+      } catch {
+        // Ignore stop errors
+      }
+      entry.cleanupTimer = window.setTimeout(() => {
+        const cur = this.npcAgonyVoices.get(id);
+        if (cur === entry) {
+          this.npcAgonyVoices.delete(id);
+        }
+        try {
+          entry.src.disconnect();
+          entry.hp.disconnect();
+          entry.lp.disconnect();
+          entry.panner?.disconnect();
+          entry.dryGain.disconnect();
+          entry.wetGain.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      }, 300);
+    });
+
+    const breathOffsets = [0.06, 2.24, 4.52, 6.92, 9.22];
+    const loopEnd = Math.max(0.5, slot.buffer.duration - 0.04);
+
+    for (let i = 0; i < voices.length; i++) {
+      const v = voices[i];
+      const d = Math.max(0, v.distanceM);
+      const effD = Math.max(0, d - 0.55);
+      const invFalloff = 1.0 / (1.0 + effD * 0.52 + effD * effD * 0.048);
+      const edgeFade = d <= 11.5 ? 1.0 : Math.max(0, 1.0 - (d - 11.5) / 5.5);
+      // Calibrated soft, breathless volume even up close (~0.10 effective peak at <0.6m)
+      const baseVol = 0.24 * Math.max(0.45, Math.min(1.15, v.intensity));
+      const totalGain = baseVol * invFalloff * edgeFade;
+      if (totalGain <= 0.0008) continue;
+
+      const dryShare = Math.max(0.38, 0.92 - d * 0.036);
+      const wetShare = Math.min(0.56, 0.14 + d * 0.028);
+      const dryVal = Math.max(0.0001, totalGain * dryShare);
+      const wetVal = Math.max(0.0001, totalGain * wetShare);
+      const lpCutoff = Math.max(540, 4200 * Math.exp(-d * 0.145));
+      const panVal = Math.max(-0.92, Math.min(0.92, v.pan));
+
+      const existing = this.npcAgonyVoices.get(v.id);
+      if (existing && existing.stopping) {
+        if (existing.cleanupTimer !== null) {
+          window.clearTimeout(existing.cleanupTimer);
+          existing.cleanupTimer = null;
+        }
+        try {
+          existing.src.disconnect();
+          existing.hp.disconnect();
+          existing.lp.disconnect();
+          existing.panner?.disconnect();
+          existing.dryGain.disconnect();
+          existing.wetGain.disconnect();
+        } catch {
+          // Ignore cleanup errors
+        }
+        this.npcAgonyVoices.delete(v.id);
+      }
+
+      const active = this.npcAgonyVoices.get(v.id);
+      if (active) {
+        active.lp.frequency.setTargetAtTime(lpCutoff, now, 0.06);
+        active.dryGain.gain.setTargetAtTime(dryVal, now, 0.055);
+        active.wetGain.gain.setTargetAtTime(wetVal, now, 0.055);
+        active.src.playbackRate.setTargetAtTime(v.rate, now, 0.12);
+        if (active.panner) {
+          active.panner.pan.setTargetAtTime(panVal, now, 0.055);
+        }
+        continue;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = slot.buffer;
+      src.loop = true;
+      src.loopStart = 0.02;
+      src.loopEnd = loopEnd;
+      src.playbackRate.value = v.rate;
+
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 140;
+      hp.Q.value = 0.65;
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = lpCutoff;
+      lp.Q.value = 0.55;
+
+      const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+      if (panner) {
+        panner.pan.value = panVal;
+      }
+
+      const dryGain = ctx.createGain();
+      dryGain.gain.setValueAtTime(0.0001, now);
+      dryGain.gain.setTargetAtTime(dryVal, now, 0.08);
+
+      const wetGain = ctx.createGain();
+      wetGain.gain.setValueAtTime(0.0001, now);
+      wetGain.gain.setTargetAtTime(wetVal, now, 0.08);
+
+      src.connect(hp);
+      hp.connect(lp);
+      if (panner) {
+        lp.connect(panner);
+        panner.connect(dryGain);
+        panner.connect(wetGain);
+      } else {
+        lp.connect(dryGain);
+        lp.connect(wetGain);
+      }
+
+      if (this.sfxDryBus && this.reverbSendBus) {
+        dryGain.connect(this.sfxDryBus);
+        wetGain.connect(this.reverbSendBus);
+      } else {
+        dryGain.connect(ctx.destination);
+        wetGain.connect(ctx.destination);
+      }
+
+      const startOffset =
+        breathOffsets[Math.abs(v.id) % breathOffsets.length] % Math.max(0.25, loopEnd - 0.1);
+      src.start(now, startOffset);
+
+      this.npcAgonyVoices.set(v.id, {
+        src,
+        hp,
+        lp,
+        panner,
+        dryGain,
+        wetGain,
+        stopping: false,
+        cleanupTimer: null,
+      });
+    }
+  }
+
   public playNpcAgonyGasp(distanceM: number, isDeathExhale = false): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     if (distanceM > 16) return;
@@ -1820,6 +2400,10 @@ export class ProceduralAudio {
 
   public dispose(): void {
     this.stopAkReload();
+    this.stopSniperReload();
+    this.stopSniperBoltSlice();
+    this.stopGlockReload();
+    this.stopAllNpcAgonyBreathing();
     if (this.artilleryTimer !== null) {
       window.clearTimeout(this.artilleryTimer);
       this.artilleryTimer = null;
