@@ -1,4 +1,4 @@
-import { Engine, Scene, SceneInstrumentation } from '@babylonjs/core';
+import { Engine, Scene, SceneInstrumentation, Vector3 } from '@babylonjs/core';
 import { useEffect, useRef } from 'react';
 import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess, type BodycamPostProcessHandle } from '../engine/bodycamShader';
@@ -419,6 +419,8 @@ export function BodycamViewport({
     let wasTabletProjVisible = false;
     let lastReticleLeft = '';
     let lastReticleTop = '';
+    const _audioFwd = new Vector3(0, 0, 1);
+    const _audioUp = new Vector3(0, 1, 0);
 
     engine.runRenderLoop(() => {
       const nowMs = performance.now();
@@ -439,6 +441,11 @@ export function BodycamViewport({
         deathBlurShader,
         eyelidCloseShader,
       } = controller.update(dt, elapsedSec, currentOptics);
+
+      const cam = controller.camera;
+      cam.getDirectionToRef(Vector3.Forward(), _audioFwd);
+      cam.getDirectionToRef(Vector3.Up(), _audioUp);
+      audio.updateListener(cam.position, _audioFwd, _audioUp);
 
       world.update(elapsedSec, dt);
 

@@ -2,12 +2,36 @@ import { resolvePublicAssetUrl } from '../types/bodycam';
 
 export type FootstepSurface = 'mud' | 'wood';
 
+export interface AudioVec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface BulletPassByOptions {
+  weapon: 'ak' | 'glock' | 'sniper';
+  missDist: number;
+  shotDist: number;
+  cpaPos: AudioVec3;
+  dir: AudioVec3;
+  occluded?: boolean;
+  isRicochet?: boolean;
+  speedMs?: number;
+}
+
 export interface NpcAgonyBreathVoiceInput {
   id: number;
   distanceM: number;
   pan: number;
   intensity: number;
   rate: number;
+  pos?: AudioVec3;
+}
+
+interface BulletFlybyClip {
+  buffer: AudioBuffer;
+  peakOffsetSec: number;
+  kind: 'snap' | 'whiz' | 'whistle';
 }
 
 interface WeaponSampleSlot {
@@ -26,7 +50,9 @@ type SampleSlotKey =
   | 'glockReload'
   | 'sniperReload'
   | 'headshot'
-  | 'npcAgonyBreath';
+  | 'npcAgonyBreath'
+  | 'bulletFlybyA'
+  | 'bulletFlybyB';
 
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
@@ -88,7 +114,32 @@ export class ProceduralAudio {
       fetchStarted: false,
       decoding: false,
     },
+    bulletFlybyA: {
+      url: resolvePublicAssetUrl('/assets/aistudio/01KJ32F1B66RJYRDDE3M38A4P5_201069fe.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    bulletFlybyB: {
+      url: resolvePublicAssetUrl('/assets/aistudio/01KJ32F1FTF3MKGACEQNM8QD3J_21205a23.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
   };
+
+  private flybyClips: BulletFlybyClip[] = [];
+  private flybyVariantCursor = 0;
+  private activeFlybyCount = 0;
+  private lastFlybyMs = 0;
+
+  // 3D HRTF Listener state (stored in Babylon LH coordinates, converted to Web Audio RH on set)
+  private listenerPos: AudioVec3 = { x: 0, y: 0, z: 0 };
+  private hasListenerPose = false;
 
   // Master dynamics & organic dual-space convolution reverb graph
   private masterGain: GainNode | null = null;
@@ -119,6 +170,7 @@ export class ProceduralAudio {
       src: AudioBufferSourceNode;
       hp: BiquadFilterNode;
       lp: BiquadFilterNode;
+      spatialPanner: PannerNode | null;
       panner: StereoPannerNode | null;
       dryGain: GainNode;
       wetGain: GainNode;
@@ -144,6 +196,8 @@ export class ProceduralAudio {
       this.prefetchSample('sniperReload'),
       this.prefetchSample('headshot'),
       this.prefetchSample('npcAgonyBreath'),
+      this.prefetchSample('bulletFlybyA'),
+      this.prefetchSample('bulletFlybyB'),
     ];
   }
 
@@ -180,6 +234,24 @@ export class ProceduralAudio {
       .then((decoded) => {
         slot.buffer = decoded;
         if (key === 'headshot' || key === 'npcAgonyBreath') {
+          slot.trimStart = 0;
+          return;
+        }
+        if (key === 'bulletFlybyA' && this.ctx) {
+          this.extractMonoFlybyClips(this.ctx, decoded, [
+            { startSec: 0.04, endSec: 1.00, kind: 'snap' },
+            { startSec: 3.48, endSec: 4.46, kind: 'snap' },
+            { startSec: 6.60, endSec: 7.46, kind: 'snap' },
+          ]);
+          slot.trimStart = 0;
+          return;
+        }
+        if (key === 'bulletFlybyB' && this.ctx) {
+          this.extractMonoFlybyClips(this.ctx, decoded, [
+            { startSec: 0.08, endSec: 1.02, kind: 'whiz' },
+            { startSec: 3.72, endSec: 4.78, kind: 'whistle' },
+            { startSec: 7.40, endSec: 8.30, kind: 'whiz' },
+          ]);
           slot.trimStart = 0;
           return;
         }
@@ -254,6 +326,75 @@ export class ProceduralAudio {
       });
   }
 
+  /**
+   * Extracts clean mono-downmixed bullet pass-by AudioBuffers from raw stereo recordings
+   * (stripping baked-in L->R pans so Web Audio HRTF PannerNode controls 360-degree 3D azimuth & elevation).
+   */
+  private extractMonoFlybyClips(
+    ctx: AudioContext,
+    decoded: AudioBuffer,
+    ranges: ReadonlyArray<{ startSec: number; endSec: number; kind: 'snap' | 'whiz' | 'whistle' }>
+  ): void {
+    const sr = decoded.sampleRate;
+    const chL = decoded.getChannelData(0);
+    const chR = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : chL;
+    const maxLen = decoded.length;
+
+    for (let r = 0; r < ranges.length; r++) {
+      const range = ranges[r];
+      const wStart = Math.max(0, Math.floor(range.startSec * sr));
+      const wEnd = Math.min(maxLen, Math.floor(range.endSec * sr));
+      if (wEnd - wStart < Math.floor(sr * 0.12)) continue;
+
+      let firstActive = wEnd;
+      let lastActive = wStart;
+      let peakAbs = 0;
+      let peakIdx = Math.floor((wStart + wEnd) * 0.5);
+
+      for (let i = wStart; i < wEnd; i++) {
+        const m = 0.5 * (chL[i] + chR[i]);
+        const am = Math.abs(m);
+        if (am > 0.0035) {
+          if (i < firstActive) firstActive = i;
+          lastActive = i;
+        }
+        if (am > peakAbs) {
+          peakAbs = am;
+          peakIdx = i;
+        }
+      }
+
+      if (peakAbs < 0.02 || lastActive <= firstActive) continue;
+
+      const s0 = Math.max(wStart, firstActive - Math.floor(sr * 0.012));
+      const s1 = Math.min(wEnd, lastActive + Math.floor(sr * 0.028));
+      const sliceLen = Math.max(64, s1 - s0);
+      const monoBuf = ctx.createBuffer(1, sliceLen, sr);
+      const out = monoBuf.getChannelData(0);
+
+      // Gentle consistency normalization across the 6 variations without crushing dynamics
+      const normGain = Math.max(0.85, Math.min(1.42, 0.68 / Math.max(0.24, peakAbs)));
+      const fadeInSamples = Math.max(1, Math.min(Math.floor(sr * 0.004), Math.floor(sliceLen * 0.1)));
+      const fadeOutSamples = Math.max(1, Math.min(Math.floor(sr * 0.014), Math.floor(sliceLen * 0.15)));
+
+      for (let i = 0; i < sliceLen; i++) {
+        let sample = 0.5 * (chL[s0 + i] + chR[s0 + i]) * normGain;
+        if (i < fadeInSamples) {
+          sample *= i / fadeInSamples;
+        } else if (i >= sliceLen - fadeOutSamples) {
+          sample *= (sliceLen - 1 - i) / fadeOutSamples;
+        }
+        out[i] = Math.max(-0.98, Math.min(0.98, sample));
+      }
+
+      this.flybyClips.push({
+        buffer: monoBuf,
+        peakOffsetSec: Math.max(0.02, (peakIdx - s0) / sr),
+        kind: range.kind,
+      });
+    }
+  }
+
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (this.masterGain && this.ctx) {
@@ -264,8 +405,54 @@ export class ProceduralAudio {
     }
     if (this.windGain && this.ctx) {
       const tun = Math.max(0, this.lastTunnelAmount);
-      const targetWind = enabled ? 0.044 * (1 - tun * 0.65) : 0.0;
+      const targetWind = enabled ? 0.036 * (1 - tun * 0.65) : 0.0;
       this.windGain.gain.setTargetAtTime(targetWind, this.ctx.currentTime, 0.2);
+    }
+  }
+
+  /**
+   * Synchronizes the Web Audio 3D AudioListener pose with the player's bodycam/head
+   * every render frame so HRTF binaural spatial audio accurately tracks head yaw, pitch, and lean.
+   * Converts Babylon left-handed (+X right, +Y up, +Z fwd) to Web Audio right-handed (Z negated).
+   */
+  public updateListener(pos: AudioVec3, fwd: AudioVec3, up: AudioVec3): void {
+    this.listenerPos.x = pos.x;
+    this.listenerPos.y = pos.y;
+    this.listenerPos.z = pos.z;
+    this.hasListenerPose = true;
+
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const listener = this.ctx.listener;
+    if (!listener) return;
+
+    const fLen = Math.hypot(fwd.x, fwd.y, fwd.z) || 1;
+    const fx = fwd.x / fLen;
+    const fy = fwd.y / fLen;
+    const fz = -fwd.z / fLen;
+
+    const uLen = Math.hypot(up.x, up.y, up.z) || 1;
+    const ux = up.x / uLen;
+    const uy = up.y / uLen;
+    const uz = -up.z / uLen;
+
+    try {
+      if (listener.positionX && listener.forwardX && listener.upX) {
+        const now = this.ctx.currentTime;
+        listener.positionX.setValueAtTime(pos.x, now);
+        listener.positionY.setValueAtTime(pos.y, now);
+        listener.positionZ.setValueAtTime(-pos.z, now);
+        listener.forwardX.setValueAtTime(fx, now);
+        listener.forwardY.setValueAtTime(fy, now);
+        listener.forwardZ.setValueAtTime(fz, now);
+        listener.upX.setValueAtTime(ux, now);
+        listener.upY.setValueAtTime(uy, now);
+        listener.upZ.setValueAtTime(uz, now);
+      } else {
+        listener.setPosition?.(pos.x, pos.y, -pos.z);
+        listener.setOrientation?.(fx, fy, fz, ux, uy, uz);
+      }
+    } catch {
+      // Ignore transient audio param errors
     }
   }
 
@@ -294,7 +481,7 @@ export class ProceduralAudio {
     this.bunkerReturn.gain.setTargetAtTime(bunkerGain, now, 0.09);
 
     if (this.windGain) {
-      const targetWind = this.enabled ? 0.044 * (1 - tun * 0.65) * (1 - dep * 0.22) : 0.0;
+      const targetWind = this.enabled ? 0.036 * (1 - tun * 0.65) * (1 - dep * 0.22) : 0.0;
       this.windGain.gain.setTargetAtTime(targetWind, now, 0.18);
     }
     if (this.windFilter) {
@@ -322,6 +509,8 @@ export class ProceduralAudio {
     this.prefetchSample('sniperReload');
     this.prefetchSample('headshot');
     this.prefetchSample('npcAgonyBreath');
+    this.prefetchSample('bulletFlybyA');
+    this.prefetchSample('bulletFlybyB');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
     this.decodeSampleIfReady('akReload');
@@ -329,6 +518,8 @@ export class ProceduralAudio {
     this.decodeSampleIfReady('sniperReload');
     this.decodeSampleIfReady('headshot');
     this.decodeSampleIfReady('npcAgonyBreath');
+    this.decodeSampleIfReady('bulletFlybyA');
+    this.decodeSampleIfReady('bulletFlybyB');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
   }
@@ -338,13 +529,13 @@ export class ProceduralAudio {
     masterGain.gain.value = this.enabled ? 0.94 : 0.0;
     masterGain.connect(ctx.destination);
 
-    // Soft-knee dynamics control prevents clipping during automatic fire while keeping transients punchy
+    // Soft-knee dynamics control prevents clipping during dense firefights while keeping transients punchy
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -11;
-    compressor.knee.value = 14;
-    compressor.ratio.value = 3.4;
-    compressor.attack.value = 0.0025;
-    compressor.release.value = 0.16;
+    compressor.threshold.value = -10;
+    compressor.knee.value = 12;
+    compressor.ratio.value = 4.0;
+    compressor.attack.value = 0.002;
+    compressor.release.value = 0.15;
     compressor.connect(masterGain);
 
     const intimateDryBus = ctx.createGain();
@@ -503,25 +694,65 @@ export class ProceduralAudio {
     return buffer;
   }
 
+  private createSpatialPanner(pos: AudioVec3): PannerNode | null {
+    if (!this.ctx || typeof this.ctx.createPanner !== 'function') return null;
+    try {
+      const panner = this.ctx.createPanner();
+      panner.panningModel = 'HRTF';
+      panner.distanceModel = 'linear';
+      panner.refDistance = 1;
+      panner.maxDistance = 1000;
+      panner.rolloffFactor = 0;
+      panner.coneInnerAngle = 360;
+      panner.coneOuterAngle = 360;
+      panner.coneOuterGain = 1;
+      const now = this.ctx.currentTime;
+      if (panner.positionX) {
+        panner.positionX.setValueAtTime(pos.x, now);
+        panner.positionY.setValueAtTime(pos.y, now);
+        panner.positionZ.setValueAtTime(-pos.z, now);
+      } else {
+        panner.setPosition?.(pos.x, pos.y, -pos.z);
+      }
+      return panner;
+    } catch {
+      return null;
+    }
+  }
+
   /**
-   * Routes an audio source through the calibrated dry + organic reverb bus.
+   * Routes an audio source through the calibrated dry + organic reverb bus,
+   * optionally placing it in true 3D binaural HRTF headphone space.
    */
-  private routeToAcousticBus(source: AudioNode, dryLevel: number, reverbSendLevel: number): void {
+  private routeToAcousticBus(
+    source: AudioNode,
+    dryLevel: number,
+    reverbSendLevel: number,
+    worldPos?: AudioVec3
+  ): void {
     if (!this.ctx) return;
+    let outNode: AudioNode = source;
+    if (worldPos && this.hasListenerPose) {
+      const panner = this.createSpatialPanner(worldPos);
+      if (panner) {
+        source.connect(panner);
+        outNode = panner;
+      }
+    }
     if (!this.sfxDryBus || !this.reverbSendBus) {
-      source.connect(this.ctx.destination);
+      outNode.connect(this.ctx.destination);
       return;
     }
     if (dryLevel > 0.001) {
       const dg = this.ctx.createGain();
       dg.gain.value = dryLevel;
-      source.connect(dg);
+      outNode.connect(dg);
       dg.connect(this.sfxDryBus);
     }
     if (reverbSendLevel > 0.001) {
       const wg = this.ctx.createGain();
       wg.gain.value = reverbSendLevel;
-      source.connect(wg);
+      outNode.connect(wg);
       wg.connect(this.reverbSendBus);
     }
   }
@@ -574,7 +805,7 @@ export class ProceduralAudio {
     lfo.start();
 
     const gain = this.ctx.createGain();
-    gain.gain.value = this.enabled ? 0.044 : 0.0;
+    gain.gain.value = this.enabled ? 0.036 : 0.0;
 
     src.connect(filter);
     filter.connect(gain);
@@ -784,12 +1015,18 @@ export class ProceduralAudio {
     }
   }
 
-  public playLanding(impactSpeed: number): void {
+  public playLanding(impactSpeed: number, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
-    const strength = Math.min(1.4, Math.max(0.25, impactSpeed / 8.5));
+    const isRemote = Boolean(worldPos && this.hasListenerPose);
+    const dist = worldPos && this.hasListenerPose
+      ? Math.hypot(worldPos.x - this.listenerPos.x, worldPos.y - this.listenerPos.y, worldPos.z - this.listenerPos.z)
+      : 0;
+    if (isRemote && dist > 26) return;
+    const distAtten = isRemote ? 1.0 / (1.0 + dist * 0.14) : 1.0;
+    const strength = Math.min(1.35, Math.max(0.25, impactSpeed / 8.5)) * distAtten;
 
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -798,11 +1035,11 @@ export class ProceduralAudio {
     osc.frequency.exponentialRampToValueAtTime(25, now + 0.14);
 
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.26 * strength, now + 0.01);
+    gain.gain.linearRampToValueAtTime(0.24 * strength, now + 0.01);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
 
     osc.connect(gain);
-    this.routeToAcousticBus(gain, 0.95, 0.15);
+    this.routeToAcousticBus(gain, 0.94, 0.18, worldPos);
     osc.start(now);
     osc.stop(now + 0.18);
 
@@ -810,16 +1047,16 @@ export class ProceduralAudio {
     noise.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(860, now);
+    filter.frequency.setValueAtTime(Math.max(280, 860 - dist * 22), now);
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(0.15 * strength, now + 0.014);
+    nGain.gain.linearRampToValueAtTime(0.14 * strength, now + 0.014);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
 
     noise.connect(filter);
     filter.connect(nGain);
-    this.routeToAcousticBus(nGain, 0.92, 0.22);
+    this.routeToAcousticBus(nGain, 0.92, 0.22, worldPos);
     noise.start(now, Math.random() * 0.5, 0.16);
   }
 
@@ -1229,12 +1466,12 @@ export class ProceduralAudio {
       'magCatch' | 'magOut' | 'magIn' | 'magTap' | 'boltPull' | 'boltRack',
       { offset: number; dur: number; gain: number }
     > = {
-      magCatch: { offset: -0.008, dur: 0.032, gain: 2.1 },
-      magOut: { offset: 0.032, dur: 0.130, gain: 2.2 },
-      magIn: { offset: 0.450, dur: 0.044, gain: 2.3 },
-      magTap: { offset: 0.498, dur: 0.052, gain: 2.4 },
-      boltPull: { offset: 1.168, dur: 0.060, gain: 2.4 },
-      boltRack: { offset: 1.308, dur: 0.056, gain: 2.6 },
+      magCatch: { offset: -0.008, dur: 0.032, gain: 1.35 },
+      magOut: { offset: 0.032, dur: 0.130, gain: 1.42 },
+      magIn: { offset: 0.450, dur: 0.044, gain: 1.48 },
+      magTap: { offset: 0.498, dur: 0.052, gain: 1.54 },
+      boltPull: { offset: 1.168, dur: 0.060, gain: 1.55 },
+      boltRack: { offset: 1.308, dur: 0.056, gain: 1.68 },
     };
 
     const slice = sliceMap[stage];
@@ -1453,21 +1690,40 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
-  public playGunshot(weapon: 'ak' | 'glock' | 'sniper', distanceM = 0): void {
+  public playGunshot(
+    weapon: 'ak' | 'glock' | 'sniper',
+    distanceM = 0,
+    worldPos?: AudioVec3,
+    occluded = false
+  ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
-    const now = this.ctx.currentTime;
-    const isPlayerShot = distanceM <= 0.5;
+    const baseNow = this.ctx.currentTime;
+    const isPlayerShot = distanceM <= 0.5 && !worldPos;
     const isSniper = weapon === 'sniper';
     const isAk = weapon === 'ak';
-    const atten = isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.12));
+    // Realistic speed-of-sound propagation delay for distant shots (~343 m/s),
+    // letting close bullet flyby cracks arrive right before distant muzzle reports
+    const speedDelay = isPlayerShot ? 0 : Math.min(0.14, Math.max(0, (distanceM - 2.5) / 343));
+    const now = baseNow + speedDelay;
 
-    // Distance-aware organic reverb send: sniper carries longest trench valley echo
+    const occlGainMul = occluded ? 0.64 : 1.0;
+    const occlCutoffMul = occluded ? 0.34 : 1.0;
+    const atten = (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) * occlGainMul;
+
+    // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo
     const wetSend = isPlayerShot
       ? (isSniper ? 0.48 : isAk ? 0.36 : 0.30)
-      : Math.min(0.95, (isSniper ? 0.56 : isAk ? 0.42 : 0.36) + Math.min(0.48, distanceM * 0.02));
-    const dryScale = isPlayerShot ? 1.0 : Math.max(0.45, 1.0 - Math.min(0.42, distanceM * 0.012));
+      : Math.min(
+          0.98,
+          (isSniper ? 0.56 : isAk ? 0.42 : 0.36) +
+            Math.min(0.45, distanceM * 0.018) +
+            (occluded ? 0.24 : 0)
+        );
+    const dryScale = isPlayerShot
+      ? 1.0
+      : Math.max(0.32, 1.0 - Math.min(0.42, distanceM * 0.012)) * (occluded ? 0.68 : 1.0);
 
     // Subtle chest-rig sub-pressure transient on own shots
     if (isPlayerShot) {
@@ -1495,14 +1751,17 @@ export class ProceduralAudio {
 
         const airLp = this.ctx.createBiquadFilter();
         airLp.type = 'lowpass';
-        airLp.frequency.setValueAtTime(isPlayerShot ? 14500 : Math.max(620, 12000 * Math.exp(-distanceM * 0.04)), now);
+        const sniperCutoff = isPlayerShot
+          ? 14500
+          : Math.max(360, 12200 * Math.exp(-distanceM * 0.038) * occlCutoffMul);
+        airLp.frequency.setValueAtTime(sniperCutoff, now);
 
         const mainGain = this.ctx.createGain();
-        mainGain.gain.setValueAtTime((isPlayerShot ? 0.92 : 0.82) * atten, now);
+        mainGain.gain.setValueAtTime((isPlayerShot ? 0.88 : 0.82) * atten, now);
 
         src.connect(airLp);
         airLp.connect(mainGain);
-        this.routeToAcousticBus(mainGain, dryScale, wetSend);
+        this.routeToAcousticBus(mainGain, dryScale, wetSend, worldPos);
         const playDur = Math.min(1.85, Math.max(0.25, akSlot.buffer.duration - akSlot.trimStart));
         src.start(now, akSlot.trimStart, playDur);
       }
@@ -1512,15 +1771,18 @@ export class ProceduralAudio {
       crackNoise.buffer = this.noiseBuffer;
       const crackBp = this.ctx.createBiquadFilter();
       crackBp.type = 'bandpass';
-      crackBp.frequency.setValueAtTime(isPlayerShot ? 2900 : Math.max(850, 2900 - distanceM * 45), now);
+      crackBp.frequency.setValueAtTime(
+        (isPlayerShot ? 2900 : Math.max(850, 2900 - distanceM * 42)) * (occluded ? 0.55 : 1.0),
+        now
+      );
       crackBp.Q.setValueAtTime(0.85, now);
       const crackGain = this.ctx.createGain();
       crackGain.gain.setValueAtTime(0.001, now);
-      crackGain.gain.linearRampToValueAtTime(0.36 * atten, now + 0.002);
+      crackGain.gain.linearRampToValueAtTime(0.34 * atten, now + 0.002);
       crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
       crackNoise.connect(crackBp);
       crackBp.connect(crackGain);
-      this.routeToAcousticBus(crackGain, dryScale, wetSend * 0.85);
+      this.routeToAcousticBus(crackGain, dryScale, wetSend * 0.85, worldPos);
       crackNoise.start(now, Math.random() * 0.5, 0.2);
 
       // Deep booming tail
@@ -1528,20 +1790,20 @@ export class ProceduralAudio {
       boomNoise.buffer = this.noiseBuffer;
       const boomLp = this.ctx.createBiquadFilter();
       boomLp.type = 'lowpass';
-      boomLp.frequency.setValueAtTime(1400, now);
-      boomLp.frequency.exponentialRampToValueAtTime(160, now + 0.62);
+      boomLp.frequency.setValueAtTime(1400 * (occluded ? 0.52 : 1.0), now);
+      boomLp.frequency.exponentialRampToValueAtTime(145, now + 0.62);
       const boomGain = this.ctx.createGain();
       boomGain.gain.setValueAtTime(0.001, now);
-      boomGain.gain.linearRampToValueAtTime(0.38 * atten, now + 0.004);
+      boomGain.gain.linearRampToValueAtTime(0.36 * atten, now + 0.004);
       boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
       boomNoise.connect(boomLp);
       boomLp.connect(boomGain);
-      this.routeToAcousticBus(boomGain, dryScale, wetSend);
+      this.routeToAcousticBus(boomGain, dryScale, wetSend, worldPos);
       boomNoise.start(now, Math.random() * 0.4, 0.7);
       return;
     }
 
-    // Real MP3 weapon gunshot processed in real time with distance absorption & organic convolution space
+    // Real MP3 weapon gunshot processed in real time with distance absorption, occlusion & 3D HRTF space
     const slot = this.samples[weapon];
     if (slot.buffer) {
       const src = this.ctx.createBufferSource();
@@ -1552,22 +1814,24 @@ export class ProceduralAudio {
 
       const airLp = this.ctx.createBiquadFilter();
       airLp.type = 'lowpass';
-      const cutoff = isPlayerShot ? 16800 : Math.max(680, 14800 * Math.exp(-distanceM * 0.045));
+      const cutoff = isPlayerShot
+        ? 16800
+        : Math.max(380, 14800 * Math.exp(-distanceM * 0.042) * occlCutoffMul);
       airLp.frequency.setValueAtTime(cutoff, now);
 
       const mainGain = this.ctx.createGain();
       const baseVol = isAk
         ? isPlayerShot
-          ? 0.80
+          ? 0.78
           : 0.74
         : isPlayerShot
-          ? 0.74
+          ? 0.72
           : 0.68;
       mainGain.gain.setValueAtTime(baseVol * atten, now);
 
       src.connect(airLp);
       airLp.connect(mainGain);
-      this.routeToAcousticBus(mainGain, dryScale, wetSend);
+      this.routeToAcousticBus(mainGain, dryScale, wetSend, worldPos);
 
       const maxClip = isAk ? 1.48 : 1.62;
       const playDur = Math.min(maxClip, Math.max(0.2, slot.buffer.duration - slot.trimStart));
@@ -1575,7 +1839,7 @@ export class ProceduralAudio {
       return;
     }
 
-    // Procedural fallback: supersonic muzzle crack + concussive blast routed through organic reverb
+    // Procedural fallback: supersonic muzzle crack + concussive blast routed through organic reverb & 3D HRTF
     const osc = this.ctx.createOscillator();
     const oscGain = this.ctx.createGain();
     osc.type = isAk ? 'sawtooth' : 'triangle';
@@ -1586,7 +1850,7 @@ export class ProceduralAudio {
     oscGain.gain.linearRampToValueAtTime((isAk ? 0.34 : 0.24) * atten, now + 0.003);
     oscGain.gain.exponentialRampToValueAtTime(0.001, now + (isAk ? 0.13 : 0.09));
     osc.connect(oscGain);
-    this.routeToAcousticBus(oscGain, dryScale, wetSend * 0.65);
+    this.routeToAcousticBus(oscGain, dryScale, wetSend * 0.65, worldPos);
     osc.start(now);
     osc.stop(now + 0.15);
 
@@ -1594,18 +1858,18 @@ export class ProceduralAudio {
     noise.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    const startCutoff = Math.max(650, (isAk ? 4800 : 3800) - distanceM * 85);
+    const startCutoff = Math.max(380, ((isAk ? 4800 : 3800) - distanceM * 80) * occlCutoffMul);
     filter.frequency.setValueAtTime(startCutoff, now);
-    filter.frequency.exponentialRampToValueAtTime(240, now + (isAk ? 0.42 : 0.26));
+    filter.frequency.exponentialRampToValueAtTime(220, now + (isAk ? 0.42 : 0.26));
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime((isAk ? 0.42 : 0.30) * atten, now + 0.004);
+    nGain.gain.linearRampToValueAtTime((isAk ? 0.40 : 0.28) * atten, now + 0.004);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + (isAk ? 0.44 : 0.28));
 
     noise.connect(filter);
     filter.connect(nGain);
-    this.routeToAcousticBus(nGain, dryScale, wetSend);
+    this.routeToAcousticBus(nGain, dryScale, wetSend, worldPos);
     noise.start(now, Math.random() * 0.6, 0.48);
   }
 
@@ -1628,7 +1892,8 @@ export class ProceduralAudio {
   public playShellCasingBounce(
     surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
     impactSpeed: number,
-    distanceM = 0
+    distanceM = 0,
+    worldPos?: AudioVec3
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     if (distanceM > 10 || impactSpeed < 0.4) return;
@@ -1657,7 +1922,7 @@ export class ProceduralAudio {
       ng.gain.exponentialRampToValueAtTime(0.0005, now + (surface === 'puddle' ? 0.042 : 0.028));
       n.connect(bp);
       bp.connect(ng);
-      this.routeToAcousticBus(ng, 0.95, 0.14);
+      this.routeToAcousticBus(ng, 0.95, 0.14, worldPos);
       n.start(now, Math.random() * 0.5, 0.045);
       return;
     }
@@ -1682,10 +1947,207 @@ export class ProceduralAudio {
       g.gain.linearRampToValueAtTime(idx === 0 ? ringGainPeak : ringGainPeak * 0.55, now + 0.0015);
       g.gain.exponentialRampToValueAtTime(0.0004, now + (idx === 0 ? ringDur : ringDur * 0.65));
       osc.connect(g);
-      this.routeToAcousticBus(g, 0.94, 0.24);
+      this.routeToAcousticBus(g, 0.94, 0.24, worldPos);
       osc.start(now);
       osc.stop(now + ringDur + 0.01);
     });
+  }
+
+  /**
+   * True 3D spatialized & trajectory-synchronized bullet pass-by (supersonic crack + whiz/whistle).
+   * Moves an HRTF PannerNode along the real 3D projectile path past the player's head (entry -> CPA -> exit)
+   * using mono-downmixed slices from both uploaded MP3 recordings, plus a close ballistic crack transient.
+   */
+  public playBulletPassBy(opts: BulletPassByOptions): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (opts.missDist > 4.6) return;
+
+    const nowMs = performance.now();
+    if (this.activeFlybyCount >= 5) return;
+    if (nowMs - this.lastFlybyMs < (opts.missDist < 0.9 ? 18 : 34)) return;
+    this.lastFlybyMs = nowMs;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const missDist = Math.max(0.16, opts.missDist);
+    const occluded = Boolean(opts.occluded);
+    const isSniper = opts.weapon === 'sniper';
+    const isAk = opts.weapon === 'ak';
+    const isSupersonic = isSniper || isAk;
+
+    // Closeness curve: razor-sharp when passing <0.7m by your ear, smoothly tapering toward 4.2m
+    const closeness = 1.0 / (1.0 + Math.pow(missDist * 0.60, 1.35));
+    const calMul = isSniper ? 1.18 : isAk ? 1.0 : 0.82;
+    const occlGain = occluded ? 0.58 : 1.0;
+    const masterAmp = Math.min(1.05, 0.92 * closeness * calMul * occlGain);
+
+    // Direction unit vector
+    const dLen = Math.hypot(opts.dir.x, opts.dir.y, opts.dir.z) || 1;
+    const dx = opts.dir.x / dLen;
+    const dy = opts.dir.y / dLen;
+    const dz = opts.dir.z / dLen;
+
+    // Synchronize peak with tracer crossing Closest Point of Approach
+    const approxBoltSpeed = Math.max(125, Math.min(820, opts.speedMs ?? Math.max(180, opts.shotDist / 0.12)));
+    const tracerCpaDelay = Math.min(0.068, Math.max(0.008, opts.shotDist / approxBoltSpeed));
+
+    // Create a single moving HRTF PannerNode along entry -> CPA -> exit
+    const panner = this.createSpatialPanner(opts.cpaPos);
+    const sweepLead = missDist < 1.35 ? Math.max(0.045, tracerCpaDelay + 0.025) : Math.max(0.075, tracerCpaDelay + 0.045);
+    const sweepExit = missDist < 1.35 ? 0.34 : 0.44;
+    const tPeak = now + sweepLead;
+
+    if (panner) {
+      const entryX = opts.cpaPos.x - dx * 9.0;
+      const entryY = opts.cpaPos.y - dy * 9.0;
+      const entryZ = -(opts.cpaPos.z - dz * 9.0);
+      const cpaX = opts.cpaPos.x;
+      const cpaY = opts.cpaPos.y;
+      const cpaZ = -opts.cpaPos.z;
+      const exitX = opts.cpaPos.x + dx * 13.5;
+      const exitY = opts.cpaPos.y + dy * 13.5;
+      const exitZ = -(opts.cpaPos.z + dz * 13.5);
+
+      if (panner.positionX && panner.positionY && panner.positionZ) {
+        panner.positionX.setValueAtTime(entryX, now);
+        panner.positionX.linearRampToValueAtTime(cpaX, tPeak);
+        panner.positionX.linearRampToValueAtTime(exitX, tPeak + sweepExit);
+
+        panner.positionY.setValueAtTime(entryY, now);
+        panner.positionY.linearRampToValueAtTime(cpaY, tPeak);
+        panner.positionY.linearRampToValueAtTime(exitY, tPeak + sweepExit);
+
+        panner.positionZ.setValueAtTime(entryZ, now);
+        panner.positionZ.linearRampToValueAtTime(cpaZ, tPeak);
+        panner.positionZ.linearRampToValueAtTime(exitZ, tPeak + sweepExit);
+      } else {
+        panner.setPosition?.(cpaX, cpaY, cpaZ);
+      }
+    }
+
+    const dryBus = this.sfxDryBus ?? ctx.destination;
+    const wetBus = this.reverbSendBus ?? ctx.destination;
+    const dryGain = ctx.createGain();
+    dryGain.gain.value = occluded ? 0.68 : 0.95;
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = Math.min(0.68, 0.24 + missDist * 0.075 + (occluded ? 0.16 : 0));
+
+    if (panner) {
+      panner.connect(dryGain);
+      panner.connect(wetGain);
+      dryGain.connect(dryBus);
+      wetGain.connect(wetBus);
+    } else {
+      dryGain.connect(dryBus);
+      wetGain.connect(wetBus);
+    }
+
+    const routeFlybyNode = (node: AudioNode) => {
+      if (panner) {
+        node.connect(panner);
+      } else {
+        node.connect(dryGain);
+        node.connect(wetGain);
+      }
+    };
+
+    // Trigger recorded mono flyby variation if decoded
+    if (this.flybyClips.length > 0) {
+      const preferSnap = !opts.isRicochet && isSupersonic && missDist < 1.9;
+      const matching = this.flybyClips.filter((c) =>
+        preferSnap ? c.kind === 'snap' || c.kind === 'whiz' : c.kind === 'whiz' || c.kind === 'whistle'
+      );
+      const pool = matching.length > 0 ? matching : this.flybyClips;
+      this.flybyVariantCursor = (this.flybyVariantCursor + 1) % pool.length;
+      const clip = pool[this.flybyVariantCursor];
+
+      // Align recorded peak with tPeak = now + sweepLead
+      const leadInClip = Math.min(clip.peakOffsetSec, sweepLead);
+      const startOffset = Math.max(0, clip.peakOffsetSec - leadInClip);
+      const startAt = now + Math.max(0, sweepLead - leadInClip);
+      const playDur = Math.max(0.18, clip.buffer.duration - startOffset);
+
+      const src = ctx.createBufferSource();
+      src.buffer = clip.buffer;
+      // Subtle physical pitch/caliber shift (heavy sniper rounds whiz deeper, close pistol/ricochet tighter)
+      const baseRate = isSniper ? 0.90 : isAk ? 1.0 : 1.07;
+      src.playbackRate.value = baseRate * (0.96 + Math.random() * 0.08);
+
+      const airLp = ctx.createBiquadFilter();
+      airLp.type = 'lowpass';
+      const cutoff = occluded
+        ? 1750
+        : Math.max(2400, 15200 * Math.exp(-missDist * 0.28));
+      airLp.frequency.setValueAtTime(cutoff, startAt);
+
+      const ampGain = ctx.createGain();
+      ampGain.gain.setValueAtTime(0.001, startAt);
+      ampGain.gain.linearRampToValueAtTime(masterAmp, startAt + 0.012);
+      ampGain.gain.setValueAtTime(masterAmp, Math.max(startAt + 0.02, startAt + playDur - 0.04));
+      ampGain.gain.exponentialRampToValueAtTime(0.0005, startAt + playDur);
+
+      src.connect(airLp);
+      airLp.connect(ampGain);
+      routeFlybyNode(ampGain);
+
+      this.activeFlybyCount += 1;
+      src.onended = () => {
+        this.activeFlybyCount = Math.max(0, this.activeFlybyCount - 1);
+        try {
+          src.disconnect();
+          airLp.disconnect();
+          ampGain.disconnect();
+          panner?.disconnect();
+          dryGain.disconnect();
+          wetGain.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      };
+      src.start(startAt, startOffset, playDur);
+    } else {
+      // Procedural Doppler fallback before MP3 decode completes
+      const dur = 0.26;
+      const noise = ctx.createBufferSource();
+      noise.buffer = this.noiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(isSniper ? 2600 : 3200, now);
+      bp.frequency.exponentialRampToValueAtTime(640, now + dur);
+      bp.Q.setValueAtTime(2.2, now);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.32 * masterAmp, tPeak);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+      noise.connect(bp);
+      bp.connect(g);
+      routeFlybyNode(g);
+      this.activeFlybyCount += 1;
+      noise.onended = () => {
+        this.activeFlybyCount = Math.max(0, this.activeFlybyCount - 1);
+      };
+      noise.start(now, Math.random() * 0.4, dur + 0.02);
+    }
+
+    // Crisp supersonic N-wave crack layered right at CPA when round grazes close (<1.9m)
+    if (!occluded && ((isSupersonic && missDist < 1.95) || missDist < 0.90)) {
+      const crackT = now + Math.max(0.004, sweepLead * 0.85);
+      const crackNoise = ctx.createBufferSource();
+      crackNoise.buffer = this.noiseBuffer;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime((isSniper ? 2950 : 3550) + Math.random() * 650, crackT);
+      hp.Q.setValueAtTime(1.25, crackT);
+      const cGain = ctx.createGain();
+      const crackAmp = Math.min(0.46, 0.42 * closeness * (isSniper ? 1.2 : 1.0));
+      cGain.gain.setValueAtTime(0.001, crackT);
+      cGain.gain.linearRampToValueAtTime(crackAmp, crackT + 0.002);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, crackT + 0.058);
+      crackNoise.connect(hp);
+      hp.connect(cGain);
+      routeFlybyNode(cGain);
+      crackNoise.start(crackT, Math.random() * 0.5, 0.07);
+    }
   }
 
   public playBulletCrack(): void {
@@ -1699,7 +2161,7 @@ export class ProceduralAudio {
     hp.Q.setValueAtTime(1.4, now);
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.30, now + 0.002);
+    gain.gain.linearRampToValueAtTime(0.28, now + 0.002);
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
     noise.connect(hp);
     hp.connect(gain);
@@ -1707,7 +2169,12 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.5, 0.08);
   }
 
-  public playBulletImpact(isFlesh: boolean, isHeadshot: boolean, distanceM: number): void {
+  public playBulletImpact(
+    isFlesh: boolean,
+    isHeadshot: boolean,
+    distanceM: number,
+    worldPos?: AudioVec3
+  ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.09));
@@ -1727,13 +2194,14 @@ export class ProceduralAudio {
     noise.connect(filter);
     filter.connect(gain);
     const wetSend = isFlesh ? 0.18 : Math.min(0.45, 0.22 + distanceM * 0.01);
-    this.routeToAcousticBus(gain, 0.92, wetSend);
+    this.routeToAcousticBus(gain, 0.92, wetSend, worldPos);
     noise.start(now, Math.random() * 0.4, 0.1);
   }
 
   public playMaterialImpact(
     surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
-    distanceM: number
+    distanceM: number,
+    worldPos?: AudioVec3
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
@@ -1752,7 +2220,7 @@ export class ProceduralAudio {
       pGain.gain.linearRampToValueAtTime(0.18 * atten, now + 0.002);
       pGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.17);
       ping.connect(pGain);
-      this.routeToAcousticBus(pGain, 0.9, wetSend + 0.14);
+      this.routeToAcousticBus(pGain, 0.9, wetSend + 0.14, worldPos);
       ping.start(now);
       ping.stop(now + 0.19);
 
@@ -1768,7 +2236,7 @@ export class ProceduralAudio {
       hGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.065);
       hiss.connect(hp);
       hp.connect(hGain);
-      this.routeToAcousticBus(hGain, 0.92, wetSend);
+      this.routeToAcousticBus(hGain, 0.92, wetSend, worldPos);
       hiss.start(now, Math.random() * 0.4, 0.08);
       return;
     }
@@ -1784,7 +2252,7 @@ export class ProceduralAudio {
       kGain.gain.linearRampToValueAtTime(0.21 * atten, now + 0.003);
       kGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.075);
       knock.connect(kGain);
-      this.routeToAcousticBus(kGain, 0.93, wetSend);
+      this.routeToAcousticBus(kGain, 0.93, wetSend, worldPos);
       knock.start(now);
       knock.stop(now + 0.085);
 
@@ -1800,7 +2268,7 @@ export class ProceduralAudio {
       cGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.092);
       crack.connect(bp);
       bp.connect(cGain);
-      this.routeToAcousticBus(cGain, 0.93, wetSend);
+      this.routeToAcousticBus(cGain, 0.93, wetSend, worldPos);
       crack.start(now, Math.random() * 0.5, 0.11);
       return;
     }
@@ -1819,7 +2287,7 @@ export class ProceduralAudio {
       sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.085);
       snap.connect(bp);
       bp.connect(sGain);
-      this.routeToAcousticBus(sGain, 0.92, wetSend + 0.08);
+      this.routeToAcousticBus(sGain, 0.92, wetSend + 0.08, worldPos);
       snap.start(now, Math.random() * 0.4, 0.1);
 
       const grit = this.ctx.createBufferSource();
@@ -1834,7 +2302,7 @@ export class ProceduralAudio {
       gGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.22);
       grit.connect(hp);
       hp.connect(gGain);
-      this.routeToAcousticBus(gGain, 0.9, wetSend);
+      this.routeToAcousticBus(gGain, 0.9, wetSend, worldPos);
       grit.start(now + 0.045, Math.random() * 0.5, 0.2);
       return;
     }
@@ -1849,7 +2317,7 @@ export class ProceduralAudio {
     tGain.gain.linearRampToValueAtTime(0.18 * atten, now + 0.004);
     tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.088);
     thud.connect(tGain);
-    this.routeToAcousticBus(tGain, 0.94, wetSend * 0.7);
+    this.routeToAcousticBus(tGain, 0.94, wetSend * 0.7, worldPos);
     thud.start(now);
     thud.stop(now + 0.095);
 
@@ -1865,11 +2333,11 @@ export class ProceduralAudio {
     spGain.gain.exponentialRampToValueAtTime(0.0008, now + (surface === 'puddle' ? 0.17 : 0.12));
     spray.connect(lp);
     lp.connect(spGain);
-    this.routeToAcousticBus(spGain, 0.92, wetSend);
+    this.routeToAcousticBus(spGain, 0.92, wetSend, worldPos);
     spray.start(now, Math.random() * 0.4, 0.19);
   }
 
-  public playTreeCreakCrack(distanceM: number): void {
+  public playTreeCreakCrack(distanceM: number, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.045));
@@ -1891,7 +2359,7 @@ export class ProceduralAudio {
     gGain.gain.exponentialRampToValueAtTime(0.001, now + 0.76);
     groan.connect(lp);
     lp.connect(gGain);
-    this.routeToAcousticBus(gGain, 0.88, 0.42);
+    this.routeToAcousticBus(gGain, 0.88, 0.42, worldPos);
     groan.start(now);
     groan.stop(now + 0.8);
 
@@ -1911,12 +2379,12 @@ export class ProceduralAudio {
       ng.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
       n.connect(bp);
       bp.connect(ng);
-      this.routeToAcousticBus(ng, 0.88, 0.45);
+      this.routeToAcousticBus(ng, 0.88, 0.45, worldPos);
       n.start(t, Math.random() * 0.4, 0.18);
     });
   }
 
-  public playTreeCrash(distanceM: number): void {
+  public playTreeCrash(distanceM: number, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.038));
@@ -1931,7 +2399,7 @@ export class ProceduralAudio {
     tGain.gain.linearRampToValueAtTime(0.55 * atten, now + 0.015);
     tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
     thud.connect(tGain);
-    this.routeToAcousticBus(tGain, 0.9, 0.44);
+    this.routeToAcousticBus(tGain, 0.9, 0.44, worldPos);
     thud.start(now);
     thud.stop(now + 0.5);
 
@@ -1948,11 +2416,11 @@ export class ProceduralAudio {
     sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
     smash.connect(lp);
     lp.connect(sGain);
-    this.routeToAcousticBus(sGain, 0.86, 0.52);
+    this.routeToAcousticBus(sGain, 0.86, 0.52, worldPos);
     smash.start(now, Math.random() * 0.5, 0.75);
   }
 
-  public playHeadshot(): void {
+  public playHeadshot(worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
     const slot = this.samples.headshot;
     if (!slot.buffer) {
@@ -1963,13 +2431,13 @@ export class ProceduralAudio {
     const src = this.ctx.createBufferSource();
     src.buffer = slot.buffer;
     const gain = this.ctx.createGain();
-    gain.gain.setValueAtTime(0.84, now);
+    gain.gain.setValueAtTime(0.80, now);
     src.connect(gain);
-    this.routeToAcousticBus(gain, 0.94, 0.22);
+    this.routeToAcousticBus(gain, 0.94, 0.22, worldPos);
     src.start(now, slot.trimStart);
   }
 
-  public playHelmetRicochet(distanceM: number): void {
+  public playHelmetRicochet(distanceM: number, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const atten = Math.max(0.12, 1.0 / (1.0 + distanceM * 0.075));
@@ -1987,7 +2455,7 @@ export class ProceduralAudio {
       g.gain.linearRampToValueAtTime((idx === 0 ? 0.22 : 0.16) * atten, now + 0.003);
       g.gain.exponentialRampToValueAtTime(0.0006, now + (idx === 0 ? 0.26 : 0.18));
       osc.connect(g);
-      this.routeToAcousticBus(g, 0.90, 0.42);
+      this.routeToAcousticBus(g, 0.90, 0.42, worldPos);
       osc.start(now);
       osc.stop(now + 0.28);
     });
@@ -2005,11 +2473,11 @@ export class ProceduralAudio {
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
     noise.connect(hp);
     hp.connect(nGain);
-    this.routeToAcousticBus(nGain, 0.90, 0.36);
+    this.routeToAcousticBus(nGain, 0.90, 0.36, worldPos);
     noise.start(now, Math.random() * 0.5, 0.09);
   }
 
-  public playGoreCrunch(distanceM: number): void {
+  public playGoreCrunch(distanceM: number, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
     const atten = Math.max(0.10, 1.0 / (1.0 + distanceM * 0.08));
@@ -2028,7 +2496,7 @@ export class ProceduralAudio {
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     noise.connect(bp);
     bp.connect(g);
-    this.routeToAcousticBus(g, 0.94, 0.18);
+    this.routeToAcousticBus(g, 0.94, 0.18, worldPos);
     noise.start(now, Math.random() * 0.4, 0.2);
   }
 
@@ -2064,6 +2532,7 @@ export class ProceduralAudio {
         v.src.disconnect();
         v.hp.disconnect();
         v.lp.disconnect();
+        v.spatialPanner?.disconnect();
         v.panner?.disconnect();
         v.dryGain.disconnect();
         v.wetGain.disconnect();
@@ -2116,6 +2585,7 @@ export class ProceduralAudio {
           entry.src.disconnect();
           entry.hp.disconnect();
           entry.lp.disconnect();
+          entry.spatialPanner?.disconnect();
           entry.panner?.disconnect();
           entry.dryGain.disconnect();
           entry.wetGain.disconnect();
@@ -2156,6 +2626,7 @@ export class ProceduralAudio {
           existing.src.disconnect();
           existing.hp.disconnect();
           existing.lp.disconnect();
+          existing.spatialPanner?.disconnect();
           existing.panner?.disconnect();
           existing.dryGain.disconnect();
           existing.wetGain.disconnect();
@@ -2171,7 +2642,15 @@ export class ProceduralAudio {
         active.dryGain.gain.setTargetAtTime(dryVal, now, 0.055);
         active.wetGain.gain.setTargetAtTime(wetVal, now, 0.055);
         active.src.playbackRate.setTargetAtTime(v.rate, now, 0.12);
-        if (active.panner) {
+        if (active.spatialPanner && v.pos) {
+          if (active.spatialPanner.positionX) {
+            active.spatialPanner.positionX.setTargetAtTime(v.pos.x, now, 0.045);
+            active.spatialPanner.positionY.setTargetAtTime(v.pos.y, now, 0.045);
+            active.spatialPanner.positionZ.setTargetAtTime(-v.pos.z, now, 0.045);
+          } else {
+            active.spatialPanner.setPosition?.(v.pos.x, v.pos.y, -v.pos.z);
+          }
+        } else if (active.panner) {
           active.panner.pan.setTargetAtTime(panVal, now, 0.055);
         }
         continue;
@@ -2194,7 +2673,11 @@ export class ProceduralAudio {
       lp.frequency.value = lpCutoff;
       lp.Q.value = 0.55;
 
-      const panner = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+      const spatialPanner = v.pos && this.hasListenerPose ? this.createSpatialPanner(v.pos) : null;
+      const panner =
+        !spatialPanner && typeof ctx.createStereoPanner === 'function'
+          ? ctx.createStereoPanner()
+          : null;
       if (panner) {
         panner.pan.value = panVal;
       }
@@ -2209,7 +2692,11 @@ export class ProceduralAudio {
 
       src.connect(hp);
       hp.connect(lp);
-      if (panner) {
+      if (spatialPanner) {
+        lp.connect(spatialPanner);
+        spatialPanner.connect(dryGain);
+        spatialPanner.connect(wetGain);
+      } else if (panner) {
         lp.connect(panner);
         panner.connect(dryGain);
         panner.connect(wetGain);
@@ -2234,6 +2721,7 @@ export class ProceduralAudio {
         src,
         hp,
         lp,
+        spatialPanner,
         panner,
         dryGain,
         wetGain,
@@ -2243,7 +2731,7 @@ export class ProceduralAudio {
     }
   }
 
-  public playNpcAgonyGasp(distanceM: number, isDeathExhale = false): void {
+  public playNpcAgonyGasp(distanceM: number, isDeathExhale = false, worldPos?: AudioVec3): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     if (distanceM > 16) return;
     const now = this.ctx.currentTime;
@@ -2266,7 +2754,7 @@ export class ProceduralAudio {
 
     noise.connect(bp);
     bp.connect(nGain);
-    this.routeToAcousticBus(nGain, 0.85, 0.24);
+    this.routeToAcousticBus(nGain, 0.85, 0.24, worldPos);
     noise.start(now, Math.random() * 0.8, dur + 0.04);
 
     // Subtle low muffled chest groan
@@ -2288,7 +2776,7 @@ export class ProceduralAudio {
 
     osc.connect(lp);
     lp.connect(oGain);
-    this.routeToAcousticBus(oGain, 0.84, 0.22);
+    this.routeToAcousticBus(oGain, 0.84, 0.22, worldPos);
     osc.start(now);
     osc.stop(now + dur + 0.02);
   }

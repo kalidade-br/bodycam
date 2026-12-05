@@ -7942,7 +7942,7 @@ function applyNpcGravityAndSlopePhysics(
     npc.settledDead = false;
     if (npc.y <= floorY) {
       if (npc.vy < -2.2) {
-        audio.playLanding(Math.min(7.5, -npc.vy));
+        audio.playLanding(Math.min(7.5, -npc.vy), { x: npc.x, y: npc.y, z: npc.z });
       }
       npc.y = floorY;
       npc.vy = 0;
@@ -12092,7 +12092,7 @@ export function createSoldierSystem(
       if (!npc.severedParts.head) {
         npc.pendingHeadGore = true;
       }
-      audio.playLanding(6.8);
+      audio.playLanding(6.8, { x: npc.x, y: npc.y, z: npc.z });
       return;
     }
 
@@ -12122,9 +12122,9 @@ export function createSoldierSystem(
         );
         npc.agonyGroanTimer = 0.4 + Math.random() * 0.7;
         npc.crouching = false;
-        audio.playLanding(5.0);
+        audio.playLanding(5.0, { x: npc.x, y: npc.y, z: npc.z });
         if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
-          audio.playNpcAgonyGasp(distToAttacker, false);
+          audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
         }
       } else if (
         hitZone === 'torso' &&
@@ -12136,7 +12136,7 @@ export function createSoldierSystem(
         // Fatal vital-organ / chest hit: drop to ground and agonize clutching the wound before bleeding out
         if (npc.severedParts.torsoRuptured || damage >= 95) {
           enterDeadState(npc, 'active', 'torso', bDirX, bDirZ, bLocalFwd);
-          audio.playLanding(6.0);
+          audio.playLanding(6.0, { x: npc.x, y: npc.y, z: npc.z });
         } else {
           npc.status = 'downed';
           npc.fatalZone = 'torso';
@@ -12150,9 +12150,9 @@ export function createSoldierSystem(
           );
           npc.agonyGroanTimer = 0.25 + Math.random() * 0.45;
           npc.crouching = false;
-          audio.playLanding(5.4);
+          audio.playLanding(5.4, { x: npc.x, y: npc.y, z: npc.z });
           if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
-            audio.playNpcAgonyGasp(distToAttacker, false);
+            audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
           }
         }
       } else if (
@@ -12168,9 +12168,9 @@ export function createSoldierSystem(
         npc.bleedRate = Math.max(npc.bleedRate, 2.6 + Math.random() * 1.2);
         npc.agonyGroanTimer = 0.35 + Math.random() * 0.6;
         npc.crouching = false;
-        audio.playLanding(5.4);
+        audio.playLanding(5.4, { x: npc.x, y: npc.y, z: npc.z });
         if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
-          audio.playNpcAgonyGasp(distToAttacker, false);
+          audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
         }
       }
     } else {
@@ -12179,7 +12179,7 @@ export function createSoldierSystem(
       if (npc.hp <= 0) {
         const prevStatus = npc.status;
         enterDeadState(npc, prevStatus, hitZone, bDirX, bDirZ, bLocalFwd);
-        audio.playLanding(4.5);
+        audio.playLanding(4.5, { x: npc.x, y: npc.y, z: npc.z });
       }
     }
   };
@@ -12680,9 +12680,9 @@ export function createSoldierSystem(
 
       if (hitNpc && hitIsHelmet) {
         hitNpcSet.add(hitNpc);
-        audio.playHelmetRicochet(totalTraveled);
-        audio.playBulletImpact(true, true, totalTraveled);
-        if (wasAlive) audio.playHeadshot();
+        audio.playHelmetRicochet(totalTraveled, impactPoint);
+        audio.playBulletImpact(true, true, totalTraveled, impactPoint);
+        if (wasAlive) audio.playHeadshot(impactPoint);
         applyHelmetHitToNpc(hitNpc, impactPoint, curDir, Math.round((isSniper ? 145 : isAk ? 54 : 46) * dmgMul), playerState.x, playerState.z);
         const penCost = isSniper ? 0.14 : 0.22;
         if (penPower > penCost + 0.03) {
@@ -12695,8 +12695,8 @@ export function createSoldierSystem(
         break;
       } else if (hitNpc) {
         hitNpcSet.add(hitNpc);
-        audio.playBulletImpact(true, hitZone === 'head', totalTraveled);
-        if (wasAlive && hitZone === 'head') audio.playHeadshot();
+        audio.playBulletImpact(true, hitZone === 'head', totalTraveled, impactPoint);
+        if (wasAlive && hitZone === 'head') audio.playHeadshot(impactPoint);
         applyBulletDamageToNpc(
           hitNpc,
           hitZone,
@@ -12723,7 +12723,7 @@ export function createSoldierSystem(
         const hd = hitDroppedHelmetNpc.helmetDropState;
         paintBulletHoleOnHelmet(hitDroppedHelmetNpc, impactPoint);
         spawnHelmetSparks(impactPoint, curDir);
-        audio.playHelmetRicochet(totalTraveled);
+        audio.playHelmetRicochet(totalTraveled, impactPoint);
         hd.vx += curDir.x * 1.15;
         hd.vz += curDir.z * 1.15;
         hd.vy = Math.max(hd.vy, 0.95);
@@ -12748,7 +12748,7 @@ export function createSoldierSystem(
           choppedTreeSet.add(hitTree);
           world.applyTreeBulletDamage(hitTree, impactPoint, curDir, (isSniper ? 45 : isAk ? 22 : 13) * dmgMul);
         }
-        audio.playMaterialImpact(hitSurf, totalTraveled);
+        audio.playMaterialImpact(hitSurf, totalTraveled, impactPoint);
 
         const exitDist = playerWorldHit.exitDist;
         const thickness = exitDist !== undefined ? exitDist - worldHitDist : 999;
@@ -12796,8 +12796,23 @@ export function createSoldierSystem(
     const fwdZ = Math.cos(shooter.yaw);
     const muzzlePos = new Vector3(shooter.x + fwdX * 0.45, shooter.y + eyeH - 0.12, shooter.z + fwdZ * 0.45);
 
+    const pHeadY = playerState.y + (playerState.isCrouching ? 0.90 : 1.50);
+    const mToHeadX = playerState.x - muzzlePos.x;
+    const mToHeadY = pHeadY - muzzlePos.y;
+    const mToHeadZ = playerState.z - muzzlePos.z;
+    const muzzleToHeadDist = Math.max(0.01, Math.hypot(mToHeadX, mToHeadY, mToHeadZ));
+    let muzzleOccluded = false;
+    if (muzzleToHeadDist > 1.2) {
+      muzzleOccluded =
+        world.raycast(
+          muzzlePos,
+          new Vector3(mToHeadX / muzzleToHeadDist, mToHeadY / muzzleToHeadDist, mToHeadZ / muzzleToHeadDist),
+          muzzleToHeadDist - 0.35
+        ) !== null;
+    }
+
     const distToPlayer = Math.hypot(shooter.x - playerState.x, shooter.z - playerState.z);
-    audio.playGunshot(shooter.weaponId, distToPlayer);
+    audio.playGunshot(shooter.weaponId, muzzleToHeadDist, muzzlePos, muzzleOccluded);
     spawnMuzzleFlash(muzzlePos, 14);
     if (distToPlayer < 24) {
       const rightX = fwdZ;
@@ -12881,7 +12896,9 @@ export function createSoldierSystem(
 
       let hitPlayer = false;
       let hitPlayerZone: PlayerHitZone = 'chest';
-      let nearMissPlayer = false;
+      let nearMissCpaPos: Vector3 | null = null;
+      let nearMissDist = 999;
+      let nearMissShotDist = 0;
       if (!playerState.isDead) {
         const rightX = Math.cos(playerState.yaw);
         const rightZ = -Math.sin(playerState.yaw);
@@ -12916,15 +12933,21 @@ export function createSoldierSystem(
           closestDist = bestZoneT;
           hitPlayer = true;
           hitNpc = null;
-        } else {
-          const pHeight = c ? 0.72 : 1.18;
-          const pCenter = new Vector3(playerState.x, playerState.y + pHeight, playerState.z);
-          const toPlayer = pCenter.subtract(segOrigin);
-          const proj = Vector3.Dot(toPlayer, curDir);
+        } else if (!nearMissTriggered) {
+          const headCenter = new Vector3(
+            playerState.x + rightX * (leanLat * 0.85),
+            playerState.y + (c ? 0.92 : 1.52),
+            playerState.z + rightZ * (leanLat * 0.85)
+          );
+          const toHead = headCenter.subtract(segOrigin);
+          const proj = Vector3.Dot(toHead, curDir);
           if (proj > 0.4 && proj < closestDist) {
             const closestPt = segOrigin.add(curDir.scale(proj));
-            if (Vector3.Distance(closestPt, pCenter) < 2.2) {
-              nearMissPlayer = true;
+            const headDist = Vector3.Distance(closestPt, headCenter);
+            if (headDist < 4.2) {
+              nearMissCpaPos = closestPt;
+              nearMissDist = headDist;
+              nearMissShotDist = proj;
             }
           }
         }
@@ -13001,10 +13024,29 @@ export function createSoldierSystem(
         return;
       }
 
-      if (nearMissPlayer && !nearMissTriggered) {
+      if (nearMissCpaPos && !nearMissTriggered) {
         nearMissTriggered = true;
-        audio.playBulletCrack();
-        callbacks?.onPlayerSuppression?.(0.42);
+        const c = playerState.isCrouching;
+        const headCenter = new Vector3(playerState.x, playerState.y + (c ? 0.92 : 1.52), playerState.z);
+        const toHeadDir = headCenter.subtract(nearMissCpaPos);
+        const toHeadLen = toHeadDir.length();
+        const cpaOccluded =
+          toHeadLen > 0.45 &&
+          world.raycast(nearMissCpaPos, toHeadDir.scale(1 / toHeadLen), toHeadLen - 0.12) !== null;
+        const approxBoltSpeed = Math.max(115, Math.min(920, closestDist / 0.12));
+        audio.playBulletPassBy({
+          weapon: shooter.weaponId,
+          missDist: nearMissDist,
+          shotDist: nearMissShotDist,
+          cpaPos: nearMissCpaPos,
+          dir: curDir,
+          occluded: cpaOccluded,
+          isRicochet: step > 0,
+          speedMs: approxBoltSpeed,
+        });
+        if (!cpaOccluded && nearMissDist < 2.35) {
+          callbacks?.onPlayerSuppression?.(Math.min(0.62, Math.max(0.18, (2.35 - nearMissDist) * 0.28)));
+        }
       }
 
       if (hitNpc) {
@@ -13040,7 +13082,7 @@ export function createSoldierSystem(
           impactPoint.z - playerState.z
         );
         if (impactDist < 35) {
-          audio.playMaterialImpact(hitSurf, impactDist);
+          audio.playMaterialImpact(hitSurf, impactDist, impactPoint);
         }
 
         const exitDist = npcWorldHit.exitDist;
@@ -13563,7 +13605,7 @@ export function createSoldierSystem(
                 }
 
                 if (c.bounces < 4 && impMag > 0.42) {
-                  audio.playShellCasingBounce(surf, impMag, Vector3.Distance(camera.position, c.pos));
+                  audio.playShellCasingBounce(surf, impMag, Vector3.Distance(camera.position, c.pos), c.pos);
                 }
                 c.bounces += 1;
               }
@@ -13591,7 +13633,7 @@ export function createSoldierSystem(
             c.vel.z *= 0.65;
             c.angVel.scaleInPlace(0.6);
             if (c.bounces < 4) {
-              audio.playShellCasingBounce(surf, impMag, Vector3.Distance(camera.position, c.pos));
+              audio.playShellCasingBounce(surf, impMag, Vector3.Distance(camera.position, c.pos), c.pos);
             }
             c.bounces += 1;
           } else if (_debrisFloor.normal.y < 0.78) {
@@ -13738,10 +13780,10 @@ export function createSoldierSystem(
         _treeEvtOrigin.set(ev.x, ev.y, ev.z);
         const distM = Vector3.Distance(camera.position, _treeEvtOrigin);
         if (ev.kind === 'creak') {
-          audio.playTreeCreakCrack(distM);
+          audio.playTreeCreakCrack(distM, _treeEvtOrigin);
           spawnFlyingSurfaceDebris(_treeEvtOrigin, _UNIT_UP, 'tree', 6, 0.85);
         } else {
-          audio.playTreeCrash(distM);
+          audio.playTreeCrash(distM, _treeEvtOrigin);
           const steps = 3;
           for (let s = 1; s <= steps; s++) {
             const distAlong = (s / (steps + 0.3)) * Math.max(2.5, ev.length);
@@ -15565,7 +15607,7 @@ export function createSoldierSystem(
                       : 0.74;
           npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * fallSpeed);
           if (prevDp < 0.82 && npc.deathProgress >= 0.82 && !npc.diedFromAgony) {
-            audio.playLanding(3.8);
+            audio.playLanding(3.8, { x: npc.x, y: npc.y, z: npc.z });
           }
 
           if (npc.deathStyle !== 'wall_slump' && (Math.abs(npc.fallVelX) > 0.01 || Math.abs(npc.fallVelZ) > 0.01)) {
@@ -15604,16 +15646,16 @@ export function createSoldierSystem(
             npc.agonyGroanTimer = 1.55 + Math.random() * 1.55;
             const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
             if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-              audio.playNpcAgonyGasp(dPlayer, false);
+              audio.playNpcAgonyGasp(dPlayer, false, { x: npc.x, y: npc.y + 0.28, z: npc.z });
             }
           }
           if (npc.hp <= 0) {
             enterDeadState(npc, 'downed', npc.fatalZone ?? 'torso', Math.sin(npc.yaw), Math.cos(npc.yaw), 0);
             const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
             if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-              audio.playNpcAgonyGasp(dPlayer, true);
+              audio.playNpcAgonyGasp(dPlayer, true, { x: npc.x, y: npc.y + 0.28, z: npc.z });
             }
-            audio.playLanding(2.2);
+            audio.playLanding(2.2, { x: npc.x, y: npc.y, z: npc.z });
           }
         } else if (npc.status === 'crawling') {
           npc.aimPitch = 0;
@@ -15709,16 +15751,16 @@ export function createSoldierSystem(
               npc.agonyGroanTimer = 2.0 + Math.random() * 1.8;
               const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
               if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-                audio.playNpcAgonyGasp(dPlayer, false);
+                audio.playNpcAgonyGasp(dPlayer, false, { x: npc.x, y: npc.y + 0.25, z: npc.z });
               }
             }
             if (npc.hp <= 0) {
               enterDeadState(npc, 'crawling', npc.fatalZone ?? 'leftLeg', dirX, dirZ, 0);
               const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
               if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-                audio.playNpcAgonyGasp(dPlayer, true);
+                audio.playNpcAgonyGasp(dPlayer, true, { x: npc.x, y: npc.y + 0.25, z: npc.z });
               }
-              audio.playLanding(2.4);
+              audio.playLanding(2.4, { x: npc.x, y: npc.y, z: npc.z });
             }
           }
         } else {
@@ -16427,7 +16469,7 @@ export function createSoldierSystem(
               const hgz = (world.getGroundHeight(hd.x, hd.z + 0.16) - world.getGroundHeight(hd.x, hd.z - 0.16)) / 0.32;
               const hTan = Math.hypot(hgx, hgz);
               if (hd.vy < -0.95) {
-                if (hd.vy < -1.8) audio.playLanding(2.2);
+                if (hd.vy < -1.8) audio.playLanding(2.2, { x: hd.x, y: hd.y, z: hd.z });
                 hd.vy = -hd.vy * 0.24;
                 hd.vx *= 0.42;
                 hd.vz *= 0.42;
@@ -16511,6 +16553,7 @@ export function createSoldierSystem(
             rate: isCrawling
               ? 1.0 + ((i % 3) - 1) * 0.03 + 0.03 * (1 - hpFrac)
               : 0.94 + (i % 4) * 0.025,
+            pos: { x: npc.x, y: npc.y + 0.28, z: npc.z },
           });
         }
         if (agonyVoices.length > 4) {
