@@ -82,6 +82,7 @@ export interface TreeCrashEvent {
 
 export interface TrenchWorld {
   colliders: ColliderBox[];
+  queryCollidersInAABB: (minX: number, maxX: number, minZ: number, maxZ: number, out: ColliderBox[]) => void;
   getGroundHeight: (x: number, z: number) => number;
   raycast: (origin: Vector3, dir: Vector3, maxDist: number) => number | null;
   raycastSurface: (origin: Vector3, dir: Vector3, maxDist: number, outHit: DebrisHit) => boolean;
@@ -1138,7 +1139,78 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const debrisObbs: OrientedDebrisBox[] = [];
   const trunkCapsules: TrunkCapsule[] = [];
   const trees: DestructibleTreeState[] = [];
+  const activeAnimatingTreeIds = new Set<number>();
   const pendingTreeEvents: TreeCrashEvent[] = [];
+
+  // 2D Spatial Hash Grid covering [-64, 64]m in 4m x 4m cells for O(1) collision & DDA raycasts
+  const SPATIAL_MIN = -64;
+  const SPATIAL_MAX = 64;
+  const SPATIAL_CELL = 4;
+  const SPATIAL_DIM = 32; // (64 - (-64)) / 4
+  const SPATIAL_CELL_COUNT = SPATIAL_DIM * SPATIAL_DIM;
+  const colliderCells: number[][] = Array.from({ length: SPATIAL_CELL_COUNT }, () => []);
+  const largeColliderIdxs: number[] = [];
+  const debrisCells: number[][] = Array.from({ length: SPATIAL_CELL_COUNT }, () => []);
+  const treeCells: number[][] = Array.from({ length: SPATIAL_CELL_COUNT }, () => []);
+  const capsuleCells: number[][] = Array.from({ length: SPATIAL_CELL_COUNT }, () => []);
+  const largeCapsuleIdxs: number[] = [];
+
+  let colliderStamp = new Int32Array(1024);
+  let debrisStamp = new Int32Array(2048);
+  let treeStamp = new Int32Array(128);
+  let capsuleStamp = new Int32Array(128);
+  let aabbQueryGen = 1;
+  let rayQueryGen = 1;
+
+  const toGridIdx = (v: number): number =>
+    Math.max(0, Math.min(SPATIAL_DIM - 1, Math.floor((v - SPATIAL_MIN) / SPATIAL_CELL)));
+
+  const ensureStampCapacity = (arr: Int32Array, needed: number): Int32Array => {
+    if (needed <= arr.length) return arr;
+    const next = new Int32Array(Math.max(needed, arr.length * 2));
+    return next;
+  };
+
+  const registerColliderInGrid = (idx: number) => {
+    const b = colliders[idx];
+    const c0x = toGridIdx(b.minX);
+    const c1x = toGridIdx(b.maxX);
+    const c0z = toGridIdx(b.minZ);
+    const c1z = toGridIdx(b.maxZ);
+    if ((c1x - c0x + 1) * (c1z - c0z + 1) > 24) {
+      largeColliderIdxs.push(idx);
+      return;
+    }
+    for (let cz = c0z; cz <= c1z; cz++) {
+      const row = cz * SPATIAL_DIM;
+      for (let cx = c0x; cx <= c1x; cx++) {
+        colliderCells[row + cx].push(idx);
+      }
+    }
+  };
+
+  const registerCapsuleInGrid = (idx: number) => {
+    const cap = trunkCapsules[idx];
+    const minX = Math.min(cap.ax, cap.bx) - cap.radius - 0.1;
+    const maxX = Math.max(cap.ax, cap.bx) + cap.radius + 0.1;
+    const minZ = Math.min(cap.az, cap.bz) - cap.radius - 0.1;
+    const maxZ = Math.max(cap.az, cap.bz) + cap.radius + 0.1;
+    const c0x = toGridIdx(minX);
+    const c1x = toGridIdx(maxX);
+    const c0z = toGridIdx(minZ);
+    const c1z = toGridIdx(maxZ);
+    if ((c1x - c0x + 1) * (c1z - c0z + 1) > 24) {
+      largeCapsuleIdxs.push(idx);
+      return;
+    }
+    for (let cz = c0z; cz <= c1z; cz++) {
+      const row = cz * SPATIAL_DIM;
+      for (let cx = c0x; cx <= c1x; cx++) {
+        capsuleCells[row + cx].push(idx);
+      }
+    }
+  };
+
   const pushCollider = (
     box: ColliderBox,
     surface: DebrisSurfaceKind,
@@ -1147,7 +1219,53 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ): number => {
     colliders.push(box);
     colliderMeta.push({ surface, skipDebris, isTreeTrunkCollider });
-    return colliders.length - 1;
+    const idx = colliders.length - 1;
+    registerColliderInGrid(idx);
+    return idx;
+  };
+
+  const queryCollidersInAABB = (
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    out: ColliderBox[]
+  ): void => {
+    out.length = 0;
+    colliderStamp = ensureStampCapacity(colliderStamp, colliders.length);
+    const gen = ++aabbQueryGen;
+    if (gen >= 2147483640) {
+      colliderStamp.fill(0);
+      aabbQueryGen = 1;
+    }
+    const stamp = aabbQueryGen;
+
+    for (let i = 0; i < largeColliderIdxs.length; i++) {
+      const idx = largeColliderIdxs[i];
+      const b = colliders[idx];
+      if (!b.disabled) {
+        colliderStamp[idx] = stamp;
+        out.push(b);
+      }
+    }
+
+    const c0x = toGridIdx(minX);
+    const c1x = toGridIdx(maxX);
+    const c0z = toGridIdx(minZ);
+    const c1z = toGridIdx(maxZ);
+    for (let cz = c0z; cz <= c1z; cz++) {
+      const row = cz * SPATIAL_DIM;
+      for (let cx = c0x; cx <= c1x; cx++) {
+        const list = colliderCells[row + cx];
+        for (let k = 0; k < list.length; k++) {
+          const idx = list[k];
+          if (colliderStamp[idx] === stamp) continue;
+          colliderStamp[idx] = stamp;
+          const b = colliders[idx];
+          if (!b.disabled) out.push(b);
+        }
+      }
+    }
   };
   const disposableNodes: Array<AbstractMesh | TransformNode> = [];
   let baseBunkerIntensity = 5;
@@ -1861,32 +1979,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return false;
   };
 
-  const isNearTrenchPuddle = (px: number, pz: number, extraMargin = 0.35): boolean => {
-    for (let i = 0; i < trenchPuddleCoords.length; i++) {
-      const [wx, wz, wr] = trenchPuddleCoords[i];
-      if (Math.hypot(px - wx, pz - wz) < wr + extraMargin) return true;
-    }
-    return false;
-  };
-
   const postParts: Mesh[] = [];
   const revetmentParts: Mesh[] = [];
   const trenchWoodWallParts: Mesh[] = [];
-  const duckboardParts: Mesh[] = [];
-  const duckboardBounds: Array<{
-    cx: number;
-    cz: number;
-    halfW: number;
-    halfD: number;
-    nx: number;
-    nz: number;
-    dirX: number;
-    dirZ: number;
-  }> = [];
   let postIdx = 0;
   let revIdx = 0;
   let wallWoodIdx = 0;
-  let dbIdx = 0;
 
   const sandbagParts: Mesh[] = [];
   let sbIdx = 0;
@@ -1911,66 +2009,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const px = seg.ax + dx * t;
       const pz = seg.az + dz * t;
       const hCenter = getGroundHeight(px, pz);
-
-      // Flush Slatted Wooden Duckboards along trench floor (pauses cleanly around puddles & tight junctions)
-      if (seg.hasDuckboard && !isNearTrenchPuddle(px, pz, 0.32) && !isInsideOtherTrench(px, pz, seg)) {
-        const dbWidth = Math.min(1.06, seg.halfWidth * 0.84);
-        const dbLen = Math.min(1.38, stepLen * 0.88);
-        const dbTopOffset = 0.028;
-
-        // 2 longitudinal side stringer rails
-        for (const railSide of [-dbWidth * 0.34, dbWidth * 0.34]) {
-          const rail = MeshBuilder.CreateBox(
-            `dbRail_${dbIdx++}`,
-            { width: 0.06, height: 0.04, depth: dbLen },
-            scene
-          );
-          rail.position.set(px + nx * railSide, hCenter + 0.004, pz + nz * railSide);
-          rail.rotation.y = angle;
-          rail.computeWorldMatrix(true);
-          duckboardParts.push(rail);
-        }
-
-        // 5 transverse plank slats
-        const slatCount = 5;
-        for (let sl = 0; sl < slatCount; sl++) {
-          const st = ((sl + 0.5) / slatCount - 0.5) * dbLen;
-          const slat = MeshBuilder.CreateBox(
-            `dbSlat_${dbIdx++}`,
-            { width: dbWidth, height: 0.022, depth: 0.14 },
-            scene
-          );
-          slat.position.set(px + dirX * st, hCenter + dbTopOffset, pz + dirZ * st);
-          slat.rotation.y = angle;
-          slat.computeWorldMatrix(true);
-          duckboardParts.push(slat);
-        }
-
-        debrisObbs.push({
-          cx: px,
-          cy: hCenter + 0.018,
-          cz: pz,
-          halfW: dbWidth * 0.5,
-          halfH: 0.022,
-          halfD: dbLen * 0.5,
-          nx: dirZ,
-          nz: -dirX,
-          dirX,
-          dirZ,
-          surface: 'wood',
-          isDuckboard: true,
-        });
-        duckboardBounds.push({
-          cx: px,
-          cz: pz,
-          halfW: dbWidth * 0.5,
-          halfD: dbLen * 0.5,
-          nx: dirZ,
-          nz: -dirX,
-          dirX,
-          dirZ,
-        });
-      }
 
       // Place vertical shoring posts + continuous alternating timber/corrugated revetments flush OUTSIDE walkway
       const offsetW = seg.halfWidth + 0.08;
@@ -2157,16 +2195,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     woodWallsMerged.freezeWorldMatrix();
     trenchStructureCasters.push(woodWallsMerged);
     disposableNodes.push(woodWallsMerged);
-  }
-  if (duckboardParts.length > 0) {
-    const duckboardsMerged = Mesh.MergeMeshes(duckboardParts, true, true, undefined, false, false)!;
-    duckboardsMerged.name = 'trenchDuckboardsMerged';
-    duckboardsMerged.material = woodMat;
-    duckboardsMerged.isPickable = false;
-    duckboardsMerged.receiveShadows = true;
-    duckboardsMerged.doNotSyncBoundingInfo = true;
-    duckboardsMerged.freezeWorldMatrix();
-    disposableNodes.push(duckboardsMerged);
   }
   if (revetmentParts.length > 0) {
     const revetmentsMerged = Mesh.MergeMeshes(revetmentParts, true, true, undefined, false, false)!;
@@ -2448,54 +2476,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     cap.computeWorldMatrix(true);
     tunnelWoodParts.push(cap);
   });
-
-  // Flush slatted timber duckboards along underground gallery floor
-  for (const seg of trenches) {
-    if (!seg.isUnderground) continue;
-    const dx = seg.bx - seg.ax;
-    const dz = seg.bz - seg.az;
-    const len = Math.hypot(dx, dz);
-    const ang = Math.atan2(dx, dz);
-    const dirX = dx / len;
-    const dirZ = dz / len;
-    const nx = -dirZ;
-    const nz = dirX;
-    const count = Math.max(1, Math.floor(len / 1.45));
-    const stepLen = len / count;
-    for (let i = 0; i < count; i++) {
-      const t = (i + 0.5) / count;
-      const px = seg.ax + dx * t;
-      const pz = seg.az + dz * t;
-      if (pz > -2.5 || pz < -15.7) continue;
-      const dbW = 0.96;
-      const dbL = Math.min(1.28, stepLen * 0.85);
-      for (const rs of [-dbW * 0.34, dbW * 0.34]) {
-        const rail = MeshBuilder.CreateBox(`tunRail_${tunSeq++}`, { width: 0.05, height: 0.022, depth: dbL }, scene);
-        rail.position.set(px + nx * rs, -2.525, pz + nz * rs);
-        rail.rotation.y = ang;
-        rail.computeWorldMatrix(true);
-        tunnelWoodParts.push(rail);
-      }
-      for (let sl = 0; sl < 5; sl++) {
-        const st = ((sl + 0.5) / 5 - 0.5) * dbL;
-        const slat = MeshBuilder.CreateBox(`tunSlat_${tunSeq++}`, { width: dbW, height: 0.020, depth: 0.13 }, scene);
-        slat.position.set(px + dirX * st, -2.510, pz + dirZ * st);
-        slat.rotation.y = ang;
-        slat.computeWorldMatrix(true);
-        tunnelWoodParts.push(slat);
-      }
-      duckboardBounds.push({
-        cx: px,
-        cz: pz,
-        halfW: dbW * 0.5,
-        halfD: dbL * 0.5,
-        nx: dirZ,
-        nz: -dirX,
-        dirX,
-        dirZ,
-      });
-    }
-  }
 
   // Exterior earth-and-sandbag bunker roof mound (walkable from surface, seals all seams above -0.24..0.28)
   pushPart(tunnelOutdoorSandParts, 3.35, 0.40, 5.95, 6.50, 0.16, -4.55, false);
@@ -3670,25 +3650,58 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  const isOnDuckboard = (x: number, z: number): boolean => {
-    for (let i = 0; i < duckboardBounds.length; i++) {
-      const db = duckboardBounds[i];
-      const rx = x - db.cx;
-      const rz = z - db.cz;
-      if (rx * rx + rz * rz > (db.halfW + db.halfD + 0.15) ** 2) continue;
-      const lx = rx * db.nx + rz * db.nz;
-      const lz = rx * db.dirX + rz * db.dirZ;
-      if (Math.abs(lx) <= db.halfW && Math.abs(lz) <= db.halfD) {
-        return true;
+  // Populate spatial hash grids for static OBBs, standing trees, and static fallen logs
+  const largeDebrisIdxs: number[] = [];
+  for (let i = 0; i < debrisObbs.length; i++) {
+    const ob = debrisObbs[i];
+    const rx = Math.abs(ob.nx) * ob.halfW + Math.abs(ob.dirX) * ob.halfD + 0.05;
+    const rz = Math.abs(ob.nz) * ob.halfW + Math.abs(ob.dirZ) * ob.halfD + 0.05;
+    const c0x = toGridIdx(ob.cx - rx);
+    const c1x = toGridIdx(ob.cx + rx);
+    const c0z = toGridIdx(ob.cz - rz);
+    const c1z = toGridIdx(ob.cz + rz);
+    if ((c1x - c0x + 1) * (c1z - c0z + 1) > 24) {
+      largeDebrisIdxs.push(i);
+    } else {
+      for (let cz = c0z; cz <= c1z; cz++) {
+        const row = cz * SPATIAL_DIM;
+        for (let cx = c0x; cx <= c1x; cx++) {
+          debrisCells[row + cx].push(i);
+        }
       }
     }
-    return false;
+  }
+  for (let i = 0; i < trees.length; i++) {
+    const tr = trees[i];
+    const r = tr.baseRadius * 1.45 + 0.35;
+    const c0x = toGridIdx(tr.x - r);
+    const c1x = toGridIdx(tr.x + r);
+    const c0z = toGridIdx(tr.z - r);
+    const c1z = toGridIdx(tr.z + r);
+    for (let cz = c0z; cz <= c1z; cz++) {
+      const row = cz * SPATIAL_DIM;
+      for (let cx = c0x; cx <= c1x; cx++) {
+        treeCells[row + cx].push(i);
+      }
+    }
+  }
+  const staticCapsuleCount = trunkCapsules.length;
+  const rebuildCapsuleGrid = () => {
+    for (let c = 0; c < SPATIAL_CELL_COUNT; c++) capsuleCells[c].length = 0;
+    largeCapsuleIdxs.length = 0;
+    for (let i = 0; i < trunkCapsules.length; i++) {
+      registerCapsuleInGrid(i);
+    }
   };
+  rebuildCapsuleGrid();
+
+  const _rayTmpHit: DebrisHit = { dist: 0, normal: Vector3.Up(), surface: 'mud' };
+
+  const isOnDuckboard = (_x: number, _z: number): boolean => false;
 
   const raycast = (origin: Vector3, dir: Vector3, maxDist: number): number | null => {
-    const tmpHit: DebrisHit = { dist: maxDist, normal: Vector3.Up(), surface: 'mud' };
-    if (raycastSurface(origin, dir, maxDist, tmpHit)) {
-      return tmpHit.dist;
+    if (raycastSurface(origin, dir, maxDist, _rayTmpHit)) {
+      return _rayTmpHit.dist;
     }
     return null;
   };
@@ -3717,17 +3730,30 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const dz = dir.z;
     const minT = 0.0002;
 
-    // 1. Static AABB colliders (ruins, bunker, tunnel walls/ceilings)
-    for (let i = 0; i < colliders.length; i++) {
+    colliderStamp = ensureStampCapacity(colliderStamp, colliders.length);
+    debrisStamp = ensureStampCapacity(debrisStamp, debrisObbs.length);
+    treeStamp = ensureStampCapacity(treeStamp, trees.length);
+    capsuleStamp = ensureStampCapacity(capsuleStamp, trunkCapsules.length);
+    rayQueryGen++;
+    if (rayQueryGen >= 2147483640) {
+      colliderStamp.fill(0);
+      debrisStamp.fill(0);
+      treeStamp.fill(0);
+      capsuleStamp.fill(0);
+      rayQueryGen = 1;
+    }
+    const rGen = rayQueryGen;
+
+    const testCollider = (i: number) => {
       const b = colliders[i];
-      if (b.disabled) continue;
+      if (b.disabled) return;
       const meta = colliderMeta[i];
-      if (meta?.skipDebris || meta?.isTreeTrunkCollider) continue;
+      if (meta?.skipDebris || meta?.isTreeTrunkCollider) return;
 
       let txMin: number;
       let txMax: number;
       if (Math.abs(dx) < 1e-8) {
-        if (ox < b.minX || ox > b.maxX) continue;
+        if (ox < b.minX || ox > b.maxX) return;
         txMin = -1e9;
         txMax = 1e9;
       } else {
@@ -3741,7 +3767,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       let tyMin: number;
       let tyMax: number;
       if (Math.abs(dy) < 1e-8) {
-        if (oy < b.minY || oy > b.maxY) continue;
+        if (oy < b.minY || oy > b.maxY) return;
         tyMin = -1e9;
         tyMax = 1e9;
       } else {
@@ -3755,7 +3781,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       let tzMin: number;
       let tzMax: number;
       if (Math.abs(dz) < 1e-8) {
-        if (oz < b.minZ || oz > b.maxZ) continue;
+        if (oz < b.minZ || oz > b.maxZ) return;
         tzMin = -1e9;
         tzMax = 1e9;
       } else {
@@ -3798,29 +3824,26 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           hitNz = dz >= 0 ? -1 : 1;
         }
       }
-    }
+    };
 
-    // 1b. Exact tilted, scaled tapered-cone raycast for standing destructible trees + stumps
-    for (let i = 0; i < trees.length; i++) {
+    const testTree = (i: number) => {
       const tr = trees[i];
       const basePosY = tr.y + 0.1;
       const rxW = ox - tr.x;
       const ryW = oy - basePosY;
       const rzW = oz - tr.z;
 
-      // Broad-phase horizontal distance check before transforming into tree space
       const bDotW = rxW * dx + rzW * dz;
       const maxR = tr.baseRadius * 1.45 + 0.35;
       const xzSqW = dx * dx + dz * dz;
       if (xzSqW > 1e-8) {
         const tClosest = Math.max(0, -bDotW / xzSqW);
-        if (tClosest > bestT + maxR) continue;
+        if (tClosest > bestT + maxR) return;
         const cx = rxW + dx * tClosest;
         const cz = rzW + dz * tClosest;
-        if (cx * cx + cz * cz > maxR * maxR * 4) continue;
+        if (cx * cx + cz * cz > maxR * maxR * 4) return;
       }
 
-      // Transform origin & direction into exact archetype local space (unrotated, unscaled)
       const invM = tr.invRotMatrix.m;
       const invSW = 1 / tr.scaleW;
       const invSH = 1 / tr.scaleH;
@@ -3832,7 +3855,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const ldy = (dx * invM[1] + dy * invM[5] + dz * invM[9]) * invSH;
       const ldz = (dx * invM[2] + dy * invM[6] + dz * invM[10]) * invSW;
 
-      // Exact cone geometry matching buildDeadTreeArchetype (y from -0.8 to archHeight - 0.8)
       const rBase = tr.archBaseRadius;
       const mSlope = (-0.87 * rBase) / tr.archHeight;
       const rAtZero = rBase + mSlope * 0.8;
@@ -3841,7 +3863,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         tr.fallState === 'standing'
           ? tr.archHeight - 0.8
           : Math.min(tr.archHeight - 0.8, (tr.cutY - basePosY) * invSH);
-      if (maxLocalY <= minLocalY) continue;
+      if (maxLocalY <= minLocalY) return;
 
       const rLin = rAtZero + mSlope * loy;
       const kSlope = mSlope * ldy;
@@ -3858,7 +3880,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       };
       if (Math.abs(aCoef) > 1e-8) {
         const disc = bCoef * bCoef - aCoef * cCoef;
-        if (disc < 0) continue;
+        if (disc < 0) return;
         const sqrtDisc = Math.sqrt(disc);
         const t1 = (-bCoef - sqrtDisc) / aCoef;
         const t2 = (-bCoef + sqrtDisc) / aCoef;
@@ -3871,21 +3893,20 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           tEntry = tHi;
           tExit = tHi + 0.18;
         } else {
-          continue;
+          return;
         }
       } else if (Math.abs(bCoef) > 1e-8) {
         const tc = -cCoef / (2 * bCoef);
-        if (!isValidConeT(tc)) continue;
+        if (!isValidConeT(tc)) return;
         tEntry = tc;
         tExit = tc + 0.16;
       } else {
-        continue;
+        return;
       }
 
-      if (tEntry < minT || tEntry >= bestT) continue;
+      if (tEntry < minT || tEntry >= bestT) return;
       const hitLocalY = loy + ldy * tEntry;
 
-      // Local cone normal -> transform back via inverse-transpose scaling + rotMatrix
       const hxL = lox + ldx * tEntry;
       const hzL = loz + ldz * tEntry;
       const rHitLocal = Math.max(0.01, rAtZero + mSlope * hitLocalY);
@@ -3911,16 +3932,15 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       hitNx = wnx;
       hitNy = wny;
       hitNz = wnz;
-    }
+    };
 
-    // 1c. Exact cylinder-segment raycast for fallen trench-bridge trees, crater logs & felled trees
-    for (let i = 0; i < trunkCapsules.length; i++) {
+    const testCapsule = (i: number) => {
       const cap = trunkCapsules[i];
       const ux = cap.bx - cap.ax;
       const uy = cap.by - cap.ay;
       const uz = cap.bz - cap.az;
       const uLen = Math.hypot(ux, uy, uz);
-      if (uLen < 1e-4) continue;
+      if (uLen < 1e-4) return;
       const invU = 1 / uLen;
       const hxU = ux * invU;
       const hyU = uy * invU;
@@ -3940,20 +3960,20 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const wpz = wz - wDotU * hzU;
 
       const a = dpx * dpx + dpy * dpy + dpz * dpz;
-      if (a < 1e-8) continue;
+      if (a < 1e-8) return;
       const bCoef = wpx * dpx + wpy * dpy + wpz * dpz;
       const cCoef = wpx * wpx + wpy * wpy + wpz * wpz - cap.radius * cap.radius;
       const disc = bCoef * bCoef - a * cCoef;
-      if (disc < 0) continue;
+      if (disc < 0) return;
       const sqrtDisc = Math.sqrt(disc);
       const tHit = (-bCoef - sqrtDisc) / a;
       const tExit = (-bCoef + sqrtDisc) / a;
-      if (tHit < minT || tHit >= bestT) continue;
+      if (tHit < minT || tHit >= bestT) return;
       const hitPx = ox + dx * tHit - cap.ax;
       const hitPy = oy + dy * tHit - cap.ay;
       const hitPz = oz + dz * tHit - cap.az;
       const axial = hitPx * hxU + hitPy * hyU + hitPz * hzU;
-      if (axial < -0.05 || axial > uLen + 0.05) continue;
+      if (axial < -0.05 || axial > uLen + 0.05) return;
 
       bestT = tHit;
       bestExitT = tExit;
@@ -3968,15 +3988,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       hitNx = nX / nL;
       hitNy = nY / nL;
       hitNz = nZ / nL;
-    }
+    };
 
-    // 2. Oriented trench shoring posts, corrugated revetments, sandbags, tunnel floor slabs & ammo crates
-    for (let i = 0; i < debrisObbs.length; i++) {
+    const testDebrisObb = (i: number) => {
       const ob = debrisObbs[i];
       const rx = ox - ob.cx;
       const rz = oz - ob.cz;
       const boundR = ob.halfW + ob.halfD + bestT + 0.15;
-      if (rx * rx + rz * rz > boundR * boundR) continue;
+      if (rx * rx + rz * rz > boundR * boundR) return;
 
       const lx = rx * ob.nx + rz * ob.nz;
       const ly = oy - ob.cy;
@@ -3988,7 +4007,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       let txMin: number;
       let txMax: number;
       if (Math.abs(ldx) < 1e-8) {
-        if (lx < -ob.halfW || lx > ob.halfW) continue;
+        if (lx < -ob.halfW || lx > ob.halfW) return;
         txMin = -1e9;
         txMax = 1e9;
       } else {
@@ -4002,7 +4021,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       let tyMin: number;
       let tyMax: number;
       if (Math.abs(ldy) < 1e-8) {
-        if (ly < -ob.halfH || ly > ob.halfH) continue;
+        if (ly < -ob.halfH || ly > ob.halfH) return;
         tyMin = -1e9;
         tyMax = 1e9;
       } else {
@@ -4016,7 +4035,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       let tzMin: number;
       let tzMax: number;
       if (Math.abs(ldz) < 1e-8) {
-        if (lz < -ob.halfD || lz > ob.halfD) continue;
+        if (lz < -ob.halfD || lz > ob.halfD) return;
         tzMin = -1e9;
         tzMax = 1e9;
       } else {
@@ -4059,6 +4078,102 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           hitNx = lnz * ob.dirX;
           hitNy = 0;
           hitNz = lnz * ob.dirZ;
+        }
+      }
+    };
+
+    // Always test oversized perimeter colliders / capsules / OBBs (only ~4 items)
+    for (let i = 0; i < largeColliderIdxs.length; i++) {
+      testCollider(largeColliderIdxs[i]);
+    }
+    for (let i = 0; i < largeCapsuleIdxs.length; i++) {
+      testCapsule(largeCapsuleIdxs[i]);
+    }
+    for (let i = 0; i < largeDebrisIdxs.length; i++) {
+      testDebrisObb(largeDebrisIdxs[i]);
+    }
+
+    // 2D DDA grid traversal through [-64, 64]m across colliders, standing trees, fallen capsules & OBBs
+    const invDxG = Math.abs(dx) > 1e-8 ? 1 / dx : 1e12;
+    const invDzG = Math.abs(dz) > 1e-8 ? 1 / dz : 1e12;
+    const gxA = (SPATIAL_MIN - ox) * invDxG;
+    const gxB = (SPATIAL_MAX - ox) * invDxG;
+    const gzA = (SPATIAL_MIN - oz) * invDzG;
+    const gzB = (SPATIAL_MAX - oz) * invDzG;
+    const tEnter2D = Math.max(Math.min(gxA, gxB), Math.min(gzA, gzB));
+    const tExit2D = Math.min(Math.max(gxA, gxB), Math.max(gzA, gzB));
+
+    if (tExit2D >= 0 && tEnter2D <= tExit2D && tEnter2D < bestT) {
+      const tStart2D = Math.max(0, tEnter2D);
+      const sx = ox + dx * tStart2D;
+      const sz = oz + dz * tStart2D;
+      let ix = toGridIdx(sx);
+      let iz = toGridIdx(sz);
+      const stepX = dx > 1e-8 ? 1 : dx < -1e-8 ? -1 : 0;
+      const stepZ = dz > 1e-8 ? 1 : dz < -1e-8 ? -1 : 0;
+      const tDeltaX = stepX !== 0 ? Math.abs(SPATIAL_CELL / dx) : 1e12;
+      const tDeltaZ = stepZ !== 0 ? Math.abs(SPATIAL_CELL / dz) : 1e12;
+      let tMaxX =
+        stepX > 0
+          ? tStart2D + (SPATIAL_MIN + (ix + 1) * SPATIAL_CELL - sx) / dx
+          : stepX < 0
+            ? tStart2D + (SPATIAL_MIN + ix * SPATIAL_CELL - sx) / dx
+            : 1e12;
+      let tMaxZ =
+        stepZ > 0
+          ? tStart2D + (SPATIAL_MIN + (iz + 1) * SPATIAL_CELL - sz) / dz
+          : stepZ < 0
+            ? tStart2D + (SPATIAL_MIN + iz * SPATIAL_CELL - sz) / dz
+            : 1e12;
+
+      let curT = tStart2D;
+      for (let guard = 0; guard < 80; guard++) {
+        if (curT > bestT || curT > tExit2D) break;
+        const cell = iz * SPATIAL_DIM + ix;
+
+        const cList = colliderCells[cell];
+        for (let k = 0; k < cList.length; k++) {
+          const idx = cList[k];
+          if (colliderStamp[idx] !== rGen) {
+            colliderStamp[idx] = rGen;
+            testCollider(idx);
+          }
+        }
+        const tList = treeCells[cell];
+        for (let k = 0; k < tList.length; k++) {
+          const idx = tList[k];
+          if (treeStamp[idx] !== rGen) {
+            treeStamp[idx] = rGen;
+            testTree(idx);
+          }
+        }
+        const capList = capsuleCells[cell];
+        for (let k = 0; k < capList.length; k++) {
+          const idx = capList[k];
+          if (capsuleStamp[idx] !== rGen) {
+            capsuleStamp[idx] = rGen;
+            testCapsule(idx);
+          }
+        }
+        const obList = debrisCells[cell];
+        for (let k = 0; k < obList.length; k++) {
+          const idx = obList[k];
+          if (debrisStamp[idx] !== rGen) {
+            debrisStamp[idx] = rGen;
+            testDebrisObb(idx);
+          }
+        }
+
+        if (tMaxX < tMaxZ) {
+          curT = tMaxX;
+          tMaxX += tDeltaX;
+          ix += stepX;
+          if (ix < 0 || ix >= SPATIAL_DIM) break;
+        } else {
+          curT = tMaxZ;
+          tMaxZ += tDeltaZ;
+          iz += stepZ;
+          if (iz < 0 || iz >= SPATIAL_DIM) break;
         }
       }
     }
@@ -4208,7 +4323,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     let bestNz = gnz * invL;
     let bestSurf: DebrisSurfaceKind = 'mud';
 
-    for (let i = 0; i < colliders.length; i++) {
+    const cell = toGridIdx(z) * SPATIAL_DIM + toGridIdx(x);
+    const cList = colliderCells[cell];
+    for (let k = 0; k < cList.length; k++) {
+      const i = cList[k];
       const b = colliders[i];
       if (b.disabled) continue;
       const meta = colliderMeta[i];
@@ -4224,8 +4342,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       }
     }
 
-    for (let i = 0; i < debrisObbs.length; i++) {
-      const ob = debrisObbs[i];
+    const obList = debrisCells[cell];
+    for (let k = 0; k < obList.length; k++) {
+      const ob = debrisObbs[obList[k]];
       if (!ob.isDuckboard) continue;
       const rx = x - ob.cx;
       const rz = z - ob.cz;
@@ -4277,6 +4396,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
     tr.shudderAmp = Math.min(0.032, tr.shudderAmp + 0.012);
     tr.shudderPhase = 0;
+    activeAnimatingTreeIds.add(tr.id);
 
     if (!tr.cutYLocked) {
       const clampedHitY = Math.max(tr.y + 0.42, Math.min(tr.y + 2.15, impactPoint.y));
@@ -4436,8 +4556,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return 0;
   };
 
+  const _fallAxisVec = new Vector3();
+
   return {
     colliders,
+    queryCollidersInAABB,
     getGroundHeight,
     raycast,
     raycastSurface,
@@ -4459,11 +4582,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     },
     resetDestructibles() {
       pendingTreeEvents.length = 0;
-      for (let i = trunkCapsules.length - 1; i >= 0; i--) {
-        if (trunkCapsules[i].treeId !== undefined) {
-          trunkCapsules.splice(i, 1);
-        }
-      }
+      activeAnimatingTreeIds.clear();
+      trunkCapsules.length = staticCapsuleCount;
+      rebuildCapsuleGrid();
       for (let i = 0; i < trees.length; i++) {
         const tr = trees[i];
         colliders[tr.colliderIdx].disabled = false;
@@ -4508,116 +4629,125 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     update(elapsedSec: number, dt = 0.016) {
       const clampedDt = Math.min(0.05, Math.max(0.001, dt));
 
-      // Update standing trunk shudder & physics-driven falling trees
-      for (let i = 0; i < trees.length; i++) {
-        const tr = trees[i];
-        if (tr.fallState === 'standing') {
-          if (tr.shudderAmp > 0.0005) {
-            tr.shudderPhase += clampedDt * 42;
-            tr.shudderAmp *= Math.exp(-9.5 * clampedDt);
-            const sway = Math.sin(tr.shudderPhase) * tr.shudderAmp;
-            tr.standingMesh.unfreezeWorldMatrix();
-            const sx = tr.rotX + sway;
-            const sz = tr.rotZ + sway * 0.7;
-            tr.standingMesh.rotation.set(sx, tr.rotY, sz);
-            if (tr.woundsGroup?.rotationQuaternion) {
-              Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.woundsGroup.rotationQuaternion);
-            }
-            if (tr.upperWoundsGroup?.rotationQuaternion) {
-              Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.upperWoundsGroup.rotationQuaternion);
-            }
-            if (tr.shudderAmp <= 0.0005) {
-              tr.shudderAmp = 0;
-              tr.standingMesh.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
-              tr.standingMesh.freezeWorldMatrix();
+      // Update only actively shuddering or falling trees (O(1) when forest is at rest)
+      if (activeAnimatingTreeIds.size > 0) {
+        activeAnimatingTreeIds.forEach((treeId) => {
+          const tr = trees[treeId];
+          if (!tr) {
+            activeAnimatingTreeIds.delete(treeId);
+            return;
+          }
+          if (tr.fallState === 'standing') {
+            if (tr.shudderAmp > 0.0005) {
+              tr.shudderPhase += clampedDt * 42;
+              tr.shudderAmp *= Math.exp(-9.5 * clampedDt);
+              const sway = Math.sin(tr.shudderPhase) * tr.shudderAmp;
+              tr.standingMesh.unfreezeWorldMatrix();
+              const sx = tr.rotX + sway;
+              const sz = tr.rotZ + sway * 0.7;
+              tr.standingMesh.rotation.set(sx, tr.rotY, sz);
               if (tr.woundsGroup?.rotationQuaternion) {
-                Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.woundsGroup.rotationQuaternion);
+                Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.woundsGroup.rotationQuaternion);
               }
               if (tr.upperWoundsGroup?.rotationQuaternion) {
-                Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.upperWoundsGroup.rotationQuaternion);
+                Quaternion.RotationYawPitchRollToRef(tr.rotY, sx, sz, tr.upperWoundsGroup.rotationQuaternion);
               }
-            }
-          }
-          continue;
-        }
-
-        if (tr.fallState === 'falling' && tr.pivotNode) {
-          // Physical pendulum gravity acceleration: alpha = (1.5 * g / L) * sin(theta)
-          const effLen = Math.max(4.5, tr.trunkHeight * 0.65);
-          const angAccel = ((1.5 * 9.81) / effLen) * Math.sin(tr.fallAngle + 0.10);
-          tr.fallAngVel += angAccel * clampedDt;
-          tr.fallAngle += tr.fallAngVel * clampedDt;
-
-          if (tr.fallAngle >= tr.targetFallAngle) {
-            tr.fallAngle = tr.targetFallAngle;
-            if (!tr.bouncedOnce && tr.fallAngVel > 0.55) {
-              tr.bouncedOnce = true;
-              tr.fallAngVel = -tr.fallAngVel * 0.22;
-              pendingTreeEvents.push({
-                kind: 'crash',
-                x: tr.x,
-                y: tr.cutY,
-                z: tr.z,
-                dirX: tr.fallDirX,
-                dirZ: tr.fallDirZ,
-                length: tr.trunkHeight * 0.72,
-              });
+              if (tr.shudderAmp <= 0.0005) {
+                tr.shudderAmp = 0;
+                tr.standingMesh.rotation.set(tr.rotX, tr.rotY, tr.rotZ);
+                tr.standingMesh.freezeWorldMatrix();
+                if (tr.woundsGroup?.rotationQuaternion) {
+                  Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.woundsGroup.rotationQuaternion);
+                }
+                if (tr.upperWoundsGroup?.rotationQuaternion) {
+                  Quaternion.RotationYawPitchRollToRef(tr.rotY, tr.rotX, tr.rotZ, tr.upperWoundsGroup.rotationQuaternion);
+                }
+                activeAnimatingTreeIds.delete(treeId);
+              }
             } else {
-              tr.fallAngVel = 0;
-              tr.fallState = 'fallen';
-              // Register fallen trunk cover colliders + cylinder hitbox along resting orientation
-              const trunkLen = Math.max(5.5, tr.trunkHeight * 0.78);
-              const sinA = Math.sin(tr.fallAngle);
-              const cosA = Math.cos(tr.fallAngle);
-              const ax = tr.x + tr.fallDirX * 0.45 * sinA;
-              const ay = tr.cutY + 0.45 * cosA;
-              const az = tr.z + tr.fallDirZ * 0.45 * sinA;
-              const bx = tr.x + tr.fallDirX * trunkLen * sinA;
-              const by = tr.cutY + trunkLen * cosA;
-              const bz = tr.z + tr.fallDirZ * trunkLen * sinA;
-              trunkCapsules.push({
-                ax,
-                ay,
-                az,
-                bx,
-                by,
-                bz,
-                radius: tr.baseRadius * 0.76,
-                treeId: tr.id,
-              });
-              for (let s = 1; s <= 4; s++) {
-                const u = s / 4.5;
-                const px = ax + (bx - ax) * u;
-                const py = ay + (by - ay) * u;
-                const pz = az + (bz - az) * u;
-                const rSeg = tr.baseRadius * (0.95 - u * 0.35);
-                const cIdx = pushCollider(
-                  {
-                    minX: px - rSeg,
-                    maxX: px + rSeg,
-                    minY: py - rSeg * 1.15,
-                    maxY: py + rSeg * 0.9,
-                    minZ: pz - rSeg,
-                    maxZ: pz + rSeg,
-                  },
-                  'tree',
-                  true
-                );
-                tr.fallenColliderIdxs.push(cIdx);
-              }
+              activeAnimatingTreeIds.delete(treeId);
             }
+            return;
           }
 
-          // Rotate around horizontal axis perpendicular to fallDirXZ
-          const axisX = tr.fallDirZ;
-          const axisZ = -tr.fallDirX;
-          if (!tr.pivotNode.rotationQuaternion) tr.pivotNode.rotationQuaternion = Quaternion.Identity();
-          Quaternion.RotationAxisToRef(
-            new Vector3(axisX, 0, axisZ),
-            tr.fallAngle,
-            tr.pivotNode.rotationQuaternion
-          );
-        }
+          if (tr.fallState === 'falling' && tr.pivotNode) {
+            const effLen = Math.max(4.5, tr.trunkHeight * 0.65);
+            const angAccel = ((1.5 * 9.81) / effLen) * Math.sin(tr.fallAngle + 0.10);
+            tr.fallAngVel += angAccel * clampedDt;
+            tr.fallAngle += tr.fallAngVel * clampedDt;
+
+            if (tr.fallAngle >= tr.targetFallAngle) {
+              tr.fallAngle = tr.targetFallAngle;
+              if (!tr.bouncedOnce && tr.fallAngVel > 0.55) {
+                tr.bouncedOnce = true;
+                tr.fallAngVel = -tr.fallAngVel * 0.22;
+                pendingTreeEvents.push({
+                  kind: 'crash',
+                  x: tr.x,
+                  y: tr.cutY,
+                  z: tr.z,
+                  dirX: tr.fallDirX,
+                  dirZ: tr.fallDirZ,
+                  length: tr.trunkHeight * 0.72,
+                });
+              } else {
+                tr.fallAngVel = 0;
+                tr.fallState = 'fallen';
+                activeAnimatingTreeIds.delete(treeId);
+                const trunkLen = Math.max(5.5, tr.trunkHeight * 0.78);
+                const sinA = Math.sin(tr.fallAngle);
+                const cosA = Math.cos(tr.fallAngle);
+                const ax = tr.x + tr.fallDirX * 0.45 * sinA;
+                const ay = tr.cutY + 0.45 * cosA;
+                const az = tr.z + tr.fallDirZ * 0.45 * sinA;
+                const bx = tr.x + tr.fallDirX * trunkLen * sinA;
+                const by = tr.cutY + trunkLen * cosA;
+                const bz = tr.z + tr.fallDirZ * trunkLen * sinA;
+                trunkCapsules.push({
+                  ax,
+                  ay,
+                  az,
+                  bx,
+                  by,
+                  bz,
+                  radius: tr.baseRadius * 0.76,
+                  treeId: tr.id,
+                });
+                registerCapsuleInGrid(trunkCapsules.length - 1);
+                for (let s = 1; s <= 4; s++) {
+                  const u = s / 4.5;
+                  const px = ax + (bx - ax) * u;
+                  const py = ay + (by - ay) * u;
+                  const pz = az + (bz - az) * u;
+                  const rSeg = tr.baseRadius * (0.95 - u * 0.35);
+                  const cIdx = pushCollider(
+                    {
+                      minX: px - rSeg,
+                      maxX: px + rSeg,
+                      minY: py - rSeg * 1.15,
+                      maxY: py + rSeg * 0.9,
+                      minZ: pz - rSeg,
+                      maxZ: pz + rSeg,
+                    },
+                    'tree',
+                    true
+                  );
+                  tr.fallenColliderIdxs.push(cIdx);
+                }
+              }
+            }
+
+            _fallAxisVec.set(tr.fallDirZ, 0, -tr.fallDirX);
+            if (!tr.pivotNode.rotationQuaternion) tr.pivotNode.rotationQuaternion = Quaternion.Identity();
+            Quaternion.RotationAxisToRef(
+              _fallAxisVec,
+              tr.fallAngle,
+              tr.pivotNode.rotationQuaternion
+            );
+          } else {
+            activeAnimatingTreeIds.delete(treeId);
+          }
+        });
       }
 
       if (!bunkerLight.isEnabled()) return;
