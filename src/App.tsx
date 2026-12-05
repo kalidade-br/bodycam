@@ -12,11 +12,14 @@ import { SafeLobbyScreen } from './components/SafeLobbyScreen';
 import type { LobbyLoadProgress } from './engine/lobbyScene';
 import type { PlayerControllerHandle } from './engine/playerController';
 import {
-  DEFAULT_OPTICS_CONFIG,
   getTargetGamepads,
   isPadsBindingActive,
   loadControlSettings,
+  loadOpticsConfig,
+  loadScreenMode,
   saveControlSettings,
+  saveOpticsConfig,
+  saveScreenMode,
   type BootLoadProgress,
   type ControlSettings,
   type OpticsConfig,
@@ -122,10 +125,10 @@ const INITIAL_LOBBY_PROGRESS: LobbyLoadProgress = {
 
 export default function App() {
   const [gamePhase, setGamePhase] = useState<'lobby' | 'combat'>('lobby');
-  const [optics, setOptics] = useState<OpticsConfig>(DEFAULT_OPTICS_CONFIG);
+  const [optics, setOptics] = useState<OpticsConfig>(() => loadOpticsConfig());
   const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
   const [hasStartedLoading, setHasStartedLoading] = useState<boolean>(() => checkIsLandscape());
-  const [screenMode, setScreenMode] = useState<ScreenDisplayMode>('normal');
+  const [screenMode, setScreenMode] = useState<ScreenDisplayMode>(() => loadScreenMode());
   const [isLocked, setIsLocked] = useState(false);
   const [isCustomizingHud, setIsCustomizingHud] = useState(false);
   const [soldierLoadState, setSoldierLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -245,6 +248,20 @@ export default function App() {
     setControls(next);
     saveControlSettings(next);
   }, []);
+
+  useEffect(() => {
+    saveOpticsConfig(optics);
+  }, [optics]);
+
+  useEffect(() => {
+    saveControlSettings(controls);
+  }, [controls]);
+
+  useEffect(() => {
+    if (screenMode !== 'fullscreen') {
+      saveScreenMode(screenMode);
+    }
+  }, [screenMode]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

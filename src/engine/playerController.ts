@@ -1636,7 +1636,9 @@ export function createPlayerController(
           harnessDipVel -= 0.18 * stepIntensity;
 
           const surface = world.isOnDuckboard(pos.x, pos.z) && pos.y < -0.95 ? 'wood' : 'mud';
-          audio.playFootstep(0.42 + (horizSpeed / 6.8) * 0.65, isLeft, surface);
+          const stepAudioIntensity =
+            (0.36 + (horizSpeed / 6.75) * 0.72) * (isCrouching ? 0.68 : 1.0);
+          audio.playFootstep(stepAudioIntensity, isLeft, surface, horizSpeed);
         }
         prevSinPhase = s;
       }

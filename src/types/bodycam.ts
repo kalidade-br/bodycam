@@ -652,7 +652,11 @@ export function loadControlSettings(): ControlSettings {
     }
 
     const mergedSens = { ...defaults.sensitivity, ...(parsed.sensitivity ?? {}) };
-    mergedSens.gamepadInvertY = gamepadDirections.lookY.invert;
+    if (typeof parsed.sensitivity?.gamepadInvertY === 'boolean') {
+      gamepadDirections.lookY.invert = parsed.sensitivity.gamepadInvertY;
+    } else {
+      mergedSens.gamepadInvertY = gamepadDirections.lookY.invert;
+    }
 
     return {
       sensitivity: mergedSens,
@@ -756,3 +760,94 @@ export function createDefaultOpticsConfig(): OpticsConfig {
 }
 
 export const DEFAULT_OPTICS_CONFIG: OpticsConfig = createDefaultOpticsConfig();
+
+const OPTICS_STORAGE_KEY = 'bodycam_optics_settings_v1';
+const SCREEN_MODE_STORAGE_KEY = 'bodycam_screen_mode_v1';
+
+const VALID_RESOLUTIONS: readonly ResolutionPreset[] = [
+  '240p',
+  '320p',
+  '480p',
+  '720p',
+  '1080p',
+  '1440p',
+  '2160p',
+  'native',
+];
+const VALID_GRAPHICS: readonly GraphicsQuality[] = [
+  'performance',
+  'low',
+  'medium',
+  'high',
+  'ultra',
+  'dlss5',
+];
+const VALID_SHADOWS: readonly ShadowQuality[] = ['off', 'low', 'high', 'ultra'];
+const VALID_LIGHTING: readonly LightingPreset[] = ['overcast', 'dusk', 'night'];
+const VALID_WEAPONS: readonly WeaponId[] = ['ak', 'glock', 'sniper'];
+const VALID_DEVICES: readonly TacticalDeviceMode[] = ['flashlight', 'laser'];
+
+function clampNum(val: unknown, fallback: number, min: number, max: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? Math.max(min, Math.min(max, val)) : fallback;
+}
+
+function pickValid<T extends string>(val: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof val === 'string' && (allowed as readonly string[]).includes(val) ? (val as T) : fallback;
+}
+
+export function loadOpticsConfig(): OpticsConfig {
+  const defaults = createDefaultOpticsConfig();
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(OPTICS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<OpticsConfig>;
+    return {
+      fovDegrees: clampNum(parsed.fovDegrees, defaults.fovDegrees, 70, 130),
+      lensDistortion: clampNum(parsed.lensDistortion, defaults.lensDistortion, 0, 0.55),
+      chromaticAberration: clampNum(parsed.chromaticAberration, defaults.chromaticAberration, 0, 1),
+      sensorGrain: clampNum(parsed.sensorGrain, defaults.sensorGrain, 0, 1),
+      vignette: clampNum(parsed.vignette, defaults.vignette, 0, 1),
+      resolutionPreset: pickValid(parsed.resolutionPreset, VALID_RESOLUTIONS, defaults.resolutionPreset),
+      graphicsQuality: pickValid(parsed.graphicsQuality, VALID_GRAPHICS, defaults.graphicsQuality),
+      shadowQuality: pickValid(parsed.shadowQuality, VALID_SHADOWS, defaults.shadowQuality),
+      lightingPreset: pickValid(parsed.lightingPreset, VALID_LIGHTING, defaults.lightingPreset),
+      showReticle: typeof parsed.showReticle === 'boolean' ? parsed.showReticle : defaults.showReticle,
+      audioEnabled: typeof parsed.audioEnabled === 'boolean' ? parsed.audioEnabled : defaults.audioEnabled,
+      irNightMode: typeof parsed.irNightMode === 'boolean' ? parsed.irNightMode : defaults.irNightMode,
+      touchControls: typeof parsed.touchControls === 'boolean' ? parsed.touchControls : defaults.touchControls,
+      selectedWeapon: pickValid(parsed.selectedWeapon, VALID_WEAPONS, defaults.selectedWeapon),
+      tacticalDevice: pickValid(parsed.tacticalDevice, VALID_DEVICES, defaults.tacticalDevice),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveOpticsConfig(optics: OpticsConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(OPTICS_STORAGE_KEY, JSON.stringify(optics));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadScreenMode(): ScreenDisplayMode {
+  if (typeof window === 'undefined') return 'normal';
+  try {
+    const raw = window.localStorage.getItem(SCREEN_MODE_STORAGE_KEY);
+    return raw === 'square' ? 'square' : 'normal';
+  } catch {
+    return 'normal';
+  }
+}
+
+export function saveScreenMode(mode: ScreenDisplayMode): void {
+  if (typeof window === 'undefined' || mode === 'fullscreen') return;
+  try {
+    window.localStorage.setItem(SCREEN_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors
+  }
+}

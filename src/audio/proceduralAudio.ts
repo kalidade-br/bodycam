@@ -28,6 +28,16 @@ export interface NpcAgonyBreathVoiceInput {
   pos?: AudioVec3;
 }
 
+export interface NpcFootstepOptions {
+  worldPos: AudioVec3;
+  distanceM: number;
+  speedMs: number;
+  isLeft: boolean;
+  surface?: FootstepSurface;
+  occluded?: boolean;
+  crouching?: boolean;
+}
+
 interface BulletFlybyClip {
   buffer: AudioBuffer;
   peakOffsetSec: number;
@@ -52,7 +62,8 @@ type SampleSlotKey =
   | 'headshot'
   | 'npcAgonyBreath'
   | 'bulletFlybyA'
-  | 'bulletFlybyB';
+  | 'bulletFlybyB'
+  | 'footsteps';
 
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
@@ -130,12 +141,24 @@ export class ProceduralAudio {
       fetchStarted: false,
       decoding: false,
     },
+    footsteps: {
+      url: resolvePublicAssetUrl('/assets/aistudio/audio_52b784e8d5_bc4c7751.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
   };
 
   private flybyClips: BulletFlybyClip[] = [];
   private flybyVariantCursor = 0;
   private activeFlybyCount = 0;
   private lastFlybyMs = 0;
+  private footstepClips: AudioBuffer[] = [];
+  private footstepLeftCursor = 0;
+  private footstepRightCursor = 1;
+  private activeNpcFootsteps = 0;
 
   // 3D HRTF Listener state (stored in Babylon LH coordinates, converted to Web Audio RH on set)
   private listenerPos: AudioVec3 = { x: 0, y: 0, z: 0 };
@@ -198,6 +221,7 @@ export class ProceduralAudio {
       this.prefetchSample('npcAgonyBreath'),
       this.prefetchSample('bulletFlybyA'),
       this.prefetchSample('bulletFlybyB'),
+      this.prefetchSample('footsteps'),
     ];
   }
 
@@ -251,6 +275,18 @@ export class ProceduralAudio {
             { startSec: 0.08, endSec: 1.02, kind: 'whiz' },
             { startSec: 3.72, endSec: 4.78, kind: 'whistle' },
             { startSec: 7.40, endSec: 8.30, kind: 'whiz' },
+          ]);
+          slot.trimStart = 0;
+          return;
+        }
+        if (key === 'footsteps' && this.ctx) {
+          this.extractMonoFootstepClips(this.ctx, decoded, [
+            { startSec: 0.33, endSec: 0.79 },
+            { startSec: 0.97, endSec: 1.37 },
+            { startSec: 1.56, endSec: 1.97 },
+            { startSec: 2.16, endSec: 2.60 },
+            { startSec: 2.84, endSec: 3.31 },
+            { startSec: 3.40, endSec: 3.89 },
           ]);
           slot.trimStart = 0;
           return;
@@ -395,6 +431,76 @@ export class ProceduralAudio {
     }
   }
 
+  /**
+   * Extracts clean, normalized mono footstep clips from the multi-step recording
+   * so each player & 3D NPC footfall stays tightly synchronized to stride cadence and speed.
+   */
+  private extractMonoFootstepClips(
+    ctx: AudioContext,
+    decoded: AudioBuffer,
+    ranges: ReadonlyArray<{ startSec: number; endSec: number }>
+  ): void {
+    const sr = decoded.sampleRate;
+    const chL = decoded.getChannelData(0);
+    const chR = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : chL;
+    const maxLen = decoded.length;
+    const extracted: AudioBuffer[] = [];
+
+    for (let r = 0; r < ranges.length; r++) {
+      const range = ranges[r];
+      const wStart = Math.max(0, Math.floor(range.startSec * sr));
+      const wEnd = Math.min(maxLen, Math.floor(range.endSec * sr));
+      if (wEnd - wStart < Math.floor(sr * 0.12)) continue;
+
+      let firstActive = wEnd;
+      let lastActive = wStart;
+      let peakAbs = 0;
+
+      for (let i = wStart; i < wEnd; i++) {
+        const m = 0.5 * (chL[i] + chR[i]);
+        const am = Math.abs(m);
+        if (am > 0.008 && i < firstActive) {
+          firstActive = i;
+        }
+        if (am > 0.003) {
+          lastActive = i;
+        }
+        if (am > peakAbs) {
+          peakAbs = am;
+        }
+      }
+
+      if (peakAbs < 0.02 || lastActive <= firstActive) continue;
+
+      const s0 = Math.max(wStart, firstActive - Math.floor(sr * 0.012));
+      const s1 = Math.min(wEnd, lastActive + Math.floor(sr * 0.028));
+      const sliceLen = Math.max(64, s1 - s0);
+      const monoBuf = ctx.createBuffer(1, sliceLen, sr);
+      const out = monoBuf.getChannelData(0);
+
+      // Gentle consistency normalization across all 6 steps while preserving natural grit dynamics
+      const normGain = Math.max(0.95, Math.min(4.8, 0.48 / Math.max(0.08, peakAbs)));
+      const fadeInSamples = Math.max(1, Math.min(Math.floor(sr * 0.003), Math.floor(sliceLen * 0.08)));
+      const fadeOutSamples = Math.max(1, Math.min(Math.floor(sr * 0.022), Math.floor(sliceLen * 0.22)));
+
+      for (let i = 0; i < sliceLen; i++) {
+        let sample = 0.5 * (chL[s0 + i] + chR[s0 + i]) * normGain;
+        if (i < fadeInSamples) {
+          sample *= i / fadeInSamples;
+        } else if (i >= sliceLen - fadeOutSamples) {
+          sample *= (sliceLen - 1 - i) / fadeOutSamples;
+        }
+        out[i] = Math.max(-0.96, Math.min(0.96, sample));
+      }
+
+      extracted.push(monoBuf);
+    }
+
+    if (extracted.length > 0) {
+      this.footstepClips = extracted;
+    }
+  }
+
   public setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (this.masterGain && this.ctx) {
@@ -511,6 +617,7 @@ export class ProceduralAudio {
     this.prefetchSample('npcAgonyBreath');
     this.prefetchSample('bulletFlybyA');
     this.prefetchSample('bulletFlybyB');
+    this.prefetchSample('footsteps');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
     this.decodeSampleIfReady('akReload');
@@ -520,6 +627,7 @@ export class ProceduralAudio {
     this.decodeSampleIfReady('npcAgonyBreath');
     this.decodeSampleIfReady('bulletFlybyA');
     this.decodeSampleIfReady('bulletFlybyB');
+    this.decodeSampleIfReady('footsteps');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
   }
@@ -868,15 +976,108 @@ export class ProceduralAudio {
     noise.start(now, Math.random(), 1.65);
   }
 
-  public playFootstep(intensity: number, isLeft: boolean, surface: FootstepSurface = 'mud'): void {
+  private pickFootstepClip(isLeft: boolean): AudioBuffer | null {
+    const count = this.footstepClips.length;
+    if (count === 0) return null;
+    if (count >= 2) {
+      const stepPool = count >= 4 ? 2 : 1;
+      if (isLeft) {
+        const idx = this.footstepLeftCursor % count;
+        this.footstepLeftCursor = (this.footstepLeftCursor + stepPool) % count;
+        if (this.footstepLeftCursor % 2 === 1 && count % 2 === 0) {
+          this.footstepLeftCursor = (this.footstepLeftCursor + 1) % count;
+        }
+        return this.footstepClips[idx];
+      } else {
+        const idx = this.footstepRightCursor % count;
+        this.footstepRightCursor = (this.footstepRightCursor + stepPool) % count;
+        if (this.footstepRightCursor % 2 === 0 && count % 2 === 0) {
+          this.footstepRightCursor = (this.footstepRightCursor + 1) % count;
+        }
+        return this.footstepClips[idx];
+      }
+    }
+    return this.footstepClips[0];
+  }
+
+  public playFootstep(
+    intensity: number,
+    isLeft: boolean,
+    surface: FootstepSurface = 'mud',
+    speedMs = 4.05
+  ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
-    const clamped = Math.min(1.2, Math.max(0.2, intensity));
+    const clamped = Math.min(1.25, Math.max(0.18, intensity));
+    const speedNorm = Math.max(0.35, Math.min(1.75, speedMs / 4.05));
+
+    const clip = this.pickFootstepClip(isLeft);
+    if (clip) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = clip;
+      // Sync step playback speed smoothly to walk/crouch/sprint velocity + subtle left/right foot variation
+      const footPitchBias = isLeft ? 0.985 : 1.015;
+      const rate = Math.max(
+        0.84,
+        Math.min(1.34, (0.86 + speedNorm * 0.16) * footPitchBias + (Math.random() - 0.5) * 0.04)
+      );
+      src.playbackRate.value = rate;
+
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(
+        surface === 'wood' ? 5600 + speedNorm * 2200 : 4800 + speedNorm * 2400,
+        now
+      );
+      lp.Q.setValueAtTime(0.65, now);
+
+      const gain = this.ctx.createGain();
+      const targetVol = (0.28 + clamped * 0.24) * (surface === 'wood' ? 0.92 : 1.0);
+      const maxDur = Math.min(clip.duration / rate, speedNorm > 1.25 ? 0.30 : 0.42);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(targetVol, now + 0.008);
+      if (maxDur > 0.08) {
+        gain.gain.setValueAtTime(targetVol, now + maxDur - 0.045);
+        gain.gain.linearRampToValueAtTime(0.0005, now + maxDur);
+      }
+
+      src.connect(lp);
+      lp.connect(gain);
+
+      let outNode: AudioNode = gain;
+      if (typeof this.ctx.createStereoPanner === 'function') {
+        const pan = this.ctx.createStereoPanner();
+        pan.pan.value = isLeft ? -0.09 : 0.09;
+        gain.connect(pan);
+        outNode = pan;
+      }
+
+      this.routeToAcousticBus(outNode, 0.94, surface === 'wood' ? 0.22 : 0.14);
+      src.start(now, 0, maxDur + 0.01);
+
+      if (surface === 'wood') {
+        // Subtle hollow timber duckboard resonance underneath the real boot step
+        const osc = this.ctx.createOscillator();
+        const oscGain = this.ctx.createGain();
+        osc.type = 'triangle';
+        const baseFreq = isLeft ? 122 : 132;
+        osc.frequency.setValueAtTime(baseFreq + Math.random() * 10, now);
+        osc.frequency.exponentialRampToValueAtTime(52, now + 0.068);
+        oscGain.gain.setValueAtTime(0.001, now);
+        oscGain.gain.linearRampToValueAtTime(0.095 * clamped, now + 0.005);
+        oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+        osc.connect(oscGain);
+        this.routeToAcousticBus(oscGain, 0.92, 0.22);
+        osc.start(now);
+        osc.stop(now + 0.082);
+      }
+      return;
+    }
 
     if (surface === 'wood') {
-      // Hollow wooden duckboard plank resonance + crisp boot tap
+      // Hollow wooden duckboard plank resonance + crisp boot tap (fallback before decode)
       const osc = this.ctx.createOscillator();
       const oscGain = this.ctx.createGain();
       osc.type = 'triangle';
@@ -910,7 +1111,7 @@ export class ProceduralAudio {
       this.routeToAcousticBus(nGain, 0.92, 0.24);
       noise.start(now, Math.random() * 1.2, 0.07);
     } else {
-      // Wet mud & soil grit boot impact
+      // Wet mud & soil grit boot impact (fallback before decode)
       const osc = this.ctx.createOscillator();
       const oscGain = this.ctx.createGain();
       osc.type = 'sine';
@@ -944,6 +1145,104 @@ export class ProceduralAudio {
       this.routeToAcousticBus(nGain, 0.92, 0.16);
       noise.start(now, Math.random() * 1.4, 0.1);
     }
+  }
+
+  /**
+   * 3D HRTF spatialized footstep for nearby & distant NPC soldiers.
+   * Smoothly attenuates and muffles over distance (audible softly from afar up to 28m)
+   * and through trench walls/bunkers, synchronized to each soldier's stride speed.
+   */
+  public playNpcFootstep(opts: NpcFootstepOptions): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
+      return;
+    }
+    const dist = Math.max(0, opts.distanceM);
+    if (dist > 28 || this.activeNpcFootsteps >= 10) return;
+
+    const now = this.ctx.currentTime;
+    // Distance rolloff + smooth tail fade between 20m and 28m so distant steps whisper softly
+    const rawAtten = 1.0 / (1.0 + Math.pow(dist / 3.4, 1.38));
+    const edgeFade = dist <= 20 ? 1.0 : Math.max(0, 1.0 - (dist - 20) / 8.0);
+    const tailSmooth = edgeFade * edgeFade * (3.0 - 2.0 * edgeFade);
+    const crouchMul = opts.crouching ? 0.58 : 1.0;
+    const speedNorm = Math.max(0.3, Math.min(1.65, opts.speedMs / 4.05));
+    const speedMul = 0.62 + Math.min(0.60, speedNorm * 0.42);
+    const occlGainMul = opts.occluded ? 0.46 : 1.0;
+    const gainLevel = Math.min(0.44, 0.36 * rawAtten * tailSmooth * crouchMul * speedMul * occlGainMul);
+    if (gainLevel < 0.0035) return;
+
+    const clip = this.pickFootstepClip(opts.isLeft);
+    // Air + terrain wall high-frequency absorption makes far steps sound warm & low ("baixinho de longe")
+    const airCutoff = Math.max(720, 8800 * Math.exp(-dist * 0.115));
+    const finalCutoff = Math.max(420, airCutoff * (opts.occluded ? 0.44 : 1.0));
+    const drySend = Math.max(0.45, 0.94 - dist * 0.014) * (opts.occluded ? 0.72 : 1.0);
+    const wetSend = Math.min(0.54, 0.15 + dist * 0.015 + (opts.occluded ? 0.12 : 0));
+
+    if (clip) {
+      this.activeNpcFootsteps += 1;
+      const src = this.ctx.createBufferSource();
+      src.buffer = clip;
+      const footPitchBias = opts.isLeft ? 0.98 : 1.02;
+      const rate = Math.max(
+        0.82,
+        Math.min(1.28, (0.85 + speedNorm * 0.17) * footPitchBias + (Math.random() - 0.5) * 0.05)
+      );
+      src.playbackRate.value = rate;
+
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(finalCutoff, now);
+      lp.Q.setValueAtTime(0.62, now);
+
+      const gain = this.ctx.createGain();
+      const maxDur = Math.min(clip.duration / rate, speedNorm > 1.15 ? 0.32 : 0.42);
+      gain.gain.setValueAtTime(0.0006, now);
+      gain.gain.linearRampToValueAtTime(gainLevel, now + 0.008);
+      if (maxDur > 0.08) {
+        gain.gain.setValueAtTime(gainLevel, now + maxDur - 0.045);
+        gain.gain.linearRampToValueAtTime(0.0004, now + maxDur);
+      }
+
+      src.connect(lp);
+      lp.connect(gain);
+      this.routeToAcousticBus(gain, drySend, wetSend, opts.worldPos);
+
+      src.onended = () => {
+        this.activeNpcFootsteps = Math.max(0, this.activeNpcFootsteps - 1);
+      };
+      src.start(now, 0, maxDur + 0.01);
+
+      if (opts.surface === 'wood' && dist < 14) {
+        const osc = this.ctx.createOscillator();
+        const oGain = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime((opts.isLeft ? 120 : 130) + Math.random() * 10, now);
+        osc.frequency.exponentialRampToValueAtTime(52, now + 0.065);
+        oGain.gain.setValueAtTime(0.0005, now);
+        oGain.gain.linearRampToValueAtTime(gainLevel * 0.32, now + 0.005);
+        oGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.072);
+        osc.connect(oGain);
+        this.routeToAcousticBus(oGain, drySend, wetSend, opts.worldPos);
+        osc.start(now);
+        osc.stop(now + 0.08);
+      }
+      return;
+    }
+
+    // Procedural fallback if sample hasn't decoded yet
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(1800, finalCutoff), now);
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.0005, now);
+    nGain.gain.linearRampToValueAtTime(gainLevel * 0.45, now + 0.01);
+    nGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.085);
+    noise.connect(lp);
+    lp.connect(nGain);
+    this.routeToAcousticBus(nGain, drySend, wetSend, opts.worldPos);
+    noise.start(now, Math.random() * 1.4, 0.095);
   }
 
   public playBreath(heavy: boolean, exertion?: number, isInhale = false): void {

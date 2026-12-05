@@ -468,6 +468,7 @@ interface NpcSoldier {
   yaw: number;
   aimPitch: number;
   stridePhase: number;
+  prevStrideSin: number;
   crawlPhase: number;
   pauseTimer: number;
   crouching: boolean;
@@ -870,6 +871,8 @@ const _aiEye = new Vector3();
 const _aiDelta = new Vector3();
 const _aiTgt = new Vector3();
 const _aiBestThreat = new Vector3();
+const _npcStepOrigin = new Vector3();
+const _npcStepDir = new Vector3();
 
 const _npcAimDir = new Vector3();
 const _npcWRight = new Vector3();
@@ -11494,6 +11497,7 @@ export function createSoldierSystem(
         yaw: spec.forcedCrouch ? 0 : Math.PI,
         aimPitch: 0,
         stridePhase: idx * 1.4,
+        prevStrideSin: Math.sin(idx * 1.4),
         crawlPhase: idx * 0.9,
         pauseTimer: idx % 2 === 0 ? 1.1 : 0.3,
         crouching: Boolean(spec.forcedCrouch),
@@ -15989,6 +15993,41 @@ export function createSoldierSystem(
         // Apply Newtonian vertical gravity + inclined-plane mud friction to all NPCs
         if (!npc.settledDead) {
           applyNpcGravityAndSlopePhysics(npc, world, clampedDt, audio);
+        }
+
+        // Synchronized 3D spatial footsteps for moving active NPCs (soft & muffled from afar/behind walls)
+        if (npc.status === 'active' && npc.grounded && npcSpeed > 0.25) {
+          const curStrideSin = Math.sin(npc.stridePhase);
+          if (
+            (npc.prevStrideSin < 0 && curStrideSin >= 0) ||
+            (npc.prevStrideSin > 0 && curStrideSin <= 0)
+          ) {
+            const isLeftStep = curStrideSin < 0;
+            const sdx = playerState.x - npc.x;
+            const sdy = playerState.y + (playerState.isCrouching ? 0.9 : 1.5) - (npc.y + 0.16);
+            const sdz = playerState.z - npc.z;
+            const stepDistM = Math.hypot(sdx, sdy, sdz);
+            if (!playerState.isDead && stepDistM <= 28) {
+              let occluded = false;
+              if (stepDistM > 1.2) {
+                _npcStepOrigin.set(npc.x, npc.y + 0.22, npc.z);
+                _npcStepDir.set(sdx / stepDistM, sdy / stepDistM, sdz / stepDistM);
+                const hit = world.raycast(_npcStepOrigin, _npcStepDir, stepDistM - 0.35);
+                occluded = hit !== null;
+              }
+              const surface = world.isOnDuckboard(npc.x, npc.z) && npc.y < -0.95 ? 'wood' : 'mud';
+              audio.playNpcFootstep({
+                worldPos: { x: npc.x, y: npc.y + 0.08, z: npc.z },
+                distanceM: stepDistM,
+                speedMs: npcSpeed,
+                isLeft: isLeftStep,
+                surface,
+                occluded,
+                crouching: npc.crouching,
+              });
+            }
+          }
+          npc.prevStrideSin = curStrideSin;
         }
 
         if (!npc.settledDead) {
