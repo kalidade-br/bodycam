@@ -636,10 +636,10 @@ const PATROL_ENEMY_TUNNEL: Array<[number, number]> = [
 ];
 
 const PATROL_ENEMY_FRONTLINE_WEST: Array<[number, number]> = [
-  [-22.0, 2.8],
-  [-18.0, 4.0],
-  [-13.5, 2.0],
-  [-18.0, 4.0],
+  [-24.5, 2.5],
+  [-20.0, 4.0],
+  [-14.5, 2.0],
+  [-20.0, 4.0],
 ];
 
 const PATROL_ENEMY_FRONTLINE_EAST: Array<[number, number]> = [
@@ -665,16 +665,16 @@ const PATROL_ENEMY_CONTESTED_CENTER: Array<[number, number]> = [
 
 const PATROL_ENEMY_CONTESTED_EAST: Array<[number, number]> = [
   [16.5, 39.1],
-  [21.5, 38.1],
-  [18.5, 35.5],
-  [15.5, 39.3],
+  [22.0, 38.0],
+  [21.0, 29.0],
+  [22.0, 38.0],
 ];
 
 const PATROL_ENEMY_PYLON: Array<[number, number]> = [
-  [-18.5, 22.0],
-  [-16.0, 26.0],
-  [-19.5, 28.5],
-  [-16.5, 24.5],
+  [-26.0, 20.0],
+  [-26.0, 26.0],
+  [-23.5, 32.5],
+  [-26.0, 24.0],
 ];
 
 const PATROL_ENEMY_CRATERS: Array<[number, number]> = [
@@ -687,8 +687,8 @@ const PATROL_ENEMY_CRATERS: Array<[number, number]> = [
 const PATROL_ENEMY_REAR_EAST: Array<[number, number]> = [
   [14.5, -18.0],
   [9.5, -18.0],
-  [17.5, -18.0],
-  [12.0, -18.0],
+  [19.0, -18.0],
+  [21.0, -10.5],
 ];
 
 function findNodeByRegex(nodes: TransformNode[], pattern: RegExp): TransformNode | undefined {
@@ -10250,7 +10250,7 @@ export function createSoldierSystem(
       { weaponId: 'ak', route: PATROL_ENEMY_WEST },
       { weaponId: 'ak', route: PATROL_ENEMY_EAST },
       { weaponId: 'glock', route: PATROL_ENEMY_RUINS },
-      { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL, forcedCrouch: true },
+      { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL },
       { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_WEST },
       { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_EAST },
       { weaponId: 'ak', route: PATROL_ENEMY_CONTESTED_WEST },

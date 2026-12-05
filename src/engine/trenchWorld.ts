@@ -249,9 +249,9 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
 
           // Subtle ash, scorched mud & damp clay variation across the battlefield
           float ashPatch = smoothstep(0.55, 0.88, warFbm2(vPositionW.xz * 0.24 + vec2(11.3, 5.7)));
-          float dampDepth = smoothstep(0.18, -1.45, vPositionW.y);
+          float dampDepth = smoothstep(0.18, -2.05, vPositionW.y);
           vec3 mudTint = mix(vec3(1.03, 1.00, 0.96), vec3(0.76, 0.72, 0.68), ashPatch * 0.42);
-          mudTint *= mix(1.0, 0.70, dampDepth * (0.45 + 0.55 * warMicro));
+          mudTint *= mix(1.0, 0.68, dampDepth * (0.45 + 0.55 * warMicro));
           topEarth *= mudTint;
 
           #ifdef GAMMAALBEDO
@@ -283,7 +283,7 @@ class WarEarthTerrainPlugin extends MaterialPluginBase {
       CUSTOM_FRAGMENT_UPDATE_METALLICROUGHNESS: `
         #if defined(METALLICWORKFLOW) && defined(NORMAL)
           float mudWetNoise = warFbm2(vPositionW.xz * 0.92 + vec2(4.2, 9.1));
-          float lowBasin = smoothstep(-0.08, -1.42, vPositionW.y);
+          float lowBasin = smoothstep(-0.08, -1.98, vPositionW.y);
           float puddleMask = smoothstep(0.50, 0.80, mudWetNoise * 0.65 + lowBasin * 0.55);
           float pitDamp = smoothstep(-0.04, -0.34, vPositionW.y) * smoothstep(0.46, 0.72, mudWetNoise);
           float wetFactor = clamp(max(puddleMask * 0.85, pitDamp * 0.72), 0.0, 0.92);
@@ -447,89 +447,277 @@ function createMudTexture(
   };
 }
 
-function createWoodTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('timberWoodTex', { width: 256, height: 256 }, scene, true);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#4c3e30';
-  ctx.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 3) {
-    const tone = 56 + Math.floor(Math.random() * 26);
-    ctx.fillStyle = `rgba(${tone + 12}, ${tone + 2}, ${tone - 10}, 0.42)`;
-    ctx.fillRect(0, y, 256, 2);
-  }
-  for (let i = 0; i < 800; i++) {
-    ctx.fillStyle = 'rgba(18, 15, 12, 0.25)';
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 18, 1.5);
-  }
-  tex.update();
-  return tex;
+function detHash2D(x: number, y: number, seed = 1337): number {
+  const n = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453123;
+  return n - Math.floor(n);
 }
 
-function createBarkTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('charredBarkTex', { width: 256, height: 256 }, scene, true);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#38322d';
-  ctx.fillRect(0, 0, 256, 256);
-  for (let x = 0; x < 256; x += 3) {
-    const v = 36 + Math.floor(Math.random() * 34);
-    ctx.fillStyle = `rgba(${v + 6}, ${v + 2}, ${v - 2}, 0.48)`;
-    ctx.fillRect(x, 0, 2, 256);
-  }
-  for (let i = 0; i < 700; i++) {
-    ctx.fillStyle = 'rgba(16, 14, 12, 0.38)';
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 16);
-  }
-  tex.update();
-  return tex;
-}
-
-function createRuinedBrickTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('ruinedBrickTex', { width: 256, height: 256 }, scene, true);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#524e4a';
-  ctx.fillRect(0, 0, 256, 256);
-
-  const rowH = 16;
-  const colW = 32;
-  for (let row = 0; row < 16; row++) {
-    const offset = (row % 2) * 16;
-    for (let col = -1; col < 9; col++) {
-      const shade = 62 + Math.floor(Math.random() * 28);
-      ctx.fillStyle = `rgb(${shade + 6}, ${shade + 2}, ${shade - 3})`;
-      ctx.fillRect(col * colW + offset + 1, row * rowH + 1, colW - 2, rowH - 2);
+function createNormalTextureFromHeight(
+  name: string,
+  heightBuf: Float32Array,
+  size: number,
+  strength: number,
+  scene: Scene,
+  uScale = 1,
+  vScale = 1
+): DynamicTexture {
+  const bump = new DynamicTexture(name, { width: size, height: size }, scene, true);
+  const ctx = bump.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(size, size);
+  const out = img.data;
+  const at = (x: number, y: number) => {
+    const wx = ((x % size) + size) % size;
+    const wy = ((y % size) + size) % size;
+    return heightBuf[wy * size + wx];
+  };
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx =
+        at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1) -
+        (at(x - 1, y - 1) + 2 * at(x - 1, y) + at(x - 1, y + 1));
+      const dy =
+        at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1) -
+        (at(x - 1, y - 1) + 2 * at(x, y - 1) + at(x + 1, y - 1));
+      const nx = -dx * strength;
+      const ny = -dy * strength;
+      const nz = 1.0;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      const p = (y * size + x) * 4;
+      out[p] = Math.round((nx * invLen * 0.5 + 0.5) * 255);
+      out[p + 1] = Math.round((ny * invLen * 0.5 + 0.5) * 255);
+      out[p + 2] = Math.round((nz * invLen * 0.5 + 0.5) * 255);
+      out[p + 3] = 255;
     }
   }
-  for (let i = 0; i < 280; i++) {
-    ctx.fillStyle = 'rgba(18, 16, 15, 0.26)';
-    ctx.beginPath();
-    ctx.arc(Math.random() * 256, Math.random() * 256, 4 + Math.random() * 14, 0, Math.PI * 2);
-    ctx.fill();
+  ctx.putImageData(img, 0, 0);
+  bump.update();
+  bump.wrapU = Texture.WRAP_ADDRESSMODE;
+  bump.wrapV = Texture.WRAP_ADDRESSMODE;
+  bump.uScale = uScale;
+  bump.vScale = vScale;
+  return bump;
+}
+
+function createWoodTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('timberWoodTex', { width: S, height: S }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
+
+  const planks = 6;
+  const plankH = S / planks;
+  for (let y = 0; y < S; y++) {
+    const plankIdx = Math.floor(y / plankH);
+    const localY = (y % plankH) / plankH;
+    const gapMask = smoothstep(0.0, 0.055, localY) * (1 - smoothstep(0.945, 1.0, localY));
+    const plankTint = 0.88 + detHash2D(plankIdx, 3, 19) * 0.24;
+    const phaseOff = detHash2D(plankIdx, 9, 41) * 40;
+
+    for (let x = 0; x < S; x++) {
+      const grain =
+        Math.sin((localY * 22 + Math.sin(x * 0.025 + phaseOff) * 2.2) * Math.PI) * 0.5 + 0.5;
+      const fine = detHash2D(x * 0.35, y * 1.8, plankIdx * 7 + 5);
+      const fiber = grain * 0.65 + fine * 0.35;
+      const dirtStreak = Math.sin(x * 0.032 + plankIdx) * 0.5 + 0.5;
+
+      // Subtle weathered nail heads at x=22 and x=490
+      const dNailA = Math.hypot(x - 22, (localY - 0.5) * plankH);
+      const dNailB = Math.hypot(x - (S - 22), (localY - 0.5) * plankH);
+      const nail = dNailA < 4.2 || dNailB < 4.2 ? 1 : 0;
+
+      const baseShade = (42 + fiber * 36) * plankTint * (0.42 + 0.58 * gapMask);
+      const r = nail ? 28 : Math.min(255, Math.round(baseShade * (1.28 - dirtStreak * 0.14)));
+      const g = nail ? 27 : Math.min(255, Math.round(baseShade * (1.03 - dirtStreak * 0.10)));
+      const b = nail ? 25 : Math.min(255, Math.round(baseShade * (0.76 - dirtStreak * 0.06)));
+
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = r;
+      data[p + 1] = g;
+      data[p + 2] = b;
+      data[p + 3] = 255;
+
+      hBuf[idx] = gapMask * (0.35 + fiber * 0.52) + (nail ? 0.22 : 0);
+    }
   }
+  ctx.putImageData(img, 0, 0);
+  tex.update();
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  const bump = createNormalTextureFromHeight('timberWoodBumpTex', hBuf, S, 2.4, scene);
+  return { albedo: tex, bump };
+}
+
+function createBarkTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('charredBarkTex', { width: S, height: S }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
+
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      const furrow = Math.sin(x * 0.14 + Math.sin(y * 0.038) * 2.4) * 0.5 + 0.5;
+      const ridge = Math.pow(furrow, 0.72);
+      const micro = detHash2D(x * 0.5, y * 0.22, 83);
+      const scorch = smoothstep(0.42, 0.86, Math.sin(y * 0.018 + x * 0.008) * 0.5 + 0.5);
+      const shade = (28 + ridge * 46 + micro * 18) * (1 - scorch * 0.28);
+
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = Math.min(255, Math.round(shade * 1.16));
+      data[p + 1] = Math.min(255, Math.round(shade * 1.02));
+      data[p + 2] = Math.min(255, Math.round(shade * 0.90));
+      data[p + 3] = 255;
+      hBuf[idx] = ridge * 0.78 + micro * 0.22;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  tex.update();
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  const bump = createNormalTextureFromHeight('charredBarkBumpTex', hBuf, S, 3.2, scene);
+  return { albedo: tex, bump };
+}
+
+function createRuinedBrickTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('ruinedBrickTex', { width: S, height: S }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
+
+  const rowH = 32;
+  const colW = 64;
+  for (let y = 0; y < S; y++) {
+    const row = Math.floor(y / rowH);
+    const ly = y % rowH;
+    const isHJoint = ly < 3 || ly >= rowH - 2;
+    const offset = (row % 2) * (colW / 2);
+    for (let x = 0; x < S; x++) {
+      const shiftedX = (x + offset) % S;
+      const col = Math.floor(shiftedX / colW);
+      const lx = shiftedX % colW;
+      const isVJoint = lx < 3 || lx >= colW - 2;
+      const isMortar = isHJoint || isVJoint;
+      const grit = detHash2D(x * 0.7, y * 0.7, 307);
+      const brickTone = 0.78 + detHash2D(col, row, 91) * 0.42;
+      const soot = smoothstep(0.55, 0.95, Math.sin(x * 0.015 + y * 0.018) * 0.5 + 0.5);
+
+      let r: number;
+      let g: number;
+      let b: number;
+      let hVal: number;
+      if (isMortar) {
+        const m = 66 + grit * 26;
+        r = m * 1.02;
+        g = m * 0.99;
+        b = m * 0.94;
+        hVal = 0.16 + grit * 0.14;
+      } else {
+        const base = (78 + grit * 28) * brickTone * (1 - soot * 0.35);
+        r = Math.min(255, base * 1.18);
+        g = Math.min(255, base * 0.96);
+        b = Math.min(255, base * 0.84);
+        hVal = 0.68 + grit * 0.28;
+      }
+
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = Math.round(r);
+      data[p + 1] = Math.round(g);
+      data[p + 2] = Math.round(b);
+      data[p + 3] = 255;
+      hBuf[idx] = hVal;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
   tex.update();
   tex.wrapU = Texture.WRAP_ADDRESSMODE;
   tex.wrapV = Texture.WRAP_ADDRESSMODE;
   tex.uScale = 2;
   tex.vScale = 2;
-  return tex;
+  const bump = createNormalTextureFromHeight('ruinedBrickBumpTex', hBuf, S, 2.8, scene, 2, 2);
+  return { albedo: tex, bump };
 }
 
-function createCorrugatedIronTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('corrugatedIronTex', { width: 256, height: 256 }, scene, true);
+function createCorrugatedIronTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('corrugatedIronTex', { width: S, height: S }, scene, true);
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#3b3733';
-  ctx.fillRect(0, 0, 256, 256);
-  for (let x = 0; x < 256; x += 12) {
-    ctx.fillStyle = 'rgba(0,0,0,0.28)';
-    ctx.fillRect(x, 0, 5, 256);
-    ctx.fillStyle = 'rgba(255,255,255,0.06)';
-    ctx.fillRect(x + 6, 0, 3, 256);
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
+
+  const waves = 14;
+  for (let y = 0; y < S; y++) {
+    const seam = y < 4 || y > S - 5 ? 0.55 : 1.0;
+    for (let x = 0; x < S; x++) {
+      const wavePhase = (x / S) * waves * Math.PI * 2;
+      const waveH = Math.sin(wavePhase) * 0.5 + 0.5;
+      const spangle = detHash2D(Math.floor(x / 3), Math.floor(y / 3), 512);
+      const rustNoise =
+        (Math.sin(x * 0.03 + y * 0.025) * 0.5 + 0.5) * 0.55 + detHash2D(x * 0.2, y * 0.2, 99) * 0.45;
+      const rust = smoothstep(0.56, 0.82, rustNoise + (1 - waveH) * 0.18);
+
+      const zinc = (58 + waveH * 42 + spangle * 16) * seam;
+      const r = zinc * (1 - rust) + (82 + spangle * 28) * rust;
+      const g = zinc * (1 - rust) + (48 + spangle * 18) * rust;
+      const b = zinc * (1 - rust) + (32 + spangle * 12) * rust;
+
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = Math.min(255, Math.round(r));
+      data[p + 1] = Math.min(255, Math.round(g));
+      data[p + 2] = Math.min(255, Math.round(b));
+      data[p + 3] = 255;
+      hBuf[idx] = waveH * 0.85 * seam + rust * 0.08 + spangle * 0.06;
+    }
   }
-  for (let i = 0; i < 320; i++) {
-    ctx.fillStyle = 'rgba(84, 48, 28, 0.25)';
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, 8, 8);
-  }
+  ctx.putImageData(img, 0, 0);
   tex.update();
-  return tex;
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  const bump = createNormalTextureFromHeight('corrugatedIronBumpTex', hBuf, S, 3.4, scene);
+  return { albedo: tex, bump };
+}
+
+function createSandbagTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('sandbagBurlapTex', { width: S, height: S }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
+
+  for (let y = 0; y < S; y++) {
+    const seamFade = smoothstep(0, 14, y) * smoothstep(0, 14, S - 1 - y);
+    for (let x = 0; x < S; x++) {
+      const warp = Math.sin(x * 0.78) * 0.5 + 0.5;
+      const weft = Math.sin(y * 0.78) * 0.5 + 0.5;
+      const weave = (warp * 0.52 + weft * 0.48) * 0.7 + detHash2D(x * 0.5, y * 0.5, 221) * 0.3;
+      const mudPatch = smoothstep(0.52, 0.86, Math.sin(x * 0.025 - y * 0.019) * 0.5 + 0.5);
+      const dirt = (0.72 + weave * 0.36) * (0.68 + 0.32 * seamFade) * (1 - mudPatch * 0.24);
+
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = Math.min(255, Math.round(118 * dirt));
+      data[p + 1] = Math.min(255, Math.round(104 * dirt));
+      data[p + 2] = Math.min(255, Math.round(80 * dirt));
+      data[p + 3] = 255;
+      hBuf[idx] = weave * 0.75 * seamFade + 0.15;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  tex.update();
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  const bump = createNormalTextureFromHeight('sandbagBurlapBumpTex', hBuf, S, 2.6, scene);
+  return { albedo: tex, bump };
 }
 
 /**
@@ -601,45 +789,35 @@ function buildDeadTreeArchetype(
   return merged;
 }
 
-function createConcreteTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('concreteTex', { width: 256, height: 256 }, scene, true);
+function createConcreteTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const S = 512;
+  const tex = new DynamicTexture('concreteTex', { width: S, height: S }, scene, true);
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#6f6d67';
-  ctx.fillRect(0, 0, 256, 256);
+  const img = ctx.createImageData(S, S);
+  const data = img.data;
+  const hBuf = new Float32Array(S * S);
 
-  // Subtle aggregate speckles & poured formwork seams
-  for (let i = 0; i < 1600; i++) {
-    const shade = 78 + Math.floor(Math.random() * 54);
-    ctx.fillStyle = `rgba(${shade}, ${shade - 1}, ${shade - 4}, 0.34)`;
-    const sz = 1 + Math.random() * 2.5;
-    ctx.fillRect(Math.random() * 256, Math.random() * 256, sz, sz);
-  }
-  ctx.strokeStyle = 'rgba(42, 40, 38, 0.35)';
-  ctx.lineWidth = 1.5;
-  for (let y = 32; y < 256; y += 64) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(256, y);
-    ctx.stroke();
-  }
-  for (let i = 0; i < 18; i++) {
-    ctx.strokeStyle = 'rgba(35, 34, 32, 0.4)';
-    ctx.lineWidth = 1;
-    let cx = Math.random() * 256;
-    let cy = Math.random() * 256;
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    for (let s = 0; s < 5; s++) {
-      cx += (Math.random() - 0.5) * 28;
-      cy += (Math.random() - 0.5) * 28;
-      ctx.lineTo(cx, cy);
+  for (let y = 0; y < S; y++) {
+    const seamY = y % 128 < 3 ? 0.55 : 1.0;
+    for (let x = 0; x < S; x++) {
+      const grit = detHash2D(x * 0.65, y * 0.65, 411);
+      const blotch = Math.sin(x * 0.02 + y * 0.024) * 0.5 + 0.5;
+      const base = (86 + grit * 34 - blotch * 14) * seamY;
+      const idx = y * S + x;
+      const p = idx * 4;
+      data[p] = Math.round(base * 1.02);
+      data[p + 1] = Math.round(base);
+      data[p + 2] = Math.round(base * 0.95);
+      data[p + 3] = 255;
+      hBuf[idx] = (0.45 + grit * 0.45) * seamY;
     }
-    ctx.stroke();
   }
+  ctx.putImageData(img, 0, 0);
   tex.update();
   tex.wrapU = Texture.WRAP_ADDRESSMODE;
   tex.wrapV = Texture.WRAP_ADDRESSMODE;
-  return tex;
+  const bump = createNormalTextureFromHeight('concreteBumpTex', hBuf, S, 2.2, scene);
+  return { albedo: tex, bump };
 }
 
 function createInnerWoodFiberTexture(scene: Scene): DynamicTexture {
@@ -669,7 +847,6 @@ function createArmorSteelTexture(scene: Scene): DynamicTexture {
     ctx.fillStyle = i % 4 === 0 ? 'rgba(92, 56, 34, 0.28)' : 'rgba(98, 104, 108, 0.16)';
     ctx.fillRect(Math.random() * 256, Math.random() * 256, 4 + Math.random() * 14, 2 + Math.random() * 6);
   }
-  // Rivets along plate perimeter bands
   for (let x = 14; x < 256; x += 28) {
     for (const ry of [14, 242]) {
       ctx.fillStyle = 'rgba(24, 24, 22, 0.65)';
@@ -696,7 +873,6 @@ function createAmmoCrateTexture(scene: Scene): DynamicTexture {
     ctx.fillStyle = `rgba(${shade + 8}, ${shade + 12}, ${shade - 8}, 0.42)`;
     ctx.fillRect(0, y, 256, 2);
   }
-  // Plank gaps + dark corner battens
   ctx.fillStyle = 'rgba(22, 24, 18, 0.55)';
   ctx.fillRect(0, 62, 256, 4);
   ctx.fillRect(0, 126, 256, 4);
@@ -704,7 +880,6 @@ function createAmmoCrateTexture(scene: Scene): DynamicTexture {
   ctx.fillStyle = '#2d3025';
   ctx.fillRect(0, 0, 22, 256);
   ctx.fillRect(234, 0, 22, 256);
-  // Stenciled yellow/cream ordinance stripe
   ctx.fillStyle = 'rgba(196, 174, 92, 0.48)';
   ctx.fillRect(42, 82, 172, 10);
   ctx.fillRect(58, 104, 140, 7);
@@ -1056,73 +1231,88 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const trenchStructureCasters: Mesh[] = [];
   const outerTreeCasters: AbstractMesh[] = [];
 
-  // 2. Frontline Trench Network
+  // 2. Large, Deep, Connected Frontline Trench Network (Full Standing Clearance & Connected Flanks)
   const trenches: TrenchSegment[] = [
-    // Rear Support Trench (Dugout Bunker at x: -12..-4, z: -18)
-    { ax: -22, az: -18, bx: -12, bz: -18, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: -12, az: -18, bx: -2, bz: -18, halfWidth: 1.05, depth: 1.55, hasDuckboard: true },
-    { ax: -2, az: -18, bx: 18, bz: -18, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    // Rear Support Trench (Dugout Bunker at x: -12..-2, z: -18; connects West & East flanks)
+    { ax: -24, az: -18, bx: -12, bz: -18, halfWidth: 1.32, depth: 1.92, hasDuckboard: true },
+    { ax: -12, az: -18, bx: -2, bz: -18, halfWidth: 1.35, depth: 1.92, hasDuckboard: true },
+    { ax: -2, az: -18, bx: 20, bz: -18, halfWidth: 1.32, depth: 1.92, hasDuckboard: true },
 
     // Main Communication Trench (Player spawn at 0, -6 looking North along +Z)
-    { ax: -2, az: -18, bx: -2, bz: -11, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: -2, az: -11, bx: 0, bz: -6, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: 0, az: -6, bx: 0, bz: 2, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -2, az: -18, bx: -2, bz: -11, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: -2, az: -11, bx: 0, bz: -6, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: 0, az: -6, bx: 0, bz: 2, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+
+    // West Connecting Communication Trench (Rear Support West <-> Main Frontline West)
+    { ax: -23, az: -18, bx: -24, bz: -7, halfWidth: 1.26, depth: 1.90, hasDuckboard: true },
+    { ax: -24, az: -7, bx: -20, bz: 4, halfWidth: 1.26, depth: 1.90, hasDuckboard: true },
+
+    // East Connecting Communication Trench (Rear Support East <-> Main Frontline East)
+    { ax: 19, az: -18, bx: 22, bz: -7, halfWidth: 1.26, depth: 1.90, hasDuckboard: true },
+    { ax: 22, az: -7, bx: 19, bz: 4, halfWidth: 1.26, depth: 1.90, hasDuckboard: true },
 
     // Main Frontline Zig-Zag Trench
-    { ax: -28, az: 1, bx: -18, bz: 4, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: -18, az: 4, bx: -9, bz: 0, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: -9, az: 0, bx: 0, bz: 2, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: 0, az: 2, bx: 9, bz: -1, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: 9, az: -1, bx: 19, bz: 4, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
-    { ax: 19, az: 4, bx: 29, bz: 1, halfWidth: 1.0, depth: 1.55, hasDuckboard: true },
+    { ax: -29, az: 1, bx: -20, bz: 4, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: -20, az: 4, bx: -9, bz: 0, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: -9, az: 0, bx: 0, bz: 2, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: 0, az: 2, bx: 9, bz: -1, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: 9, az: -1, bx: 19, bz: 4, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
+    { ax: 19, az: 4, bx: 29, bz: 1, halfWidth: 1.30, depth: 1.92, hasDuckboard: true },
 
     // Forward Center Sap into No Man's Land
-    { ax: 0, az: 2, bx: 1.5, bz: 10, halfWidth: 0.95, depth: 1.46, hasDuckboard: true },
-    { ax: 1.5, az: 10, bx: -2.0, bz: 16.5, halfWidth: 0.95, depth: 1.38, hasDuckboard: true },
+    { ax: 0, az: 2, bx: 1.5, bz: 10.5, halfWidth: 1.22, depth: 1.82, hasDuckboard: true },
+    { ax: 1.5, az: 10.5, bx: -2.0, bz: 17.0, halfWidth: 1.22, depth: 1.74, hasDuckboard: true },
 
-    // East Flanking Sap toward Shattered Ruins
-    { ax: 19, az: 4, bx: 21, bz: 13, halfWidth: 0.95, depth: 1.46, hasDuckboard: true },
-    { ax: 21, az: 13, bx: 16.5, bz: 20.5, halfWidth: 0.95, depth: 1.36, hasDuckboard: true },
+    // Long West Flanking Trench (Frontline West -> Contested Forward West, passing West of Pylon)
+    { ax: -20, az: 4, bx: -26, bz: 16, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
+    { ax: -26, az: 16, bx: -26, bz: 29, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
+    { ax: -26, az: 29, bx: -18, bz: 40, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
+
+    // Long East Flanking Trench (Frontline East -> Contested Forward East, passing East of Ruins)
+    { ax: 19, az: 4, bx: 23, bz: 15, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
+    { ax: 23, az: 15, bx: 21, bz: 27, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
+    { ax: 21, az: 27, bx: 22, bz: 38, halfWidth: 1.25, depth: 1.88, hasDuckboard: true },
 
     // Contested Forward Trench beyond Ruins
-    { ax: -18, az: 40, bx: -6, bz: 37, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
-    { ax: -6, az: 37, bx: 7, bz: 41, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
-    { ax: 7, az: 41, bx: 22, bz: 38, halfWidth: 1.0, depth: 1.48, hasDuckboard: true },
+    { ax: -20, az: 40, bx: -6, bz: 37, halfWidth: 1.30, depth: 1.88, hasDuckboard: true },
+    { ax: -6, az: 37, bx: 7, bz: 41, halfWidth: 1.30, depth: 1.88, hasDuckboard: true },
+    { ax: 7, az: 41, bx: 22, bz: 38, halfWidth: 1.30, depth: 1.88, hasDuckboard: true },
 
-    // Pitch-Black Crouch-Only Underground Trench (Z-bend connecting Frontline x:6.5 to Rear Support x:6.5)
-    { ax: 6.5, az: -1.1, bx: 6.5, bz: -5.8, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
-    { ax: 6.5, az: -5.8, bx: 3.6, bz: -5.8, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
-    { ax: 3.6, az: -5.8, bx: 3.6, bz: -12.4, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
-    { ax: 3.6, az: -12.4, bx: 6.5, bz: -12.4, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
-    { ax: 6.5, az: -12.4, bx: 6.5, bz: -17.0, halfWidth: 1.05, depth: 2.15, hasDuckboard: false, isUnderground: true },
+    // Full Standing-Height Underground Connecting Gallery (Z-bend connecting Frontline x:6.5 to Rear Support x:6.5)
+    { ax: 6.5, az: -1.1, bx: 6.5, bz: -5.8, halfWidth: 1.18, depth: 2.55, hasDuckboard: true, isUnderground: true },
+    { ax: 6.5, az: -5.8, bx: 3.6, bz: -5.8, halfWidth: 1.18, depth: 2.55, hasDuckboard: true, isUnderground: true },
+    { ax: 3.6, az: -5.8, bx: 3.6, bz: -12.4, halfWidth: 1.18, depth: 2.55, hasDuckboard: true, isUnderground: true },
+    { ax: 3.6, az: -12.4, bx: 6.5, bz: -12.4, halfWidth: 1.18, depth: 2.55, hasDuckboard: true, isUnderground: true },
+    { ax: 6.5, az: -12.4, bx: 6.5, bz: -17.0, halfWidth: 1.18, depth: 2.55, hasDuckboard: true, isUnderground: true },
   ];
 
-  // Wide gentle trench exit slopes (so exiting to No Man's Land & entering underground sap is smooth)
+  // Wide gentle trench exit slopes (so exiting to No Man's Land & entering underground gallery is smooth)
   const ramps: RampCut[] = [
-    { ax: -2.0, az: 16.5, bx: -3.0, bz: 22.5, halfWidth: 1.25, startY: -1.38, endY: 0.04 },
-    { ax: 16.5, az: 20.5, bx: 14.5, bz: 25.5, halfWidth: 1.25, startY: -1.36, endY: 0.04 },
-    { ax: -18, az: 4, bx: -22, bz: 10, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
-    { ax: 7, az: 41, bx: 7, bz: 35.0, halfWidth: 1.25, startY: -1.48, endY: 0.04 },
-    { ax: 18, az: -18, bx: 23.5, bz: -18, halfWidth: 1.25, startY: -1.55, endY: 0.04 },
-    // Underground tunnel portal ramps (-1.55m trench floor <-> -2.15m subterranean floor)
-    { ax: 6.5, az: -0.4, bx: 6.5, bz: -2.2, halfWidth: 0.96, startY: -1.55, endY: -2.15 },
-    { ax: 6.5, az: -15.8, bx: 6.5, bz: -17.7, halfWidth: 0.96, startY: -2.15, endY: -1.55 },
+    { ax: -2.0, az: 17.0, bx: -3.2, bz: 23.5, halfWidth: 1.35, startY: -1.74, endY: 0.04 },
+    { ax: -26.0, az: 22.5, bx: -21.0, bz: 22.5, halfWidth: 1.30, startY: -1.88, endY: 0.04 },
+    { ax: 21.5, az: 21.0, bx: 16.5, bz: 22.0, halfWidth: 1.30, startY: -1.88, endY: 0.04 },
+    { ax: -20.0, az: 4.0, bx: -19.0, bz: 10.5, halfWidth: 1.30, startY: -1.92, endY: 0.04 },
+    { ax: 7.0, az: 41.0, bx: 7.0, bz: 34.5, halfWidth: 1.35, startY: -1.88, endY: 0.04 },
+    { ax: 20.0, az: -18.0, bx: 26.0, bz: -18.0, halfWidth: 1.30, startY: -1.92, endY: 0.04 },
+    // Underground gallery portal ramps (-1.92m trench floor <-> -2.55m subterranean floor)
+    { ax: 6.5, az: -0.2, bx: 6.5, bz: -2.4, halfWidth: 1.12, startY: -1.92, endY: -2.55 },
+    { ax: 6.5, az: -15.6, bx: 6.5, bz: -17.9, halfWidth: 1.12, startY: -2.55, endY: -1.92 },
   ];
 
-  // Shell craters across No Man's Land (selected deep ones have muddy rainwater puddles)
+  // Shell craters across No Man's Land (selected deep ones have muddy rainwater puddles, clear of all trenches)
   const craters: CraterDef[] = [
     { x: -10, z: 12, radius: 3.6, depth: 0.95, hasPuddle: true },
     { x: 9, z: 12, radius: 4.2, depth: 1.05, hasPuddle: true },
     { x: -4.5, z: 26, radius: 4.4, depth: 1.15, hasPuddle: true },
-    { x: -16, z: 22, radius: 3.4, depth: 0.85 },
+    { x: -16.5, z: 17.5, radius: 3.2, depth: 0.85 },
     { x: 2, z: 32, radius: 3.2, depth: 0.82 },
     { x: -12, z: 32, radius: 3.8, depth: 0.98, hasPuddle: true },
-    { x: 24, z: 24, radius: 4.0, depth: 1.0 },
-    { x: -25, z: 16, radius: 3.5, depth: 0.88 },
+    { x: 29.5, z: 24, radius: 3.8, depth: 1.0 },
+    { x: -33.5, z: 18, radius: 3.5, depth: 0.88 },
     { x: 14, z: -10, radius: 3.0, depth: 0.72 },
     { x: -14, z: -9, radius: 3.3, depth: 0.78 },
-    { x: 26, z: -9, radius: 4.1, depth: 0.95 },
-    { x: -28, z: -10, radius: 3.8, depth: 0.88 },
+    { x: 30, z: -10, radius: 3.8, depth: 0.95 },
+    { x: -32, z: -10, radius: 3.6, depth: 0.88 },
     { x: 0, z: 47, radius: 4.5, depth: 1.1, hasPuddle: true },
     { x: -15, z: 47, radius: 3.7, depth: 0.88 },
     { x: 18, z: 47, radius: 4.0, depth: 0.95 },
@@ -1204,6 +1394,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
 
     let trenchCut = 0;
+    let trenchTargetDepth = 1.9;
     let bermLift = 0;
     let isUndergroundMask = 0;
     for (const seg of trenches) {
@@ -1211,7 +1402,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       // Organic hand-dug & shell-crumbled wall wobble on open-air trenches
       const edgeWobble = seg.isUnderground
         ? 0
-        : Math.sin(x * 1.45 + z * 1.15) * 0.055 + Math.cos(x * 2.9 - z * 2.4) * 0.032;
+        : Math.sin(x * 1.45 + z * 1.15) * 0.048 + Math.cos(x * 2.9 - z * 2.4) * 0.028;
       const inner = seg.halfWidth * 0.82 + edgeWobble * 0.65;
       const wallOuter = seg.halfWidth + 0.62 + edgeWobble;
       if (dist < wallOuter + 1.5) {
@@ -1219,11 +1410,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         const targetDepth = seg.depth * cut;
         if (targetDepth > trenchCut) {
           trenchCut = targetDepth;
+          trenchTargetDepth = seg.depth;
         }
         if (seg.isUnderground && cut > isUndergroundMask) {
           isUndergroundMask = cut;
         }
-        const berm = Math.exp(-Math.pow((dist - (wallOuter + 0.45)) / 0.6, 2)) * 0.34;
+        const berm = Math.exp(-Math.pow((dist - (wallOuter + 0.45)) / 0.6, 2)) * 0.36;
         if (berm > bermLift) {
           bermLift = berm;
         }
@@ -1231,12 +1423,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
 
     if (trenchCut > 0.05) {
-      const floorBlend = Math.min(1, trenchCut / 1.05);
+      const floorBlend = Math.min(1, trenchCut / Math.max(1.05, trenchTargetDepth * 0.68));
       // Muddy trench floor ruts & small shallow depressions (attenuated under bunker/underground)
       const mudFloorRipple =
-        (Math.sin(x * 1.35 + z * 0.95) * 0.022 +
-          Math.cos(x * 2.85 - z * 2.55) * 0.015 +
-          Math.sin(x * 5.1 + z * 4.7) * 0.008) *
+        (Math.sin(x * 1.35 + z * 0.95) * 0.020 +
+          Math.cos(x * 2.85 - z * 2.55) * 0.013 +
+          Math.sin(x * 5.1 + z * 4.7) * 0.007) *
         (1 - isUndergroundMask);
       h = h * (1 - floorBlend) - trenchCut + mudFloorRipple * floorBlend;
     } else {
@@ -1269,7 +1461,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const idx = iz * stride + ix;
       heights[idx] = y;
 
-      const mudFactor = smoothstep(-1.42, 0.25, y);
+      const mudFactor = smoothstep(-1.98, 0.25, y);
       const microTone = 0.94 + Math.sin(x * 1.7 + z * 1.3) * 0.04 + Math.cos(x * 3.9 - z * 3.4) * 0.02;
       fullColors[idx * 4] = (0.48 + mudFactor * 0.48) * microTone;
       fullColors[idx * 4 + 1] = (0.45 + mudFactor * 0.47) * microTone;
@@ -1428,67 +1620,89 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     );
   };
 
-  // Materials
+  // Realistic Paired PBR Materials (Albedo + Tangent-Space Normal Maps)
+  const woodTextures = createWoodTextures(scene);
   const woodMat = new PBRMaterial('timberWoodMat', scene);
-  woodMat.albedoTexture = createWoodTexture(scene);
+  woodMat.albedoTexture = woodTextures.albedo;
+  woodMat.bumpTexture = woodTextures.bump;
+  woodMat.bumpTexture.level = 0.85;
   woodMat.metallic = 0.02;
-  woodMat.roughness = 0.88;
+  woodMat.roughness = 0.85;
 
+  const barkTextures = createBarkTextures(scene);
   const barkMat = new PBRMaterial('charredBarkMat', scene);
-  barkMat.albedoTexture = createBarkTexture(scene);
+  barkMat.albedoTexture = barkTextures.albedo;
+  barkMat.bumpTexture = barkTextures.bump;
+  barkMat.bumpTexture.level = 0.95;
   barkMat.metallic = 0.0;
-  barkMat.roughness = 0.94;
+  barkMat.roughness = 0.93;
 
+  const sandbagTextures = createSandbagTextures(scene);
   const sandbagMat = new PBRMaterial('sandbagMat', scene);
-  sandbagMat.albedoColor = new Color3(0.45, 0.41, 0.33);
-  sandbagMat.bumpTexture = mudBump;
-  sandbagMat.bumpTexture.level = 0.35;
-  sandbagMat.metallic = 0.02;
-  sandbagMat.roughness = 0.92;
+  sandbagMat.albedoTexture = sandbagTextures.albedo;
+  sandbagMat.bumpTexture = sandbagTextures.bump;
+  sandbagMat.bumpTexture.level = 0.78;
+  sandbagMat.metallic = 0.01;
+  sandbagMat.roughness = 0.93;
 
+  const brickTextures = createRuinedBrickTextures(scene);
   const brickMat = new PBRMaterial('ruinedBrickMat', scene);
-  brickMat.albedoTexture = createRuinedBrickTexture(scene);
-  brickMat.bumpTexture = mudBump;
-  brickMat.bumpTexture.level = 0.55;
+  brickMat.albedoTexture = brickTextures.albedo;
+  brickMat.bumpTexture = brickTextures.bump;
+  brickMat.bumpTexture.level = 0.92;
   brickMat.metallic = 0.03;
-  brickMat.roughness = 0.91;
+  brickMat.roughness = 0.90;
 
+  const corrugatedTextures = createCorrugatedIronTextures(scene);
   const corrugatedMat = new PBRMaterial('corrugatedIronMat', scene);
-  corrugatedMat.albedoTexture = createCorrugatedIronTexture(scene);
-  corrugatedMat.metallic = 0.55;
-  corrugatedMat.roughness = 0.68;
+  corrugatedMat.albedoTexture = corrugatedTextures.albedo;
+  corrugatedMat.bumpTexture = corrugatedTextures.bump;
+  corrugatedMat.bumpTexture.level = 1.05;
+  corrugatedMat.metallic = 0.62;
+  corrugatedMat.roughness = 0.56;
 
   const rustySteelMat = new PBRMaterial('rustySteelMat', scene);
-  rustySteelMat.albedoColor = new Color3(0.22, 0.19, 0.17);
-  rustySteelMat.metallic = 0.65;
-  rustySteelMat.roughness = 0.60;
+  rustySteelMat.albedoColor = new Color3(0.24, 0.20, 0.17);
+  rustySteelMat.bumpTexture = mudBump;
+  rustySteelMat.bumpTexture.level = 0.35;
+  rustySteelMat.metallic = 0.66;
+  rustySteelMat.roughness = 0.58;
 
   const crateMat = new PBRMaterial('crateOliveMat', scene);
   crateMat.albedoColor = new Color3(0.25, 0.28, 0.21);
+  crateMat.bumpTexture = woodTextures.bump;
+  crateMat.bumpTexture.level = 0.45;
   crateMat.metallic = 0.08;
   crateMat.roughness = 0.78;
 
+  const concreteTextures = createConcreteTextures(scene);
   const concreteMat = new PBRMaterial('concreteBarrierMat', scene);
-  concreteMat.albedoTexture = createConcreteTexture(scene);
-  concreteMat.bumpTexture = mudBump;
-  concreteMat.bumpTexture.level = 0.42;
+  concreteMat.albedoTexture = concreteTextures.albedo;
+  concreteMat.bumpTexture = concreteTextures.bump;
+  concreteMat.bumpTexture.level = 0.72;
   concreteMat.metallic = 0.02;
-  concreteMat.roughness = 0.89;
+  concreteMat.roughness = 0.88;
 
   const innerWoodMat = new PBRMaterial('innerWoodFiberMat', scene);
   innerWoodMat.albedoTexture = createInnerWoodFiberTexture(scene);
+  innerWoodMat.bumpTexture = woodTextures.bump;
+  innerWoodMat.bumpTexture.level = 0.45;
   innerWoodMat.metallic = 0.0;
-  innerWoodMat.roughness = 0.90;
+  innerWoodMat.roughness = 0.88;
 
   const armorSteelMat = new PBRMaterial('armorSteelMat', scene);
   armorSteelMat.albedoTexture = createArmorSteelTexture(scene);
+  armorSteelMat.bumpTexture = mudBump;
+  armorSteelMat.bumpTexture.level = 0.32;
   armorSteelMat.metallic = 0.68;
-  armorSteelMat.roughness = 0.56;
+  armorSteelMat.roughness = 0.54;
 
   const ammoWoodMat = new PBRMaterial('ammoCrateWoodMat', scene);
   ammoWoodMat.albedoTexture = createAmmoCrateTexture(scene);
+  ammoWoodMat.bumpTexture = woodTextures.bump;
+  ammoWoodMat.bumpTexture.level = 0.62;
   ammoWoodMat.metallic = 0.04;
-  ammoWoodMat.roughness = 0.82;
+  ammoWoodMat.roughness = 0.80;
 
   const puddleMat = new PBRMaterial('mudPuddleMat', scene);
   puddleMat.albedoColor = new Color3(0.12, 0.11, 0.09);
@@ -1594,16 +1808,16 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     puddleParts.push(puddle);
     puddleDiscs.push({ x: p.x, y: py, z: p.z, rSq: rad * rad });
   });
-  // Shallow standing rainwater puddles in bare muddy trench low spots
+  // Shallow standing rainwater puddles in bare muddy trench hollows (duckboards pause cleanly around them)
   const trenchPuddleCoords: Array<[number, number, number]> = [
-    [-1.4, -13.8, 0.56],
-    [-0.1, -1.8, 0.58],
+    [-1.4, -13.8, 0.54],
+    [-0.1, -1.8, 0.56],
     [-13.5, 2.0, 0.54],
-    [14.2, 1.5, 0.55],
-    [0.9, 6.2, 0.52],
-    [20.0, 8.6, 0.52],
-    [-11.8, 38.4, 0.58],
-    [14.5, 39.5, 0.56],
+    [14.2, 1.5, 0.54],
+    [-25.8, 22.0, 0.52],
+    [22.0, 21.5, 0.52],
+    [-11.8, 38.4, 0.56],
+    [14.5, 39.5, 0.54],
   ];
   trenchPuddleCoords.forEach(([px, pz, rad], idx) => {
     const floorY = getGroundHeight(px, pz);
@@ -1631,7 +1845,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     disposableNodes.push(puddlesMerged);
   }
 
-  // 5. Bare Mud Trench Floors + Flush Wall Shoring Posts & Corrugated Revetment Walls (All Floor Wood Removed)
+  // 5. Realistic Trench Construction: Continuous Timber & Corrugated Revetments, Shoring Bents, Firing Steps & Slatted Duckboards
   const isInsideOtherTrench = (px: number, pz: number, selfSeg: TrenchSegment): boolean => {
     for (const other of trenches) {
       if (other === selfSeg) continue;
@@ -1647,12 +1861,38 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     return false;
   };
 
+  const isNearTrenchPuddle = (px: number, pz: number, extraMargin = 0.35): boolean => {
+    for (let i = 0; i < trenchPuddleCoords.length; i++) {
+      const [wx, wz, wr] = trenchPuddleCoords[i];
+      if (Math.hypot(px - wx, pz - wz) < wr + extraMargin) return true;
+    }
+    return false;
+  };
+
   const postParts: Mesh[] = [];
   const revetmentParts: Mesh[] = [];
+  const trenchWoodWallParts: Mesh[] = [];
+  const duckboardParts: Mesh[] = [];
+  const duckboardBounds: Array<{
+    cx: number;
+    cz: number;
+    halfW: number;
+    halfD: number;
+    nx: number;
+    nz: number;
+    dirX: number;
+    dirZ: number;
+  }> = [];
   let postIdx = 0;
   let revIdx = 0;
+  let wallWoodIdx = 0;
+  let dbIdx = 0;
 
-  for (const seg of trenches) {
+  const sandbagParts: Mesh[] = [];
+  let sbIdx = 0;
+
+  for (let segIdx = 0; segIdx < trenches.length; segIdx++) {
+    const seg = trenches[segIdx];
     if (seg.isUnderground) continue;
 
     const dx = seg.bx - seg.ax;
@@ -1663,7 +1903,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const dirZ = dz / len;
     const nx = -dirZ;
     const nz = dirX;
-    const count = Math.floor(len / 1.5);
+    const count = Math.max(1, Math.floor(len / 1.55));
+    const stepLen = len / count;
 
     for (let i = 0; i < count; i++) {
       const t = (i + 0.5) / count;
@@ -1671,83 +1912,143 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       const pz = seg.az + dz * t;
       const hCenter = getGroundHeight(px, pz);
 
-      // Place wall posts + corrugated revetment flush OUTSIDE walkway width
-      const offsetW = seg.halfWidth + 0.06;
-      const lx = px + nx * offsetW;
-      const lz = pz + nz * offsetW;
-      if (!isInsideOtherTrench(lx, lz, seg)) {
-        const ly = getGroundHeight(lx, lz);
-        if (i % 2 === 0) {
-          const postL = MeshBuilder.CreateBox(
-            `post_${postIdx++}`,
-            { width: 0.13, height: 1.95, depth: 0.13 },
+      // Flush Slatted Wooden Duckboards along trench floor (pauses cleanly around puddles & tight junctions)
+      if (seg.hasDuckboard && !isNearTrenchPuddle(px, pz, 0.32) && !isInsideOtherTrench(px, pz, seg)) {
+        const dbWidth = Math.min(1.06, seg.halfWidth * 0.84);
+        const dbLen = Math.min(1.38, stepLen * 0.88);
+        const dbTopOffset = 0.028;
+
+        // 2 longitudinal side stringer rails
+        for (const railSide of [-dbWidth * 0.34, dbWidth * 0.34]) {
+          const rail = MeshBuilder.CreateBox(
+            `dbRail_${dbIdx++}`,
+            { width: 0.06, height: 0.04, depth: dbLen },
             scene
           );
-          postL.position.set(lx, ly + 0.34, lz);
-          postL.rotation.y = angle;
-          postL.computeWorldMatrix(true);
-          postParts.push(postL);
-          debrisObbs.push({
-            cx: lx,
-            cy: ly + 0.34,
-            cz: lz,
-            halfW: 0.065,
-            halfH: 0.975,
-            halfD: 0.065,
-            nx: dirZ,
-            nz: -dirX,
-            dirX,
-            dirZ,
-            surface: 'wood',
-          });
+          rail.position.set(px + nx * railSide, hCenter + 0.004, pz + nz * railSide);
+          rail.rotation.y = angle;
+          rail.computeWorldMatrix(true);
+          duckboardParts.push(rail);
         }
-        if (i % 3 === 1) {
-          const revL = MeshBuilder.CreateBox(
-            `rev_${revIdx++}`,
-            { width: 0.06, height: 1.45, depth: 1.45 },
+
+        // 5 transverse plank slats
+        const slatCount = 5;
+        for (let sl = 0; sl < slatCount; sl++) {
+          const st = ((sl + 0.5) / slatCount - 0.5) * dbLen;
+          const slat = MeshBuilder.CreateBox(
+            `dbSlat_${dbIdx++}`,
+            { width: dbWidth, height: 0.022, depth: 0.14 },
             scene
           );
-          revL.position.set(lx + nx * 0.04, hCenter + 0.62, lz + nz * 0.04);
-          revL.rotation.y = angle;
-          revL.computeWorldMatrix(true);
-          revetmentParts.push(revL);
-          debrisObbs.push({
-            cx: lx + nx * 0.04,
-            cy: hCenter + 0.62,
-            cz: lz + nz * 0.04,
-            halfW: 0.03,
-            halfH: 0.725,
-            halfD: 0.725,
-            nx: dirZ,
-            nz: -dirX,
-            dirX,
-            dirZ,
-            surface: 'metal',
-          });
+          slat.position.set(px + dirX * st, hCenter + dbTopOffset, pz + dirZ * st);
+          slat.rotation.y = angle;
+          slat.computeWorldMatrix(true);
+          duckboardParts.push(slat);
         }
+
+        debrisObbs.push({
+          cx: px,
+          cy: hCenter + 0.018,
+          cz: pz,
+          halfW: dbWidth * 0.5,
+          halfH: 0.022,
+          halfD: dbLen * 0.5,
+          nx: dirZ,
+          nz: -dirX,
+          dirX,
+          dirZ,
+          surface: 'wood',
+          isDuckboard: true,
+        });
+        duckboardBounds.push({
+          cx: px,
+          cz: pz,
+          halfW: dbWidth * 0.5,
+          halfD: dbLen * 0.5,
+          nx: dirZ,
+          nz: -dirX,
+          dirX,
+          dirZ,
+        });
       }
 
-      const rx = px - nx * offsetW;
-      const rz = pz - nz * offsetW;
-      if (!isInsideOtherTrench(rx, rz, seg)) {
-        const ry = getGroundHeight(rx, rz);
-        if (i % 2 === 0) {
-          const postR = MeshBuilder.CreateBox(
-            `post_${postIdx++}`,
-            { width: 0.13, height: 1.95, depth: 0.13 },
+      // Place vertical shoring posts + continuous alternating timber/corrugated revetments flush OUTSIDE walkway
+      const offsetW = seg.halfWidth + 0.08;
+      for (const sideSign of [1, -1]) {
+        const sx = px + nx * sideSign * offsetW;
+        const sz = pz + nz * sideSign * offsetW;
+        if (isInsideOtherTrench(sx, sz, seg)) continue;
+        const sy = getGroundHeight(sx, sz);
+
+        // Timber shoring post at every bay
+        const post = MeshBuilder.CreateBox(
+          `post_${postIdx++}`,
+          { width: 0.14, height: 2.08, depth: 0.14 },
+          scene
+        );
+        post.position.set(sx, hCenter + 0.96, sz);
+        post.rotation.y = angle;
+        post.computeWorldMatrix(true);
+        postParts.push(post);
+        debrisObbs.push({
+          cx: sx,
+          cy: hCenter + 0.96,
+          cz: sz,
+          halfW: 0.07,
+          halfH: 1.04,
+          halfD: 0.07,
+          nx: dirZ,
+          nz: -dirX,
+          dirX,
+          dirZ,
+          surface: 'wood',
+        });
+
+        // Continuous revetment bays: 2 timber plank walls, 1 galvanized corrugated iron bay
+        const isIronBay = (i + segIdx + (sideSign > 0 ? 0 : 1)) % 3 === 1;
+        const panelW = stepLen * 0.96;
+        const pxWall = sx + nx * sideSign * 0.055;
+        const pzWall = sz + nz * sideSign * 0.055;
+        if (isIronBay) {
+          const rev = MeshBuilder.CreateBox(
+            `rev_${revIdx++}`,
+            { width: 0.06, height: 1.66, depth: panelW },
             scene
           );
-          postR.position.set(rx, ry + 0.34, rz);
-          postR.rotation.y = angle;
-          postR.computeWorldMatrix(true);
-          postParts.push(postR);
+          rev.position.set(pxWall, hCenter + 0.74, pzWall);
+          rev.rotation.y = angle;
+          rev.computeWorldMatrix(true);
+          revetmentParts.push(rev);
           debrisObbs.push({
-            cx: rx,
-            cy: ry + 0.34,
-            cz: rz,
-            halfW: 0.065,
-            halfH: 0.975,
-            halfD: 0.065,
+            cx: pxWall,
+            cy: hCenter + 0.74,
+            cz: pzWall,
+            halfW: 0.03,
+            halfH: 0.83,
+            halfD: panelW * 0.5,
+            nx: dirZ,
+            nz: -dirX,
+            dirX,
+            dirZ,
+            surface: 'metal',
+          });
+        } else {
+          const woodWall = MeshBuilder.CreateBox(
+            `wWall_${wallWoodIdx++}`,
+            { width: 0.07, height: 1.66, depth: panelW },
+            scene
+          );
+          woodWall.position.set(pxWall, hCenter + 0.74, pzWall);
+          woodWall.rotation.y = angle;
+          woodWall.computeWorldMatrix(true);
+          trenchWoodWallParts.push(woodWall);
+          debrisObbs.push({
+            cx: pxWall,
+            cy: hCenter + 0.74,
+            cz: pzWall,
+            halfW: 0.035,
+            halfH: 0.83,
+            halfD: panelW * 0.5,
             nx: dirZ,
             nz: -dirX,
             dirX,
@@ -1755,33 +2056,88 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             surface: 'wood',
           });
         }
-        if (i % 3 === 2) {
-          const revR = MeshBuilder.CreateBox(
-            `rev_${revIdx++}`,
-            { width: 0.06, height: 1.45, depth: 1.45 },
-            scene
-          );
-          revR.position.set(rx - nx * 0.04, hCenter + 0.62, rz - nz * 0.04);
-          revR.rotation.y = angle;
-          revR.computeWorldMatrix(true);
-          revetmentParts.push(revR);
-          debrisObbs.push({
-            cx: rx - nx * 0.04,
-            cy: hCenter + 0.62,
-            cz: rz - nz * 0.04,
-            halfW: 0.03,
-            halfH: 0.725,
-            halfD: 0.725,
-            nx: dirZ,
-            nz: -dirX,
-            dirX,
-            dirZ,
-            surface: 'metal',
-          });
+
+        // Low wooden fire-steps along frontline & contested bays facing No Man's Land (tucked flush against wall)
+        const isFrontlineBay = pz > -2 && pz < 8 && Math.abs(px) < 28;
+        const isContestedBay = pz > 34 && pz < 44 && Math.abs(px) < 23;
+        const isFirelineBay = isFrontlineBay || isContestedBay;
+        const fireStepSide = isFrontlineBay ? 1 : -1;
+        if (isFirelineBay && sideSign === fireStepSide && i % 2 === 0 && stepLen >= 1.2) {
+          const stepX = px + nx * sideSign * (seg.halfWidth - 0.12);
+          const stepZ = pz + nz * sideSign * (seg.halfWidth - 0.12);
+          if (!isInsideOtherTrench(stepX, stepZ, seg)) {
+            const fireStep = MeshBuilder.CreateBox(
+              `fireStep_${wallWoodIdx++}`,
+              { width: 0.26, height: 0.24, depth: Math.min(1.26, panelW * 0.84) },
+              scene
+            );
+            fireStep.position.set(stepX, hCenter + 0.10, stepZ);
+            fireStep.rotation.y = angle;
+            fireStep.computeWorldMatrix(true);
+            trenchWoodWallParts.push(fireStep);
+            debrisObbs.push({
+              cx: stepX,
+              cy: hCenter + 0.10,
+              cz: stepZ,
+              halfW: 0.13,
+              halfH: 0.12,
+              halfD: Math.min(1.26, panelW * 0.84) * 0.5,
+              nx: dirZ,
+              nz: -dirX,
+              dirX,
+              dirZ,
+              surface: 'wood',
+              isDuckboard: true,
+            });
+          }
+        }
+
+        // Parapet sandbag lip crowns outside frontline & contested trenches
+        const rimX = px + nx * sideSign * (seg.halfWidth + 0.68);
+        const rimZ = pz + nz * sideSign * (seg.halfWidth + 0.68);
+        if (
+          isFirelineBay &&
+          (i + segIdx) % 3 !== 2 &&
+          !isInsideOtherTrench(rimX, rimZ, seg) &&
+          sy > -0.8
+        ) {
+          const rimY = getGroundHeight(rimX, rimZ);
+          if (rimY > -0.35) {
+            for (let row = 0; row < 2; row++) {
+              const bag = MeshBuilder.CreateBox(
+                `pBag_${sbIdx++}`,
+                { width: 0.42, height: 0.22, depth: 0.78 },
+                scene
+              );
+              const alongOff = row === 1 ? 0.14 : 0;
+              bag.position.set(
+                rimX + dirX * alongOff,
+                rimY + 0.06 + row * 0.19,
+                rimZ + dirZ * alongOff
+              );
+              bag.rotation.y = angle;
+              bag.computeWorldMatrix(true);
+              sandbagParts.push(bag);
+              debrisObbs.push({
+                cx: bag.position.x,
+                cy: bag.position.y,
+                cz: bag.position.z,
+                halfW: 0.21,
+                halfH: 0.11,
+                halfD: 0.39,
+                nx: dirZ,
+                nz: -dirX,
+                dirX,
+                dirZ,
+                surface: 'sandbag',
+              });
+            }
+          }
         }
       }
     }
   }
+
   if (postParts.length > 0) {
     const shoringPostsMerged = Mesh.MergeMeshes(postParts, true, true, undefined, false, false)!;
     shoringPostsMerged.name = 'shoringPostsMerged';
@@ -1791,6 +2147,26 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     shoringPostsMerged.freezeWorldMatrix();
     trenchStructureCasters.push(shoringPostsMerged);
     disposableNodes.push(shoringPostsMerged);
+  }
+  if (trenchWoodWallParts.length > 0) {
+    const woodWallsMerged = Mesh.MergeMeshes(trenchWoodWallParts, true, true, undefined, false, false)!;
+    woodWallsMerged.name = 'trenchWoodWallsMerged';
+    woodWallsMerged.material = woodMat;
+    woodWallsMerged.receiveShadows = true;
+    woodWallsMerged.doNotSyncBoundingInfo = true;
+    woodWallsMerged.freezeWorldMatrix();
+    trenchStructureCasters.push(woodWallsMerged);
+    disposableNodes.push(woodWallsMerged);
+  }
+  if (duckboardParts.length > 0) {
+    const duckboardsMerged = Mesh.MergeMeshes(duckboardParts, true, true, undefined, false, false)!;
+    duckboardsMerged.name = 'trenchDuckboardsMerged';
+    duckboardsMerged.material = woodMat;
+    duckboardsMerged.isPickable = false;
+    duckboardsMerged.receiveShadows = true;
+    duckboardsMerged.doNotSyncBoundingInfo = true;
+    duckboardsMerged.freezeWorldMatrix();
+    disposableNodes.push(duckboardsMerged);
   }
   if (revetmentParts.length > 0) {
     const revetmentsMerged = Mesh.MergeMeshes(revetmentParts, true, true, undefined, false, false)!;
@@ -1803,32 +2179,54 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     disposableNodes.push(revetmentsMerged);
   }
 
-  // 6. Covered Timber Dugout Bunker (Rear Trench x: -11..-4, z: -18)
-  const bunkerFloorY = getGroundHeight(-7.5, -18);
-  addSolidBox('bunkerRoofTimber', 7.6, 0.38, 3.3, -7.5, bunkerFloorY + 1.62, -18.0, woodMat);
-  addSolidBox('bunkerRoofEarth', 7.0, 0.42, 2.8, -7.5, bunkerFloorY + 1.98, -18.0, sandbagMat);
+  // 6. Standing-Height Covered Timber Dugout Bunker (Rear Trench x: -12..-3.5, z: -18) + Covered Comm Canopy (x: -2, z: -16.4..-11.2)
+  // Full standing clearance (>= 2.00m headroom), anchored cleanly on vertical timber columns and ground-seated side berms
+  const bunkerFloorY = getGroundHeight(-7.7, -18);
+  addSolidBox('bunkerRoofTimber', 8.6, 0.30, 3.6, -7.7, bunkerFloorY + 2.15, -18.0, woodMat);
+  addSolidBox('bunkerRoofEarth', 8.2, 0.48, 3.3, -7.7, bunkerFloorY + 2.48, -18.0, sandbagMat);
+  for (const bzSide of [-19.55, -16.45]) {
+    addSolidBox(`bunkerSideCrib_${bzSide}`, 8.2, 0.72, 0.45, -7.7, bunkerFloorY + 2.04, bzSide, woodMat);
+  }
+  for (let bxCol = -11.6; bxCol <= -3.8; bxCol += 1.95) {
+    for (const bzCol of [-19.42, -16.58]) {
+      addSolidBox(`bunkerCol_${bxCol.toFixed(1)}_${bzCol}`, 0.18, 2.28, 0.18, bxCol, bunkerFloorY + 1.04, bzCol, woodMat);
+    }
+  }
+
+  // Standing-height covered gallery section along North turn of Main Comm Trench (2.00m headroom, anchored to walls & ground)
+  const commBunkerFloorY = getGroundHeight(-2.0, -13.9);
+  addSolidBox('commGalleryRoofTimber', 3.5, 0.30, 5.2, -2.0, commBunkerFloorY + 2.15, -13.9, woodMat);
+  addSolidBox('commGalleryRoofEarth', 3.2, 0.46, 4.9, -2.0, commBunkerFloorY + 2.46, -13.9, sandbagMat);
+  for (const cxSide of [-3.52, -0.48]) {
+    addSolidBox(`commSideCrib_${cxSide}`, 0.45, 0.72, 4.9, cxSide, commBunkerFloorY + 2.04, -13.9, woodMat);
+  }
+  for (let czCol = -16.1; czCol <= -11.7; czCol += 1.46) {
+    for (const cxCol of [-3.40, -0.60]) {
+      addSolidBox(`commCol_${cxCol}_${czCol.toFixed(1)}`, 0.18, 2.28, 0.18, cxCol, commBunkerFloorY + 1.04, czCol, woodMat);
+    }
+  }
 
   const bunkerLampMat = new PBRMaterial('bunkerLampMat', scene);
   bunkerLampMat.albedoColor = new Color3(1.0, 0.78, 0.42);
   bunkerLampMat.emissiveColor = new Color3(0.9, 0.5, 0.14);
   const bunkerLampMesh = MeshBuilder.CreateBox('bunkerLamp', { width: 0.24, height: 0.10, depth: 0.24 }, scene);
-  bunkerLampMesh.position.set(-7.5, bunkerFloorY + 1.38, -18.0);
+  bunkerLampMesh.position.set(-7.2, bunkerFloorY + 2.04, -18.0);
   bunkerLampMesh.material = bunkerLampMat;
   bunkerLampMesh.isPickable = false;
   bunkerLampMesh.doNotSyncBoundingInfo = true;
   bunkerLampMesh.freezeWorldMatrix();
   disposableNodes.push(bunkerLampMesh);
 
-  const bunkerLight = new PointLight('bunkerLight', new Vector3(-7.5, bunkerFloorY + 1.2, -18.0), scene);
+  const bunkerLight = new PointLight('bunkerLight', new Vector3(-7.2, bunkerFloorY + 1.88, -18.0), scene);
   bunkerLight.diffuse = new Color3(1.0, 0.70, 0.34);
-  bunkerLight.range = 14;
+  bunkerLight.range = 17;
   bunkerLight.intensity = 5;
   bunkerLight.renderPriority = 60;
 
-  // Natural daylight spill lights shining through both open tunnel portals (fade smoothly before inner doglegs)
+  // Natural daylight spill lights shining through both open tunnel portals
   const northPortalLight = new SpotLight(
     'northPortalDaylight',
-    new Vector3(6.5, -0.74, -1.05),
+    new Vector3(6.5, -0.58, -1.05),
     new Vector3(0, -0.32, -0.95).normalize(),
     1.95,
     1.25,
@@ -1836,13 +2234,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   );
   northPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
   northPortalLight.specular = new Color3(0.65, 0.68, 0.72);
-  northPortalLight.range = 6.2;
+  northPortalLight.range = 6.8;
   northPortalLight.intensity = 18;
   northPortalLight.renderPriority = 50;
 
   const southPortalLight = new SpotLight(
     'southPortalDaylight',
-    new Vector3(6.5, -0.74, -17.15),
+    new Vector3(6.5, -0.58, -17.15),
     new Vector3(0, -0.32, 0.95).normalize(),
     1.95,
     1.25,
@@ -1850,12 +2248,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   );
   southPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
   southPortalLight.specular = new Color3(0.65, 0.68, 0.72);
-  southPortalLight.range = 6.2;
+  southPortalLight.range = 6.8;
   southPortalLight.intensity = 18;
   southPortalLight.renderPriority = 50;
   scene.sortLightsByPriority();
 
-  // 6b. Pitch-Black Crouch-Only Underground Trench (Sealed Blackout Interior + Exterior Earth Mound)
+  // 6b. Pitch-Black Standing-Height Underground Connecting Gallery (Sealed Blackout Interior + Exterior Earth Mound)
   const tunnelDirtMat = new PBRMaterial('tunnelDirtMat', scene);
   tunnelDirtMat.albedoTexture = mudAlbedo;
   tunnelDirtMat.albedoColor = new Color3(0.42, 0.38, 0.34);
@@ -1868,17 +2266,21 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   const tunnelWoodMat = new PBRMaterial('tunnelWoodMat', scene);
   tunnelWoodMat.albedoTexture = woodMat.albedoTexture;
-  tunnelWoodMat.albedoColor = new Color3(0.54, 0.48, 0.42);
+  tunnelWoodMat.bumpTexture = woodMat.bumpTexture;
+  tunnelWoodMat.bumpTexture.level = 0.80;
+  tunnelWoodMat.albedoColor = new Color3(0.56, 0.50, 0.44);
   tunnelWoodMat.metallic = 0.02;
-  tunnelWoodMat.roughness = 0.92;
+  tunnelWoodMat.roughness = 0.88;
   tunnelWoodMat.environmentIntensity = 0.0;
   tunnelWoodMat.fogEnabled = false;
 
   const tunnelIronMat = new PBRMaterial('tunnelIronMat', scene);
   tunnelIronMat.albedoTexture = corrugatedMat.albedoTexture;
-  tunnelIronMat.albedoColor = new Color3(0.44, 0.42, 0.40);
-  tunnelIronMat.metallic = 0.50;
-  tunnelIronMat.roughness = 0.72;
+  tunnelIronMat.bumpTexture = corrugatedMat.bumpTexture;
+  tunnelIronMat.bumpTexture.level = 0.95;
+  tunnelIronMat.albedoColor = new Color3(0.46, 0.44, 0.42);
+  tunnelIronMat.metallic = 0.56;
+  tunnelIronMat.roughness = 0.64;
   tunnelIronMat.environmentIntensity = 0.0;
   tunnelIronMat.fogEnabled = false;
 
@@ -1901,7 +2303,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         if (si >= 0) sunLight.excludedMeshes.splice(si, 1);
         const bi = bunkerLight.excludedMeshes.indexOf(m);
         if (bi >= 0) bunkerLight.excludedMeshes.splice(bi, 1);
-        // Rebuild mesh light list in priority order so hemiLight & sunLight return to slots 0..1
         (m as unknown as { _resyncLightSources?: () => void })._resyncLightSources?.();
       }
     }
@@ -1971,54 +2372,54 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  // Subterranean blackout walls (y: -2.35..-0.61, clear interior width 1.68m along every dogleg)
-  pushPart(tunnelIronParts, 0.36, 1.74, 5.29, 7.52, -1.48, -4.195, true); // North Branch East
-  pushPart(tunnelIronParts, 0.36, 1.74, 3.41, 5.48, -1.48, -3.255, true); // North Branch West
-  pushPart(tunnelIronParts, 3.08, 1.74, 0.36, 4.12, -1.48, -4.78, true); // Upper Dogleg North
-  pushPart(tunnelIronParts, 3.26, 1.74, 0.36, 6.07, -1.48, -6.82, true); // Upper Dogleg South
-  pushPart(tunnelIronParts, 0.36, 1.74, 9.00, 2.58, -1.48, -9.10, true); // Central Chamber West
-  pushPart(tunnelIronParts, 0.36, 1.74, 4.92, 4.62, -1.48, -9.10, true); // Central Chamber East
-  pushPart(tunnelIronParts, 3.26, 1.74, 0.36, 6.07, -1.48, -11.38, true); // Lower Dogleg North
-  pushPart(tunnelIronParts, 3.08, 1.74, 0.36, 4.12, -1.48, -13.42, true); // Lower Dogleg South
-  pushPart(tunnelIronParts, 0.36, 1.74, 3.41, 5.48, -1.48, -14.945, true); // South Branch West
-  pushPart(tunnelIronParts, 0.36, 1.74, 5.45, 7.52, -1.48, -13.925, true); // South Branch East
+  // Subterranean standing-height walls (y: -2.75..-0.20, clear interior width ~1.94m & 2.13m headroom!)
+  pushPart(tunnelIronParts, 0.36, 2.55, 5.45, 7.65, -1.475, -4.195, true); // North Branch East
+  pushPart(tunnelIronParts, 0.36, 2.55, 3.55, 5.35, -1.475, -3.255, true); // North Branch West
+  pushPart(tunnelIronParts, 3.16, 2.55, 0.36, 4.10, -1.475, -4.65, true); // Upper Dogleg North
+  pushPart(tunnelIronParts, 3.36, 2.55, 0.36, 6.10, -1.475, -6.95, true); // Upper Dogleg South
+  pushPart(tunnelIronParts, 0.36, 2.55, 9.20, 2.45, -1.475, -9.10, true); // Central Chamber West
+  pushPart(tunnelIronParts, 0.36, 2.55, 4.92, 4.75, -1.475, -9.10, true); // Central Chamber East
+  pushPart(tunnelIronParts, 3.36, 2.55, 0.36, 6.10, -1.475, -11.25, true); // Lower Dogleg North
+  pushPart(tunnelIronParts, 3.16, 2.55, 0.36, 4.10, -1.475, -13.55, true); // Lower Dogleg South
+  pushPart(tunnelIronParts, 0.36, 2.55, 3.55, 5.35, -1.475, -14.945, true); // South Branch West
+  pushPart(tunnelIronParts, 0.36, 2.55, 5.60, 7.65, -1.475, -13.925, true); // South Branch East
 
-  // Deep blackout mud floor slabs (starts past doorway ramp so portal ramps receive real outdoor light & shadows)
-  pushPart(tunnelDirtParts, 1.88, 0.04, 3.50, 6.50, -2.155, -4.35, false);
-  pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -5.80, false);
-  pushPart(tunnelDirtParts, 1.88, 0.04, 8.20, 3.60, -2.155, -9.10, false);
-  pushPart(tunnelDirtParts, 4.50, 0.04, 1.88, 5.05, -2.155, -12.40, false);
-  pushPart(tunnelDirtParts, 1.88, 0.04, 3.50, 6.50, -2.155, -13.75, false);
+  // Deep blackout mud floor slabs (-2.55m subterranean level)
+  pushPart(tunnelDirtParts, 2.12, 0.04, 3.60, 6.50, -2.555, -4.35, false);
+  pushPart(tunnelDirtParts, 4.70, 0.04, 2.12, 5.05, -2.555, -5.80, false);
+  pushPart(tunnelDirtParts, 2.12, 0.04, 8.40, 3.60, -2.555, -9.10, false);
+  pushPart(tunnelDirtParts, 4.70, 0.04, 2.12, 5.05, -2.555, -12.40, false);
+  pushPart(tunnelDirtParts, 2.12, 0.04, 3.60, 6.50, -2.555, -13.75, false);
 
-  // Dark timber shoring ribs & low plank ceiling (minY = -0.72 -> 1.43m crouch-only headroom)
-  pushPart(tunnelWoodParts, 2.75, 0.14, 4.50, 6.50, -0.65, -4.90, false);
-  pushPart(tunnelWoodParts, 5.20, 0.14, 2.75, 5.05, -0.65, -5.80, false);
-  pushPart(tunnelWoodParts, 2.75, 0.14, 9.20, 3.60, -0.65, -9.10, false);
-  pushPart(tunnelWoodParts, 5.20, 0.14, 2.75, 5.05, -0.65, -12.40, false);
-  pushPart(tunnelWoodParts, 2.75, 0.14, 4.50, 6.50, -0.65, -13.30, false);
+  // Standing-height timber plank ceiling (minY = -0.42m -> 2.13m headroom above -2.55m floor!)
+  pushPart(tunnelWoodParts, 3.00, 0.16, 4.65, 6.50, -0.34, -4.90, false);
+  pushPart(tunnelWoodParts, 5.40, 0.16, 3.00, 5.05, -0.34, -5.80, false);
+  pushPart(tunnelWoodParts, 3.00, 0.16, 9.40, 3.60, -0.34, -9.10, false);
+  pushPart(tunnelWoodParts, 5.40, 0.16, 3.00, 5.05, -0.34, -12.40, false);
+  pushPart(tunnelWoodParts, 3.00, 0.16, 4.65, 6.50, -0.34, -13.30, false);
 
-  // Stepped ceiling colliders (blocks standing 1.80m at portal while giving smooth crouch clearance)
-  addTunnelColliderOnly(2.60, 0.70, 0.55, 6.50, -0.09, -1.825); // North Portal Lintel 1 (minY=-0.44)
-  addTunnelColliderOnly(2.60, 0.76, 0.55, 6.50, -0.20, -2.375); // North Portal Lintel 2 (minY=-0.58)
-  addTunnelColliderOnly(2.90, 0.90, 4.55, 6.50, -0.27, -4.925); // North Branch Roof (minY=-0.72)
-  addTunnelColliderOnly(5.40, 0.90, 2.90, 5.05, -0.27, -5.80);  // Upper Dogleg Roof
-  addTunnelColliderOnly(2.90, 0.90, 9.40, 3.60, -0.27, -9.10);  // Central Chamber Roof
-  addTunnelColliderOnly(5.40, 0.90, 2.90, 5.05, -0.27, -12.40); // Lower Dogleg Roof
-  addTunnelColliderOnly(2.90, 0.90, 4.55, 6.50, -0.27, -13.275); // South Branch Roof
-  addTunnelColliderOnly(2.60, 0.76, 0.55, 6.50, -0.20, -15.825); // South Portal Lintel 2 (minY=-0.58)
-  addTunnelColliderOnly(2.60, 0.70, 0.55, 6.50, -0.09, -16.375); // South Portal Lintel 1 (minY=-0.44)
+  // Standing-height ceiling colliders (smooth 2.13m–2.18m clearance right through both portals)
+  addTunnelColliderOnly(2.85, 0.56, 0.60, 6.50, 0.04, -1.80);   // North Portal Lintel 1 (minY=-0.24)
+  addTunnelColliderOnly(2.85, 0.62, 0.60, 6.50, -0.05, -2.35);  // North Portal Lintel 2 (minY=-0.36)
+  addTunnelColliderOnly(3.15, 0.72, 4.65, 6.50, -0.06, -4.925); // North Branch Roof (minY=-0.42)
+  addTunnelColliderOnly(5.60, 0.72, 3.15, 5.05, -0.06, -5.80);  // Upper Dogleg Roof
+  addTunnelColliderOnly(3.15, 0.72, 9.60, 3.60, -0.06, -9.10);  // Central Chamber Roof
+  addTunnelColliderOnly(5.60, 0.72, 3.15, 5.05, -0.06, -12.40); // Lower Dogleg Roof
+  addTunnelColliderOnly(3.15, 0.72, 4.65, 6.50, -0.06, -13.275); // South Branch Roof
+  addTunnelColliderOnly(2.85, 0.62, 0.60, 6.50, -0.05, -15.85); // South Portal Lintel 2 (minY=-0.36)
+  addTunnelColliderOnly(2.85, 0.56, 0.60, 6.50, 0.04, -16.40);  // South Portal Lintel 1 (minY=-0.24)
 
-  // Portal ceiling steps & side cheek fillers (outer lip lit by daylight, inner step shaded into tunnel)
-  pushPart(tunnelOutdoorWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -1.85, false);
-  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -2.40, false);
-  pushPart(tunnelOutdoorWoodParts, 2.30, 0.22, 0.60, 6.50, -0.33, -16.35, false);
-  pushPart(tunnelWoodParts, 2.30, 0.22, 0.60, 6.50, -0.47, -15.80, false);
-  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -2.00, true);
-  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -2.00, true);
-  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 5.48, -0.50, -16.20, true);
-  pushPart(tunnelOutdoorIronParts, 0.36, 0.62, 0.90, 7.52, -0.50, -16.20, true);
+  // Portal ceiling steps & side cheek fillers
+  pushPart(tunnelOutdoorWoodParts, 2.55, 0.22, 0.62, 6.50, -0.15, -1.80, false);
+  pushPart(tunnelWoodParts, 2.55, 0.22, 0.62, 6.50, -0.26, -2.35, false);
+  pushPart(tunnelOutdoorWoodParts, 2.55, 0.22, 0.62, 6.50, -0.15, -16.40, false);
+  pushPart(tunnelWoodParts, 2.55, 0.22, 0.62, 6.50, -0.26, -15.85, false);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.78, 0.95, 5.35, -0.45, -1.95, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.78, 0.95, 7.65, -0.45, -1.95, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.78, 0.95, 5.35, -0.45, -16.25, true);
+  pushPart(tunnelOutdoorIronParts, 0.36, 0.78, 0.95, 7.65, -0.45, -16.25, true);
 
-  // Dark interior floor duckboard ties & vertical shoring frames inside the tunnel
+  // Full standing-height timber shoring bents inside the underground gallery
   const ribPositions: Array<[number, number, number]> = [
     [6.50, -2.75, 0],
     [6.50, -4.15, 0],
@@ -2034,33 +2435,81 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   ribPositions.forEach(([rx, rz, rotY]) => {
     const cosR = Math.cos(rotY);
     const sinR = Math.sin(rotY);
-    for (const s of [-0.78, 0.78]) {
-      const p = MeshBuilder.CreateBox(`tunPost_${tunSeq++}`, { width: 0.14, height: 1.46, depth: 0.14 }, scene);
-      p.position.set(rx + cosR * s, -1.43, rz - sinR * s);
+    for (const s of [-0.90, 0.90]) {
+      const p = MeshBuilder.CreateBox(`tunPost_${tunSeq++}`, { width: 0.15, height: 2.08, depth: 0.15 }, scene);
+      p.position.set(rx + cosR * s, -1.49, rz - sinR * s);
       p.rotation.y = rotY;
       p.computeWorldMatrix(true);
       tunnelWoodParts.push(p);
     }
-    const cap = MeshBuilder.CreateBox(`tunCap_${tunSeq++}`, { width: 1.72, height: 0.14, depth: 0.16 }, scene);
-    cap.position.set(rx, -0.74, rz);
+    const cap = MeshBuilder.CreateBox(`tunCap_${tunSeq++}`, { width: 1.96, height: 0.15, depth: 0.16 }, scene);
+    cap.position.set(rx, -0.44, rz);
     cap.rotation.y = rotY;
     cap.computeWorldMatrix(true);
     tunnelWoodParts.push(cap);
   });
 
-  // Exterior earth-and-sandbag bunker roof mound (walkable from surface, seals any light seams)
-  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 5.80, 6.50, 0.01, -4.55, false);
-  pushPart(tunnelOutdoorSandParts, 5.70, 0.34, 3.10, 5.05, 0.01, -5.80, false);
-  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 9.60, 3.60, 0.01, -9.10, false);
-  pushPart(tunnelOutdoorSandParts, 5.70, 0.34, 3.10, 5.05, 0.01, -12.40, false);
-  pushPart(tunnelOutdoorSandParts, 3.10, 0.34, 5.80, 6.50, 0.01, -13.65, false);
+  // Flush slatted timber duckboards along underground gallery floor
+  for (const seg of trenches) {
+    if (!seg.isUnderground) continue;
+    const dx = seg.bx - seg.ax;
+    const dz = seg.bz - seg.az;
+    const len = Math.hypot(dx, dz);
+    const ang = Math.atan2(dx, dz);
+    const dirX = dx / len;
+    const dirZ = dz / len;
+    const nx = -dirZ;
+    const nz = dirX;
+    const count = Math.max(1, Math.floor(len / 1.45));
+    const stepLen = len / count;
+    for (let i = 0; i < count; i++) {
+      const t = (i + 0.5) / count;
+      const px = seg.ax + dx * t;
+      const pz = seg.az + dz * t;
+      if (pz > -2.5 || pz < -15.7) continue;
+      const dbW = 0.96;
+      const dbL = Math.min(1.28, stepLen * 0.85);
+      for (const rs of [-dbW * 0.34, dbW * 0.34]) {
+        const rail = MeshBuilder.CreateBox(`tunRail_${tunSeq++}`, { width: 0.05, height: 0.022, depth: dbL }, scene);
+        rail.position.set(px + nx * rs, -2.525, pz + nz * rs);
+        rail.rotation.y = ang;
+        rail.computeWorldMatrix(true);
+        tunnelWoodParts.push(rail);
+      }
+      for (let sl = 0; sl < 5; sl++) {
+        const st = ((sl + 0.5) / 5 - 0.5) * dbL;
+        const slat = MeshBuilder.CreateBox(`tunSlat_${tunSeq++}`, { width: dbW, height: 0.020, depth: 0.13 }, scene);
+        slat.position.set(px + dirX * st, -2.510, pz + dirZ * st);
+        slat.rotation.y = ang;
+        slat.computeWorldMatrix(true);
+        tunnelWoodParts.push(slat);
+      }
+      duckboardBounds.push({
+        cx: px,
+        cz: pz,
+        halfW: dbW * 0.5,
+        halfD: dbL * 0.5,
+        nx: dirZ,
+        nz: -dirX,
+        dirX,
+        dirZ,
+      });
+    }
+  }
 
-  // Weathered outdoor timber entrance portal frames + sandbag lintel caps at North (-1.55) & South (-16.65)
-  [-1.55, -16.65].forEach((pz) => {
-    pushPart(tunnelOutdoorWoodParts, 0.18, 1.55, 0.22, 5.56, -1.05, pz, false);
-    pushPart(tunnelOutdoorWoodParts, 0.18, 1.55, 0.22, 7.44, -1.05, pz, false);
-    pushPart(tunnelOutdoorWoodParts, 2.24, 0.26, 0.28, 6.50, -0.32, pz, false);
-    pushPart(tunnelOutdoorSandParts, 2.50, 0.34, 0.65, 6.50, 0.02, pz + (pz > -9 ? -0.15 : 0.15), false);
+  // Exterior earth-and-sandbag bunker roof mound (walkable from surface, seals all seams above -0.24..0.28)
+  pushPart(tunnelOutdoorSandParts, 3.35, 0.40, 5.95, 6.50, 0.16, -4.55, false);
+  pushPart(tunnelOutdoorSandParts, 5.95, 0.40, 3.35, 5.05, 0.16, -5.80, false);
+  pushPart(tunnelOutdoorSandParts, 3.35, 0.40, 9.80, 3.60, 0.16, -9.10, false);
+  pushPart(tunnelOutdoorSandParts, 5.95, 0.40, 3.35, 5.05, 0.16, -12.40, false);
+  pushPart(tunnelOutdoorSandParts, 3.35, 0.40, 5.95, 6.50, 0.16, -13.65, false);
+
+  // Weathered outdoor timber entrance portal frames + sandbag lintel caps at North (-1.50) & South (-16.70)
+  [-1.50, -16.70].forEach((pz) => {
+    pushPart(tunnelOutdoorWoodParts, 0.20, 2.38, 0.24, 5.44, -1.09, pz, false);
+    pushPart(tunnelOutdoorWoodParts, 0.20, 2.38, 0.24, 7.56, -1.09, pz, false);
+    pushPart(tunnelOutdoorWoodParts, 2.48, 0.28, 0.30, 6.50, -0.14, pz, false);
+    pushPart(tunnelOutdoorSandParts, 2.75, 0.44, 0.72, 6.50, 0.14, pz + (pz > -9 ? -0.18 : 0.18), false);
   });
 
   const finalizeTunnelMesh = (parts: Mesh[], name: string, mat: PBRMaterial, blackout: boolean) => {
@@ -2103,14 +2552,12 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   // 7. Grounded Sandbag Firing Positions (Set back cleanly on outer parapet rims, never blocking trenches)
   const sandbagClusters: Array<{ x: number; z: number; rotY: number; rows: number }> = [
-    { x: -12.0, z: 4.5, rotY: 0.2, rows: 3 },
-    { x: -4.2, z: 3.8, rotY: -0.14, rows: 3 },
-    { x: 14.5, z: 4.2, rotY: -0.22, rows: 3 },
-    { x: -3.5, z: 35.0, rotY: 0.15, rows: 3 },
+    { x: -12.0, z: 5.0, rotY: 0.2, rows: 3 },
+    { x: -4.2, z: 4.3, rotY: -0.14, rows: 3 },
+    { x: 14.5, z: 4.6, rotY: -0.22, rows: 3 },
+    { x: -3.5, z: 34.4, rotY: 0.15, rows: 3 },
   ];
 
-  const sandbagParts: Mesh[] = [];
-  let sbIdx = 0;
   sandbagClusters.forEach((cl) => {
     if (!isClearOfTrenches(cl.x, cl.z, 1.75)) return;
     const baseY = minGroundInRadius(cl.x, cl.z, 0.9);
@@ -2498,15 +2945,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     let cy: number;
     let pitch = 0;
     if (isTrenchBridge) {
-      // High overhead bridge spanning bank-to-bank so standing/jumping players pass cleanly underneath
       const bankTop = Math.max(endGroundA, endGroundB, 0.12);
-      cy = bankTop + radius + 0.56;
+      cy = bankTop + radius * 0.55;
       pitch = 0;
     } else {
       const midG = getGroundHeight(cx, cz);
-      const ayG = endGroundA + radius * 0.72;
-      const byG = endGroundB + radius * 0.72;
-      cy = Math.max(midG + radius * 0.72, (ayG + byG) * 0.5);
+      const ayG = endGroundA + radius * 0.45;
+      const byG = endGroundB + radius * 0.45;
+      cy = Math.min(midG + radius * 0.55, (ayG + byG) * 0.5);
       pitch = Math.atan2(ayG - byG, length);
     }
 
@@ -2638,11 +3084,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  // 2 High Fallen Trees Spanning Trench Flanks (never obstructing spawn/main corridors)
-  addFallenTreeCover(-13.5, 2.0, 0.22, 7.2, 0.22, true);
-  addFallenTreeCover(14.0, 1.5, -0.30, 7.0, 0.21, true);
-
-  // 3 Grounded Fallen Logs in No Man's Land
+  // Grounded Fallen Logs resting flush on the earth in No Man's Land (no floating overhead bridge logs)
   addFallenTreeCover(-7.6, 17.6, 1.24, 5.6, 0.23, false);
   addFallenTreeCover(7.4, 16.4, -1.12, 5.4, 0.22, false);
   addFallenTreeCover(-15.2, 29.0, 0.65, 5.8, 0.23, false);
@@ -3088,10 +3530,17 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     groundBump,
     mudBump,
     woodMat.albedoTexture as Texture,
+    woodTextures.bump,
     barkMat.albedoTexture as Texture,
+    barkTextures.bump,
+    sandbagTextures.albedo,
+    sandbagTextures.bump,
     brickMat.albedoTexture as Texture,
+    brickTextures.bump,
     corrugatedMat.albedoTexture as Texture,
+    corrugatedTextures.bump,
     concreteMat.albedoTexture as Texture,
+    concreteTextures.bump,
     innerWoodMat.albedoTexture as Texture,
     armorSteelMat.albedoTexture as Texture,
     ammoWoodMat.albedoTexture as Texture,
@@ -3126,7 +3575,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
               : 1.28;
       staticWorldMats.forEach((m) => m.unfreeze());
       groundBump.level = 0.95 * bumpScale;
-      mudBump.level = 0.55 * bumpScale;
+      mudBump.level = 0.45 * bumpScale;
+      woodTextures.bump.level = 0.88 * bumpScale;
+      barkTextures.bump.level = 0.95 * bumpScale;
+      sandbagTextures.bump.level = 0.78 * bumpScale;
+      brickTextures.bump.level = 0.92 * bumpScale;
+      corrugatedTextures.bump.level = 1.05 * bumpScale;
+      concreteTextures.bump.level = 0.72 * bumpScale;
       staticWorldMats.forEach((m) => {
         m.bumpTexture = isPerf ? null : (savedBumpTextures.get(m) ?? null);
         m.maxSimultaneousLights = isPerf ? 3 : 10;
@@ -3215,7 +3670,20 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     }
   };
 
-  const isOnDuckboard = (_x: number, _z: number): boolean => false;
+  const isOnDuckboard = (x: number, z: number): boolean => {
+    for (let i = 0; i < duckboardBounds.length; i++) {
+      const db = duckboardBounds[i];
+      const rx = x - db.cx;
+      const rz = z - db.cz;
+      if (rx * rx + rz * rz > (db.halfW + db.halfD + 0.15) ** 2) continue;
+      const lx = rx * db.nx + rz * db.nz;
+      const lz = rx * db.dirX + rz * db.dirZ;
+      if (Math.abs(lx) <= db.halfW && Math.abs(lz) <= db.halfD) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const raycast = (origin: Vector3, dir: Vector3, maxDist: number): number | null => {
     const tmpHit: DebrisHit = { dist: maxDist, normal: Vector3.Up(), surface: 'mud' };
@@ -3957,9 +4425,9 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const getTunnelDarkness = (x: number, z: number, y?: number): number => {
     if (y !== undefined && y > -0.75) return 0;
     // Deep pitch-black doglegs & central chamber
-    if (x >= 2.5 && x <= 4.7 && z >= -13.5 && z <= -4.7) return 1;
-    if (x >= 4.4 && x <= 7.6 && ((z >= -6.9 && z <= -4.7) || (z >= -13.5 && z <= -11.3))) return 1;
-    if (x >= 5.4 && x <= 7.6) {
+    if (x >= 2.3 && x <= 4.9 && z >= -13.7 && z <= -4.5) return 1;
+    if (x >= 4.2 && x <= 7.8 && ((z >= -7.1 && z <= -4.5) || (z >= -13.7 && z <= -11.1))) return 1;
+    if (x >= 5.2 && x <= 7.8) {
       // Deep center of tunnel stays dark; entrance corridors ease smoothly from sunlit doorway -> dark dogleg
       if (z <= -5.15 && z >= -13.05) return 1;
       if (z > -5.15 && z < -1.85) return smoothstep(-1.85, -5.15, z);
@@ -4174,6 +4642,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       mudAlbedo.dispose();
       groundBump.dispose();
       mudBump.dispose();
+      woodTextures.albedo.dispose();
+      woodTextures.bump.dispose();
+      barkTextures.albedo.dispose();
+      barkTextures.bump.dispose();
+      sandbagTextures.albedo.dispose();
+      sandbagTextures.bump.dispose();
+      brickTextures.albedo.dispose();
+      brickTextures.bump.dispose();
+      corrugatedTextures.albedo.dispose();
+      corrugatedTextures.bump.dispose();
+      concreteTextures.albedo.dispose();
+      concreteTextures.bump.dispose();
       moonTex.dispose();
       moonMat.dispose();
       moonHaloTex.dispose();
