@@ -30,6 +30,8 @@ const BODYCAM_FRAGMENT_SHADER = `
   uniform float uUseDepth;
   uniform vec2 uTexelSize;
   uniform float uMenuBlur;
+  uniform float uDeathBlur;
+  uniform float uEyelidClose;
   uniform vec4 uTabletBounds;
   uniform vec2 uLaserGlarePos;
   uniform float uLaserGlareIntensity;
@@ -262,7 +264,7 @@ const BODYCAM_FRAGMENT_SHADER = `
     // 2. Graphics Quality & DLSS 5 Neural-style RCAS Edge Reconstruction + Filmic Bloom
     vec2 step1 = uTexelSize * 1.05;
     vec2 step2 = uTexelSize * 5.2;
-    if (uQualityLevel >= 1.5) {
+    if (uDeathBlur < 0.35 && uQualityLevel >= 1.5) {
       vec3 cN = texture2D(textureSampler, clamp(baseUV + vec2(0.0, uTexelSize.y), 0.001, 0.999)).rgb;
       vec3 cS = texture2D(textureSampler, clamp(baseUV - vec2(0.0, uTexelSize.y), 0.001, 0.999)).rgb;
       vec3 cE = texture2D(textureSampler, clamp(baseUV + vec2(uTexelSize.x, 0.0), 0.001, 0.999)).rgb;
@@ -302,7 +304,7 @@ const BODYCAM_FRAGMENT_SHADER = `
       if (farSoftT > 0.01 && uQualityLevel < 3.5) {
         color = mix(color, crossAvg, farSoftT * 0.24);
       }
-    } else if (uQualityLevel >= 0.5) {
+    } else if (uDeathBlur < 0.35 && uQualityLevel >= 0.5) {
       vec3 n1 = texture2D(textureSampler, clamp(baseUV + step1, 0.001, 0.999)).rgb;
       vec3 n2 = texture2D(textureSampler, clamp(baseUV - step1, 0.001, 0.999)).rgb;
       vec3 sharpAvg = (n1 + n2) * 0.5;
@@ -486,6 +488,52 @@ const BODYCAM_FRAGMENT_SHADER = `
       color += vec3(0.32, 0.010, 0.014) * edgeScatter * 0.24;
     }
 
+    // 7. Fatal trauma optical defocus blur + consciousness desaturation
+    if (uDeathBlur > 0.005) {
+      float db = clamp(uDeathBlur, 0.0, 1.0);
+      if (uQualityLevel < -0.5) {
+        vec2 dRad = uTexelSize * (8.5 * db);
+        vec3 dSum = color * 0.36;
+        dSum += texture2D(textureSampler, clamp(baseUV + vec2(dRad.x, dRad.y), 0.002, 0.998)).rgb * 0.16;
+        dSum += texture2D(textureSampler, clamp(baseUV + vec2(-dRad.x, dRad.y), 0.002, 0.998)).rgb * 0.16;
+        dSum += texture2D(textureSampler, clamp(baseUV + vec2(dRad.x, -dRad.y), 0.002, 0.998)).rgb * 0.16;
+        dSum += texture2D(textureSampler, clamp(baseUV + vec2(-dRad.x, -dRad.y), 0.002, 0.998)).rgb * 0.16;
+        color = mix(color, dSum, min(1.0, db * 1.15));
+      } else {
+        vec2 dRad = uTexelSize * (16.5 * db);
+        vec3 dSum = color;
+        for (int i = 0; i < 10; i++) {
+          float fi = float(i);
+          float ang = fi * 2.3999632;
+          float rad = sqrt((fi + 0.5) / 10.0);
+          vec2 tapUV = clamp(baseUV + vec2(cos(ang), sin(ang)) * rad * dRad, 0.002, 0.998);
+          dSum += texture2D(textureSampler, tapUV).rgb;
+        }
+        vec3 blurredColor = dSum / 11.0;
+        color = mix(color, blurredColor, smoothstep(0.0, 0.45, db));
+      }
+      float dLuma = dot(color, vec3(0.299, 0.587, 0.114));
+      color = mix(color, vec3(dLuma * 0.86), db * 0.56);
+      color *= 1.0 - db * 0.36;
+    }
+
+    // 8. Heavy slow eyelid blinking until total pitch black
+    if (uEyelidClose > 0.002) {
+      float lidT = clamp(uEyelidClose, 0.0, 1.0);
+      if (lidT >= 0.995) {
+        color = vec3(0.0);
+      } else {
+        float curve = centered.x * centered.x * 0.28;
+        float asymY = centered.y - 0.024 * lidT + (centered.y >= 0.0 ? -curve : curve) * 0.22;
+        float eyeDist = abs(asymY);
+        float slitHalf = mix(0.62, 0.0, pow(lidT, 0.92));
+        float feather = 0.055 + 0.105 * clamp(uDeathBlur, 0.0, 1.0) + 0.03 * lidT;
+        float openMask = 1.0 - smoothstep(max(0.0, slitHalf - feather), slitHalf + feather, eyeDist);
+        float blackoutFade = 1.0 - smoothstep(0.76, 0.995, lidT);
+        color *= openMask * blackoutFade;
+      }
+    }
+
     gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
   }
 `;
@@ -501,7 +549,9 @@ export interface BodycamPostProcessHandle {
     suppressionAmount?: number,
     menuBlurAmount?: number,
     tabletBounds?: [number, number, number, number],
-    laserGlare?: LaserGlareState
+    laserGlare?: LaserGlareState,
+    deathBlurAmount?: number,
+    eyelidCloseAmount?: number
   ) => void;
   dispose: () => void;
 }
@@ -523,6 +573,8 @@ export function createBodycamPostProcess(
   let currentDamage = 0;
   let currentSuppression = 0;
   let currentMenuBlur = 0;
+  let currentDeathBlur = 0;
+  let currentEyelidClose = 0;
   let currentTabletBounds: [number, number, number, number] = [0.28, 0.20, 0.72, 0.80];
   let currentLaserGlareU = 0.5;
   let currentLaserGlareV = 0.5;
@@ -592,6 +644,8 @@ export function createBodycamPostProcess(
       'uUseDepth',
       'uTexelSize',
       'uMenuBlur',
+      'uDeathBlur',
+      'uEyelidClose',
       'uTabletBounds',
       'uLaserGlarePos',
       'uLaserGlareIntensity',
@@ -635,6 +689,8 @@ export function createBodycamPostProcess(
     effect.setFloat('uUseDepth', activeUseDepth ? 1.0 : 0.0);
     effect.setFloat2('uTexelSize', 1.0 / w, 1.0 / h);
     effect.setFloat('uMenuBlur', currentMenuBlur);
+    effect.setFloat('uDeathBlur', currentDeathBlur);
+    effect.setFloat('uEyelidClose', currentEyelidClose);
     effect.setFloat4(
       'uTabletBounds',
       currentTabletBounds[0],
@@ -667,13 +723,17 @@ export function createBodycamPostProcess(
       suppressionAmount = 0,
       menuBlurAmount = 0,
       tabletBounds?: [number, number, number, number],
-      laserGlare?: LaserGlareState
+      laserGlare?: LaserGlareState,
+      deathBlurAmount = 0,
+      eyelidCloseAmount = 0
     ) {
       currentTime = timeSec;
       currentImpact = impactAmount;
       currentDamage = damageAmount;
       currentSuppression = suppressionAmount;
       currentMenuBlur = Math.max(0, Math.min(1, menuBlurAmount));
+      currentDeathBlur = Math.max(0, Math.min(1, deathBlurAmount));
+      currentEyelidClose = Math.max(0, Math.min(1, eyelidCloseAmount));
       if (tabletBounds) {
         currentTabletBounds = tabletBounds;
       }

@@ -39,16 +39,16 @@ export function BodycamHud({
         </div>
       )}
 
-      {/* KIA / Signal Lost Overlay */}
-      {telemetry.isDead && (
-        <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black/70 backdrop-blur-xs p-6">
-          <div className="max-w-sm w-full bg-zinc-950/95 border border-red-500/40 rounded-xl p-6 text-center shadow-2xl">
+      {/* Signal Disconnected Overlay (shown only after full collapse, blur & slow blink blackout) */}
+      {telemetry.deathDisconnected && (
+        <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black p-6">
+          <div className="max-w-sm w-full bg-zinc-950/90 border border-red-500/35 rounded-xl p-6 text-center shadow-2xl">
             <div className="text-xs font-semibold tracking-[0.22em] text-red-500">
-              AXON-TAC // SIGNAL LOST
+              SINAL INTERROMPIDO // DESCONECTADO
             </div>
-            <h2 className="mt-2 text-xl font-bold text-white tracking-tight">OPERATOR KIA</h2>
+            <h2 className="mt-2 text-xl font-bold text-white tracking-tight">VOCÊ FOI DESCONECTADO</h2>
             <p className="mt-1.5 text-xs text-zinc-400">
-              Bodycam feed interrupted after fatal trauma. Redeploy squad to Sector 09.
+              Transmissão da câmera corporal encerrada após trauma fatal.
             </p>
             <button
               type="button"
@@ -56,7 +56,7 @@ export function BodycamHud({
               className="mt-5 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold tracking-wider cursor-pointer transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              REDEPLOY TO TRENCH
+              RECONECTAR À TRINCHEIRA
             </button>
           </div>
         </div>

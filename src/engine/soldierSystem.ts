@@ -49,6 +49,7 @@ import {
   type FaceBlurBox,
   type GraphicsQuality,
   type LaserGlareState,
+  type PlayerHitZone,
   type SniperScopeState,
   type TabletScreenPoint,
   type TabletScreenProjection,
@@ -593,7 +594,13 @@ export interface SoldierAssetProgressSnapshot {
 }
 
 export interface CombatCallbacks {
-  onPlayerHit?: (damage: number, fromX: number, fromZ: number) => void;
+  onPlayerHit?: (
+    damage: number,
+    fromX: number,
+    fromZ: number,
+    hitZone: PlayerHitZone,
+    weaponId: WeaponId
+  ) => void;
   onPlayerSuppression?: (amount: number) => void;
   onPlayerRecoil?: (
     pitchKick: number,
@@ -716,10 +723,10 @@ const PATROL_ENEMY_CRATERS: Array<[number, number]> = [
 ];
 
 const PATROL_ENEMY_REAR_EAST: Array<[number, number]> = [
-  [14.5, -18.0],
-  [9.5, -18.0],
-  [19.0, -18.0],
-  [21.0, -10.5],
+  [15.5, -18.0],
+  [19.5, -18.0],
+  [21.5, -10.5],
+  [19.0, -4.5],
 ];
 
 function findNodeByRegex(nodes: TransformNode[], pattern: RegExp): TransformNode | undefined {
@@ -8384,6 +8391,8 @@ export function createSoldierSystem(
   let tacticalDevice: TacticalDeviceMode = 'flashlight';
   let deviceSwapMidClickTimer = -1;
   let playerGunshotRevealTimer = 0;
+  let playerBleedDripTimer = 0;
+  let playerDeathBloodSpawned = false;
   let menuOpenState = false;
   let tabletRaiseBlend = 0;
   let weaponHideBlend = 0;
@@ -12871,21 +12880,52 @@ export function createSoldierSystem(
       }
 
       let hitPlayer = false;
+      let hitPlayerZone: PlayerHitZone = 'chest';
       let nearMissPlayer = false;
       if (!playerState.isDead) {
-        const pHeight = playerState.isCrouching ? 0.72 : 1.18;
-        const pCenter = new Vector3(playerState.x, playerState.y + pHeight, playerState.z);
-        const toPlayer = pCenter.subtract(segOrigin);
-        const proj = Vector3.Dot(toPlayer, curDir);
-        if (proj > 0.4 && proj < closestDist) {
-          const closestPt = segOrigin.add(curDir.scale(proj));
-          const perpDist = Vector3.Distance(closestPt, pCenter);
-          if (perpDist < 0.36) {
-            closestDist = proj;
-            hitPlayer = true;
-            hitNpc = null;
-          } else if (perpDist < 2.2) {
-            nearMissPlayer = true;
+        const rightX = Math.cos(playerState.yaw);
+        const rightZ = -Math.sin(playerState.yaw);
+        const leanLat = playerState.leanValue * 0.42;
+        const c = playerState.isCrouching;
+        const zones: Array<{ zone: PlayerHitZone; y: number; lat: number; r: number }> = [
+          { zone: 'head', y: c ? 0.96 : 1.56, lat: leanLat * 0.85, r: 0.21 },
+          { zone: 'chest', y: c ? 0.72 : 1.24, lat: leanLat * 0.45, r: 0.28 },
+          { zone: 'abdomen', y: c ? 0.50 : 0.94, lat: leanLat * 0.18, r: 0.26 },
+          { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 + 0.28, r: 0.17 },
+          { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 - 0.28, r: 0.17 },
+          { zone: 'leg', y: c ? 0.28 : 0.48, lat: 0.15, r: 0.21 },
+          { zone: 'leg', y: c ? 0.28 : 0.48, lat: -0.15, r: 0.21 },
+        ];
+
+        let bestZoneT: number | null = null;
+        for (let zi = 0; zi < zones.length; zi++) {
+          const zSpec = zones[zi];
+          const zCenter = new Vector3(
+            playerState.x + rightX * zSpec.lat,
+            playerState.y + zSpec.y,
+            playerState.z + rightZ * zSpec.lat
+          );
+          const tHit = rayIntersectSegmentSphere(segOrigin, curDir, zCenter, zSpec.r, closestDist);
+          if (tHit !== null && tHit > 0.4 && (bestZoneT === null || tHit < bestZoneT)) {
+            bestZoneT = tHit;
+            hitPlayerZone = zSpec.zone;
+          }
+        }
+
+        if (bestZoneT !== null) {
+          closestDist = bestZoneT;
+          hitPlayer = true;
+          hitNpc = null;
+        } else {
+          const pHeight = c ? 0.72 : 1.18;
+          const pCenter = new Vector3(playerState.x, playerState.y + pHeight, playerState.z);
+          const toPlayer = pCenter.subtract(segOrigin);
+          const proj = Vector3.Dot(toPlayer, curDir);
+          if (proj > 0.4 && proj < closestDist) {
+            const closestPt = segOrigin.add(curDir.scale(proj));
+            if (Vector3.Distance(closestPt, pCenter) < 2.2) {
+              nearMissPlayer = true;
+            }
           }
         }
       }
@@ -12896,8 +12936,68 @@ export function createSoldierSystem(
       }
 
       if (hitPlayer) {
-        const baseDmg = isAk ? 18 + Math.floor(Math.random() * 6) : 14 + Math.floor(Math.random() * 5);
-        callbacks?.onPlayerHit?.(Math.max(4, Math.round(baseDmg * dmgMul)), shooter.x, shooter.z);
+        const wId = shooter.weaponId;
+        let baseDmg: number;
+        if (wId === 'sniper') {
+          baseDmg =
+            hitPlayerZone === 'head'
+              ? 100
+              : hitPlayerZone === 'chest'
+                ? 92
+                : hitPlayerZone === 'abdomen'
+                  ? 74
+                  : hitPlayerZone === 'leg'
+                    ? 56
+                    : 52;
+        } else if (wId === 'ak') {
+          baseDmg =
+            hitPlayerZone === 'head'
+              ? 96
+              : hitPlayerZone === 'chest'
+                ? 56 + Math.floor(Math.random() * 8)
+                : hitPlayerZone === 'abdomen'
+                  ? 48 + Math.floor(Math.random() * 6)
+                  : hitPlayerZone === 'leg'
+                    ? 36 + Math.floor(Math.random() * 5)
+                    : 30 + Math.floor(Math.random() * 5);
+        } else {
+          baseDmg =
+            hitPlayerZone === 'head'
+              ? 84
+              : hitPlayerZone === 'chest'
+                ? 46 + Math.floor(Math.random() * 7)
+                : hitPlayerZone === 'abdomen'
+                  ? 38 + Math.floor(Math.random() * 6)
+                  : hitPlayerZone === 'leg'
+                    ? 26 + Math.floor(Math.random() * 5)
+                    : 22 + Math.floor(Math.random() * 4);
+        }
+        const finalDmg = Math.max(8, Math.round(baseDmg * dmgMul));
+        callbacks?.onPlayerHit?.(finalDmg, shooter.x, shooter.z, hitPlayerZone, wId);
+
+        // Very subtle ground blood droplets scaled by caliber and hit zone
+        const calDrop = wId === 'sniper' ? 0.088 : wId === 'ak' ? 0.064 : 0.048;
+        const zoneScale =
+          hitPlayerZone === 'head'
+            ? 1.12
+            : hitPlayerZone === 'chest'
+              ? 1.04
+              : hitPlayerZone === 'abdomen'
+                ? 0.96
+                : 0.78;
+        const dropRadius = Math.min(0.095, calDrop * zoneScale * (0.85 + Math.random() * 0.25));
+        spawnGroundBloodSmear(
+          playerState.x + (Math.random() - 0.5) * 0.26,
+          playerState.z + (Math.random() - 0.5) * 0.26,
+          dropRadius
+        );
+        if (calDrop * zoneScale >= 0.060) {
+          spawnGroundBloodSmear(
+            playerState.x + (Math.random() - 0.5) * 0.36,
+            playerState.z + (Math.random() - 0.5) * 0.36,
+            0.036 + Math.random() * 0.020
+          );
+        }
         return;
       }
 
@@ -13180,6 +13280,8 @@ export function createSoldierSystem(
       cameraAdjustNudgeFired = false;
       cameraAdjustSecondNudgeFired = false;
       playerGunshotRevealTimer = 0;
+      playerBleedDripTimer = 0;
+      playerDeathBloodSpawned = false;
       laserGlareIntensity = 0;
       clearVfx();
       if (loadState === 'ready') {
@@ -13875,6 +13977,27 @@ export function createSoldierSystem(
       recoilHeat *= Math.exp(-3.4 * clampedDt);
       playerGunshotRevealTimer = Math.max(0, playerGunshotRevealTimer - clampedDt);
 
+      // Subtle ongoing wound blood drips while player is bleeding, plus modest resting spot after fatal collapse
+      if (!playerState.isDead && playerState.bleedIntensity > 0.05) {
+        playerBleedDripTimer -= clampedDt;
+        if (playerBleedDripTimer <= 0) {
+          playerBleedDripTimer = 0.78 + (1 - playerState.bleedIntensity) * 0.65 + Math.random() * 0.35;
+          const dripR = 0.034 + playerState.bleedIntensity * 0.032;
+          spawnGroundBloodSmear(
+            playerState.x + (Math.random() - 0.5) * 0.26,
+            playerState.z + (Math.random() - 0.5) * 0.26,
+            dripR
+          );
+        }
+      } else if (playerState.isDead && playerState.deathElapsed >= 0.78 && !playerDeathBloodSpawned) {
+        playerDeathBloodSpawned = true;
+        spawnGroundBloodSmear(
+          playerState.x + (Math.random() - 0.5) * 0.14,
+          playerState.z + (Math.random() - 0.5) * 0.14,
+          0.19 + Math.random() * 0.04
+        );
+      }
+
       const hideLaser = () => {
         laserBeamMesh.isVisible = false;
         laserDotMesh.isVisible = false;
@@ -13941,7 +14064,10 @@ export function createSoldierSystem(
             cameraAdjustSecondNudgeFired = false;
             playerWeapon.setCameraAdjustProgress(null);
           }
-          weaponMount.position.set(0.25, -0.85, 0.1);
+          const dropT = Math.min(1, playerState.deathElapsed / 0.42);
+          const dropEase = 1 - Math.pow(1 - dropT, 2);
+          weaponMount.position.set(0.06 + dropEase * 0.22, -0.04 - dropEase * 0.86, 0.05 + dropEase * 0.08);
+          weaponMount.rotation.set(dropEase * 0.55, dropEase * -0.25, dropEase * 0.75);
         } else {
           const targetReloadLock = reloadTimer >= 0 ? 1 : 0;
           reloadPoseLock += (targetReloadLock - reloadPoseLock) * (1 - Math.exp(-16 * clampedDt));

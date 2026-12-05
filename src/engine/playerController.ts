@@ -10,8 +10,10 @@ import {
   type KeyBindingsConfig,
   type MovementStance,
   type OpticsConfig,
+  type PlayerHitZone,
   type TelemetryState,
   type VirtualInputState,
+  type WeaponId,
 } from '../types/bodycam';
 import type { ColliderBox, TrenchWorld } from './trenchWorld';
 
@@ -23,6 +25,9 @@ const CROUCH_CAM_OFFSET = 0.95;
 const SLIDE_CAM_OFFSET = 0.74;
 const GRAVITY = -21.5;
 const JUMP_IMPULSE = 7.8;
+const SAFE_SPAWN_X = -7.6;
+const SAFE_SPAWN_Z = -18.0;
+const SAFE_SPAWN_YAW = Math.PI * 0.5;
 
 export interface DynamicObstacle {
   x: number;
@@ -68,6 +73,8 @@ export interface PlayerBodyState {
   suppression: number;
   exertion: number;
   landingImpulse: number;
+  bleedIntensity: number;
+  deathElapsed: number;
 }
 
 export interface PlayerControllerHandle {
@@ -77,6 +84,8 @@ export interface PlayerControllerHandle {
     impactBlur: number;
     damageShader: number;
     suppressionShader: number;
+    deathBlurShader: number;
+    eyelidCloseShader: number;
   };
   getBodyState: () => PlayerBodyState;
   wantsFire: () => boolean;
@@ -84,7 +93,13 @@ export interface PlayerControllerHandle {
   consumeBufferedShotTap: () => void;
   isAiming: () => boolean;
   isDeadState: () => boolean;
-  applyIncomingHit: (damage: number, fromX: number, fromZ: number) => void;
+  applyIncomingHit: (
+    damage: number,
+    fromX: number,
+    fromZ: number,
+    hitZone?: PlayerHitZone,
+    weaponId?: WeaponId
+  ) => void;
   applySuppression: (amount: number) => void;
   addWeaponRecoil: (pitchKick: number, yawKick: number, rollKick?: number, climbFraction?: number) => void;
   triggerCameraHandAdjust: () => void;
@@ -116,8 +131,12 @@ export function createPlayerController(
   initialOptics: OpticsConfig,
   initialControls?: ControlSettings
 ): PlayerControllerHandle {
-  const spawnY = world.getGroundHeight(0, -6);
-  const camera = new UniversalCamera('bodycamRig', new Vector3(0, spawnY + STAND_CAM_OFFSET, -6), scene);
+  const spawnY = world.getGroundHeight(SAFE_SPAWN_X, SAFE_SPAWN_Z);
+  const camera = new UniversalCamera(
+    'bodycamRig',
+    new Vector3(SAFE_SPAWN_X, spawnY + STAND_CAM_OFFSET, SAFE_SPAWN_Z),
+    scene
+  );
   camera.minZ = 0.05;
   camera.maxZ = 2000;
   camera.fov = (initialOptics.fovDegrees * Math.PI) / 180;
@@ -134,8 +153,8 @@ export function createPlayerController(
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
     'tacFlashlight',
-    new Vector3(0.14, spawnY + STAND_CAM_OFFSET - 0.12, -6),
-    new Vector3(0, 0, 1),
+    new Vector3(SAFE_SPAWN_X + 0.14, spawnY + STAND_CAM_OFFSET - 0.12, SAFE_SPAWN_Z),
+    new Vector3(Math.sin(SAFE_SPAWN_YAW), 0, Math.cos(SAFE_SPAWN_YAW)),
     0.84,
     6.5,
     scene
@@ -147,8 +166,8 @@ export function createPlayerController(
   flashlight.renderPriority = 85;
   scene.sortLightsByPriority();
 
-  // Physical state (feet position inside main frontline trench)
-  const pos = new Vector3(0, spawnY, -6);
+  // Physical state (feet position inside safe covered Rear Support Dugout Bunker)
+  const pos = new Vector3(SAFE_SPAWN_X, spawnY, SAFE_SPAWN_Z);
   const vel = new Vector3(0, 0, 0);
   let grounded = true;
   let coyoteTimer = 0;
@@ -177,6 +196,18 @@ export function createPlayerController(
   let timeSinceHit = 10;
   let heartbeatTimer = 0;
   let deathFallRoll = 0;
+  let deathElapsed = 0;
+  let deathFallSide = 1;
+  let deathFallStyle = 0;
+  let deathImpactPlayed = false;
+  let deathHeartbeatStage = 0;
+  let deathStartCamY = STAND_CAM_OFFSET;
+  let deathTargetPitch = -0.40;
+  let deathTargetRoll = 1.24;
+  let deathTargetYawOffset = 0.34;
+  let playerBleedTimer = 0;
+  let playerBleedDuration = 0;
+  let playerBleedSeverity = 0;
   let recoilPitch = 0;
   let recoilYaw = 0;
   let recoilRoll = 0;
@@ -207,9 +238,9 @@ export function createPlayerController(
   const MAX_FREE_PITCH_DOWN = 0.13; // ~7.4 deg downward free weapon sweep
   const MAX_PITCH = (84 * Math.PI) / 180;
 
-  let targetYaw = 0;
+  let targetYaw = SAFE_SPAWN_YAW;
   let targetPitch = 0.02;
-  let smoothYaw = 0;
+  let smoothYaw = SAFE_SPAWN_YAW;
   let smoothYawVel = 0;
   let smoothPitch = 0.02;
   let smoothPitchVel = 0;
@@ -219,7 +250,7 @@ export function createPlayerController(
   let smoothFreeYawVel = 0;
   let smoothFreePitch = 0;
   let smoothFreePitchVel = 0;
-  let prevSmoothYaw = 0;
+  let prevSmoothYaw = SAFE_SPAWN_YAW;
   let prevSmoothPitch = 0.02;
   let latestYawRate = 0;
   let latestPitchRate = 0;
@@ -708,28 +739,53 @@ export function createPlayerController(
     isDeadState() {
       return isDead;
     },
-    applyIncomingHit(damage: number, fromX: number, fromZ: number) {
+    applyIncomingHit(
+      damage: number,
+      fromX: number,
+      fromZ: number,
+      hitZone: PlayerHitZone = 'chest',
+      weaponId: WeaponId = 'ak'
+    ) {
       if (isDead) return;
       playerHp = Math.max(0, playerHp - damage);
       timeSinceHit = 0;
-      damageFlash = Math.min(1, damageFlash + 0.65);
-      suppression = Math.min(1, suppression + 0.55);
-      impactBlur = Math.min(1, impactBlur + 0.65);
+
+      const calSev = weaponId === 'sniper' ? 1.0 : weaponId === 'ak' ? 0.68 : 0.44;
+      const zoneSev =
+        hitZone === 'head'
+          ? 1.0
+          : hitZone === 'chest'
+            ? 0.84
+            : hitZone === 'abdomen'
+              ? 0.76
+              : hitZone === 'leg'
+                ? 0.56
+                : 0.46;
+      const woundSeverity = Math.min(1, calSev * 0.52 + zoneSev * 0.48);
+
+      damageFlash = Math.min(1, damageFlash + 0.48 + woundSeverity * 0.34);
+      suppression = Math.min(1, suppression + 0.42 + woundSeverity * 0.28);
+      impactBlur = Math.min(1, impactBlur + 0.45 + woundSeverity * 0.38);
+
+      playerBleedSeverity = Math.max(playerBleedSeverity, woundSeverity);
+      playerBleedDuration = Math.max(playerBleedDuration, 3.0 + woundSeverity * 5.8);
+      playerBleedTimer = playerBleedDuration;
 
       // Directional flinch punch toward threat + crooked bodycam jolt
       const dx = fromX - pos.x;
       const dz = fromZ - pos.z;
       const threatYaw = Math.atan2(dx, dz);
       const rel = threatYaw - smoothYaw;
-      recoilVelPitch -= 0.72;
-      recoilVelYaw += Math.sin(rel) * 0.45;
+      const flinchMul = 0.75 + zoneSev * 0.45;
+      recoilVelPitch -= 0.72 * flinchMul;
+      recoilVelYaw += Math.sin(rel) * 0.48 * flinchMul;
       const hitSkewSign = Math.sin(rel) >= 0 ? 1 : -1;
-      camSkewRoll = Math.max(-0.19, Math.min(0.19, camSkewRoll + hitSkewSign * 0.085));
-      camSkewPitch = Math.max(-0.085, Math.min(0.085, camSkewPitch - 0.042));
+      camSkewRoll = Math.max(-0.21, Math.min(0.21, camSkewRoll + hitSkewSign * 0.085 * flinchMul));
+      camSkewPitch = Math.max(-0.095, Math.min(0.095, camSkewPitch - 0.042 * flinchMul));
       adjustPending = true;
       adjustDelayTimer = 0.32;
       adjustPulseStage = 0;
-      exertion = Math.min(1, exertion + 0.36);
+      exertion = Math.min(1, exertion + 0.32 + woundSeverity * 0.22);
       audio.playPlayerHit();
       if (playerHp > 0) {
         audio.playBreath(true, Math.max(0.82, exertion), true);
@@ -739,6 +795,24 @@ export function createPlayerController(
 
       if (playerHp <= 0) {
         isDead = true;
+        deathElapsed = 0;
+        deathImpactPlayed = false;
+        deathHeartbeatStage = 0;
+        deathStartCamY = camMountY;
+        deathFallSide = Math.abs(Math.sin(rel)) > 0.18 ? (Math.sin(rel) >= 0 ? -1 : 1) : Math.random() > 0.5 ? 1 : -1;
+        deathFallStyle = Math.floor(Math.random() * 3);
+        deathTargetRoll = deathFallSide * (1.20 + Math.random() * 0.22);
+        deathTargetPitch =
+          deathFallStyle === 2 ? 0.32 + Math.random() * 0.14 : -0.36 - Math.random() * 0.22;
+        deathTargetYawOffset = deathFallSide * (0.30 + Math.random() * 0.38);
+
+        const shotDist = Math.max(0.25, Math.hypot(pos.x - fromX, pos.z - fromZ));
+        const kbSpeed =
+          (weaponId === 'sniper' ? 3.1 : weaponId === 'ak' ? 2.3 : 1.6) *
+          (hitZone === 'head' ? 1.15 : 1.0);
+        vel.x += ((pos.x - fromX) / shotDist) * kbSpeed;
+        vel.z += ((pos.z - fromZ) / shotDist) * kbSpeed;
+
         activeMouseButtons.clear();
         virtualFireHeld = false;
         virtualAimToggled = false;
@@ -754,10 +828,7 @@ export function createPlayerController(
         recoilRecoveryDelay = 0;
         adjustPending = false;
         adjustPulseStage = 0;
-        deathFallRoll = Math.random() > 0.5 ? 0.54 : -0.54;
-        if (document.pointerLockElement) {
-          document.exitPointerLock();
-        }
+        deathFallRoll = 0;
       }
     },
     applySuppression(amount: number) {
@@ -936,19 +1007,19 @@ export function createPlayerController(
       applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
     resetPosition() {
-      const y0 = world.getGroundHeight(0, -6);
-      pos.set(0, y0, -6);
+      const y0 = world.getGroundHeight(SAFE_SPAWN_X, SAFE_SPAWN_Z);
+      pos.set(SAFE_SPAWN_X, y0, SAFE_SPAWN_Z);
       vel.set(0, 0, 0);
       grounded = true;
       crouchToggled = false;
       slideTimer = 0;
-      targetYaw = 0;
+      targetYaw = SAFE_SPAWN_YAW;
       targetPitch = 0.02;
-      smoothYaw = 0;
+      smoothYaw = SAFE_SPAWN_YAW;
       smoothYawVel = 0;
       smoothPitch = 0.02;
       smoothPitchVel = 0;
-      prevSmoothYaw = 0;
+      prevSmoothYaw = SAFE_SPAWN_YAW;
       prevSmoothPitch = 0.02;
       latestYawRate = 0;
       latestPitchRate = 0;
@@ -964,6 +1035,7 @@ export function createPlayerController(
       smoothFreeYawVel = 0;
       smoothFreePitch = 0;
       smoothFreePitchVel = 0;
+      camMountY = STAND_CAM_OFFSET;
       camMountVel = 0;
       prevVelX = 0;
       prevVelZ = 0;
@@ -992,6 +1064,18 @@ export function createPlayerController(
       breathInhale = true;
       breathTimer = 0.8;
       deathFallRoll = 0;
+      deathElapsed = 0;
+      deathFallSide = 1;
+      deathFallStyle = 0;
+      deathImpactPlayed = false;
+      deathHeartbeatStage = 0;
+      deathStartCamY = STAND_CAM_OFFSET;
+      deathTargetPitch = -0.40;
+      deathTargetRoll = 1.24;
+      deathTargetYawOffset = 0.34;
+      playerBleedTimer = 0;
+      playerBleedDuration = 0;
+      playerBleedSeverity = 0;
       recoilPitch = 0;
       recoilYaw = 0;
       recoilRoll = 0;
@@ -1041,8 +1125,38 @@ export function createPlayerController(
       timeSinceHit += clampedDt;
       damageFlash = Math.max(0, damageFlash - clampedDt * 0.85);
       suppression = Math.max(0, suppression - clampedDt * 0.36);
-      if (!isDead && timeSinceHit > 5.0 && playerHp < 100) {
+
+      if (!isDead && playerBleedTimer > 0) {
+        playerBleedTimer = Math.max(0, playerBleedTimer - clampedDt);
+        if (playerHp > 12) {
+          const bleedDrain = (0.45 + playerBleedSeverity * 0.90) * clampedDt;
+          playerHp = Math.max(12, playerHp - bleedDrain);
+        }
+        if (playerBleedTimer <= 0) {
+          playerBleedSeverity = 0;
+          playerBleedDuration = 0;
+        }
+      }
+
+      if (!isDead && playerBleedTimer <= 0 && timeSinceHit > 5.0 && playerHp < 100) {
         playerHp = Math.min(100, playerHp + 2.2 * clampedDt);
+      }
+
+      if (isDead) {
+        deathElapsed += clampedDt;
+        if (deathElapsed >= 1.15 && deathHeartbeatStage === 0) {
+          deathHeartbeatStage = 1;
+          audio.playHeartbeat(0.76);
+        } else if (deathElapsed >= 2.45 && deathHeartbeatStage === 1) {
+          deathHeartbeatStage = 2;
+          audio.playHeartbeat(0.46);
+        } else if (deathElapsed >= 3.85 && deathHeartbeatStage === 2) {
+          deathHeartbeatStage = 3;
+          audio.playHeartbeat(0.22);
+        }
+        if (deathElapsed >= 5.25 && document.pointerLockElement) {
+          document.exitPointerLock();
+        }
       }
 
       // Heartbeat audio when wounded or pinned under heavy fire
@@ -1424,15 +1538,43 @@ export function createPlayerController(
       smoothLeanOffset += (safeLeanOffset - smoothLeanOffset) * leanFollowAlpha;
       smoothLeanForwardPeek += (safeForwardPeek - smoothLeanForwardPeek) * leanFollowAlpha;
 
+      let deadMountTarget = deathStartCamY;
+      let deadFallGravCurve = 0;
+      if (isDead) {
+        const fallP = Math.min(1, deathElapsed / 0.84);
+        deadFallGravCurve =
+          fallP < 0.76
+            ? Math.pow(fallP / 0.76, 1.85) * 0.90
+            : 0.90 + (1 - Math.pow(1 - (fallP - 0.76) / 0.24, 2.0)) * 0.10;
+        if (deathFallStyle === 2) {
+          const kneePhase = Math.min(1, fallP / 0.38);
+          const topplePhase = Math.max(0, (fallP - 0.38) / 0.62);
+          const kneeY = deathStartCamY * 0.56;
+          deadMountTarget =
+            fallP < 0.38
+              ? deathStartCamY + (kneeY - deathStartCamY) * Math.pow(kneePhase, 1.4)
+              : kneeY + (0.18 - kneeY) * Math.pow(topplePhase, 1.75);
+        } else {
+          deadMountTarget = deathStartCamY + (0.18 - deathStartCamY) * deadFallGravCurve;
+        }
+        if (fallP >= 0.84 && !deathImpactPlayed) {
+          deathImpactPlayed = true;
+          audio.playLanding(4.4);
+          camMountVel -= 1.05;
+          landingDipVel -= 1.15;
+          impactBlur = Math.min(1, impactBlur + 0.65);
+        }
+      }
+
       const targetMountY = isDead
-        ? 0.24
+        ? deadMountTarget
         : slideTimer > 0
           ? SLIDE_CAM_OFFSET
           : isCrouching
             ? CROUCH_CAM_OFFSET
             : STAND_CAM_OFFSET;
-      const mountK = isDead ? 36 : 118;
-      const mountDamp = isDead ? 11.5 : 17.6;
+      const mountK = isDead ? 96 : 118;
+      const mountDamp = isDead ? 14.5 : 17.6;
       const mountDenom = 1 + subDt * mountDamp + subDt * subDt * mountK;
 
       // Body momentum lean from acceleration, braking & lateral weight transfer
@@ -1446,7 +1588,7 @@ export function createPlayerController(
       const momRollDenom = 1 + subDt * 11.8 + subDt * subDt * 68;
       for (let s = 0; s < springSteps; s++) {
         camMountVel = (camMountVel + subDt * mountK * (targetMountY - camMountY)) / mountDenom;
-        camMountY = Math.max(0.18, Math.min(1.72, camMountY + subDt * camMountVel));
+        camMountY = Math.max(0.16, Math.min(1.72, camMountY + subDt * camMountVel));
         bodyMomentumPitchVel =
           (bodyMomentumPitchVel + subDt * 64 * (targetMomPitch - bodyMomentumPitch)) / momPitchDenom;
         bodyMomentumPitch += subDt * bodyMomentumPitchVel;
@@ -1770,7 +1912,20 @@ export function createPlayerController(
       const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (combatStats.isReloading ? 0.25 : 1);
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
       const sprintPitchTilt = stance === 'SPRINT' ? 0.024 : 0;
-      const deadPitchTilt = isDead ? -0.22 : 0;
+
+      let deadPitchTilt = 0;
+      let deadYawOffset = 0;
+      if (isDead) {
+        const fallP = Math.min(1, deathElapsed / 0.84);
+        const rollCurve = Math.pow(fallP, 1.48);
+        const pitchCurve = deadFallGravCurve;
+        const settleJolt = fallP > 0.78 ? Math.sin(((fallP - 0.78) / 0.22) * Math.PI) * 0.055 : 0;
+        deathFallRoll = deathTargetRoll * rollCurve + deathFallSide * settleJolt;
+        deadPitchTilt = deathTargetPitch * pitchCurve - settleJolt * 0.65;
+        deadYawOffset = deathTargetYawOffset * rollCurve;
+      } else {
+        deathFallRoll = 0;
+      }
 
       const shotJitterPitch = !isDead ? Math.sin(elapsedSec * 58.0) * 0.0072 * shotShakeAmp : 0;
       const shotJitterYaw = !isDead ? Math.cos(elapsedSec * 49.0 + 1.3) * 0.0062 * shotShakeAmp : 0;
@@ -1801,7 +1956,13 @@ export function createPlayerController(
           sprintPitchTilt +
           deadPitchTilt -
           totalHarnessDip * 0.28,
-        smoothYaw + recoilYaw + camSkewYaw + shotJitterYaw + walkBobYaw + harnessSwayYaw,
+        smoothYaw +
+          deadYawOffset +
+          recoilYaw +
+          camSkewYaw +
+          shotJitterYaw +
+          walkBobYaw +
+          harnessSwayYaw,
         bobRoll +
           stepJoltRoll +
           harnessSwayRoll +
@@ -1867,13 +2028,46 @@ export function createPlayerController(
       const headingDeg = (((smoothYaw * 180) / Math.PI) % 360 + 360) % 360;
       const sprintImpact = stance === 'SPRINT' ? 0.22 : stance === 'SLIDE' ? 0.45 : 0;
       const woundDamageShader = isDead
-        ? 0.95
+        ? Math.max(0.35, 0.92 - Math.min(0.55, deathElapsed * 0.12))
         : Math.min(1, Math.max(damageFlash, Math.max(0, (70 - playerHp) / 70) * 0.72));
+
+      let deathBlurShader = 0;
+      let eyelidCloseShader = 0;
+      if (isDead) {
+        if (deathElapsed <= 0.85) {
+          deathBlurShader = (deathElapsed / 0.85) * 0.34;
+        } else {
+          deathBlurShader = Math.min(
+            1,
+            0.34 + 0.66 * Math.pow(Math.min(1, (deathElapsed - 0.85) / 3.80), 0.85)
+          );
+        }
+
+        const easeCos = (u: number) => 0.5 - 0.5 * Math.cos(Math.max(0, Math.min(1, u)) * Math.PI);
+        if (deathElapsed <= 0.90) {
+          eyelidCloseShader = easeCos(deathElapsed / 0.90) * 0.16;
+        } else if (deathElapsed <= 1.60) {
+          eyelidCloseShader = 0.16 + easeCos((deathElapsed - 0.90) / 0.70) * 0.66;
+        } else if (deathElapsed <= 2.30) {
+          eyelidCloseShader = 0.82 - easeCos((deathElapsed - 1.60) / 0.70) * 0.52;
+        } else if (deathElapsed <= 3.05) {
+          eyelidCloseShader = 0.30 + easeCos((deathElapsed - 2.30) / 0.75) * 0.65;
+        } else if (deathElapsed <= 3.80) {
+          eyelidCloseShader = 0.95 - easeCos((deathElapsed - 3.05) / 0.75) * 0.39;
+        } else if (deathElapsed <= 5.20) {
+          eyelidCloseShader = 0.56 + easeCos((deathElapsed - 3.80) / 1.40) * 0.44;
+        } else {
+          eyelidCloseShader = 1.0;
+        }
+      }
+      const deathDisconnected = isDead && deathElapsed >= 5.32;
 
       return {
         impactBlur: Math.max(impactBlur, sprintImpact),
         damageShader: woundDamageShader,
         suppressionShader: suppression,
+        deathBlurShader,
+        eyelidCloseShader,
         telemetry: {
           fps: Math.round(scene.getEngine().getFps()),
           drawCalls: 0,
@@ -1893,6 +2087,7 @@ export function createPlayerController(
           isAiming: aimingNow,
           playerHp: Math.round(playerHp),
           isDead,
+          deathDisconnected,
           friendlyFireTimer: combatStats.friendlyFireTimer,
           enemiesRemaining: combatStats.enemiesRemaining,
           alliesRemaining: combatStats.alliesRemaining,
@@ -1900,6 +2095,10 @@ export function createPlayerController(
       };
     },
     getBodyState(): PlayerBodyState {
+      const bleedIntensity =
+        !isDead && playerBleedTimer > 0
+          ? Math.min(1, playerBleedSeverity * Math.min(1, playerBleedTimer / 1.5))
+          : 0;
       return {
         x: pos.x,
         y: pos.y,
@@ -1927,6 +2126,8 @@ export function createPlayerController(
         suppression,
         exertion,
         landingImpulse: landingDipVel,
+        bleedIntensity,
+        deathElapsed,
       };
     },
     dispose() {

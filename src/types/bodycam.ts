@@ -163,6 +163,8 @@ export interface FaceBlurBox {
   strength?: number; // 0.0 to 1.0 distance-attenuated censor strength
 }
 
+export type PlayerHitZone = 'head' | 'chest' | 'abdomen' | 'arm' | 'leg';
+
 export interface TelemetryState {
   fps: number;
   drawCalls: number;
@@ -182,6 +184,7 @@ export interface TelemetryState {
   isAiming: boolean;
   playerHp: number; // 0 to 100
   isDead: boolean;
+  deathDisconnected: boolean;
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;

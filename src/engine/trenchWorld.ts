@@ -2571,6 +2571,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       true
     );
   });
+  // 7b. Protective Sandbag Traverse Chicane in Rear Support Trench (seals East-West LOS into starting Dugout Bunker while leaving a 1.20m walkable S-bend)
+  const rearChicaneY = minGroundInRadius(3.3, -18.0, 1.5);
+  addSolidBox('rearTraverseChicaneA', 0.65, 1.85, 1.35, 2.2, rearChicaneY + 0.80, -18.55, sandbagMat, true, sandbagParts);
+  addSolidBox('rearTraverseChicaneB', 0.65, 1.85, 1.35, 4.4, rearChicaneY + 0.80, -17.45, sandbagMat, true, sandbagParts);
+
   if (sandbagParts.length > 0) {
     const sandbagsMerged = Mesh.MergeMeshes(sandbagParts, true, true, undefined, false, false)!;
     sandbagsMerged.name = 'sandbagsMerged';

@@ -316,7 +316,8 @@ export function BodycamViewport({
       opticsRef.current.selectedWeapon,
       (state) => onSoldierLoadStateRef.current(state),
       {
-        onPlayerHit: (damage, fromX, fromZ) => controller.applyIncomingHit(damage, fromX, fromZ),
+        onPlayerHit: (damage, fromX, fromZ, hitZone, weaponId) =>
+          controller.applyIncomingHit(damage, fromX, fromZ, hitZone, weaponId),
         onPlayerSuppression: (amount) => controller.applySuppression(amount),
         onPlayerRecoil: (pitchKick, yawKick, rollKick, climbFraction) =>
           controller.addWeaponRecoil(pitchKick, yawKick, rollKick, climbFraction),
@@ -430,11 +431,14 @@ export function BodycamViewport({
       controller.setDynamicObstacles(soldiers.getDynamicObstacles());
       controller.setCombatStats(soldiers.getCombatTelemetry());
 
-      const { telemetry, impactBlur, damageShader, suppressionShader } = controller.update(
-        dt,
-        elapsedSec,
-        currentOptics
-      );
+      const {
+        telemetry,
+        impactBlur,
+        damageShader,
+        suppressionShader,
+        deathBlurShader,
+        eyelidCloseShader,
+      } = controller.update(dt, elapsedSec, currentOptics);
 
       world.update(elapsedSec, dt);
 
@@ -479,7 +483,9 @@ export function BodycamViewport({
         suppressionShader,
         menuBlurAmount,
         tabletBounds,
-        laserGlare
+        laserGlare,
+        deathBlurShader,
+        eyelidCloseShader
       );
 
       if (isTabletProjVisible || wasTabletProjVisible) {
