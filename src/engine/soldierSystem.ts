@@ -502,7 +502,9 @@ interface NpcSoldier {
   coverTimer: number;
   alertTimer: number;
   lastThreatX: number;
+  lastThreatY: number;
   lastThreatZ: number;
+  knowsPlayerPos: boolean;
   wounds: BulletWound[];
   goreStumps: Mesh[];
   bloodPool: BloodPoolDecal | null;
@@ -871,6 +873,8 @@ const _aiEye = new Vector3();
 const _aiDelta = new Vector3();
 const _aiTgt = new Vector3();
 const _aiBestThreat = new Vector3();
+const _aiSuppressTarget = new Vector3();
+const _aiClearanceDir = new Vector3();
 const _npcStepOrigin = new Vector3();
 const _npcStepDir = new Vector3();
 
@@ -11545,7 +11549,9 @@ export function createSoldierSystem(
         coverTimer: 1.4 + idx * 0.5,
         alertTimer: 0,
         lastThreatX: sx,
+        lastThreatY: sy + 1.35,
         lastThreatZ: sz,
+        knowsPlayerPos: false,
         wounds: [],
         goreStumps: [],
         bloodPool: null,
@@ -12080,9 +12086,13 @@ export function createSoldierSystem(
       npc.deathDir = Math.abs(bLocalRight) > 0.18 ? (bLocalRight > 0 ? 1 : -1) : isLeftSide ? -1 : 1;
     }
     npc.flinchTimer = 0.34;
-    npc.alertTimer = 8.0;
+    npc.alertTimer = Math.max(npc.alertTimer, 9.5);
     npc.lastThreatX = attackerX;
+    npc.lastThreatY = world.getGroundHeight(attackerX, attackerZ) + 1.32;
     npc.lastThreatZ = attackerZ;
+    if (isPlayerShot) {
+      npc.knowsPlayerPos = true;
+    }
 
     if (hitZone === 'head') {
       if (npc.hasHelmet) {
@@ -12441,9 +12451,11 @@ export function createSoldierSystem(
     for (const npc of npcSoldiers) {
       if (npc.status !== 'active') continue;
       if (Math.hypot(npc.x - playerState.x, npc.z - playerState.z) < (isSniper ? 52 : 38)) {
-        npc.alertTimer = 6.5;
+        npc.alertTimer = Math.max(npc.alertTimer, 8.5);
         npc.lastThreatX = playerState.x;
+        npc.lastThreatY = playerState.y + (playerState.isCrouching ? 0.90 : 1.46);
         npc.lastThreatZ = playerState.z;
+        npc.knowsPlayerPos = true;
       }
     }
 
@@ -12790,7 +12802,8 @@ export function createSoldierSystem(
   const fireNpcBullet = (
     shooter: NpcSoldier,
     targetPos: Vector3,
-    playerState: PlayerBodyState
+    playerState: PlayerBodyState,
+    aimMode: 'normal' | 'scare_los' | 'suppress_memory' = 'normal'
   ) => {
     const isAk = shooter.weaponId === 'ak';
     shooter.recoilKick = 1.0;
@@ -12835,12 +12848,51 @@ export function createSoldierSystem(
       );
     }
 
-    const rawDir = targetPos.subtract(muzzlePos);
+    let adjustedTarget = targetPos;
+    const nightAimPenalty = nightModeActive && !playerState.flashlightOn ? 1.48 : nightModeActive ? 1.18 : 1.0;
+    let spread = (isAk ? 0.058 : 0.068) * nightAimPenalty;
+
+    if (aimMode === 'scare_los') {
+      // ~72% of direct-sight shots intentionally graze near the player's head/cover to scare & suppress
+      if (Math.random() < 0.72) {
+        const toTgtX = targetPos.x - muzzlePos.x;
+        const toTgtZ = targetPos.z - muzzlePos.z;
+        const flatLen = Math.max(0.2, Math.hypot(toTgtX, toTgtZ));
+        const perpX = toTgtZ / flatLen;
+        const perpZ = -toTgtX / flatLen;
+        const sideSign = Math.random() < 0.5 ? -1 : 1;
+        const sideOffset = sideSign * (0.44 + Math.random() * 0.78);
+        const upOffset = 0.08 + Math.random() * 0.46;
+        adjustedTarget = new Vector3(
+          targetPos.x + perpX * sideOffset,
+          targetPos.y + upOffset,
+          targetPos.z + perpZ * sideOffset
+        );
+        spread *= 0.55;
+      } else {
+        spread *= 1.12;
+      }
+    } else if (aimMode === 'suppress_memory') {
+      // Suppressing the remembered position (never tracks live player movement after cover break)
+      const toTgtX = targetPos.x - muzzlePos.x;
+      const toTgtZ = targetPos.z - muzzlePos.z;
+      const flatLen = Math.max(0.2, Math.hypot(toTgtX, toTgtZ));
+      const perpX = toTgtZ / flatLen;
+      const perpZ = -toTgtX / flatLen;
+      const sideOffset = (Math.random() < 0.5 ? -1 : 1) * (0.28 + Math.random() * 0.85);
+      const upOffset = 0.14 + Math.random() * 0.44;
+      adjustedTarget = new Vector3(
+        targetPos.x + perpX * sideOffset,
+        targetPos.y + upOffset,
+        targetPos.z + perpZ * sideOffset
+      );
+      spread *= 0.72;
+    }
+
+    const rawDir = adjustedTarget.subtract(muzzlePos);
     const distToTarget = Math.max(0.5, rawDir.length());
     const dirNorm = rawDir.scale(1 / distToTarget);
 
-    const nightAimPenalty = nightModeActive && !playerState.flashlightOn ? 1.48 : nightModeActive ? 1.18 : 1.0;
-    const spread = (isAk ? 0.058 : 0.068) * nightAimPenalty;
     let curDir = new Vector3(
       dirNorm.x + (Math.random() - 0.5) * 2 * spread,
       dirNorm.y + (Math.random() - 0.5) * 1.4 * spread,
@@ -15492,6 +15544,16 @@ export function createSoldierSystem(
         npc.recoilKick = Math.max(0, npc.recoilKick - clampedDt * 8.5);
         npc.fireCooldown = Math.max(0, npc.fireCooldown - clampedDt);
         npc.alertTimer = Math.max(0, npc.alertTimer - clampedDt);
+        if (npc.alertTimer <= 0 || playerState.isDead) {
+          if (playerState.isDead) {
+            npc.alertTimer = 0;
+            npc.cachedThreatNpcIdx = -2;
+          }
+          npc.knowsPlayerPos = false;
+          if (npc.cachedThreatNpcIdx < 0) {
+            npc.burstRemaining = 0;
+          }
+        }
 
         // Active bleeding drips from bullet-hole wounds
         for (const w of npc.wounds) {
@@ -15809,6 +15871,12 @@ export function createSoldierSystem(
                 _aiBestThreat.copyFrom(_aiTgt);
                 threatPos = _aiBestThreat;
                 npc.cachedThreatNpcIdx = -1;
+                // First sight / continuous sight locks the bot onto this observed position
+                npc.lastThreatX = playerState.x;
+                npc.lastThreatY = playerState.y + (playerState.isCrouching ? 0.90 : 1.46);
+                npc.lastThreatZ = playerState.z;
+                npc.knowsPlayerPos = true;
+                npc.alertTimer = Math.max(npc.alertTimer, 11.5 + Math.random() * 3.5);
               }
             }
           } else if (npc.cachedThreatNpcIdx === -1 && !playerState.isDead) {
@@ -15870,28 +15938,70 @@ export function createSoldierSystem(
               npc.severedParts.rightArm === 'none'
             ) {
               if (npc.burstRemaining <= 0) {
-                npc.burstRemaining = npc.weaponId === 'ak' ? 2 + Math.floor(Math.random() * 3) : 2;
+                npc.burstRemaining =
+                  npc.weaponId === 'ak' ? 2 + Math.floor(Math.random() * 4) : 2 + Math.floor(Math.random() * 2);
               }
-              fireNpcBullet(npc, threatPos, playerState);
+              fireNpcBullet(npc, threatPos, playerState, npc.cachedThreatNpcIdx === -1 ? 'scare_los' : 'normal');
               npc.burstRemaining -= 1;
               npc.fireCooldown =
                 npc.burstRemaining > 0
                   ? npc.weaponId === 'ak'
-                    ? 0.14
-                    : 0.24
-                  : 0.95 + Math.random() * 0.9;
+                    ? 0.12 + Math.random() * 0.05
+                    : 0.21 + Math.random() * 0.07
+                  : 1.05 + Math.random() * 1.35;
             }
           } else if (npc.alertTimer > 0) {
-            npc.crouching = true;
-            npc.aimPitch *= 1 - Math.exp(-5 * clampedDt);
+            npc.coverTimer -= clampedDt;
+            if (npc.coverTimer <= 0) {
+              npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
+              npc.coverTimer = npc.crouching ? 1.2 + Math.random() * 1.1 : 1.4 + Math.random() * 1.2;
+            }
             const dx = npc.lastThreatX - npc.x;
             const dz = npc.lastThreatZ - npc.z;
-            if (Math.hypot(dx, dz) > 0.5) {
+            const flatDist = Math.hypot(dx, dz);
+            let yawDiff = 0;
+            if (flatDist > 0.5) {
               const targetYaw = Math.atan2(dx, dz);
-              let diff = targetYaw - npc.yaw;
-              while (diff > Math.PI) diff -= Math.PI * 2;
-              while (diff < -Math.PI) diff += Math.PI * 2;
-              npc.yaw += diff * (1 - Math.exp(-5 * clampedDt));
+              yawDiff = targetYaw - npc.yaw;
+              while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+              while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+              npc.yaw += yawDiff * (1 - Math.exp(-6.5 * clampedDt));
+            }
+            if (npc.knowsPlayerPos && !playerState.isDead && flatDist > 2.0 && flatDist < 50) {
+              _aiSuppressTarget.set(npc.lastThreatX, npc.lastThreatY, npc.lastThreatZ);
+              const dy = _aiSuppressTarget.y - npcEye.y;
+              const targetPitch = Math.max(-0.45, Math.min(0.45, -Math.atan2(dy, Math.max(0.2, flatDist))));
+              npc.aimPitch += (targetPitch - npc.aimPitch) * (1 - Math.exp(-7 * clampedDt));
+
+              if (
+                Math.abs(yawDiff) < 0.32 &&
+                npc.fireCooldown <= 0 &&
+                !npc.weaponDropState &&
+                npc.severedParts.leftArm === 'none' &&
+                npc.severedParts.rightArm === 'none'
+              ) {
+                _aiSuppressTarget.subtractToRef(npcEye, _aiClearanceDir);
+                const cLen = Math.max(0.01, _aiClearanceDir.length());
+                _aiClearanceDir.scaleInPlace(1 / cLen);
+                const nearBlock = world.raycast(npcEye, _aiClearanceDir, 1.8);
+                if (nearBlock === null || nearBlock > 1.8) {
+                  if (npc.burstRemaining <= 0) {
+                    npc.burstRemaining = npc.weaponId === 'ak' ? 2 + Math.floor(Math.random() * 3) : 2;
+                  }
+                  fireNpcBullet(npc, _aiSuppressTarget, playerState, 'suppress_memory');
+                  npc.burstRemaining -= 1;
+                  npc.fireCooldown =
+                    npc.burstRemaining > 0
+                      ? npc.weaponId === 'ak'
+                        ? 0.14 + Math.random() * 0.06
+                        : 0.24 + Math.random() * 0.08
+                      : 1.25 + Math.random() * 1.65;
+                } else {
+                  npc.fireCooldown = 0.45;
+                }
+              }
+            } else {
+              npc.aimPitch *= 1 - Math.exp(-5 * clampedDt);
             }
             headScan = Math.sin(elapsedSec * 2.2 + npc.phaseOffset) * 0.42;
           } else {
