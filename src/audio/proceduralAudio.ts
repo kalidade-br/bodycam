@@ -14,7 +14,7 @@ interface WeaponSampleSlot {
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
-  private samples: Record<'glock' | 'ak' | 'headshot', WeaponSampleSlot> = {
+  private samples: Record<'glock' | 'ak' | 'akReload' | 'headshot', WeaponSampleSlot> = {
     glock: {
       url: resolvePublicAssetUrl('/assets/audio/pistol_shot.mp3'),
       rawBytes: null,
@@ -28,6 +28,14 @@ export class ProceduralAudio {
       rawBytes: null,
       buffer: null,
       trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    akReload: {
+      url: resolvePublicAssetUrl('/assets/aistudio/AudioTranscriberAI_Sound_Effect_-_AK-47_Reload_a90c4d42.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 1.22,
       fetchStarted: false,
       decoding: false,
     },
@@ -54,6 +62,8 @@ export class ProceduralAudio {
   private windFilter: BiquadFilterNode | null = null;
   private windSource: AudioBufferSourceNode | null = null;
   private windLfo: OscillatorNode | null = null;
+  private akReloadSource: AudioBufferSourceNode | null = null;
+  private akReloadGain: GainNode | null = null;
 
   private enabled = true;
   private artilleryTimer: number | null = null;
@@ -67,6 +77,7 @@ export class ProceduralAudio {
     this.prefetchPromises = [
       this.prefetchSample('glock'),
       this.prefetchSample('ak'),
+      this.prefetchSample('akReload'),
       this.prefetchSample('headshot'),
     ];
   }
@@ -78,7 +89,7 @@ export class ProceduralAudio {
     return Promise.race([allSamples, timeout]);
   }
 
-  private prefetchSample(key: 'glock' | 'ak' | 'headshot'): Promise<void> {
+  private prefetchSample(key: 'glock' | 'ak' | 'akReload' | 'headshot'): Promise<void> {
     const slot = this.samples[key];
     if (slot.fetchStarted || typeof fetch !== 'function') return Promise.resolve();
     slot.fetchStarted = true;
@@ -94,7 +105,7 @@ export class ProceduralAudio {
       });
   }
 
-  private decodeSampleIfReady(key: 'glock' | 'ak' | 'headshot'): void {
+  private decodeSampleIfReady(key: 'glock' | 'ak' | 'akReload' | 'headshot'): void {
     const slot = this.samples[key];
     if (!this.ctx || !slot.rawBytes || slot.buffer || slot.decoding) return;
     slot.decoding = true;
@@ -105,6 +116,11 @@ export class ProceduralAudio {
         slot.buffer = decoded;
         if (key === 'headshot') {
           slot.trimStart = 0;
+          return;
+        }
+        if (key === 'akReload') {
+          // Measured active lead-in starts at 1.22s (0.25s before 1.47s mag-catch click)
+          slot.trimStart = decoded.duration > 4.8 ? 1.22 : 0;
           return;
         }
         const ch = decoded.getChannelData(0);
@@ -185,9 +201,11 @@ export class ProceduralAudio {
     }
     this.prefetchSample('glock');
     this.prefetchSample('ak');
+    this.prefetchSample('akReload');
     this.prefetchSample('headshot');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
+    this.decodeSampleIfReady('akReload');
     this.decodeSampleIfReady('headshot');
     this.startAmbientWind();
     this.scheduleDistantArtillery();
@@ -807,6 +825,74 @@ export class ProceduralAudio {
     bp.connect(gain);
     this.routeIntimate(gain);
     noise.start(now, Math.random() * 0.6, 0.18);
+  }
+
+  public stopAkReload(): void {
+    const src = this.akReloadSource;
+    const gain = this.akReloadGain;
+    this.akReloadSource = null;
+    this.akReloadGain = null;
+    if (gain && this.ctx) {
+      try {
+        const now = this.ctx.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(gain.gain.value, now);
+        gain.gain.linearRampToValueAtTime(0.0001, now + 0.025);
+      } catch {
+        // Ignore gain scheduling errors
+      }
+    }
+    if (src) {
+      try {
+        src.stop(this.ctx ? this.ctx.currentTime + 0.03 : 0);
+      } catch {
+        // Ignore already stopped
+      }
+    }
+  }
+
+  public playAkReload(): { played: boolean; durationSec: number } {
+    const AK_RELOAD_ACTIVE_SEC = 3.95;
+    this.stopAkReload();
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return { played: false, durationSec: AK_RELOAD_ACTIVE_SEC };
+    }
+    const slot = this.samples.akReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('akReload');
+      return { played: false, durationSec: AK_RELOAD_ACTIVE_SEC };
+    }
+    const now = this.ctx.currentTime;
+    const startOffset = Math.max(0, Math.min(slot.trimStart, slot.buffer.duration - 0.5));
+    const availableDur = Math.max(0.2, slot.buffer.duration - startOffset);
+    const playDur = Math.min(availableDur, AK_RELOAD_ACTIVE_SEC + 0.12);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.46, now + 0.008);
+    if (playDur > 0.25) {
+      gain.gain.setValueAtTime(0.46, now + playDur - 0.14);
+      gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+    }
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.16);
+
+    src.onended = () => {
+      if (this.akReloadSource === src) {
+        this.akReloadSource = null;
+        this.akReloadGain = null;
+      }
+    };
+
+    this.akReloadSource = src;
+    this.akReloadGain = gain;
+    src.start(now, startOffset, playDur);
+    return { played: true, durationSec: AK_RELOAD_ACTIVE_SEC };
   }
 
   public playReloadStage(
@@ -1733,6 +1819,7 @@ export class ProceduralAudio {
   }
 
   public dispose(): void {
+    this.stopAkReload();
     if (this.artilleryTimer !== null) {
       window.clearTimeout(this.artilleryTimer);
       this.artilleryTimer = null;
