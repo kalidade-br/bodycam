@@ -180,14 +180,14 @@ export function createPlayerController(
     'tacFlashlight',
     new Vector3(SAFE_SPAWN_X + 0.14, spawnY + STAND_CAM_OFFSET - 0.12, SAFE_SPAWN_Z),
     new Vector3(Math.sin(SAFE_SPAWN_YAW), 0, Math.cos(SAFE_SPAWN_YAW)),
-    0.84,
-    6.5,
+    1.38,
+    2.6,
     scene
   );
   flashlight.diffuse = new Color3(0.96, 0.98, 1.0);
   flashlight.specular = new Color3(0.94, 0.97, 1.0);
   flashlight.intensity = 0;
-  flashlight.range = 60;
+  flashlight.range = 72;
   flashlight.renderPriority = 85;
   scene.sortLightsByPriority();
 
@@ -2366,14 +2366,14 @@ export function createPlayerController(
       const trenchDepth = Math.max(0, Math.min(1, (-0.35 - pos.y) / 1.05));
       audio.setEnvironment(tunnelDark, trenchDepth);
       const darkBoost = isNight ? 1 : tunnelDark;
-      flashlight.angle = isNight ? 1.12 : 0.90 + 0.22 * darkBoost;
-      flashlight.exponent = isNight ? 3.8 : 6.4 - 2.6 * darkBoost;
-      flashlight.range = isNight ? 84 : 58 + 26 * darkBoost;
+      flashlight.angle = isNight ? 1.62 : 1.38 + 0.24 * darkBoost;
+      flashlight.exponent = isNight ? 2.1 : 2.9 - 0.8 * darkBoost;
+      flashlight.range = isNight ? 96 : 72 + 24 * darkBoost;
       flashlight.intensity =
         flashlightOn && !isDead && optics.tacticalDevice !== 'laser'
           ? isNight
-            ? 132
-            : 62 + 68 * darkBoost
+            ? 148
+            : 78 + 70 * darkBoost
           : 0;
       if (hasRigFlashPose) {
         flashlight.position.copyFrom(rigFlashPos);

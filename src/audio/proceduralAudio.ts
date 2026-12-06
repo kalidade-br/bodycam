@@ -70,7 +70,7 @@ export class ProceduralAudio {
   private noiseBuffer: AudioBuffer | null = null;
   private samples: Record<SampleSlotKey, WeaponSampleSlot> = {
     glock: {
-      url: resolvePublicAssetUrl('/assets/audio/pistol_shot.mp3'),
+      url: resolvePublicAssetUrl('/assets/audio/glock_shot.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -2233,12 +2233,12 @@ export class ProceduralAudio {
     const occlCutoffMul = occluded ? 0.34 : 1.0;
     const atten = (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) * occlGainMul;
 
-    // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo
+    // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo; Glock stays dry outdoors and adapts to tunnels/distance
     const wetSend = isPlayerShot
-      ? (isSniper ? 0.48 : isAk ? 0.36 : 0.30)
+      ? (isSniper ? 0.48 : isAk ? 0.36 : 0.14)
       : Math.min(
           0.98,
-          (isSniper ? 0.56 : isAk ? 0.42 : 0.36) +
+          (isSniper ? 0.56 : isAk ? 0.42 : 0.22) +
             Math.min(0.45, distanceM * 0.018) +
             (occluded ? 0.24 : 0)
         );
@@ -2246,16 +2246,16 @@ export class ProceduralAudio {
       ? 1.0
       : Math.max(0.32, 1.0 - Math.min(0.42, distanceM * 0.012)) * (occluded ? 0.68 : 1.0);
 
-    // Subtle chest-rig sub-pressure transient on own shots
-    if (isPlayerShot) {
+    // Subtle chest-rig sub-pressure transient on own rifle/sniper shots (Glock plays pure real sample)
+    if (isPlayerShot && (isSniper || isAk)) {
       const punch = this.ctx.createOscillator();
       const punchGain = this.ctx.createGain();
       punch.type = 'sine';
-      punch.frequency.setValueAtTime(isSniper ? 82 : isAk ? 96 : 112, now);
-      punch.frequency.exponentialRampToValueAtTime(isSniper ? 26 : 34, now + (isSniper ? 0.095 : isAk ? 0.055 : 0.042));
+      punch.frequency.setValueAtTime(isSniper ? 82 : 96, now);
+      punch.frequency.exponentialRampToValueAtTime(isSniper ? 26 : 34, now + (isSniper ? 0.095 : 0.055));
       punchGain.gain.setValueAtTime(0.001, now);
-      punchGain.gain.linearRampToValueAtTime(isSniper ? 0.22 : isAk ? 0.14 : 0.095, now + 0.002);
-      punchGain.gain.exponentialRampToValueAtTime(0.001, now + (isSniper ? 0.105 : isAk ? 0.062 : 0.048));
+      punchGain.gain.linearRampToValueAtTime(isSniper ? 0.22 : 0.14, now + 0.002);
+      punchGain.gain.exponentialRampToValueAtTime(0.001, now + (isSniper ? 0.105 : 0.062));
       punch.connect(punchGain);
       this.routeIntimate(punchGain);
       punch.start(now);
@@ -2346,8 +2346,8 @@ export class ProceduralAudio {
           ? 0.78
           : 0.74
         : isPlayerShot
-          ? 0.72
-          : 0.68;
+          ? 1.10
+          : 0.92;
       mainGain.gain.setValueAtTime(baseVol * atten, now);
 
       src.connect(airLp);

@@ -374,6 +374,7 @@ interface FirstPersonWeaponRig {
     leanAmount?: number,
     exertion?: number
   ) => void;
+  consumeGlockSlideSlam?: () => boolean;
   setDeviceMode: (mode: TacticalDeviceMode, animateSwap?: boolean) => void;
   getSwapMotion: () => number;
   setCameraAdjustProgress: (progress01: number | null) => void;
@@ -2082,6 +2083,7 @@ function buildTacticalFlashlightMesh(tag: string, scene: Scene, unitScale: numbe
   return {
     root,
     meshes,
+    allMeshes,
     bodyMat,
     bezelMat,
     lensMat,
@@ -2247,6 +2249,8 @@ function createFirstPersonWeaponRig(
     scopeNode: TransformNode | null;
     slideNode: TransformNode | null;
     slideCatchNode: TransformNode | null;
+    lidNode: TransformNode | null;
+    triggerNode: TransformNode | null;
     pistolRootNode: TransformNode | null;
     bulletMeshes: AbstractMesh[];
   } = {
@@ -2261,6 +2265,8 @@ function createFirstPersonWeaponRig(
     scopeNode: null,
     slideNode: null,
     slideCatchNode: null,
+    lidNode: null,
+    triggerNode: null,
     pistolRootNode: null,
     bulletMeshes: [],
   };
@@ -2327,6 +2333,8 @@ function createFirstPersonWeaponRig(
       else if (weaponId === 'glock' && node.name.endsWith('_BPpistol')) weaponRigNodes.pistolRootNode = node;
       else if (weaponId === 'glock' && node.name.endsWith('_slide')) weaponRigNodes.slideNode = node;
       else if (weaponId === 'glock' && node.name.endsWith('_slidecatch')) weaponRigNodes.slideCatchNode = node;
+      else if (weaponId === 'glock' && node.name.endsWith('_lid')) weaponRigNodes.lidNode = node;
+      else if (weaponId === 'glock' && node.name.endsWith('_trigger')) weaponRigNodes.triggerNode = node;
     }
     node.getChildren().forEach((c) => {
       if (c instanceof TransformNode || c instanceof AbstractMesh) walk(c);
@@ -2789,15 +2797,16 @@ function createFirstPersonWeaponRig(
   muzzleChain.push(root);
   muzzleChain.reverse();
 
-  // Attach physical tactical flashlight + forward emitter anchor:
+  // Attach physical tactical flashlight + laser module + forward emitter anchor:
   // - AK / Sniper: rail-mounted on the front-left of the barrel, emitting from the barrel tip forward
-  // - Glock: held in the player's left hand aiming straight forward
-  const flashMesh = buildTacticalFlashlightMesh(`fp_${weaponId}`, scene, 1.0);
-  let akRailClamp: Mesh | null = null;
+  // - Glock: rail-mounted underneath the front frame/barrel (underbarrel Picatinny rail), emitting forward
+  const flashUnitScale = isRifle ? 1.0 : 0.76;
+  const flashMesh = buildTacticalFlashlightMesh(`fp_${weaponId}`, scene, flashUnitScale);
+  let railClamp: Mesh | null = null;
   const flashAnchor = new TransformNode(`fpFlashAnchor_${weaponId}`, scene);
   const laserAnchor = new TransformNode(`fpLaserAnchor_${weaponId}`, scene);
   laserAnchor.parent = flashMesh.root;
-  laserAnchor.position.set(0, 0, 8.62);
+  laserAnchor.position.set(0, 0, 8.62 * flashUnitScale);
 
   if (isRifle) {
     const rifleParent = weaponRigNodes.barrel ?? root;
@@ -2805,31 +2814,31 @@ function createFirstPersonWeaponRig(
     if (weaponRigNodes.barrel) {
       if (isSniper) {
         flashMesh.root.position.set(2.55, 4.2, 46.0);
-        akRailClamp = MeshBuilder.CreateBox(
+        railClamp = MeshBuilder.CreateBox(
           'fpSniperFlashClamp',
           { width: 2.2, height: 1.4, depth: 3.2 },
           scene
         );
-        akRailClamp.material = flashMesh.bodyMat;
-        akRailClamp.isPickable = false;
-        akRailClamp.alwaysSelectAsActiveMesh = true;
-        akRailClamp.parent = rifleParent;
-        akRailClamp.position.set(1.35, 4.3, 46.0);
+        railClamp.material = flashMesh.bodyMat;
+        railClamp.isPickable = false;
+        railClamp.alwaysSelectAsActiveMesh = true;
+        railClamp.parent = rifleParent;
+        railClamp.position.set(1.35, 4.3, 46.0);
 
         flashAnchor.parent = rifleParent;
         flashAnchor.position.set(2.55, 4.2, 74.8);
       } else {
         flashMesh.root.position.set(2.85, 7.2, 54.0);
-        akRailClamp = MeshBuilder.CreateBox(
+        railClamp = MeshBuilder.CreateBox(
           'fpAkFlashClamp',
           { width: 2.3, height: 1.5, depth: 3.4 },
           scene
         );
-        akRailClamp.material = flashMesh.bodyMat;
-        akRailClamp.isPickable = false;
-        akRailClamp.alwaysSelectAsActiveMesh = true;
-        akRailClamp.parent = rifleParent;
-        akRailClamp.position.set(1.6, 7.3, 54.0);
+        railClamp.material = flashMesh.bodyMat;
+        railClamp.isPickable = false;
+        railClamp.alwaysSelectAsActiveMesh = true;
+        railClamp.parent = rifleParent;
+        railClamp.position.set(1.6, 7.3, 54.0);
 
         flashAnchor.parent = rifleParent;
         flashAnchor.position.set(2.85, 7.2, 76.6);
@@ -2840,21 +2849,28 @@ function createFirstPersonWeaponRig(
       flashAnchor.position.set(-0.025, 0.10, 0.66);
     }
   } else {
-    if (leftArmRig.wrist) {
-      flashMesh.root.parent = leftArmRig.wrist;
-      flashMesh.root.position.set(0.2, -0.4, -14.2);
-      const gripAxis = new Vector3(-0.88, 0.36, -0.31).normalize();
-      const gripUp = new Vector3(-0.35, 0.90, -0.25).normalize();
-      flashMesh.root.rotationQuaternion = Quaternion.FromLookDirectionLH(gripAxis, gripUp);
+    const glockParent = weaponRigNodes.pistolRootNode ?? root;
+    flashMesh.root.parent = glockParent;
+    if (weaponRigNodes.pistolRootNode) {
+      flashMesh.root.position.set(0, 2.75, 19.0);
+      railClamp = MeshBuilder.CreateBox(
+        'fpGlockFlashClamp',
+        { width: 1.9, height: 1.4, depth: 4.6 },
+        scene
+      );
+      railClamp.material = flashMesh.bodyMat;
+      railClamp.isPickable = false;
+      railClamp.alwaysSelectAsActiveMesh = true;
+      railClamp.parent = glockParent;
+      railClamp.position.set(0, 3.55, 17.5);
+
+      flashAnchor.parent = glockParent;
+      flashAnchor.position.set(0, 2.75, 19.0 + 8.2 * flashUnitScale);
     } else {
-      flashMesh.root.parent = root;
-      flashMesh.root.position.set(-0.11, 0.04, 0.16);
+      flashMesh.root.position.set(0, 0.112, 0.34);
+      flashAnchor.parent = root;
+      flashAnchor.position.set(0, 0.112, 0.34 + 0.062);
     }
-    flashAnchor.parent = flashMesh.root;
-    flashAnchor.position.set(0, 0, 8.2);
-    flashMesh.meshes.forEach((m) => {
-      m.isVisible = false;
-    });
   }
 
   const flashChain: BabylonNode[] = [];
@@ -2925,16 +2941,10 @@ function createFirstPersonWeaponRig(
     lElbowNode.markAsDirty();
   };
 
-  // Glock left-hand tactical flashlight pose (2-bone IK + wrist orientation + finger wrap)
-  const canPoseGlockLeftHand =
-    weaponId === 'glock' &&
-    lArmNode !== null &&
-    lElbowNode !== null &&
-    lWristNode !== null &&
-    lElbowNode.parent === lArmNode &&
-    lWristNode.parent === lElbowNode;
-  const glockUpperLen = canPoseGlockLeftHand ? lElbowNode.position.length() : 31.832;
-  const glockLowerLen = canPoseGlockLeftHand ? lWristNode.position.length() : 32.108;
+  // Glock tactical module is rail-mounted under the barrel, so keep the left hand in its natural two-handed grip
+  const canPoseGlockLeftHand = false;
+  const glockUpperLen = 31.832;
+  const glockLowerLen = 32.108;
   const glockArmUpRef = new Vector3(-0.75, 0.35, 0.10).normalize();
   const glockPolePos = new Vector3(28.5, -14.0, -14.0);
   const glockTargetWrist = new Vector3();
@@ -2975,6 +2985,123 @@ function createFirstPersonWeaponRig(
   let deviceSwapTimer = 0;
   const DEVICE_SWAP_DURATION = 0.42;
   let currentClip: FpAnimClip = 'draw';
+
+  // Procedural cadence-adaptive Glock blowback cycle (slide, barrel hood lid, slide catch, trigger, and crisp frame kick)
+  let glockLocalClock = 0;
+  let glockLastFireClock = -999;
+  let glockBlowbackActive = false;
+  let glockBlowbackElapsed = 0;
+  let glockBlowbackDuration = 0.090;
+  let glockBlowbackStartOpen = 0;
+  let glockSlideOpen01 = 0;
+  let glockTriggerPull01 = 0;
+  let glockPistolKick01 = 0;
+  let glockKickSideSign = 1;
+  let glockBlowbackSlamPending = false;
+  let glockSlamTriggered = false;
+  const glockTriggerRestQ = new Quaternion(0, 0, 0, 1);
+  const glockTriggerPulledQ = new Quaternion(0.1548, 0, 0, 0.9879);
+  const glockPoint2PulledQ = new Quaternion(0.0049, 0.4097, -0.0997, 0.9067);
+  const _glockKickRotQ = new Quaternion();
+
+  const evalGlockSlideOpen = (p01: number, startOpen: number): number => {
+    if (p01 <= 0) return Math.max(0, Math.min(1, startOpen));
+    if (p01 >= 0.96) return 0;
+    const rearPeakP = 0.24;
+    const dwellEndP = 0.31;
+    if (p01 < rearPeakP) {
+      const u = p01 / rearPeakP;
+      const easeOut = 1 - Math.pow(1 - u, 2.2);
+      return startOpen + (1 - startOpen) * easeOut;
+    }
+    if (p01 < dwellEndP) {
+      return 1;
+    }
+    const u = (p01 - dwellEndP) / (0.96 - dwellEndP);
+    return Math.max(0, 1 - Math.pow(u, 1.35));
+  };
+
+  const resetGlockBlowback = () => {
+    glockBlowbackActive = false;
+    glockBlowbackElapsed = 0;
+    glockBlowbackStartOpen = 0;
+    glockSlideOpen01 = 0;
+    glockTriggerPull01 = 0;
+    glockPistolKick01 = 0;
+    glockBlowbackSlamPending = false;
+    glockSlamTriggered = false;
+  };
+
+  const triggerGlockBlowback = () => {
+    const rawInterval = glockLastFireClock >= 0 ? glockLocalClock - glockLastFireClock : 1.0;
+    glockLastFireClock = glockLocalClock;
+    const adaptedDur =
+      rawInterval > 0.004 && rawInterval < 0.22
+        ? Math.max(0.046, Math.min(0.090, rawInterval * 0.84))
+        : 0.090;
+    glockBlowbackDuration = adaptedDur;
+    glockBlowbackStartOpen = glockSlideOpen01;
+    // Start slightly into ignition impulse so the shot frame immediately shows violent rearward slide travel
+    glockBlowbackElapsed = Math.min(adaptedDur * 0.13, 0.011);
+    glockBlowbackActive = true;
+    glockBlowbackSlamPending = true;
+    glockTriggerPull01 = 1;
+    glockPistolKick01 = 1;
+    glockKickSideSign = -glockKickSideSign;
+    glockSlideOpen01 = evalGlockSlideOpen(
+      glockBlowbackElapsed / Math.max(0.03, glockBlowbackDuration),
+      glockBlowbackStartOpen
+    );
+  };
+
+  const applyGlockBlowbackPose = () => {
+    if (weaponId !== 'glock' || (currentClip === 'reload' && customReloadControlled)) return;
+    const open = glockSlideOpen01;
+    if (weaponRigNodes.slideNode) {
+      weaponRigNodes.slideNode.position.z = 7.91 + (2.046 - 7.91) * open;
+      weaponRigNodes.slideNode.markAsDirty();
+    }
+    if (weaponRigNodes.slideCatchNode) {
+      weaponRigNodes.slideCatchNode.position.y = 5.28 + (5.435 - 5.28) * Math.min(1, open * 1.1);
+      weaponRigNodes.slideCatchNode.markAsDirty();
+    }
+    if (weaponRigNodes.lidNode) {
+      weaponRigNodes.lidNode.position.y = 7.7862 + (7.5172 - 7.7862) * Math.min(1, open * 1.4);
+      weaponRigNodes.lidNode.markAsDirty();
+    }
+    if (weaponRigNodes.triggerNode) {
+      if (!weaponRigNodes.triggerNode.rotationQuaternion) {
+        weaponRigNodes.triggerNode.rotationQuaternion = glockTriggerRestQ.clone();
+      }
+      Quaternion.SlerpToRef(
+        glockTriggerRestQ,
+        glockTriggerPulledQ,
+        glockTriggerPull01,
+        weaponRigNodes.triggerNode.rotationQuaternion
+      );
+      weaponRigNodes.triggerNode.markAsDirty();
+    }
+    if (glockTriggerPull01 > 0.001 && rightArmRig.point2?.rotationQuaternion) {
+      Quaternion.SlerpToRef(
+        rightArmRig.point2.rotationQuaternion,
+        glockPoint2PulledQ,
+        glockTriggerPull01 * 0.85,
+        rightArmRig.point2.rotationQuaternion
+      );
+      rightArmRig.point2.markAsDirty();
+    }
+    if (glockPistolKick01 > 0.001 && pistolRootNode) {
+      const k = glockPistolKick01 * (1 - currentAimBlend * 0.52);
+      pistolRootNode.position.z -= 0.36 * k;
+      pistolRootNode.position.y += 0.11 * k;
+      if (pistolRootNode.rotationQuaternion) {
+        Quaternion.RotationYawPitchRollToRef(0, -0.024 * k, 0.008 * glockKickSideSign * k, _glockKickRotQ);
+        pistolRootNode.rotationQuaternion.multiplyInPlace(_glockKickRotQ);
+        pistolRootNode.rotationQuaternion.normalize();
+      }
+      pistolRootNode.markAsDirty();
+    }
+  };
 
   const applyGlockLeftHandFlashlight = () => {
     if (!canPoseGlockLeftHand || !lArmNode || !lElbowNode || !lWristNode) return;
@@ -4156,6 +4283,7 @@ function createFirstPersonWeaponRig(
     else if (canPoseGlockLeftHand && !(currentClip === 'reload' && customReloadControlled)) {
       applyGlockLeftHandFlashlight();
     }
+    applyGlockBlowbackPose();
     pinShouldersAndSolveIK();
     syncRigidMagToLeftWrist();
     if (hasPendingHandMagDelta && magInspectRigidWeight <= 0.001) {
@@ -4524,6 +4652,27 @@ function createFirstPersonWeaponRig(
   };
 
   const playAnim = (clip: FpAnimClip, loop?: boolean, speed = 1.0) => {
+    if (weaponId === 'glock' && clip === 'fire') {
+      triggerGlockBlowback();
+      if (currentClip !== 'idle') {
+        const idleRange = FP_CLIPS.glock.idle;
+        currentClip = 'idle';
+        clipLoop = true;
+        clipElapsed = 0;
+        clipDuration = Math.max(0.05, (idleRange.to - idleRange.from) / animFps);
+        clipSpeed = 1.0;
+        customReloadControlled = false;
+        if (animGroup) {
+          restoreShoulderRestPos();
+          animGroup.stop();
+          idlePhase = 0;
+          animGroup.start(true, 1.0, idleRange.from, idleRange.to, false);
+          animGroup.pause();
+          animGroup.goToFrame(358);
+        }
+      }
+      return;
+    }
     const range = FP_CLIPS[weaponId][clip];
     const isLoop = loop ?? range.loop;
     currentClip = clip;
@@ -4532,6 +4681,9 @@ function createFirstPersonWeaponRig(
     clipDuration = Math.max(0.05, (range.to - range.from) / animFps);
     clipSpeed = speed;
     customReloadControlled = clip === 'reload';
+    if (weaponId === 'glock' && (clip === 'reload' || clip === 'draw')) {
+      resetGlockBlowback();
+    }
     if (clip !== 'reload') {
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
@@ -4544,12 +4696,16 @@ function createFirstPersonWeaponRig(
     if (glockChamberBulletMesh) {
       glockChamberBulletMesh.isVisible = false;
     }
-    if (weaponId === 'glock' && clip !== 'reload' && weaponRigNodes.slideNode) {
+    if (weaponId === 'glock' && clip !== 'reload' && weaponRigNodes.slideNode && !glockBlowbackActive) {
       weaponRigNodes.slideNode.position.z = 7.91;
       weaponRigNodes.slideNode.markAsDirty();
       if (weaponRigNodes.slideCatchNode) {
         weaponRigNodes.slideCatchNode.position.y = 5.28;
         weaponRigNodes.slideCatchNode.markAsDirty();
+      }
+      if (weaponRigNodes.lidNode) {
+        weaponRigNodes.lidNode.position.y = 7.7862;
+        weaponRigNodes.lidNode.markAsDirty();
       }
     }
     if (animGroup) {
@@ -4578,8 +4734,8 @@ function createFirstPersonWeaponRig(
 
   // Clone weapon container materials once for FP rig so tunnel darkening never alters enemy weapons
   const fpMatCache = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
-  const fpAllMeshes: AbstractMesh[] = [...fpMeshes, ...flashMesh.meshes];
-  if (akRailClamp) fpAllMeshes.push(akRailClamp);
+  const fpAllMeshes: AbstractMesh[] = [...fpMeshes, ...flashMesh.allMeshes];
+  if (railClamp) fpAllMeshes.push(railClamp);
   if (sniperScopeGlass) fpAllMeshes.push(sniperScopeGlass);
   if (sniperScopeFrontGlass) fpAllMeshes.push(sniperScopeFrontGlass);
   for (let i = 0; i < fpAllMeshes.length; i++) {
@@ -4654,6 +4810,7 @@ function createFirstPersonWeaponRig(
       showBullets = true,
       skipFumble = false
     ) {
+      resetGlockBlowback();
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
       hasPendingHandMagDelta = false;
@@ -4905,6 +5062,7 @@ function createFirstPersonWeaponRig(
       if (canUntwistAkElbow) untwistLeftElbow();
     },
     setMagCheckPose(progress01: number | null, showBullets = true, breathPhase = 0) {
+      resetGlockBlowback();
       hasPendingHandMagDelta = false;
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
@@ -5102,6 +5260,7 @@ function createFirstPersonWeaponRig(
       bulletState?: { mode: 'hidden' | 'chamber' | 'feed'; feedFrac: number; hasMagAmmo: boolean }
     ) {
       if (weaponId !== 'glock') return;
+      resetGlockBlowback();
       hasPendingHandMagDelta = false;
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
@@ -5468,7 +5627,39 @@ function createFirstPersonWeaponRig(
       outFwd.normalize();
       return true;
     },
+    consumeGlockSlideSlam(): boolean {
+      if (!glockSlamTriggered) return false;
+      glockSlamTriggered = false;
+      return true;
+    },
     updateAnim(dt: number, aimBlend = 0, flashlightOn = false, leanAmount = 0, exertion = 0) {
+      glockLocalClock += dt;
+      if (weaponId === 'glock') {
+        if (glockBlowbackActive) {
+          glockBlowbackElapsed += dt;
+          const p = glockBlowbackElapsed / Math.max(0.03, glockBlowbackDuration);
+          if (glockBlowbackSlamPending && p >= 0.88) {
+            glockBlowbackSlamPending = false;
+            glockSlamTriggered = true;
+          }
+          if (p >= 1) {
+            glockBlowbackActive = false;
+            glockSlideOpen01 = 0;
+          } else {
+            glockSlideOpen01 = evalGlockSlideOpen(p, glockBlowbackStartOpen);
+          }
+        }
+        if (glockTriggerPull01 > 0) {
+          glockTriggerPull01 = Math.max(
+            0,
+            glockTriggerPull01 - dt / Math.max(0.042, glockBlowbackDuration * 0.90)
+          );
+        }
+        if (glockPistolKick01 > 0) {
+          glockPistolKick01 *= Math.exp(-34 * dt);
+          if (glockPistolKick01 < 0.002) glockPistolKick01 = 0;
+        }
+      }
       currentAimBlend = Math.max(0, Math.min(1, Number.isFinite(aimBlend) ? aimBlend : 0));
       currentLeanAmount = Math.max(-1.1, Math.min(1.1, Number.isFinite(leanAmount) ? leanAmount : 0));
       const ex = Math.max(0, Math.min(1.5, Number.isFinite(exertion) ? exertion : 0));
@@ -5490,23 +5681,8 @@ function createFirstPersonWeaponRig(
       const swapP = deviceSwapTimer > 0 ? 1 - deviceSwapTimer / DEVICE_SWAP_DURATION : 0;
       const swapBell = deviceSwapTimer > 0 ? Math.sin(swapP * Math.PI) : 0;
 
-      if (weaponId === 'glock') {
-        const wantLeftFlash = (flashlightOn || swapBell > 0.08) && currentClip !== 'reload';
-        const targetBlend = wantLeftFlash
-          ? flashlightOn
-            ? Math.max(0.35, 1 - swapBell * 0.42)
-            : Math.min(1, swapBell * 1.35)
-          : 0;
-        const rate = wantLeftFlash ? 16 : currentClip === 'reload' ? 48 : 18;
-        flashPoseBlend += (targetBlend - flashPoseBlend) * (1 - Math.exp(-rate * dt));
-        if (Math.abs(targetBlend - flashPoseBlend) < 0.002) flashPoseBlend = targetBlend;
-        const adjustingCamNow =
-          cameraAdjustProgress !== null && cameraAdjustProgress > 0.08 && cameraAdjustProgress < 0.92;
-        const showFlashMesh = flashPoseBlend > 0.12 && currentClip !== 'reload' && !adjustingCamNow;
-        flashMesh.applyState(showFlashMesh, currentDeviceMode, flashlightOn);
-      } else {
-        flashMesh.applyState(true, currentDeviceMode, flashlightOn);
-      }
+      flashPoseBlend = 0;
+      flashMesh.applyState(true, currentDeviceMode, flashlightOn);
 
       if (currentClip === 'reload' && customReloadControlled) {
         // Reload frames are driven explicitly by setReloadPose()
@@ -5571,7 +5747,7 @@ function createFirstPersonWeaponRig(
       outPos.copyFrom(flashAnchor.absolutePosition);
       Vector3.TransformNormalToRef(Vector3.Forward(), m, outFwd);
       outFwd.normalize();
-      return isRifle || flashPoseBlend > 0.05;
+      return true;
     },
     getLaserWorld(outPos: Vector3, outFwd: Vector3): boolean {
       for (let i = 0; i < laserChain.length; i++) {
@@ -5581,7 +5757,7 @@ function createFirstPersonWeaponRig(
       outPos.copyFrom(laserAnchor.absolutePosition);
       Vector3.TransformNormalToRef(Vector3.Forward(), m, outFwd);
       outFwd.normalize();
-      return isRifle || flashPoseBlend > 0.05;
+      return true;
     },
     dispose() {
       if (beforeAnimObserver) {
@@ -5604,7 +5780,7 @@ function createFirstPersonWeaponRig(
       sniperScopeCamera?.dispose();
       laserAnchor.dispose();
       flashAnchor.dispose();
-      akRailClamp?.dispose();
+      railClamp?.dispose();
       glockChamberBulletMesh?.dispose();
       glockChamberBulletNode?.dispose();
       flashMesh.dispose();
@@ -14449,17 +14625,17 @@ export function createSoldierSystem(
       vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0048 * adsScale * crouchScale);
       vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0038 * adsScale));
     } else {
-      vmRecoilZ += 0.014 * (playerState.isAiming ? 0.50 : 1.0);
-      vmRecoilZVel += 0.24 * (playerState.isAiming ? 0.50 : 1.0);
-      vmRecoilY += 0.0032 * adsScale;
-      vmRecoilYVel += 0.105 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.032 + Math.random() * 0.028) * adsScale;
-      vmRecoilPitch += 0.028 * adsScale;
-      vmRecoilPitchVel += 0.92 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (0.68 + Math.random() * 0.36) * adsScale * heatMul;
-      vmRecoilYawVel += (Math.random() - 0.5) * 0.42 * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0052 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0032 * adsScale));
+      vmRecoilZ += 0.0165 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilZVel += 0.29 * (playerState.isAiming ? 0.50 : 1.0);
+      vmRecoilY += 0.0036 * adsScale;
+      vmRecoilYVel += 0.12 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.036 + Math.random() * 0.030) * adsScale;
+      vmRecoilPitch += 0.034 * adsScale;
+      vmRecoilPitchVel += 1.08 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.74 + Math.random() * 0.38) * adsScale * heatMul;
+      vmRecoilYawVel += (Math.random() - 0.5) * 0.44 * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0054 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0034 * adsScale));
     }
     vmClimbDelay = playerState.isAiming ? 0.032 : 0.048;
 
@@ -16457,6 +16633,11 @@ export function createSoldierSystem(
             playerState.leanValue * nonReloadWeight,
             playerState.exertion
           );
+          if (playerWeapon.weaponId === 'glock' && playerWeapon.consumeGlockSlideSlam?.()) {
+            const slamAds = 1 - aimClamped * 0.65;
+            vmRecoilZVel -= 0.085 * slamAds;
+            vmRecoilPitchVel -= 0.24 * slamAds;
+          }
 
           // Soft tanh-saturated sub-stepped implicit 2nd-order arm/wrist inertia springs
           const safeYawRate = Math.max(-16, Math.min(16, Number.isFinite(playerState.yawRate) ? playerState.yawRate : 0));
