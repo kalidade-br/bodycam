@@ -7,6 +7,7 @@ interface BodycamHudProps {
   isLocked: boolean;
   onRedeploy?: () => void;
   reticleRef?: React.RefObject<HTMLDivElement | null>;
+  magCheckRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 export function BodycamHud({
@@ -15,6 +16,7 @@ export function BodycamHud({
   isLocked,
   onRedeploy,
   reticleRef,
+  magCheckRef,
 }: BodycamHudProps) {
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
 
@@ -36,6 +38,28 @@ export function BodycamHud({
             className="absolute w-2.5 h-[1px] bg-white/45 transition-transform duration-75"
             style={{ transform: `translateX(${10 + reticleSpread}px)` }}
           />
+        </div>
+      )}
+
+      {/* Minimal floating ammo count positioned directly above the inspected magazine */}
+      {telemetry.isCheckingMag && isLocked && !telemetry.isDead && (
+        <div
+          ref={magCheckRef}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-full select-none will-change-[left,top]"
+          style={{ left: '50%', top: '50%', opacity: 0 }}
+          aria-live="polite"
+        >
+          <span
+            className={`text-[11px] font-semibold tabular-nums leading-none tracking-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
+              telemetry.ammo === 0
+                ? 'text-red-400'
+                : telemetry.ammo <= Math.max(2, Math.ceil(telemetry.maxAmmo * 0.25))
+                  ? 'text-amber-300'
+                  : 'text-white/95'
+            }`}
+          >
+            {telemetry.ammo}
+          </span>
         </div>
       )}
 

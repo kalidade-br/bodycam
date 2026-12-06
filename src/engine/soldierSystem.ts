@@ -337,9 +337,16 @@ interface FirstPersonWeaponRig {
     progress01: number | null,
     stress?: number,
     magHidden?: boolean,
-    showBullets?: boolean
+    showBullets?: boolean,
+    skipFumble?: boolean
+  ) => void;
+  setMagCheckPose: (
+    progress01: number | null,
+    showBullets?: boolean,
+    breathPhase?: number
   ) => void;
   getMagazineWorldPose: (outPos: Vector3, outRot: Quaternion) => boolean;
+  getMagazineTopWorldPos: (outPos: Vector3, camUp: Vector3) => boolean;
   spawnDroppedEmptyMag: (
     seq: number,
     persistentMat?: PBRMaterial | null
@@ -680,9 +687,14 @@ export interface SoldierSystemHandle {
   triggerTabletTap: (u: number, v: number, isAction?: boolean) => void;
   getMenuBlurAmount: () => number;
   getTabletProjection: () => TabletScreenProjection | null;
+  getMagInspectScreenPoint: (
+    camera: Camera,
+    lensDistortion: number
+  ) => { x: number; y: number } | null;
   getLaserGlareState: () => LaserGlareState;
   getSniperScopeState: () => SniperScopeState;
   triggerReload: () => void;
+  setMagCheckHeld: (holding: boolean) => void;
   resetCombat: () => void;
   getDynamicObstacles: () => DynamicObstacle[];
   getCombatTelemetry: () => CombatStatsSnapshot;
@@ -2209,6 +2221,7 @@ function createFirstPersonWeaponRig(
     mid3: null,
   };
   const weaponRigNodes: {
+    akGunNode: TransformNode | null;
     barrel: TransformNode | null;
     magNode: TransformNode | null;
     magMesh: AbstractMesh | null;
@@ -2221,6 +2234,7 @@ function createFirstPersonWeaponRig(
     slideCatchNode: TransformNode | null;
     bulletMeshes: AbstractMesh[];
   } = {
+    akGunNode: null,
     barrel: null,
     magNode: null,
     magMesh: null,
@@ -2283,6 +2297,7 @@ function createFirstPersonWeaponRig(
       else if (/R_middle1_\d+$/i.test(node.name)) rightArmRig.mid1 = node;
       else if (/R_middle2_\d+$/i.test(node.name)) rightArmRig.mid2 = node;
       else if (/R_middle3_\d+$/i.test(node.name)) rightArmRig.mid3 = node;
+      if (isRifle && node.name.endsWith('_ak')) weaponRigNodes.akGunNode = node;
       if (weaponId === 'ak' && node.name.endsWith('_base')) weaponRigNodes.barrel = node;
       else if (weaponId === 'glock' && node.name.endsWith('_muzzlebreak')) weaponRigNodes.barrel = node;
       if (weaponId === 'ak' && node.name.endsWith('_mag')) weaponRigNodes.magNode = node;
@@ -2670,6 +2685,12 @@ function createFirstPersonWeaponRig(
   const magLocalCenter = weaponRigNodes.magMesh
     ? weaponRigNodes.magMesh.getBoundingInfo().boundingBox.center.clone()
     : new Vector3(0, 0, 0);
+  const magLocalHalfExt = weaponRigNodes.magMesh
+    ? weaponRigNodes.magMesh.getBoundingInfo().boundingBox.extendSize.clone()
+    : new Vector3(0.02, 0.05, 0.02);
+  const _magAxisX = new Vector3();
+  const _magAxisY = new Vector3();
+  const _magAxisZ = new Vector3();
   const akRefMagLocalCenter = weaponRigNodes.akRefMagMesh
     ? weaponRigNodes.akRefMagMesh.getBoundingInfo().boundingBox.center.clone()
     : new Vector3(0, 0, 0);
@@ -3094,6 +3115,21 @@ function createFirstPersonWeaponRig(
   if (leftArmRig.thumb2) lCamThumbJoints.push({ node: leftArmRig.thumb2, weight: 0.9 });
   if (leftArmRig.thumb3) lCamThumbJoints.push({ node: leftArmRig.thumb3, weight: 0.7 });
 
+  const rArmFrame16Transforms: Array<{
+    node: TransformNode;
+    pos: Vector3;
+    rot: Quaternion | null;
+  }> = [];
+  let akGunFrame16Pos: Vector3 | null = null;
+  let akGunFrame16Rot: Quaternion | null = null;
+  const akMagInWristMat = Matrix.Identity();
+  let hasAkMagInWristMat = false;
+  const _mcInvMat = new Matrix();
+  const _mcTargetMagWM = new Matrix();
+  const _mcLocalMagMat = new Matrix();
+  const _mcLocalMagPos = new Vector3();
+  const _mcLocalMagRot = new Quaternion();
+
   if (animGroup) {
     const setupFrame = isRifle ? 398 : 358;
     const setupRange = FP_CLIPS[weaponId].idle;
@@ -3125,6 +3161,66 @@ function createFirstPersonWeaponRig(
       rForeRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rElbowNode.getWorldMatrix())).normalize();
       rWristRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rWristNode.getWorldMatrix())).normalize();
     }
+    if (isRifle) {
+      const reloadRange = FP_CLIPS[weaponId].reload;
+      animGroup.stop();
+      animGroup.start(false, 1.0, reloadRange.from, reloadRange.to, false);
+      animGroup.pause();
+      animGroup.goToFrame(16);
+      if (weaponRigNodes.akGunNode) {
+        akGunFrame16Pos = weaponRigNodes.akGunNode.position.clone();
+        akGunFrame16Rot = weaponRigNodes.akGunNode.rotationQuaternion
+          ? weaponRigNodes.akGunNode.rotationQuaternion.clone()
+          : new Quaternion(0, 0, 0, 1);
+      }
+      const rLockNodes: Array<TransformNode | null> = [
+        rightArmRig.arm,
+        rightArmRig.elbow,
+        rightArmRig.wrist,
+        rightArmRig.thumb1,
+        rightArmRig.thumb2,
+        rightArmRig.thumb3,
+        rightArmRig.point1,
+        rightArmRig.point2,
+        rightArmRig.point3,
+        rightArmRig.mid1,
+        rightArmRig.mid2,
+        rightArmRig.mid3,
+      ];
+      for (let i = 0; i < rLockNodes.length; i++) {
+        const rn = rLockNodes[i];
+        if (!rn) continue;
+        rArmFrame16Transforms.push({
+          node: rn,
+          pos: rn.position.clone(),
+          rot: rn.rotationQuaternion ? rn.rotationQuaternion.clone() : null,
+        });
+      }
+
+      animGroup.goToFrame(54);
+      if (canUntwistAkElbow) untwistLeftElbow();
+      root.computeWorldMatrix(true);
+      const magRef = isSniper ? weaponRigNodes.akRefMagNode : weaponRigNodes.magNode;
+      if (lWristNode && magRef) {
+        lWristNode.computeWorldMatrix(true);
+        magRef.computeWorldMatrix(true);
+        lWristNode.getWorldMatrix().invertToRef(_mcInvMat);
+        magRef.getWorldMatrix().multiplyToRef(_mcInvMat, akMagInWristMat);
+        hasAkMagInWristMat = true;
+      }
+    } else if (weaponId === 'glock' && lWristNode && weaponRigNodes.magNode) {
+      const reloadRange = FP_CLIPS[weaponId].reload;
+      animGroup.stop();
+      animGroup.start(false, 1.0, reloadRange.from, reloadRange.to, false);
+      animGroup.pause();
+      animGroup.goToFrame(63.5);
+      root.computeWorldMatrix(true);
+      lWristNode.computeWorldMatrix(true);
+      weaponRigNodes.magNode.computeWorldMatrix(true);
+      lWristNode.getWorldMatrix().invertToRef(_mcInvMat);
+      weaponRigNodes.magNode.getWorldMatrix().multiplyToRef(_mcInvMat, akMagInWristMat);
+      hasAkMagInWristMat = true;
+    }
     animGroup.stop();
   }
 
@@ -3137,6 +3233,9 @@ function createFirstPersonWeaponRig(
   const rPoleBoltCam = new Vector3(0.43, -0.23, -0.04);
   let akReloadBlend = 0;
   let cameraAdjustProgress: number | null = null;
+  let magInspectWeight = 0;
+  let magInspectRigidWeight = 0;
+  let magInspectBreath = 0;
   let sniperBoltHandWeight = 0;
   let sniperBoltLiftAmt = 0;
   let sniperBoltPullAmt = 0;
@@ -3314,6 +3413,10 @@ function createFirstPersonWeaponRig(
       sniperMagPalmWeight > 0.001 &&
       sniperMagBottomAnchor !== null &&
       camAdjustWeight <= 0.001;
+    const isMagInspectLeft =
+      wrist === lWristNode &&
+      magInspectWeight > 0.001 &&
+      camAdjustWeight <= 0.001;
 
     if (camAdjustWeight > 0.001) {
       const beat1 =
@@ -3349,6 +3452,48 @@ function createFirstPersonWeaponRig(
       if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
       else _fpTgtWristUp.copyFrom(_fpCamAdjThumbUpW);
       void pinchAmt;
+    } else if (isMagInspectLeft) {
+      const bX = Math.sin(magInspectBreath * 1.4) * 0.0022 * magInspectWeight;
+      const bY = Math.cos(magInspectBreath * 1.9) * 0.0024 * magInspectWeight;
+      const bZ = Math.sin(magInspectBreath * 1.1) * 0.0018 * magInspectWeight;
+      if (isRifle) {
+        _fpCamAdjWristLocal.set(-0.068 + bX, -0.228 + bY, 0.226 + bZ);
+        _fpCamAdjHandFwdCam
+          .set(
+            -0.127 + Math.sin(magInspectBreath * 1.0) * 0.018,
+            0.848 + Math.cos(magInspectBreath * 1.3) * 0.014,
+            0.514
+          )
+          .normalize();
+        _fpCamAdjThumbUpCam
+          .set(0.714, 0.655 + Math.sin(magInspectBreath * 1.5) * 0.015, 0.246)
+          .normalize();
+      } else {
+        _fpCamAdjWristLocal.set(-0.052 + bX, -0.215 + bY, 0.244 + bZ);
+        _fpCamAdjHandFwdCam
+          .set(
+            -0.28 + Math.sin(magInspectBreath * 1.0) * 0.018,
+            0.83 + Math.cos(magInspectBreath * 1.3) * 0.014,
+            0.48
+          )
+          .normalize();
+        _fpCamAdjThumbUpCam
+          .set(0.70, 0.66 + Math.sin(magInspectBreath * 1.5) * 0.015, 0.27)
+          .normalize();
+      }
+      Vector3.TransformCoordinatesToRef(_fpCamAdjWristLocal, camWM, _fpCamAdjWristWorld);
+      Vector3.LerpToRef(_fpTgtWristPos, _fpCamAdjWristWorld, magInspectWeight, _fpTgtWristPos);
+
+      Vector3.TransformNormalToRef(_fpCamAdjHandFwdCam, camWM, _fpCamAdjHandFwdW);
+      if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
+      Vector3.TransformNormalToRef(_fpCamAdjThumbUpCam, camWM, _fpCamAdjThumbUpW);
+      if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
+
+      Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
+      if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      Vector3.LerpToRef(_fpTgtWristUp, _fpCamAdjThumbUpW, magInspectWeight, _fpTgtWristUp);
+      if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      else _fpTgtWristUp.copyFrom(_fpCamAdjThumbUpW);
     } else if (isMagPalmLeft && sniperMagBottomAnchor) {
       root.computeWorldMatrix(true);
       sniperMagBottomAnchor.computeWorldMatrix(true);
@@ -3588,6 +3733,16 @@ function createFirstPersonWeaponRig(
         );
         tj.node.markAsDirty();
       }
+    } else if (isMagInspectLeft && leftArmRig.mid1) {
+      wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
+      orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpCamAdjHandFwdW, _fpCamAdjThumbUpW, lThumbRefLocal);
+      _fpCamAdjTargetWristQ.copyFrom(wrist.rotationQuaternion);
+      Quaternion.SlerpToRef(
+        _fpCamAdjAnimWristQ,
+        _fpCamAdjTargetWristQ,
+        magInspectWeight,
+        wrist.rotationQuaternion
+      );
     } else if (isMagPalmLeft && leftArmRig.mid1) {
       wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
       orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpMagFwdW, _fpMagThumbUpW, lThumbRefLocal);
@@ -3724,6 +3879,10 @@ function createFirstPersonWeaponRig(
           animElbBlend = animElbBlend * (1 - camAdjustWeight);
         }
       }
+      if (magInspectWeight > 0.001 && cameraAdjustProgress === null) {
+        maxReach = Math.max(maxReach, 0.975);
+        animElbBlend = animElbBlend * (1 - magInspectWeight * 0.72);
+      }
       solvePinnedArmChain(
         lArmNode,
         lElbowNode,
@@ -3779,6 +3938,94 @@ function createFirstPersonWeaponRig(
     }
   };
 
+  const syncRigidMagToLeftWrist = () => {
+    if (magInspectRigidWeight <= 0.001 || !hasAkMagInWristMat || !lWristNode) return;
+    const targetMagNode = isSniper ? weaponRigNodes.akRefMagNode : weaponRigNodes.magNode;
+    if (!targetMagNode || !targetMagNode.parent) return;
+
+    lWristNode.computeWorldMatrix(true);
+    akMagInWristMat.multiplyToRef(lWristNode.getWorldMatrix(), _mcTargetMagWM);
+    targetMagNode.parent.computeWorldMatrix(true);
+    targetMagNode.parent.getWorldMatrix().invertToRef(_mcInvMat);
+    _mcTargetMagWM.multiplyToRef(_mcInvMat, _mcLocalMagMat);
+    _mcLocalMagMat.decompose(undefined, _mcLocalMagRot, _mcLocalMagPos);
+    if (!targetMagNode.rotationQuaternion) {
+      targetMagNode.rotationQuaternion = _mcLocalMagRot.clone();
+    } else if (magInspectRigidWeight >= 0.999) {
+      targetMagNode.rotationQuaternion.copyFrom(_mcLocalMagRot);
+    } else {
+      Quaternion.SlerpToRef(
+        targetMagNode.rotationQuaternion,
+        _mcLocalMagRot,
+        magInspectRigidWeight,
+        targetMagNode.rotationQuaternion
+      );
+    }
+    if (magInspectRigidWeight >= 0.999) {
+      targetMagNode.position.copyFrom(_mcLocalMagPos);
+    } else {
+      Vector3.LerpToRef(
+        targetMagNode.position,
+        _mcLocalMagPos,
+        magInspectRigidWeight,
+        targetMagNode.position
+      );
+    }
+    targetMagNode.markAsDirty();
+    targetMagNode.computeWorldMatrix(true);
+
+    if (
+      isSniper &&
+      weaponRigNodes.magNode &&
+      weaponRigNodes.magMesh &&
+      weaponRigNodes.akRefMagMesh &&
+      weaponRigNodes.magNode.parent
+    ) {
+      weaponRigNodes.akRefMagMesh.computeWorldMatrix(true);
+      weaponRigNodes.magNode.parent.computeWorldMatrix(true);
+      weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_snParentInv);
+      _mcTargetMagWM.multiplyToRef(_snParentInv, _mcLocalMagMat);
+      _mcLocalMagMat.decompose(undefined, _mcLocalMagRot, undefined);
+      if (!weaponRigNodes.magNode.rotationQuaternion) {
+        weaponRigNodes.magNode.rotationQuaternion = _mcLocalMagRot.clone();
+      } else {
+        Quaternion.SlerpToRef(
+          _snMagRestRot,
+          _mcLocalMagRot,
+          magInspectRigidWeight,
+          weaponRigNodes.magNode.rotationQuaternion
+        );
+      }
+      weaponRigNodes.magNode.position.copyFrom(sniperMagRestPos);
+      weaponRigNodes.magNode.markAsDirty();
+      weaponRigNodes.magNode.computeWorldMatrix(true);
+      weaponRigNodes.magMesh.computeWorldMatrix(true);
+
+      Vector3.TransformCoordinatesToRef(
+        akRefMagLocalCenter,
+        weaponRigNodes.akRefMagMesh.getWorldMatrix(),
+        _snAkCenterW
+      );
+      if (magInspectWeight > 1e-4) {
+        Vector3.TransformNormalToRef(Vector3.Up(), weaponRigNodes.magNode.getWorldMatrix(), _snMagUpW);
+        if (_snMagUpW.lengthSquared() > 1e-6) {
+          _snMagUpW.normalize();
+          _snAkCenterW.addInPlace(_snMagUpW.scale(0.015 * magInspectWeight));
+        }
+      }
+      Vector3.TransformCoordinatesToRef(magLocalCenter, weaponRigNodes.magMesh.getWorldMatrix(), _snCenterW);
+      _snAkCenterW.subtractToRef(_snCenterW, _snDeltaW);
+      Vector3.TransformNormalToRef(_snDeltaW, _snParentInv, _snDeltaL);
+      weaponRigNodes.magNode.position.set(
+        sniperMagRestPos.x + _snDeltaL.x * magInspectRigidWeight,
+        sniperMagRestPos.y + _snDeltaL.y * magInspectRigidWeight,
+        sniperMagRestPos.z + _snDeltaL.z * magInspectRigidWeight
+      );
+      weaponRigNodes.magNode.markAsDirty();
+      weaponRigNodes.magNode.computeWorldMatrix(true);
+    }
+  };
+
   const beforeAnimObserver = scene.onBeforeAnimationsObservable.add(() => {
     if (!(currentClip === 'reload' && customReloadControlled)) {
       restoreShoulderRestPos();
@@ -3790,6 +4037,17 @@ function createFirstPersonWeaponRig(
       applyGlockLeftHandFlashlight();
     }
     pinShouldersAndSolveIK();
+    syncRigidMagToLeftWrist();
+    if (hasPendingHandMagDelta && magInspectRigidWeight <= 0.001) {
+      applyHandAndMagDelta(
+        pendingHandMagDelta.dx,
+        pendingHandMagDelta.dy,
+        pendingHandMagDelta.dz,
+        pendingHandMagDelta.pitch,
+        pendingHandMagDelta.yaw,
+        pendingHandMagDelta.roll
+      );
+    }
   });
 
   const evalCurve = (t: number, keys: ReadonlyArray<readonly [number, number]>): number => {
@@ -3880,6 +4138,21 @@ function createFirstPersonWeaponRig(
     [1.0, 130],    // Recover two-hand grip
   ];
 
+  // Calm mag-check put-back curve for Glock: shares the exact inspect (0.43 -> frame 63.5) and slide rack (0.845..1.0) without combat-panic misses
+  const GLOCK_MAGCHECK_PUTBACK_CURVE: ReadonlyArray<readonly [number, number]> = [
+    [0.43, 63.5],
+    [0.52, 66.5],
+    [0.64, 72.8],
+    [0.76, 86],
+    [0.82, 98],
+    [0.845, 103],
+    [0.875, 108],
+    [0.910, 114.5],
+    [0.930, 118.5],
+    [0.950, 121],
+    [1.0, 130],
+  ];
+
   const SNIPER_RELOAD_RET_CURVE: ReadonlyArray<readonly [number, number]> = [
     [0.618, 182],  // Left hand drops cleanly below receiver after mag slap
     [0.648, 186],  // Slides forward underneath sniper stock forend
@@ -3912,10 +4185,147 @@ function createFirstPersonWeaponRig(
   const _snMagTargetRot = new Quaternion();
   const _snMagRestRot = new Quaternion(0, 0, 0, 1);
   let customReloadControlled = false;
+  let hasPendingHandMagDelta = false;
+  const pendingHandMagDelta = { dx: 0, dy: 0, dz: 0, pitch: 0, yaw: 0, roll: 0 };
 
   const smooth01Scalar = (x: number) => {
     const c = Math.max(0, Math.min(1, x));
     return c * c * (3 - 2 * c);
+  };
+
+  const animBlendTargets: Array<{
+    node: TransformNode;
+    posA: Vector3;
+    rotA: Quaternion;
+    hasRot: boolean;
+  }> = [];
+  if (animGroup) {
+    const seen = new Set<TransformNode>();
+    for (let i = 0; i < animGroup.targetedAnimations.length; i++) {
+      const tgt = animGroup.targetedAnimations[i].target;
+      if (!(tgt instanceof TransformNode) || seen.has(tgt)) continue;
+      seen.add(tgt);
+      animBlendTargets.push({
+        node: tgt,
+        posA: tgt.position.clone(),
+        rotA: tgt.rotationQuaternion ? tgt.rotationQuaternion.clone() : new Quaternion(0, 0, 0, 1),
+        hasRot: tgt.rotationQuaternion !== null,
+      });
+    }
+  }
+
+  const goToBlendedFrames = (frameA: number, frameB: number, blend01: number) => {
+    if (!animGroup) return;
+    const b = Math.max(0, Math.min(1, blend01));
+    if (b <= 0.001) {
+      animGroup.goToFrame(frameA);
+      return;
+    }
+    if (b >= 0.999) {
+      animGroup.goToFrame(frameB);
+      return;
+    }
+    const sb = smooth01Scalar(b);
+    animGroup.goToFrame(frameA);
+    for (let i = 0; i < animBlendTargets.length; i++) {
+      const entry = animBlendTargets[i];
+      entry.posA.copyFrom(entry.node.position);
+      if (entry.node.rotationQuaternion) {
+        entry.rotA.copyFrom(entry.node.rotationQuaternion);
+        entry.hasRot = true;
+      } else {
+        entry.hasRot = false;
+      }
+    }
+    animGroup.goToFrame(frameB);
+    for (let i = 0; i < animBlendTargets.length; i++) {
+      const entry = animBlendTargets[i];
+      Vector3.LerpToRef(entry.posA, entry.node.position, sb, entry.node.position);
+      if (entry.hasRot && entry.node.rotationQuaternion) {
+        Quaternion.SlerpToRef(entry.rotA, entry.node.rotationQuaternion, sb, entry.node.rotationQuaternion);
+      }
+      entry.node.markAsDirty();
+    }
+  };
+
+  // Apply world-space translation & rigid wrist-pivoted world rotation to BOTH left arm and magazine
+  // without skewing the wrist bone or twisting the hand off the magazine
+  const applyHandAndMagDelta = (
+    dx: number,
+    dy: number,
+    dz: number,
+    rotPitchCam = 0,
+    rotYawCam = 0,
+    rotRollCam = 0
+  ) => {
+    if (!lArmNode || !lWristNode || !weaponRigNodes.magNode) return;
+    root.computeWorldMatrix(true);
+    const rootWM = root.getWorldMatrix();
+    _fumbleLocalDelta.set(dx, dy, dz);
+    Vector3.TransformNormalToRef(_fumbleLocalDelta, rootWM, _fumbleDeltaWorld);
+
+    if (lArmNode.parent) {
+      lArmNode.parent.computeWorldMatrix(true);
+      lArmNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
+      Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
+      lArmNode.position.addInPlace(_fumbleLocalDelta);
+      lArmNode.markAsDirty();
+    }
+    if (weaponRigNodes.magNode.parent) {
+      weaponRigNodes.magNode.parent.computeWorldMatrix(true);
+      weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
+      Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
+      weaponRigNodes.magNode.position.addInPlace(_fumbleLocalDelta);
+      weaponRigNodes.magNode.markAsDirty();
+    }
+
+    const hasRot =
+      Math.abs(rotPitchCam) > 1e-4 ||
+      Math.abs(rotYawCam) > 1e-4 ||
+      Math.abs(rotRollCam) > 1e-4;
+    if (!hasRot) return;
+
+    // Build exact world-space rotation matrix from weapon-local Euler angles:
+    // row-major: v_world_new = (v_world * inv(P3_root)) * R_local * P3_root
+    Matrix.RotationYawPitchRollToRef(rotYawCam, rotPitchCam, rotRollCam, _tmpMatA);
+    _p3Mat.copyFrom(rootWM);
+    _p3Mat.setTranslationFromFloats(0, 0, 0);
+    _p3Mat.invertToRef(_p3InvMat);
+    _p3InvMat.multiplyToRef(_tmpMatA, _tmpMatB);
+    _tmpMatB.multiplyToRef(_p3Mat, _rotWorldMat);
+
+    // Refresh world matrices after moving lArmNode & magNode
+    root.computeWorldMatrix(true);
+    _wristPosBefore.copyFrom(lWristNode.absolutePosition);
+
+    const applyWorldRotToNode = (node: TransformNode) => {
+      if (!node.parent || !node.rotationQuaternion) return;
+      node.parent.computeWorldMatrix(true);
+      _p3Mat.copyFrom(node.parent.getWorldMatrix());
+      _p3Mat.setTranslationFromFloats(0, 0, 0);
+      _p3Mat.invertToRef(_p3InvMat);
+      node.rotationQuaternion.toRotationMatrix(_localRotMat);
+      // Row-major: local_new = local_old * P3 * R_world * inv(P3)
+      _localRotMat.multiplyToRef(_p3Mat, _tmpMatA);
+      _tmpMatA.multiplyToRef(_rotWorldMat, _tmpMatB);
+      _tmpMatB.multiplyToRef(_p3InvMat, _localRotMat);
+      Quaternion.FromRotationMatrixToRef(_localRotMat, node.rotationQuaternion);
+      node.rotationQuaternion.normalize();
+      node.markAsDirty();
+    };
+
+    // Pivot magazine around the wrist joint so fingers stay glued to the mag
+    _magOffsetVec.copyFrom(weaponRigNodes.magNode.absolutePosition).subtractInPlace(_wristPosBefore);
+    Vector3.TransformNormalToRef(_magOffsetVec, _rotWorldMat, _magOffsetRot);
+    _magOffsetRot.subtractInPlace(_magOffsetVec);
+    if (weaponRigNodes.magNode.parent) {
+      weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
+      Vector3.TransformNormalToRef(_magOffsetRot, _fumbleInvMat, _fumbleLocalDelta);
+      weaponRigNodes.magNode.position.addInPlace(_fumbleLocalDelta);
+    }
+
+    applyWorldRotToNode(lWristNode);
+    applyWorldRotToNode(weaponRigNodes.magNode);
   };
 
   const applySniperBoltPose = (
@@ -3989,6 +4399,11 @@ function createFirstPersonWeaponRig(
     clipDuration = Math.max(0.05, (range.to - range.from) / animFps);
     clipSpeed = speed;
     customReloadControlled = clip === 'reload';
+    if (clip !== 'reload') {
+      magInspectWeight = 0;
+      magInspectRigidWeight = 0;
+      hasPendingHandMagDelta = false;
+    }
     if (weaponRigNodes.magMesh) weaponRigNodes.magMesh.isVisible = true;
     for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
       weaponRigNodes.bulletMeshes[i].isVisible = true;
@@ -4088,7 +4503,16 @@ function createFirstPersonWeaponRig(
     alignNode,
     weaponId,
     playAnim,
-    setReloadPose(progress01: number | null, stress = 0.5, magHidden = false, showBullets = true) {
+    setReloadPose(
+      progress01: number | null,
+      stress = 0.5,
+      magHidden = false,
+      showBullets = true,
+      skipFumble = false
+    ) {
+      magInspectWeight = 0;
+      magInspectRigidWeight = 0;
+      hasPendingHandMagDelta = false;
       if (weaponRigNodes.magMesh) {
         weaponRigNodes.magMesh.isVisible = !magHidden;
       }
@@ -4117,7 +4541,7 @@ function createFirstPersonWeaponRig(
           : evalCurve(t, SNIPER_RELOAD_RET_CURVE)
         : weaponId === 'ak'
           ? evalCurve(t, AK_RELOAD_CURVE)
-          : evalCurve(t, GLOCK_RELOAD_CURVE);
+          : evalCurve(t, skipFumble ? GLOCK_MAGCHECK_PUTBACK_CURVE : GLOCK_RELOAD_CURVE);
 
       restoreShoulderRestPos();
       animGroup.goToFrame(frame);
@@ -4262,132 +4686,48 @@ function createFirstPersonWeaponRig(
         }
       }
 
-      // Apply world-space translation & rigid wrist-pivoted world rotation to BOTH left arm and magazine
-      // without skewing the wrist bone or twisting the hand off the magazine
-      const applyHandAndMagDelta = (
-        dx: number,
-        dy: number,
-        dz: number,
-        rotPitchCam = 0,
-        rotYawCam = 0,
-        rotRollCam = 0
-      ) => {
-        if (!lArmNode || !lWristNode || !weaponRigNodes.magNode) return;
-        root.computeWorldMatrix(true);
-        const rootWM = root.getWorldMatrix();
-        _fumbleLocalDelta.set(dx, dy, dz);
-        Vector3.TransformNormalToRef(_fumbleLocalDelta, rootWM, _fumbleDeltaWorld);
-
-        if (lArmNode.parent) {
-          lArmNode.parent.computeWorldMatrix(true);
-          lArmNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
-          Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
-          lArmNode.position.addInPlace(_fumbleLocalDelta);
-          lArmNode.markAsDirty();
-        }
-        if (weaponRigNodes.magNode.parent) {
-          weaponRigNodes.magNode.parent.computeWorldMatrix(true);
-          weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
-          Vector3.TransformNormalToRef(_fumbleDeltaWorld, _fumbleInvMat, _fumbleLocalDelta);
-          weaponRigNodes.magNode.position.addInPlace(_fumbleLocalDelta);
-          weaponRigNodes.magNode.markAsDirty();
-        }
-
-        const hasRot =
-          Math.abs(rotPitchCam) > 1e-4 ||
-          Math.abs(rotYawCam) > 1e-4 ||
-          Math.abs(rotRollCam) > 1e-4;
-        if (!hasRot) return;
-
-        // Build exact world-space rotation matrix from weapon-local Euler angles:
-        // row-major: v_world_new = (v_world * inv(P3_root)) * R_local * P3_root
-        Matrix.RotationYawPitchRollToRef(rotYawCam, rotPitchCam, rotRollCam, _tmpMatA);
-        _p3Mat.copyFrom(rootWM);
-        _p3Mat.setTranslationFromFloats(0, 0, 0);
-        _p3Mat.invertToRef(_p3InvMat);
-        _p3InvMat.multiplyToRef(_tmpMatA, _tmpMatB);
-        _tmpMatB.multiplyToRef(_p3Mat, _rotWorldMat);
-
-        // Refresh world matrices after moving lArmNode & magNode
-        root.computeWorldMatrix(true);
-        _wristPosBefore.copyFrom(lWristNode.absolutePosition);
-
-        const applyWorldRotToNode = (node: TransformNode) => {
-          if (!node.parent || !node.rotationQuaternion) return;
-          node.parent.computeWorldMatrix(true);
-          _p3Mat.copyFrom(node.parent.getWorldMatrix());
-          _p3Mat.setTranslationFromFloats(0, 0, 0);
-          _p3Mat.invertToRef(_p3InvMat);
-          node.rotationQuaternion.toRotationMatrix(_localRotMat);
-          // Row-major: local_new = local_old * P3 * R_world * inv(P3)
-          _localRotMat.multiplyToRef(_p3Mat, _tmpMatA);
-          _tmpMatA.multiplyToRef(_rotWorldMat, _tmpMatB);
-          _tmpMatB.multiplyToRef(_p3InvMat, _localRotMat);
-          Quaternion.FromRotationMatrixToRef(_localRotMat, node.rotationQuaternion);
-          node.rotationQuaternion.normalize();
-          node.markAsDirty();
-        };
-
-        // Pivot magazine around the wrist joint so fingers stay glued to the mag
-        _magOffsetVec.copyFrom(weaponRigNodes.magNode.absolutePosition).subtractInPlace(_wristPosBefore);
-        Vector3.TransformNormalToRef(_magOffsetVec, _rotWorldMat, _magOffsetRot);
-        _magOffsetRot.subtractInPlace(_magOffsetVec);
-        if (weaponRigNodes.magNode.parent) {
-          weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_fumbleInvMat);
-          Vector3.TransformNormalToRef(_magOffsetRot, _fumbleInvMat, _fumbleLocalDelta);
-          weaponRigNodes.magNode.position.addInPlace(_fumbleLocalDelta);
-        }
-
-        applyWorldRotToNode(lWristNode);
-        applyWorldRotToNode(weaponRigNodes.magNode);
-      };
-
-      // 1) Loaded-magazine showcase / inspection:
+      // 1) Loaded-magazine showcase / inspection (deferred post-IK so shoulders/IK never fight the hand+mag pose):
       // - AK: lifts & angles fresh 5.45 mag with visible brass rounds next to sideways-turned rifle (0.281..0.444)
       // - Sniper: lifts & angles fresh .308 mag cleanly into bodycam frame before sliding straight into magwell (0.365..0.448)
       // - Glock: brings fresh 9mm mag clearly up into bodycam view & tilts bullets toward camera ("olha para a munição") before trying to insert
       if (weaponId === 'ak' && t >= 0.281 && t <= 0.444) {
         const u = (t - 0.281) / (0.444 - 0.281);
         const env = Math.sin(u * Math.PI);
-        applyHandAndMagDelta(
-          -0.014 * env,
-          0.022 * env,
-          -0.020 * env,
-          -0.08 * env,
-          0.055 * env,
-          0.045 * env
-        );
+        hasPendingHandMagDelta = true;
+        pendingHandMagDelta.dx = -0.014 * env;
+        pendingHandMagDelta.dy = 0.022 * env;
+        pendingHandMagDelta.dz = -0.020 * env;
+        pendingHandMagDelta.pitch = -0.08 * env;
+        pendingHandMagDelta.yaw = 0.055 * env;
+        pendingHandMagDelta.roll = 0.045 * env;
       } else if (isSniper && t >= 0.365 && t <= 0.448) {
         const u = (t - 0.365) / (0.448 - 0.365);
         const env = Math.sin(u * Math.PI);
-        applyHandAndMagDelta(
-          -0.012 * env,
-          0.020 * env,
-          -0.018 * env,
-          -0.07 * env,
-          0.050 * env,
-          0.040 * env
-        );
+        hasPendingHandMagDelta = true;
+        pendingHandMagDelta.dx = -0.012 * env;
+        pendingHandMagDelta.dy = 0.020 * env;
+        pendingHandMagDelta.dz = -0.018 * env;
+        pendingHandMagDelta.pitch = -0.07 * env;
+        pendingHandMagDelta.yaw = 0.050 * env;
+        pendingHandMagDelta.roll = 0.040 * env;
       } else if (weaponId === 'glock' && t >= 0.29 && t <= 0.51) {
         const u = (t - 0.29) / (0.51 - 0.29);
         const sIn = Math.min(1, u / 0.28);
         const sOut = Math.min(1, (1 - u) / 0.24);
         const smooth = (x: number) => x * x * (3 - 2 * x);
         const plateau = smooth(sIn) * smooth(sOut);
-        applyHandAndMagDelta(
-          -0.026 * plateau,
-          0.062 * plateau,
-          -0.052 * plateau,
-          -0.38 * plateau,
-          0.28 * plateau,
-          0.18 * plateau
-        );
+        hasPendingHandMagDelta = true;
+        pendingHandMagDelta.dx = -0.026 * plateau;
+        pendingHandMagDelta.dy = 0.062 * plateau;
+        pendingHandMagDelta.dz = -0.052 * plateau;
+        pendingHandMagDelta.pitch = -0.38 * plateau;
+        pendingHandMagDelta.yaw = 0.28 * plateau;
+        pendingHandMagDelta.roll = 0.18 * plateau;
       }
 
       // 2) Physical lateral/fore-aft/rotational rim-miss jitter under combat pressure
-      // Glock: unmistakable nervous misses around the magwell hole after checking ammo
-      // (AK and Sniper follow their crisp real-audio magwell insertion -> lock/slap cadences without artificial misses)
-      if (weaponId === 'glock') {
+      // Glock: unmistakable nervous misses around the magwell hole after checking ammo (skipped on calm mag-check put-back)
+      if (weaponId === 'glock' && !skipFumble) {
         const fumbleStart = 0.52;
         const fumbleEnd = 0.74;
         if (t >= fumbleStart && t <= fumbleEnd) {
@@ -4405,7 +4745,202 @@ function createFirstPersonWeaponRig(
           const wobblePitch = Math.cos(u * Math.PI * 2.7) * 0.08 * ampScale;
           const wobbleYaw = Math.sin(u * Math.PI * 3.1) * 0.09 * ampScale;
           const wobbleRoll = Math.sin(u * Math.PI * 3.5 + 0.6) * 0.11 * ampScale;
-          applyHandAndMagDelta(missLateral, missVert, missForeAft, wobblePitch, wobbleYaw, wobbleRoll);
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = missLateral;
+          pendingHandMagDelta.dy = missVert;
+          pendingHandMagDelta.dz = missForeAft;
+          pendingHandMagDelta.pitch = wobblePitch;
+          pendingHandMagDelta.yaw = wobbleYaw;
+          pendingHandMagDelta.roll = wobbleRoll;
+        }
+      }
+
+      if (canUntwistAkElbow) untwistLeftElbow();
+    },
+    setMagCheckPose(progress01: number | null, showBullets = true, breathPhase = 0) {
+      hasPendingHandMagDelta = false;
+      magInspectWeight = 0;
+      magInspectRigidWeight = 0;
+      magInspectBreath = breathPhase;
+      if (weaponRigNodes.magMesh) {
+        weaponRigNodes.magMesh.isVisible = true;
+      }
+      if (progress01 === null || !animGroup || currentClip !== 'reload') {
+        for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
+          weaponRigNodes.bulletMeshes[i].isVisible = true;
+        }
+        customReloadControlled = false;
+        sniperMagPalmWeight = 0;
+        sniperMagSlapOffset = 0;
+        if (isSniper && weaponRigNodes.magNode) {
+          weaponRigNodes.magNode.position.copyFrom(sniperMagRestPos);
+          weaponRigNodes.magNode.rotationQuaternion = null;
+          weaponRigNodes.magNode.rotation.set(0, 0, 0);
+        }
+        if (isSniper) {
+          applySniperBoltPose(null);
+        }
+        return;
+      }
+
+      for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
+        weaponRigNodes.bulletMeshes[i].isVisible = showBullets;
+      }
+      customReloadControlled = true;
+      const t = Math.max(0, Math.min(1, progress01));
+      restoreShoulderRestPos();
+
+      if (weaponId === 'ak') {
+        sniperMagPalmWeight = 0;
+        sniperMagSlapOffset = 0;
+        // Pull AK mag cleanly out of receiver and raise straight to frame 86 (matches setReloadPose at rT=0.367)
+        const frame = evalCurve(t, [
+          [0.0, 16],
+          [0.14, 36],
+          [0.24, 44],
+          [0.40, 54],
+          [0.56, 62],
+          [1.0, 86],
+        ]);
+        animGroup.goToFrame(frame);
+
+        if (t >= 0.56) {
+          const inspectEnvAtHandoff = Math.sin(((0.367 - 0.281) / (0.444 - 0.281)) * Math.PI);
+          const u = smooth01Scalar((t - 0.56) / 0.44) * inspectEnvAtHandoff;
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.014 * u;
+          pendingHandMagDelta.dy = 0.022 * u;
+          pendingHandMagDelta.dz = -0.020 * u;
+          pendingHandMagDelta.pitch = -0.08 * u;
+          pendingHandMagDelta.yaw = 0.055 * u;
+          pendingHandMagDelta.roll = 0.045 * u;
+        }
+      } else if (isSniper) {
+        sniperMagPalmWeight = 0;
+        sniperMagSlapOffset = 0;
+        applySniperBoltPose(null);
+        if (t < 0.22) {
+          const frame = evalCurve(t, [
+            [0.0, 16],
+            [0.14, 44],
+            [0.22, 54],
+          ]);
+          animGroup.goToFrame(frame);
+        } else {
+          // Smoothly lift .308 mag directly from below receiver (54) to frame 86 (matches setReloadPose at rT=0.415)
+          goToBlendedFrames(54, 86, (t - 0.22) / 0.78);
+        }
+
+        const magHandWeight = t >= 0.14 ? smooth01Scalar((t - 0.14) / 0.20) : 0;
+        if (
+          weaponRigNodes.magNode &&
+          magHandWeight > 0.001 &&
+          weaponRigNodes.akRefMagNode &&
+          weaponRigNodes.akRefMagMesh &&
+          weaponRigNodes.magMesh &&
+          weaponRigNodes.magNode.parent
+        ) {
+          root.computeWorldMatrix(true);
+          weaponRigNodes.akRefMagNode.computeWorldMatrix(true);
+          weaponRigNodes.akRefMagMesh.computeWorldMatrix(true);
+          const akRotQ = weaponRigNodes.akRefMagNode.rotationQuaternion ?? _snMagRestRot;
+          Quaternion.SlerpToRef(_snMagRestRot, akRotQ, magHandWeight, _snMagTargetRot);
+          if (!weaponRigNodes.magNode.rotationQuaternion) {
+            weaponRigNodes.magNode.rotationQuaternion = _snMagTargetRot.clone();
+          } else {
+            weaponRigNodes.magNode.rotationQuaternion.copyFrom(_snMagTargetRot);
+          }
+          weaponRigNodes.magNode.position.copyFrom(sniperMagRestPos);
+          weaponRigNodes.magNode.markAsDirty();
+          weaponRigNodes.magNode.computeWorldMatrix(true);
+          weaponRigNodes.magMesh.computeWorldMatrix(true);
+
+          Vector3.TransformCoordinatesToRef(
+            akRefMagLocalCenter,
+            weaponRigNodes.akRefMagMesh.getWorldMatrix(),
+            _snAkCenterW
+          );
+          const inspectLiftAtHandoff =
+            Math.sin(((0.415 - 0.365) / 0.083) * Math.PI) * 0.011;
+          const inspectLift =
+            t >= 0.56 ? smooth01Scalar((t - 0.56) / 0.44) * inspectLiftAtHandoff : 0;
+          if (inspectLift > 1e-4) {
+            Vector3.TransformNormalToRef(Vector3.Up(), weaponRigNodes.magNode.getWorldMatrix(), _snMagUpW);
+            if (_snMagUpW.lengthSquared() > 1e-6) {
+              _snMagUpW.normalize();
+              _snAkCenterW.addInPlace(_snMagUpW.scale(inspectLift));
+            }
+          }
+
+          Vector3.TransformCoordinatesToRef(magLocalCenter, weaponRigNodes.magMesh.getWorldMatrix(), _snCenterW);
+          _snAkCenterW.subtractToRef(_snCenterW, _snDeltaW);
+          weaponRigNodes.magNode.parent.computeWorldMatrix(true);
+          weaponRigNodes.magNode.parent.getWorldMatrix().invertToRef(_snParentInv);
+          Vector3.TransformNormalToRef(_snDeltaW, _snParentInv, _snDeltaL);
+          weaponRigNodes.magNode.position.set(
+            sniperMagRestPos.x + _snDeltaL.x * magHandWeight,
+            sniperMagRestPos.y + _snDeltaL.y * magHandWeight,
+            sniperMagRestPos.z + _snDeltaL.z * magHandWeight
+          );
+          weaponRigNodes.magNode.markAsDirty();
+          weaponRigNodes.magNode.computeWorldMatrix(true);
+        } else if (weaponRigNodes.magNode) {
+          weaponRigNodes.magNode.position.copyFrom(sniperMagRestPos);
+          weaponRigNodes.magNode.rotationQuaternion = null;
+          weaponRigNodes.magNode.rotation.set(0, 0, 0);
+          weaponRigNodes.magNode.markAsDirty();
+        }
+
+        if (t >= 0.56) {
+          const inspectEnvAtHandoff = Math.sin(((0.415 - 0.365) / 0.083) * Math.PI);
+          const u = smooth01Scalar((t - 0.56) / 0.44) * inspectEnvAtHandoff;
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.012 * u;
+          pendingHandMagDelta.dy = 0.020 * u;
+          pendingHandMagDelta.dz = -0.018 * u;
+          pendingHandMagDelta.pitch = -0.07 * u;
+          pendingHandMagDelta.yaw = 0.050 * u;
+          pendingHandMagDelta.roll = 0.040 * u;
+        }
+      } else {
+        sniperMagPalmWeight = 0;
+        sniperMagSlapOffset = 0;
+        // Pull Glock 9mm mag smoothly up to frame 63.5 (matches setReloadPose at rT=0.430)
+        if (t < 0.26) {
+          const frame = evalCurve(t, [
+            [0.0, 18],
+            [0.26, 30],
+          ]);
+          animGroup.goToFrame(frame);
+        } else if (t < 0.50) {
+          goToBlendedFrames(30, 86, (t - 0.26) / 0.24);
+        } else {
+          const frame = evalCurve(t, [
+            [0.50, 86],
+            [0.74, 72.8],
+            [1.0, 63.5],
+          ]);
+          animGroup.goToFrame(frame);
+        }
+
+        if (t >= 0.58) {
+          const u = smooth01Scalar((t - 0.58) / 0.42);
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.026 * u;
+          pendingHandMagDelta.dy = 0.062 * u;
+          pendingHandMagDelta.dz = -0.052 * u;
+          pendingHandMagDelta.pitch = -0.38 * u;
+          pendingHandMagDelta.yaw = 0.28 * u;
+          pendingHandMagDelta.roll = 0.18 * u;
+        }
+
+        if (weaponRigNodes.slideNode) {
+          weaponRigNodes.slideNode.position.z = 7.91;
+          weaponRigNodes.slideNode.markAsDirty();
+          if (weaponRigNodes.slideCatchNode) {
+            weaponRigNodes.slideCatchNode.position.y = 5.28;
+            weaponRigNodes.slideCatchNode.markAsDirty();
+          }
         }
       }
 
@@ -4419,6 +4954,26 @@ function createFirstPersonWeaponRig(
       Vector3.TransformCoordinatesToRef(magLocalCenter, wm, outPos);
       wm.decompose(_magWorldScale, _magWorldRot, _magWorldPos);
       outRot.copyFrom(_magWorldRot);
+      return true;
+    },
+    getMagazineTopWorldPos(outPos: Vector3, camUp: Vector3): boolean {
+      const m = weaponRigNodes.magMesh;
+      if (!m) return false;
+      m.computeWorldMatrix(true);
+      const wm = m.getWorldMatrix();
+      Vector3.TransformCoordinatesToRef(magLocalCenter, wm, outPos);
+      Vector3.TransformNormalToRef(Vector3.Right(), wm, _magAxisX);
+      Vector3.TransformNormalToRef(Vector3.Up(), wm, _magAxisY);
+      Vector3.TransformNormalToRef(Vector3.Forward(), wm, _magAxisZ);
+      const upExtent =
+        Math.abs(Vector3.Dot(_magAxisX, camUp)) * magLocalHalfExt.x +
+        Math.abs(Vector3.Dot(_magAxisY, camUp)) * magLocalHalfExt.y +
+        Math.abs(Vector3.Dot(_magAxisZ, camUp)) * magLocalHalfExt.z;
+      outPos.addInPlaceFromFloats(
+        camUp.x * (upExtent + 0.012),
+        camUp.y * (upExtent + 0.012),
+        camUp.z * (upExtent + 0.012)
+      );
       return true;
     },
     spawnDroppedEmptyMag(seq: number, persistentMat?: PBRMaterial | null) {
@@ -9059,6 +9614,11 @@ export function createSoldierSystem(
   let tabletRaiseBlend = 0;
   let weaponHideBlend = 0;
   let latestTabletProjection: TabletScreenProjection | null = null;
+  const _magProjTopW = new Vector3();
+  const _magProjCamUp = new Vector3();
+  const _magProjViewProj = new Matrix();
+  const _magProjNdc = new Vector3();
+  const cachedMagInspectPoint = { x: 0.5, y: 0.5 };
   let laserGlareU = 0.5;
   let laserGlareV = 0.5;
   let laserGlareIntensity = 0;
@@ -9141,6 +9701,13 @@ export function createSoldierSystem(
   let reloadBoltPullFired = false;
   let reloadBoltFired = false;
   let reloadRefilled = false;
+  let reloadIsMagCheck = false;
+  let magCheckHeld = false;
+  let magCheckActive = false;
+  let magCheckT = 0;
+  let magCheckAbortReverse = false;
+  let magCheckCatchFired = false;
+  let magCheckOutFired = false;
   let reloadBumpX = 0;
   let reloadBumpXVel = 0;
   let reloadBumpY = 0;
@@ -11946,7 +12513,7 @@ export function createSoldierSystem(
   };
 
   const triggerReload = () => {
-    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0) return;
+    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive) return;
     const maxMag = selectedWeapon === 'ak' ? 30 : selectedWeapon === 'sniper' ? 5 : 17;
     if (ammoByWeapon[selectedWeapon] >= maxMag) return;
     sniperBoltTimer = -1;
@@ -11974,6 +12541,7 @@ export function createSoldierSystem(
       reloadDuration = 3.85;
     }
     reloadTimer = 0;
+    reloadIsMagCheck = false;
     reloadCatchFired = false;
     reloadMagOutFired = false;
     reloadMagDropped = false;
@@ -11989,9 +12557,35 @@ export function createSoldierSystem(
     playerWeapon.playAnim('reload', false, 1.0);
   };
 
+  const setMagCheckHeld = (holding: boolean) => {
+    magCheckHeld = holding;
+    if (!holding) return;
+    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive) return;
+    sniperBoltTimer = -1;
+    sniperBoltSliceUsesSample = false;
+    audio.stopSniperBoltSlice();
+    playerWeapon.setBoltCycleProgress?.(null);
+    continuousMagShots = 0;
+    cameraAdjustTimer = -1;
+    cameraAdjustNudgeFired = false;
+    cameraAdjustSecondNudgeFired = false;
+    playerWeapon.setCameraAdjustProgress(null);
+    magCheckActive = true;
+    magCheckT = 0;
+    magCheckAbortReverse = false;
+    magCheckCatchFired = false;
+    magCheckOutFired = false;
+    playerWeapon.playAnim('reload', false, 1.0);
+  };
+
   const rebuildPlayerWeapon = () => {
     if (disposed || loadState !== 'ready') return;
     reloadTimer = -1;
+    reloadIsMagCheck = false;
+    magCheckHeld = false;
+    magCheckActive = false;
+    magCheckT = 0;
+    magCheckAbortReverse = false;
     akReloadUsesSample = false;
     sniperReloadUsesSample = false;
     audio.stopAkReload();
@@ -14151,6 +14745,38 @@ export function createSoldierSystem(
     getTabletProjection() {
       return latestTabletProjection;
     },
+    getMagInspectScreenPoint(camera: Camera, lensDistortion: number) {
+      if (
+        !playerWeapon ||
+        !magCheckActive ||
+        magCheckAbortReverse ||
+        magCheckT < 0.72
+      ) {
+        return null;
+      }
+      camera.computeWorldMatrix();
+      camera.getDirectionToRef(Vector3.Up(), _magProjCamUp);
+      _magProjCamUp.normalize();
+      if (!playerWeapon.getMagazineTopWorldPos(_magProjTopW, _magProjCamUp)) {
+        return null;
+      }
+      const engine = scene.getEngine();
+      const aspect = engine.getRenderWidth() / Math.max(1, engine.getRenderHeight());
+      const kDistort = lensDistortion * 1.45;
+      const edgeScale = 1 / (1 + kDistort * (0.25 * aspect * aspect + 0.25) * 0.42);
+      camera.getViewMatrix(true).multiplyToRef(camera.getProjectionMatrix(), _magProjViewProj);
+      const projected = projectWorldToDistortedHtmlPoint(
+        _magProjTopW,
+        _magProjViewProj,
+        aspect,
+        kDistort,
+        edgeScale,
+        _magProjNdc
+      );
+      cachedMagInspectPoint.x = Math.max(0.08, Math.min(0.92, projected.x));
+      cachedMagInspectPoint.y = Math.max(0.10, Math.min(0.88, projected.y));
+      return cachedMagInspectPoint;
+    },
     getLaserGlareState(): LaserGlareState {
       cachedLaserGlareState.u = laserGlareU;
       cachedLaserGlareState.v = laserGlareV;
@@ -14161,11 +14787,17 @@ export function createSoldierSystem(
       return latestSniperScopeState;
     },
     triggerReload,
+    setMagCheckHeld,
     resetCombat() {
       ammoByWeapon.ak = 30;
       ammoByWeapon.glock = 17;
       ammoByWeapon.sniper = 5;
       reloadTimer = -1;
+      reloadIsMagCheck = false;
+      magCheckHeld = false;
+      magCheckActive = false;
+      magCheckT = 0;
+      magCheckAbortReverse = false;
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
       audio.stopAkReload();
@@ -14282,6 +14914,8 @@ export function createSoldierSystem(
         ammo: ammoByWeapon[selectedWeapon],
         maxAmmo: selectedWeapon === 'ak' ? 30 : selectedWeapon === 'sniper' ? 5 : 17,
         isReloading: reloadTimer >= 0,
+        isCheckingMag: magCheckActive && !magCheckAbortReverse && magCheckT >= 0.72,
+        isMagCheckBusy: magCheckActive,
         friendlyFireTimer: 0,
         enemiesRemaining,
         alliesRemaining: 0,
@@ -14899,7 +15533,12 @@ export function createSoldierSystem(
         ((playerState.isCrouching ? 1 : 0) - crouchBlendVm) * (1 - Math.exp(-10.5 * clampedDt));
       slideBlendVm +=
         ((playerState.isSliding ? 1 : 0) - slideBlendVm) * (1 - Math.exp(-11.5 * clampedDt));
-      const wantAim = playerState.isAiming && !isSprinting && reloadTimer < 0 && !playerState.isDead;
+      const wantAim =
+        playerState.isAiming &&
+        !isSprinting &&
+        reloadTimer < 0 &&
+        !magCheckActive &&
+        !playerState.isDead;
       // Unconditionally stable 2nd-order shoulder-pocket ADS spring
       const aimTarget = wantAim ? 1 : 0;
       const isAkSelected = selectedWeapon === 'ak' || selectedWeapon === 'sniper';
@@ -15041,12 +15680,20 @@ export function createSoldierSystem(
           latestSniperScopeState.cantDeg = 0;
           if (reloadTimer >= 0) {
             reloadTimer = -1;
+            reloadIsMagCheck = false;
             akReloadUsesSample = false;
             sniperReloadUsesSample = false;
             audio.stopAkReload();
             audio.stopSniperReload();
             audio.stopGlockReload();
             playerWeapon.setReloadPose(null);
+          }
+          if (magCheckActive) {
+            magCheckHeld = false;
+            magCheckActive = false;
+            magCheckT = 0;
+            magCheckAbortReverse = false;
+            playerWeapon.setMagCheckPose(null);
           }
           if (cameraAdjustTimer >= 0) {
             cameraAdjustTimer = -1;
@@ -15059,7 +15706,7 @@ export function createSoldierSystem(
           weaponMount.position.set(0.06 + dropEase * 0.22, -0.04 - dropEase * 0.86, 0.05 + dropEase * 0.08);
           weaponMount.rotation.set(dropEase * 0.55, dropEase * -0.25, dropEase * 0.75);
         } else {
-          const targetReloadLock = reloadTimer >= 0 ? 1 : 0;
+          const targetReloadLock = reloadTimer >= 0 || magCheckActive ? 1 : 0;
           reloadPoseLock += (targetReloadLock - reloadPoseLock) * (1 - Math.exp(-16 * clampedDt));
           if (Math.abs(targetReloadLock - reloadPoseLock) < 0.002) reloadPoseLock = targetReloadLock;
           const nonReloadWeight = Math.max(0, 1 - reloadPoseLock);
@@ -15261,6 +15908,120 @@ export function createSoldierSystem(
           let reloadCantYaw = 0;
           let reloadCantRoll = 0;
 
+          // Phase A (holding R): pull current mag into view; on release, hand off seamlessly into real reload put-back (setReloadPose)
+          if (magCheckActive && reloadTimer < 0) {
+            const isAkOnly = playerWeapon.weaponId === 'ak';
+            const isSniperOnly = playerWeapon.weaponId === 'sniper';
+            const isGlockOnly = playerWeapon.weaponId === 'glock';
+            const playMagCheckStage = (stage: 'magCatch' | 'magOut') => {
+              if (isGlockOnly) {
+                audio.playGlockReloadStage(stage);
+              } else if (isAkOnly) {
+                audio.playAkReloadStage(stage);
+              } else {
+                audio.playSniperReloadStage(stage);
+              }
+            };
+
+            if (magCheckHeld && !menuOpenState && !magCheckAbortReverse) {
+              if (magCheckT < 1) {
+                magCheckT = Math.min(1, magCheckT + clampedDt / 0.74);
+              }
+            } else {
+              if (!magCheckAbortReverse && !magCheckOutFired && magCheckT < 0.30) {
+                magCheckAbortReverse = true;
+              }
+              if (magCheckAbortReverse) {
+                magCheckT = Math.max(0, magCheckT - clampedDt / 0.28);
+              } else if (magCheckT < 1) {
+                magCheckT = Math.min(1, magCheckT + clampedDt / 0.26);
+              }
+            }
+
+            const showBullets = ammoByWeapon[selectedWeapon] > 0;
+            playerWeapon.setMagCheckPose(magCheckT, showBullets, elapsedSec);
+
+            if (!magCheckAbortReverse) {
+              const catchThreshold = isSniperOnly ? 0.14 : isGlockOnly ? 0.18 : 0.18;
+              const outThreshold = isSniperOnly ? 0.26 : isGlockOnly ? 0.36 : 0.44;
+              if (magCheckT >= catchThreshold && !magCheckCatchFired) {
+                magCheckCatchFired = true;
+                playMagCheckStage('magCatch');
+                reloadBumpRollVel += isAk ? -0.32 : 0.34;
+                reloadBumpPitchVel += 0.20;
+              }
+              if (magCheckT >= outThreshold && !magCheckOutFired) {
+                magCheckOutFired = true;
+                playMagCheckStage('magOut');
+                reloadBumpYVel -= isAkOnly ? 0.17 : 0.14;
+                reloadBumpPitchVel -= isAkOnly ? 0.30 : 0.26;
+                if (isAkOnly) reloadBumpRollVel += 0.18;
+              }
+            }
+
+            const smooth01Mc = (a: number, b: number, x: number) => {
+              const u = Math.max(0, Math.min(1, (x - a) / Math.max(1e-4, b - a)));
+              return u * u * (3 - 2 * u);
+            };
+            if (isAkOnly) {
+              const sideCant = smooth01Mc(0.08, 0.50, magCheckT);
+              reloadCantPosX = -0.028 * sideCant;
+              reloadCantPosY = 0.034 * sideCant;
+              reloadCantPosZ = 0.012 * sideCant;
+              reloadCantPitch = -0.13 * sideCant;
+              reloadCantYaw = 0.18 * sideCant;
+              reloadCantRoll = -0.56 * sideCant;
+            } else if (isSniperOnly) {
+              const sideCant = smooth01Mc(0.08, 0.46, magCheckT);
+              reloadCantPosX = -0.024 * sideCant;
+              reloadCantPosY = 0.030 * sideCant;
+              reloadCantPosZ = 0.010 * sideCant;
+              reloadCantPitch = -0.12 * sideCant;
+              reloadCantYaw = 0.16 * sideCant;
+              reloadCantRoll = -0.50 * sideCant;
+            } else {
+              const initialCant =
+                smooth01Mc(0.06, 0.26, magCheckT) * (1 - smooth01Mc(0.45, 0.72, magCheckT));
+              const inspectAside = smooth01Mc(0.45, 0.76, magCheckT);
+              reloadCantPosX = 0.032 * inspectAside;
+              reloadCantPosY = 0.024 * inspectAside;
+              reloadCantPosZ = 0.015 * inspectAside;
+              reloadCantPitch = -0.10 * initialCant - 0.14 * inspectAside;
+              reloadCantYaw = 0.14 * inspectAside;
+              reloadCantRoll = -0.28 * initialCant + 0.18 * inspectAside;
+            }
+
+            if (magCheckAbortReverse && magCheckT <= 0) {
+              magCheckActive = false;
+              magCheckT = 0;
+              magCheckAbortReverse = false;
+              playerWeapon.setMagCheckPose(null);
+              playerWeapon.playAnim('idle', true, 1.0);
+            } else if (!magCheckHeld && !magCheckAbortReverse && magCheckT >= 1) {
+              const inspectRT = isAkOnly ? 0.367 : isSniperOnly ? 0.415 : 0.430;
+              magCheckActive = false;
+              magCheckT = 0;
+              magCheckAbortReverse = false;
+              reloadIsMagCheck = true;
+              akReloadUsesSample = false;
+              sniperReloadUsesSample = false;
+              reloadDuration = isAkOnly ? 3.92 : isSniperOnly ? 4.46 : 3.60;
+              reloadTimer = inspectRT * reloadDuration;
+              reloadCatchFired = true;
+              reloadMagOutFired = true;
+              reloadMagDropped = true;
+              reloadFumble1Fired = true;
+              reloadFumble2Fired = true;
+              reloadFumble3Fired = true;
+              reloadMagHookFired = false;
+              reloadMagInFired = false;
+              reloadMagTapFired = false;
+              reloadBoltPullFired = false;
+              reloadBoltFired = false;
+              reloadRefilled = true;
+            }
+          }
+
           if (reloadTimer >= 0) {
             const isAkOnly = playerWeapon.weaponId === 'ak';
             const isSniperOnly = playerWeapon.weaponId === 'sniper';
@@ -15280,6 +16041,10 @@ export function createSoldierSystem(
               if (suppressSampleStageSynth) return;
               if (isGlockOnly) {
                 audio.playGlockReloadStage(stage);
+              } else if (isAkOnly) {
+                audio.playAkReloadStage(stage);
+              } else if (isSniperOnly) {
+                audio.playSniperReloadStage(stage);
               } else {
                 audio.playReloadStage(stage);
               }
@@ -15304,34 +16069,38 @@ export function createSoldierSystem(
             for (let k = 0; k < npcSoldiers.length; k++) {
               if (npcSoldiers[k].status === 'active') activeHostiles++;
             }
-            const combatStress = Math.min(
-              1,
-              0.38 +
-                playerState.suppression * 0.55 +
-                recoilHeat * 0.3 +
-                (activeHostiles > 0 ? 0.18 : 0)
-            );
+            const combatStress = reloadIsMagCheck
+              ? 0
+              : Math.min(
+                  1,
+                  0.38 +
+                    playerState.suppression * 0.55 +
+                    recoilHeat * 0.3 +
+                    (activeHostiles > 0 ? 0.18 : 0)
+                );
 
             const catchThreshold = isAkOnly ? 0.068 : isGlockOnly ? 0.075 : 0.018;
             const magOutThreshold = isAkOnly ? 0.128 : isGlockOnly ? 0.12 : 0.058;
             const magDropThreshold = isAkOnly ? 0.135 : isGlockOnly ? 0.17 : 0.112;
             const magShowThreshold = isAkOnly ? 0.281 : isGlockOnly ? 0.28 : 0.365;
-            const fumble1Threshold = isAkOnly ? 9.99 : isGlockOnly ? 0.56 : 9.99;
-            const fumble2Threshold = isAkOnly ? 9.99 : isGlockOnly ? 0.63 : 9.99;
-            const fumble3Threshold = isGlockOnly ? 0.70 : 9.99;
+            const fumble1Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.56;
+            const fumble2Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.63;
+            const fumble3Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.70;
             const magHookThreshold = isAkOnly ? 0.479 : 9.99;
-            const magInThreshold = isAkOnly ? 0.505 : isGlockOnly ? 0.77 : 0.464;
+            const magInThreshold = isAkOnly ? 0.505 : isGlockOnly ? (reloadIsMagCheck ? 0.73 : 0.77) : 0.464;
             const refillThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.80 : 0.596;
             const magTapThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.82 : 0.596;
             const boltPullThreshold = isAkOnly ? 0.842 : isGlockOnly ? 0.910 : 0.829;
             const boltThreshold = isAkOnly ? 0.895 : isGlockOnly ? 0.950 : 0.902;
 
             // Empty mag leaves the gun at magDropThreshold and stays hidden during pouch reach until magShowThreshold
-            const magHidden = rT >= magDropThreshold && rT < magShowThreshold;
-            // Empty mag has NO rounds visible; fresh loaded mag from pouch SHOWS brass rounds!
-            const showBullets = rT >= magShowThreshold;
+            const magHidden = !reloadIsMagCheck && rT >= magDropThreshold && rT < magShowThreshold;
+            // On mag-check put-back preserve actual round visibility; on reload empty mag has 0 rounds and fresh mag has full brass
+            const showBullets = reloadIsMagCheck
+              ? ammoByWeapon[selectedWeapon] > 0
+              : rT >= magShowThreshold;
 
-            playerWeapon.setReloadPose(rT, combatStress, magHidden, showBullets);
+            playerWeapon.setReloadPose(rT, combatStress, magHidden, showBullets, reloadIsMagCheck);
 
             if (rT >= catchThreshold && !reloadCatchFired) {
               reloadCatchFired = true;
@@ -15533,7 +16302,7 @@ export function createSoldierSystem(
               reloadCantRoll = -0.50 * sideCant + 0.18 * boltPresent;
             } else {
               // Phase 1 (0.30 -> 0.51): gently clear pistol right/up slightly while looking at loaded 9mm mag
-              // Phase 2 (0.50 -> 0.84): cant pistol sideways exposing magwell hole while nervously trying to insert
+              // Phase 2 (0.50 -> 0.84): cant pistol sideways exposing magwell hole while inserting
               // Phase 3 (0.85 -> 0.97): tilt pistol cleanly so left hand wraps over & racks the slide
               const inspectAside = smooth01(0.28, 0.38, rT) * (1 - smooth01(0.47, 0.55, rT));
               const sideCant = smooth01(0.47, 0.56, rT) * (1 - smooth01(0.84, 0.92, rT));
@@ -15545,7 +16314,7 @@ export function createSoldierSystem(
               reloadCantPitch = -0.10 * initialCant - 0.14 * inspectAside - 0.28 * sideCant - 0.08 * slideRackLift;
               reloadCantYaw = 0.14 * inspectAside + 0.22 * sideCant - 0.10 * slideRackLift;
               reloadCantRoll = -0.28 * initialCant + 0.18 * inspectAside - 0.66 * sideCant + 0.14 * slideRackLift;
-              if (rT >= 0.52 && rT <= 0.75) {
+              if (!reloadIsMagCheck && rT >= 0.52 && rT <= 0.75) {
                 const fEnv = Math.sin(((rT - 0.52) / 0.23) * Math.PI) * combatStress;
                 reloadCantPosX += Math.sin(elapsedSec * 52) * 0.0026 * fEnv;
                 reloadCantPosY += Math.cos(elapsedSec * 46) * 0.0022 * fEnv;
@@ -15556,6 +16325,7 @@ export function createSoldierSystem(
 
             if (reloadTimer >= reloadDuration) {
               reloadTimer = -1;
+              reloadIsMagCheck = false;
               akReloadUsesSample = false;
               sniperReloadUsesSample = false;
               playerWeapon.setReloadPose(null);
@@ -15563,7 +16333,7 @@ export function createSoldierSystem(
             }
           }
 
-          if (isSniper && sniperBoltTimer >= 0 && reloadTimer < 0) {
+          if (isSniper && sniperBoltTimer >= 0 && reloadTimer < 0 && !magCheckActive) {
             const boltDur = 1.09;
             const bT = Math.max(0, Math.min(1, sniperBoltTimer / boltDur));
             const s01 = (a: number, b: number, x: number) => {
@@ -15780,7 +16550,7 @@ export function createSoldierSystem(
 
             // Multi-km bullet-centered tactical red laser: dot-only on matte surfaces, specular reflection off puddles/metal/helmets
             const suppressLaserInSwapOrReload =
-              (!isAk && reloadTimer >= 0) || swapMotion > 0.65;
+              (!isAk && (reloadTimer >= 0 || magCheckActive)) || swapMotion > 0.65;
             if (tacticalDevice === 'laser' && !suppressLaserInSwapOrReload) {
               playerWeapon.getMuzzleWorld(_laserAimOrigin, _laserAimDir);
               Vector3.TransformNormalToRef(_UNIT_UP, weaponMount.getWorldMatrix(), _laserWUp);
@@ -16243,6 +17013,7 @@ export function createSoldierSystem(
           if (
             canTriggerShot &&
             reloadTimer < 0 &&
+            !magCheckActive &&
             cameraAdjustTimer < 0 &&
             cooldownClear &&
             !isSprinting
@@ -16268,7 +17039,7 @@ export function createSoldierSystem(
           }
 
           // Animate sniper bolt-action cycle & delayed .308 brass casing ejection synced to real MP3 bolt slice
-          if (isSniper && sniperBoltTimer >= 0 && reloadTimer < 0) {
+          if (isSniper && sniperBoltTimer >= 0 && reloadTimer < 0 && !magCheckActive) {
             const BOLT_AUDIO_DELAY = 0.16;
             const BOLT_TOTAL_DUR = 1.09;
             if (!sniperBoltPullPlayed) {
@@ -16352,7 +17123,7 @@ export function createSoldierSystem(
               sniperBoltSliceUsesSample = false;
               playerWeapon.setBoltCycleProgress?.(null);
             }
-          } else if (reloadTimer < 0) {
+          } else if (reloadTimer < 0 && !magCheckActive) {
             playerWeapon.setBoltCycleProgress?.(null);
           }
 
@@ -16363,6 +17134,7 @@ export function createSoldierSystem(
             !menuOpenState &&
             menuStowEase < 0.12 &&
             reloadTimer < 0 &&
+            !magCheckActive &&
             cameraAdjustTimer < 0;
           const targetScopeBlend = wantScopeOptic
             ? Math.max(0, Math.min(1, (aimClamped - 0.14) / 0.70))

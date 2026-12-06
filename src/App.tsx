@@ -90,6 +90,7 @@ const INITIAL_TELEMETRY: TelemetryState = {
   ammo: 30,
   maxAmmo: 30,
   isReloading: false,
+  isCheckingMag: false,
   isAiming: false,
   playerHp: 100,
   isDead: false,
@@ -143,6 +144,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
+  const magCheckRef = useRef<HTMLDivElement | null>(null);
   const tabletBridgeRef = useRef<TabletInteractionBridge | null>(null);
   const tabletProjectionHandlerRef = useRef<((proj: TabletScreenProjection | null) => void) | null>(null);
   const lastTabletProjectionRef = useRef<TabletScreenProjection | null>(null);
@@ -525,6 +527,7 @@ export default function App() {
             canvasRef={canvasRef}
             controllerRef={controllerRef}
             reticleRef={reticleRef}
+            magCheckRef={magCheckRef}
           />
         )}
 
@@ -539,6 +542,7 @@ export default function App() {
               isLocked={isLocked}
               onRedeploy={handleRedeploy}
               reticleRef={reticleRef}
+              magCheckRef={magCheckRef}
             />
           )}
 

@@ -41,6 +41,8 @@ export interface CombatStatsSnapshot {
   ammo: number;
   maxAmmo: number;
   isReloading: boolean;
+  isCheckingMag: boolean;
+  isMagCheckBusy?: boolean;
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
@@ -106,10 +108,13 @@ export interface PlayerControllerHandle {
   setCombatStats: (stats: CombatStatsSnapshot) => void;
   setDynamicObstacles: (obstacles: DynamicObstacle[]) => void;
   setReloadHandler: (handler: (() => void) | null) => void;
+  setMagCheckHandler: (handler: ((holding: boolean) => void) | null) => void;
   setWeaponSwitchHandler: (handler: (() => void) | null) => void;
   setPauseHandler: (handler: (() => void) | null) => void;
   setControlSettings: (settings: ControlSettings) => void;
   triggerReload: () => void;
+  beginReloadHold: () => void;
+  endReloadHold: () => void;
   toggleFlashlight: () => boolean;
   setFlashlight: (on: boolean) => void;
   setFlashlightTransform: (worldPos: Vector3, worldDir: Vector3) => void;
@@ -144,6 +149,7 @@ export function createPlayerController(
 
   let dynamicObstacles: DynamicObstacle[] = [];
   let reloadHandler: (() => void) | null = null;
+  let magCheckHandler: ((holding: boolean) => void) | null = null;
   let weaponSwitchHandler: (() => void) | null = null;
   let pauseHandler: (() => void) | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
@@ -223,6 +229,8 @@ export function createPlayerController(
     ammo: 30,
     maxAmmo: 30,
     isReloading: false,
+    isCheckingMag: false,
+    isMagCheckBusy: false,
     friendlyFireTimer: 0,
     enemiesRemaining: 12,
     alliesRemaining: 0,
@@ -315,7 +323,8 @@ export function createPlayerController(
   let virtualAimToggled = false;
   let touchControlsActive = initialOptics.touchControls;
 
-  // Gamepad state
+  // Gamepad & reload-hold state
+  const HOLD_MAG_CHECK_SEC = 0.24;
   let prevGamepadActions: Partial<Record<GamepadAction, boolean>> = {};
   let gamepadAimHeld = false;
   let gamepadFireHeld = false;
@@ -323,6 +332,10 @@ export function createPlayerController(
   let gamepadLeanRightHeld = false;
   let gamepadSprintHeld = false;
   let gamepadSprintToggled = false;
+  let reloadInputHeld = false;
+  let reloadHoldElapsed = 0;
+  let reloadCheckTriggered = false;
+  let wasGamepadReloadHeld = false;
 
   // Input map & Virtual Touch state
   const keys = new Set<string>();
@@ -376,6 +389,37 @@ export function createPlayerController(
     }
   };
 
+  const beginReloadHoldInput = () => {
+    if (isDead || reloadInputHeld) return;
+    reloadInputHeld = true;
+    reloadHoldElapsed = 0;
+    reloadCheckTriggered = false;
+  };
+
+  const endReloadHoldInput = () => {
+    if (!reloadInputHeld) return;
+    const didCheck = reloadCheckTriggered;
+    reloadInputHeld = false;
+    reloadHoldElapsed = 0;
+    reloadCheckTriggered = false;
+    if (didCheck) {
+      magCheckHandler?.(false);
+    } else if (!isDead) {
+      reloadHandler?.();
+    }
+  };
+
+  const cancelReloadHoldInput = () => {
+    const didCheck = reloadCheckTriggered;
+    reloadInputHeld = false;
+    reloadHoldElapsed = 0;
+    reloadCheckTriggered = false;
+    wasGamepadReloadHeld = false;
+    if (didCheck) {
+      magCheckHandler?.(false);
+    }
+  };
+
   const onKeyDown = (e: KeyboardEvent) => {
     if (!pointerLocked || isDead) return;
     if (e.repeat) return;
@@ -388,7 +432,7 @@ export function createPlayerController(
     } else if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
       doCrouchOrSlide(isActionHeld('sprint'));
     } else if (code === kb.reload) {
-      reloadHandler?.();
+      beginReloadHoldInput();
     } else if (code === kb.flashlight) {
       flashlightOn = !flashlightOn;
       flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 42 : 0;
@@ -401,6 +445,9 @@ export function createPlayerController(
 
   const onKeyUp = (e: KeyboardEvent) => {
     keys.delete(e.code);
+    if (e.code === controlSettings.keyBindings.reload) {
+      endReloadHoldInput();
+    }
   };
 
   const onMouseDown = (e: MouseEvent) => {
@@ -425,7 +472,7 @@ export function createPlayerController(
       } else if (mouseCode === kb.crouch) {
         doCrouchOrSlide(isActionHeld('sprint'));
       } else if (mouseCode === kb.reload) {
-        reloadHandler?.();
+        beginReloadHoldInput();
       } else if (mouseCode === kb.flashlight) {
         flashlightOn = !flashlightOn;
         flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 42 : 0;
@@ -446,7 +493,11 @@ export function createPlayerController(
     if (e.button === 0) {
       isDragging = false;
     }
-    activeMouseButtons.delete(`Mouse${e.button}`);
+    const mouseCode = `Mouse${e.button}`;
+    activeMouseButtons.delete(mouseCode);
+    if (mouseCode === controlSettings.keyBindings.reload) {
+      endReloadHoldInput();
+    }
   };
 
   const onContextMenu = (e: MouseEvent) => {
@@ -458,8 +509,9 @@ export function createPlayerController(
   const clampPitch = (p: number) => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, p));
 
   const applyLookInput = (deltaYaw: number, deltaPitch: number) => {
-    const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
-    if (aimingNow || (!isDead && combatStats.isReloading)) {
+    const busyReloadOrCheck = combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
+    const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !busyReloadOrCheck;
+    if (aimingNow || (!isDead && busyReloadOrCheck)) {
       targetYaw += deltaYaw;
       targetPitch = clampPitch(targetPitch + deltaPitch);
       return;
@@ -541,6 +593,7 @@ export function createPlayerController(
     gamepadLeanRightHeld = false;
     gamepadSprintHeld = false;
     gamepadSprintToggled = false;
+    cancelReloadHoldInput();
     fireTapBufferTimer = 0;
   };
 
@@ -709,6 +762,9 @@ export function createPlayerController(
     setReloadHandler(handler: (() => void) | null) {
       reloadHandler = handler;
     },
+    setMagCheckHandler(handler: ((holding: boolean) => void) | null) {
+      magCheckHandler = handler;
+    },
     setWeaponSwitchHandler(handler: (() => void) | null) {
       weaponSwitchHandler = handler;
     },
@@ -720,6 +776,12 @@ export function createPlayerController(
     },
     triggerReload() {
       if (!isDead) reloadHandler?.();
+    },
+    beginReloadHold() {
+      beginReloadHoldInput();
+    },
+    endReloadHold() {
+      endReloadHoldInput();
     },
     setCombatStats(stats: CombatStatsSnapshot) {
       combatStats = stats;
@@ -862,6 +924,7 @@ export function createPlayerController(
         gamepadLeanRightHeld = false;
         gamepadSprintHeld = false;
         gamepadSprintToggled = false;
+        cancelReloadHoldInput();
         fireTapBufferTimer = 0;
         recoilClimbPitch = 0;
         recoilClimbYaw = 0;
@@ -878,7 +941,12 @@ export function createPlayerController(
       recoilVelYaw += (Math.random() - 0.5) * amount * 0.18;
     },
     addWeaponRecoil(pitchKick: number, yawKick: number, rollKick = 0, climbFraction = 0.40) {
-      const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
+      const aimingNow =
+        !isDead &&
+        pointerLocked &&
+        isAimInputHeld() &&
+        !combatStats.isReloading &&
+        !combatStats.isMagCheckBusy;
 
       if (timeSinceLastShot > 0.55) {
         burstShotCount = 0;
@@ -991,6 +1059,7 @@ export function createPlayerController(
         gamepadLeanRightHeld = false;
         gamepadSprintHeld = false;
         gamepadSprintToggled = false;
+        cancelReloadHoldInput();
         fireTapBufferTimer = 0;
         virtualInput.moveX = 0;
         virtualInput.moveY = 0;
@@ -1269,9 +1338,13 @@ export function createPlayerController(
             if (justPressed('crouch', checkAction('crouch'))) {
               doCrouchOrSlide(gamepadSprintHeld || gamepadSprintToggled || isActionHeld('sprint'));
             }
-            if (justPressed('reload', checkAction('reload'))) {
-              reloadHandler?.();
+            const gpReloadHeld = checkAction('reload');
+            if (gpReloadHeld && !wasGamepadReloadHeld) {
+              beginReloadHoldInput();
+            } else if (!gpReloadHeld && wasGamepadReloadHeld) {
+              endReloadHoldInput();
             }
+            wasGamepadReloadHeld = gpReloadHeld;
             if (justPressed('flashlight', checkAction('flashlight'))) {
               flashlightOn = !flashlightOn;
               flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 44 : 0;
@@ -1280,6 +1353,9 @@ export function createPlayerController(
             if (justPressed('switchWeapon', checkAction('switchWeapon'))) {
               weaponSwitchHandler?.();
             }
+          } else if (wasGamepadReloadHeld) {
+            wasGamepadReloadHeld = false;
+            endReloadHoldInput();
           }
           if (justPressed('pause', checkAction('pause'))) {
             pauseHandler?.();
@@ -1303,10 +1379,28 @@ export function createPlayerController(
         } else {
           prevGamepadActions = {};
           gamepadSprintToggled = false;
+          if (wasGamepadReloadHeld) {
+            wasGamepadReloadHeld = false;
+            endReloadHoldInput();
+          }
         }
       } else {
         prevGamepadActions = {};
         gamepadSprintToggled = false;
+        if (wasGamepadReloadHeld) {
+          wasGamepadReloadHeld = false;
+          endReloadHoldInput();
+        }
+      }
+
+      if (isDead) {
+        cancelReloadHoldInput();
+      } else if (reloadInputHeld && !reloadCheckTriggered) {
+        reloadHoldElapsed += clampedDt;
+        if (reloadHoldElapsed >= HOLD_MAG_CHECK_SEC) {
+          reloadCheckTriggered = true;
+          magCheckHandler?.(true);
+        }
       }
 
       // 1. Determine stance & desired speed
@@ -1314,8 +1408,9 @@ export function createPlayerController(
       const forcedCrouch = ceilingY - pos.y < STAND_HEIGHT + 0.04;
       const isCrouching = crouchToggled || forcedCrouch || isDead;
       effectiveCrouching = isCrouching;
+      const busyReloadOrCheck = combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
       const aimingNow =
-        !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
+        !isDead && pointerLocked && isAimInputHeld() && !busyReloadOrCheck;
 
       const kbFwdCode = controlSettings.keyBindings.moveForward;
       const kbBackCode = controlSettings.keyBindings.moveBackward;
@@ -1519,7 +1614,7 @@ export function createPlayerController(
         stance = wantsWalkSlow ? 'TACTICAL' : 'WALK';
       }
 
-      const blockLean = isDead || combatStats.isReloading;
+      const blockLean = isDead || combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
       const kbLean = blockLean ? 0 : (isActionHeld('leanRight') ? 1 : 0) - (isActionHeld('leanLeft') ? 1 : 0);
       const gpLean = blockLean ? 0 : (gamepadLeanRightHeld ? 1 : 0) - (gamepadLeanLeftHeld ? 1 : 0);
       const leanInput = blockLean
@@ -1869,7 +1964,7 @@ export function createPlayerController(
       }
 
       // 5. Free-aim ADS/sprint/reload transitions, natural torso alignment & chest-rig rotational inertia
-      if (aimingNow || (!isDead && combatStats.isReloading)) {
+      if (aimingNow || (!isDead && busyReloadOrCheck)) {
         // Transfer free-aim offset into camera/body orientation so sights/reload stay centered in front of the bodycam
         const adsDecay = Math.exp(-16 * clampedDt);
         const nextFreeYaw = freeAimYaw * adsDecay;
@@ -1952,7 +2047,7 @@ export function createPlayerController(
 
       const leanRoll = -leanValue * 0.34;
       const leanDrop = -Math.abs(leanValue) * 0.072;
-      const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (combatStats.isReloading ? 0.25 : 1);
+      const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (busyReloadOrCheck ? 0.25 : 1);
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
       const sprintPitchTilt = stance === 'SPRINT' ? 0.024 : 0;
 
@@ -2127,6 +2222,7 @@ export function createPlayerController(
           ammo: combatStats.ammo,
           maxAmmo: combatStats.maxAmmo,
           isReloading: combatStats.isReloading,
+          isCheckingMag: combatStats.isCheckingMag,
           isAiming: aimingNow,
           playerHp: Math.round(playerHp),
           isDead,

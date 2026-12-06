@@ -1754,23 +1754,23 @@ export class ProceduralAudio {
       return;
     }
 
-    // Exact cut slices anchored to firstClickSec (0.464s in AudioTranscriberAI_Csgo_Glock_Reload_sound_effect_3b3a9a35.mp3):
-    // - magCatch: 0.456s..0.488s (thumb hits mag release)
-    // - magOut:   0.496s..0.626s (empty mag slides down out of grip)
-    // - magIn:    0.914s..0.958s (fresh mag slides up into magwell)
-    // - magTap:   0.962s..1.014s (palm tap & magazine lock click)
-    // - boltPull: 1.632s..1.692s (left hand grips & pulls slide back)
-    // - boltRack: 1.772s..1.828s (slide slams forward into battery)
+    // Exact cut slices anchored to firstClickSec (~0.467s in AudioTranscriberAI_Csgo_Glock_Reload_sound_effect_3b3a9a35.mp3):
+    // - magCatch: 0.459s..0.491s (thumb hits mag release)
+    // - magOut:   0.499s..0.629s (empty mag slides down out of grip)
+    // - magIn:    0.917s..0.961s (fresh mag slides up into magwell)
+    // - magTap:   0.965s..1.017s (palm tap & magazine lock click)
+    // - boltPull: 1.580s..1.695s (left hand grips & pulls slide back cleanly)
+    // - boltRack: 1.765s..1.860s (slide slams forward into battery)
     const sliceMap: Record<
       'magCatch' | 'magOut' | 'magIn' | 'magTap' | 'boltPull' | 'boltRack',
       { offset: number; dur: number; gain: number }
     > = {
-      magCatch: { offset: -0.008, dur: 0.032, gain: 1.35 },
-      magOut: { offset: 0.032, dur: 0.130, gain: 1.42 },
-      magIn: { offset: 0.450, dur: 0.044, gain: 1.48 },
-      magTap: { offset: 0.498, dur: 0.052, gain: 1.54 },
-      boltPull: { offset: 1.168, dur: 0.060, gain: 1.55 },
-      boltRack: { offset: 1.308, dur: 0.056, gain: 1.68 },
+      magCatch: { offset: -0.008, dur: 0.032, gain: 1.45 },
+      magOut: { offset: 0.032, dur: 0.130, gain: 1.55 },
+      magIn: { offset: 0.450, dur: 0.044, gain: 1.65 },
+      magTap: { offset: 0.498, dur: 0.052, gain: 1.75 },
+      boltPull: { offset: 1.113, dur: 0.115, gain: 2.65 },
+      boltRack: { offset: 1.298, dur: 0.095, gain: 2.85 },
     };
 
     const slice = sliceMap[stage];
@@ -1784,14 +1784,156 @@ export class ProceduralAudio {
 
     const gain = this.ctx.createGain();
     const fadeIn = Math.min(0.004, playDur * 0.2);
-    const fadeOut = Math.min(0.008, playDur * 0.25);
+    const fadeOut = Math.min(0.010, playDur * 0.25);
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(slice.gain, now + fadeIn);
     gain.gain.setValueAtTime(slice.gain, now + Math.max(fadeIn, playDur - fadeOut));
     gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
 
     src.connect(gain);
-    this.routeToAcousticBus(gain, 0.96, 0.15);
+    this.routeToAcousticBus(gain, 0.96, 0.16);
+
+    this.glockStageSources.add(src);
+    src.onended = () => {
+      this.glockStageSources.delete(src);
+    };
+    src.start(now, startOffset, playDur);
+  }
+
+  public playAkReloadStage(
+    stage:
+      | 'magCatch'
+      | 'magOut'
+      | 'magDrop'
+      | 'magFumble'
+      | 'magIn'
+      | 'magTap'
+      | 'boltPull'
+      | 'boltRack'
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    if (stage === 'magDrop' || stage === 'magFumble') {
+      this.playReloadStage(stage);
+      return;
+    }
+    const slot = this.samples.akReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('akReload');
+      this.playReloadStage(stage);
+      return;
+    }
+
+    // Verified cut slices anchored to trimStart (firstClickSec - 0.265s in AK-47 reload MP3):
+    // - magCatch: 1.495s..1.585s (mag release click)
+    // - magOut:   1.630s..1.855s (rock mag forward & pull clear)
+    // - magIn:    3.090s..3.270s (seat mag back into receiver)
+    // - magTap:   3.435s..3.540s (lock mag catch)
+    // - boltPull: 4.505s..4.685s (pull charging handle fully rearward)
+    // - boltRack: 4.685s..4.865s (release bolt carrier slam forward)
+    const sliceMap: Record<
+      'magCatch' | 'magOut' | 'magIn' | 'magTap' | 'boltPull' | 'boltRack',
+      { offset: number; dur: number; gain: number }
+    > = {
+      magCatch: { offset: 0.252, dur: 0.090, gain: 0.78 },
+      magOut: { offset: 0.387, dur: 0.225, gain: 0.68 },
+      magIn: { offset: 1.847, dur: 0.180, gain: 0.62 },
+      magTap: { offset: 2.192, dur: 0.105, gain: 0.62 },
+      boltPull: { offset: 3.262, dur: 0.180, gain: 0.72 },
+      boltRack: { offset: 3.442, dur: 0.180, gain: 0.78 },
+    };
+
+    const slice = sliceMap[stage];
+    const startOffset = Math.max(0, Math.min(slot.buffer.duration - 0.05, slot.trimStart + slice.offset));
+    const playDur = Math.max(0.02, Math.min(slice.dur, slot.buffer.duration - startOffset));
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    const fadeIn = Math.min(0.005, playDur * 0.18);
+    const fadeOut = Math.min(0.014, playDur * 0.24);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(slice.gain, now + fadeIn);
+    gain.gain.setValueAtTime(slice.gain, now + Math.max(fadeIn, playDur - fadeOut));
+    gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.18);
+
+    this.glockStageSources.add(src);
+    src.onended = () => {
+      this.glockStageSources.delete(src);
+    };
+    src.start(now, startOffset, playDur);
+  }
+
+  public playSniperReloadStage(
+    stage:
+      | 'magCatch'
+      | 'magOut'
+      | 'magDrop'
+      | 'magFumble'
+      | 'magIn'
+      | 'magTap'
+      | 'boltPull'
+      | 'boltRack'
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    if (stage === 'magDrop' || stage === 'magFumble') {
+      this.playReloadStage(stage);
+      return;
+    }
+    const slot = this.samples.sniperReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('sniperReload');
+      this.playReloadStage(stage);
+      return;
+    }
+
+    // Verified cut slices anchored to trimStart (firstClickSec - 0.058s in M24 sniper reload MP3):
+    // - magCatch: 0.068s..0.180s (detent click)
+    // - magOut:   0.235s..0.360s (.308 box mag slides out)
+    // - magIn:    1.990s..2.175s (.308 mag seats into chassis)
+    // - magTap:   2.645s..2.890s (firm palm slap to lock)
+    // - boltPull: 3.310s..3.760s (bolt handle lift + sharp rearward bolt drag)
+    // - boltRack: 3.760s..4.080s (bolt push forward & lock closed)
+    const sliceMap: Record<
+      'magCatch' | 'magOut' | 'magIn' | 'magTap' | 'boltPull' | 'boltRack',
+      { offset: number; dur: number; gain: number }
+    > = {
+      magCatch: { offset: 0.046, dur: 0.112, gain: 0.76 },
+      magOut: { offset: 0.213, dur: 0.125, gain: 0.72 },
+      magIn: { offset: 1.968, dur: 0.185, gain: 0.70 },
+      magTap: { offset: 2.623, dur: 0.245, gain: 0.68 },
+      boltPull: { offset: 3.288, dur: 0.450, gain: 0.78 },
+      boltRack: { offset: 3.738, dur: 0.320, gain: 0.82 },
+    };
+
+    const slice = sliceMap[stage];
+    const startOffset = Math.max(0, Math.min(slot.buffer.duration - 0.05, slot.trimStart + slice.offset));
+    const playDur = Math.max(0.02, Math.min(slice.dur, slot.buffer.duration - startOffset));
+    const now = this.ctx.currentTime;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 1.0;
+
+    const gain = this.ctx.createGain();
+    const fadeIn = Math.min(0.005, playDur * 0.15);
+    const fadeOut = Math.min(0.016, playDur * 0.22);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(slice.gain, now + fadeIn);
+    gain.gain.setValueAtTime(slice.gain, now + Math.max(fadeIn, playDur - fadeOut));
+    gain.gain.linearRampToValueAtTime(0.0005, now + playDur);
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.96, 0.18);
 
     this.glockStageSources.add(src);
     src.onended = () => {
@@ -2028,21 +2170,21 @@ export class ProceduralAudio {
       reverbSend = 0.15;
     } else if (stage === 'boltPull') {
       osc.frequency.setValueAtTime(520, now);
-      osc.frequency.exponentialRampToValueAtTime(890, now + 0.095);
-      gain.gain.setValueAtTime(0.105, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.105);
-      noiseFreq = 2250;
-      noisePeak = 0.11;
-      noiseDur = 0.105;
+      osc.frequency.exponentialRampToValueAtTime(980, now + 0.12);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+      noiseFreq = 2350;
+      noisePeak = 0.20;
+      noiseDur = 0.13;
       reverbSend = 0.18;
     } else {
-      osc.frequency.setValueAtTime(810, now);
-      osc.frequency.exponentialRampToValueAtTime(275, now + 0.078);
-      gain.gain.setValueAtTime(0.15, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
-      noiseFreq = 2500;
-      noisePeak = 0.14;
-      noiseDur = 0.082;
+      osc.frequency.setValueAtTime(840, now);
+      osc.frequency.exponentialRampToValueAtTime(260, now + 0.095);
+      gain.gain.setValueAtTime(0.24, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      noiseFreq = 2600;
+      noisePeak = 0.24;
+      noiseDur = 0.105;
       reverbSend = 0.22;
     }
 

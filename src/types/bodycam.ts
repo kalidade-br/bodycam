@@ -181,6 +181,7 @@ export interface TelemetryState {
   ammo: number;
   maxAmmo: number;
   isReloading: boolean;
+  isCheckingMag: boolean;
   isAiming: boolean;
   playerHp: number; // 0 to 100
   isDead: boolean;

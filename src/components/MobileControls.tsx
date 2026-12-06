@@ -115,6 +115,7 @@ export const MobileControls = memo(function MobileControls({
   const fireStartPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const fireLastPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const fireDragLookActive = useRef(false);
+  const reloadPointerId = useRef<number | null>(null);
 
   const leanTrackRef = useRef<HTMLDivElement | null>(null);
   const leanKnobRef = useRef<HTMLDivElement | null>(null);
@@ -142,6 +143,7 @@ export const MobileControls = memo(function MobileControls({
     return () => {
       ctrl.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false, lean: 0 });
       ctrl.current?.setVirtualFire(false);
+      ctrl.current?.endReloadHold();
     };
   }, [controllerRef]);
 
@@ -742,15 +744,39 @@ export const MobileControls = memo(function MobileControls({
         </div>
       </div>
 
-      {/* RELOAD */}
+      {/* RELOAD (Tap to Reload, Hold to Check Magazine Count) */}
       <button
         type="button"
         onPointerDown={(e) => {
           e.stopPropagation();
-          controllerRef.current?.triggerReload();
+          if (reloadPointerId.current !== null) return;
+          reloadPointerId.current = e.pointerId;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore pointer capture errors
+          }
+          controllerRef.current?.beginReloadHold();
+        }}
+        onPointerUp={(e) => {
+          e.stopPropagation();
+          if (reloadPointerId.current !== e.pointerId) return;
+          reloadPointerId.current = null;
+          controllerRef.current?.endReloadHold();
+        }}
+        onPointerCancel={(e) => {
+          e.stopPropagation();
+          if (reloadPointerId.current !== e.pointerId) return;
+          reloadPointerId.current = null;
+          controllerRef.current?.endReloadHold();
+        }}
+        onLostPointerCapture={(e) => {
+          if (reloadPointerId.current !== e.pointerId) return;
+          reloadPointerId.current = null;
+          controllerRef.current?.endReloadHold();
         }}
         style={touchTransformStyle(hudLayout.touchReload)}
-        aria-label="Reload Weapon"
+        aria-label="Reload or Hold to Check Magazine"
         className="pointer-events-auto fixed bottom-5 sm:bottom-8 right-[142px] sm:right-[154px] z-20 min-w-[48px] min-h-[50px] px-2 rounded-xl border border-white/15 bg-black/70 text-zinc-100 flex flex-col items-center justify-center gap-0.5 active:scale-95 active:bg-amber-400/25 active:border-amber-400 transition-transform cursor-pointer touch-none will-change-transform"
       >
         <RotateCw className="w-4 h-4 text-amber-300" />

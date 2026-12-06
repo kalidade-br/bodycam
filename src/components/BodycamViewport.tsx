@@ -45,6 +45,7 @@ interface BodycamViewportProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
   reticleRef: React.RefObject<HTMLDivElement | null>;
+  magCheckRef: React.RefObject<HTMLDivElement | null>;
 }
 
 const RESOLUTION_SHORT_PX: Record<Exclude<ResolutionPreset, 'native'>, number> = {
@@ -91,6 +92,7 @@ export function BodycamViewport({
   canvasRef,
   controllerRef,
   reticleRef,
+  magCheckRef,
 }: BodycamViewportProps) {
   const opticsRef = useRef<OpticsConfig>(optics);
   const controlsRef = useRef<ControlSettings>(controls);
@@ -377,6 +379,7 @@ export function BodycamViewport({
       });
 
     controller.setReloadHandler(() => soldiers.triggerReload());
+    controller.setMagCheckHandler((holding) => soldiers.setMagCheckHeld(holding));
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
     controller.setPauseHandler(() => onOpenMenuRef.current());
     world.applyLightingPreset(opticsRef.current.lightingPreset);
@@ -448,8 +451,11 @@ export function BodycamViewport({
 
     const tabletBounds: [number, number, number, number] = [0, 0, 0, 0];
     let wasTabletProjVisible = false;
+    let wasCheckingMag = false;
     let lastReticleLeft = '';
     let lastReticleTop = '';
+    let lastMagLeft = '';
+    let lastMagTop = '';
     const _audioFwd = new Vector3(0, 0, 1);
     const _audioUp = new Vector3(0, 1, 0);
 
@@ -558,8 +564,33 @@ export function BodycamViewport({
 
       scene.render();
 
+      if (magCheckRef.current) {
+        const magPt = soldiers.getMagInspectScreenPoint(cam, currentOptics.lensDistortion);
+        if (magPt) {
+          const nextLeft = `${(magPt.x * 100).toFixed(2)}%`;
+          const nextTop = `${(magPt.y * 100).toFixed(2)}%`;
+          if (nextLeft !== lastMagLeft) {
+            lastMagLeft = nextLeft;
+            magCheckRef.current.style.left = nextLeft;
+          }
+          if (nextTop !== lastMagTop) {
+            lastMagTop = nextTop;
+            magCheckRef.current.style.top = nextTop;
+          }
+          magCheckRef.current.style.opacity = '1';
+        } else {
+          lastMagLeft = '';
+          lastMagTop = '';
+          magCheckRef.current.style.opacity = '0';
+        }
+      } else {
+        lastMagLeft = '';
+        lastMagTop = '';
+      }
+
       telemetryTimer += dt;
-      if (telemetryTimer >= 0.065) {
+      if (telemetryTimer >= 0.065 || telemetry.isCheckingMag !== wasCheckingMag) {
+        wasCheckingMag = telemetry.isCheckingMag;
         telemetryTimer = 0;
         onTelemetryRef.current({
           ...telemetry,
@@ -597,7 +628,7 @@ export function BodycamViewport({
       soldiersRef.current = null;
       postProcessRef.current = null;
     };
-  }, [canvasRef, controllerRef, reticleRef, tabletBridgeRef]);
+  }, [canvasRef, controllerRef, reticleRef, magCheckRef, tabletBridgeRef]);
 
   useEffect(() => {
     controllerRef.current?.setPointerLocked(isLocked);
