@@ -89,8 +89,11 @@ const INITIAL_TELEMETRY: TelemetryState = {
   isCrouching: false,
   ammo: 30,
   maxAmmo: 30,
+  magAmmo: 29,
+  chambered: true,
   isReloading: false,
   isCheckingMag: false,
+  isInspectingWeapon: false,
   isAiming: false,
   playerHp: 100,
   isDead: false,
@@ -579,6 +582,7 @@ export default function App() {
           <MobileControls
             controllerRef={controllerRef}
             isAiming={telemetry.isAiming}
+            isInspectingWeapon={Boolean(telemetry.isInspectingWeapon)}
             flashlightOn={telemetry.flashlightOn}
             tacticalDevice={optics.tacticalDevice}
             isCrouching={telemetry.isCrouching}

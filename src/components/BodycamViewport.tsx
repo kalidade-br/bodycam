@@ -382,6 +382,14 @@ export function BodycamViewport({
     controller.setMagCheckHandler((holding) => soldiers.setMagCheckHeld(holding));
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
     controller.setPauseHandler(() => onOpenMenuRef.current());
+    controller.setSlidePullHandlers({
+      tryBeginAtPoint: soldiers.tryBeginGlockSlidePullAtScreenPoint,
+      startKeyHold: soldiers.beginGlockSlidePullKeyHold,
+      drag: soldiers.dragGlockSlidePull,
+      end: soldiers.endGlockSlidePull,
+      toggleInspect: soldiers.toggleWeaponInspect,
+      setInspect: soldiers.setWeaponInspect,
+    });
     world.applyLightingPreset(opticsRef.current.lightingPreset);
     world.applyGraphicsQuality(opticsRef.current.graphicsQuality, opticsRef.current.shadowQuality);
     soldiers.setGraphicsQuality(opticsRef.current.graphicsQuality);
@@ -615,6 +623,7 @@ export function BodycamViewport({
       ragdollPhysicsRef.current?.dispose();
       ragdollPhysicsRef.current = null;
       postProcess.dispose();
+      controller.setSlidePullHandlers(null);
       controller.dispose();
       world.dispose();
       audio.dispose();

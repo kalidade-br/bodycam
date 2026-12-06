@@ -119,6 +119,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'leanLeft', label: 'Inclinar Esq.' },
   { action: 'leanRight', label: 'Inclinar Dir.' },
   { action: 'reload', label: 'Recarregar' },
+  { action: 'pressCheck', label: 'Mostrar Arma / Ferrolho' },
   { action: 'flashlight', label: 'Lanterna / Laser' },
   { action: 'switchTacticalMode', label: 'Trocar Acessório' },
   { action: 'weaponPrimary', label: 'AK-74' },

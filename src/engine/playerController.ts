@@ -40,12 +40,25 @@ export interface DynamicObstacle {
 export interface CombatStatsSnapshot {
   ammo: number;
   maxAmmo: number;
+  magAmmo?: number;
+  chambered?: boolean;
   isReloading: boolean;
   isCheckingMag: boolean;
   isMagCheckBusy?: boolean;
+  isSlidePullBusy?: boolean;
+  isInspectingWeapon?: boolean;
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
+}
+
+export interface SlidePullHandlers {
+  tryBeginAtPoint: (normX: number, normY: number) => boolean;
+  startKeyHold: () => boolean;
+  drag: (deltaNormX: number, deltaNormY: number) => void;
+  end: () => void;
+  toggleInspect?: () => boolean;
+  setInspect?: (active: boolean) => void;
 }
 
 export interface PlayerBodyState {
@@ -111,10 +124,15 @@ export interface PlayerControllerHandle {
   setMagCheckHandler: (handler: ((holding: boolean) => void) | null) => void;
   setWeaponSwitchHandler: (handler: (() => void) | null) => void;
   setPauseHandler: (handler: (() => void) | null) => void;
+  setSlidePullHandlers: (handlers: SlidePullHandlers | null) => void;
   setControlSettings: (settings: ControlSettings) => void;
   triggerReload: () => void;
   beginReloadHold: () => void;
   endReloadHold: () => void;
+  tryBeginSlidePull: (clientX: number, clientY: number) => boolean;
+  updateSlidePullDrag: (dxPx: number, dyPx: number) => void;
+  endSlidePull: () => void;
+  toggleWeaponInspect: () => boolean;
   toggleFlashlight: () => boolean;
   setFlashlight: (on: boolean) => void;
   setFlashlightTransform: (worldPos: Vector3, worldDir: Vector3) => void;
@@ -152,6 +170,7 @@ export function createPlayerController(
   let magCheckHandler: ((holding: boolean) => void) | null = null;
   let weaponSwitchHandler: (() => void) | null = null;
   let pauseHandler: (() => void) | null = null;
+  let slidePullHandlers: SlidePullHandlers | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
   let currentTacticalDevice = initialOptics.tacticalDevice;
   let currentWeapon = initialOptics.selectedWeapon;
@@ -228,9 +247,13 @@ export function createPlayerController(
   let combatStats: CombatStatsSnapshot = {
     ammo: 30,
     maxAmmo: 30,
+    magAmmo: 29,
+    chambered: true,
     isReloading: false,
     isCheckingMag: false,
     isMagCheckBusy: false,
+    isSlidePullBusy: false,
+    isInspectingWeapon: false,
     friendlyFireTimer: 0,
     enemiesRemaining: 12,
     alliesRemaining: 0,
@@ -319,6 +342,14 @@ export function createPlayerController(
   const _pcLeanCollQuery: ColliderBox[] = [];
 
   let isDragging = false;
+  let keySlidePullActive = false;
+  let inspectMouseSlidePullActive = false;
+  let mouseDragSlidePullActive = false;
+  let pointerSlidePullActive = false;
+  let pressCheckDownTime = 0;
+  let pressCheckDragAccum = 0;
+  let lastMouseDragX = 0;
+  let lastMouseDragY = 0;
   let virtualFireHeld = false;
   let virtualAimToggled = false;
   let touchControlsActive = initialOptics.touchControls;
@@ -389,8 +420,30 @@ export function createPlayerController(
     }
   };
 
+  const isSlidePullBusyNow = () =>
+    Boolean(combatStats.isSlidePullBusy) ||
+    keySlidePullActive ||
+    inspectMouseSlidePullActive ||
+    mouseDragSlidePullActive ||
+    pointerSlidePullActive;
+
+  const endSlidePullAll = () => {
+    if (
+      keySlidePullActive ||
+      inspectMouseSlidePullActive ||
+      mouseDragSlidePullActive ||
+      pointerSlidePullActive
+    ) {
+      keySlidePullActive = false;
+      inspectMouseSlidePullActive = false;
+      mouseDragSlidePullActive = false;
+      pointerSlidePullActive = false;
+      slidePullHandlers?.end();
+    }
+  };
+
   const beginReloadHoldInput = () => {
-    if (isDead || reloadInputHeld) return;
+    if (isDead || reloadInputHeld || isSlidePullBusyNow()) return;
     reloadInputHeld = true;
     reloadHoldElapsed = 0;
     reloadCheckTriggered = false;
@@ -428,7 +481,23 @@ export function createPlayerController(
 
     const kb = controlSettings.keyBindings;
     if (code === kb.fire) {
-      fireTapBufferTimer = 0.075;
+      if (!isSlidePullBusyNow()) {
+        fireTapBufferTimer = 0.075;
+      }
+    } else if (code === kb.pressCheck) {
+      if (currentWeapon !== 'glock') {
+        slidePullHandlers?.toggleInspect?.();
+      } else if (!isSlidePullBusyNow()) {
+        pressCheckDownTime = performance.now();
+        pressCheckDragAccum = 0;
+        if (slidePullHandlers?.startKeyHold()) {
+          keySlidePullActive = true;
+          fireTapBufferTimer = 0;
+          cancelReloadHoldInput();
+        }
+      }
+    } else if (code === kb.aim) {
+      slidePullHandlers?.setInspect?.(false);
     } else if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
       doCrouchOrSlide(isActionHeld('sprint'));
     } else if (code === kb.reload) {
@@ -447,6 +516,17 @@ export function createPlayerController(
     keys.delete(e.code);
     if (e.code === controlSettings.keyBindings.reload) {
       endReloadHoldInput();
+    } else if (e.code === controlSettings.keyBindings.pressCheck) {
+      if (keySlidePullActive) {
+        keySlidePullActive = false;
+        slidePullHandlers?.end();
+        if (
+          pressCheckDragAccum < 0.025 &&
+          performance.now() - pressCheckDownTime < 280
+        ) {
+          slidePullHandlers?.toggleInspect?.();
+        }
+      }
     }
   };
 
@@ -457,6 +537,27 @@ export function createPlayerController(
     const mouseCode = `Mouse${e.button}`;
 
     if (!hasCanvasLock && e.button === 0 && e.target === canvas) {
+      if (!isSlidePullBusyNow() && slidePullHandlers && canvas) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const normX = (e.clientX - rect.left) / rect.width;
+          const normY = (e.clientY - rect.top) / rect.height;
+          if (
+            slidePullHandlers.tryBeginAtPoint(normX, normY) ||
+            (combatStats.isInspectingWeapon &&
+              currentWeapon === 'glock' &&
+              slidePullHandlers.startKeyHold())
+          ) {
+            mouseDragSlidePullActive = true;
+            lastMouseDragX = e.clientX;
+            lastMouseDragY = e.clientY;
+            activeMouseButtons.delete('Mouse0');
+            fireTapBufferTimer = 0;
+            cancelReloadHoldInput();
+            return;
+          }
+        }
+      }
       // Drag-look fallback only pans camera and never fires on screen click
       isDragging = true;
       activeMouseButtons.delete('Mouse0');
@@ -467,8 +568,34 @@ export function createPlayerController(
     if (hasCanvasLock || e.target === canvas) {
       activeMouseButtons.add(mouseCode);
       const kb = controlSettings.keyBindings;
-      if (mouseCode === kb.fire) {
-        fireTapBufferTimer = 0.075;
+      if (
+        mouseCode === kb.fire &&
+        combatStats.isInspectingWeapon &&
+        currentWeapon === 'glock'
+      ) {
+        if (!isSlidePullBusyNow() && slidePullHandlers?.startKeyHold()) {
+          inspectMouseSlidePullActive = true;
+          fireTapBufferTimer = 0;
+          cancelReloadHoldInput();
+        }
+      } else if (mouseCode === kb.fire) {
+        if (!isSlidePullBusyNow()) {
+          fireTapBufferTimer = 0.075;
+        }
+      } else if (mouseCode === kb.pressCheck) {
+        if (currentWeapon !== 'glock') {
+          slidePullHandlers?.toggleInspect?.();
+        } else if (!isSlidePullBusyNow()) {
+          pressCheckDownTime = performance.now();
+          pressCheckDragAccum = 0;
+          if (slidePullHandlers?.startKeyHold()) {
+            keySlidePullActive = true;
+            fireTapBufferTimer = 0;
+            cancelReloadHoldInput();
+          }
+        }
+      } else if (mouseCode === kb.aim) {
+        slidePullHandlers?.setInspect?.(false);
       } else if (mouseCode === kb.crouch) {
         doCrouchOrSlide(isActionHeld('sprint'));
       } else if (mouseCode === kb.reload) {
@@ -484,6 +611,7 @@ export function createPlayerController(
         mouseCode === kb.weaponSecondary ||
         mouseCode === kb.weaponTertiary
       ) {
+        endSlidePullAll();
         weaponSwitchHandler?.();
       }
     }
@@ -492,11 +620,30 @@ export function createPlayerController(
   const onMouseUp = (e: MouseEvent) => {
     if (e.button === 0) {
       isDragging = false;
+      if (mouseDragSlidePullActive) {
+        mouseDragSlidePullActive = false;
+        slidePullHandlers?.end();
+      }
     }
     const mouseCode = `Mouse${e.button}`;
     activeMouseButtons.delete(mouseCode);
+    if (mouseCode === controlSettings.keyBindings.fire && inspectMouseSlidePullActive) {
+      inspectMouseSlidePullActive = false;
+      slidePullHandlers?.end();
+    }
     if (mouseCode === controlSettings.keyBindings.reload) {
       endReloadHoldInput();
+    } else if (mouseCode === controlSettings.keyBindings.pressCheck) {
+      if (keySlidePullActive) {
+        keySlidePullActive = false;
+        slidePullHandlers?.end();
+        if (
+          pressCheckDragAccum < 0.025 &&
+          performance.now() - pressCheckDownTime < 280
+        ) {
+          slidePullHandlers?.toggleInspect?.();
+        }
+      }
     }
   };
 
@@ -509,7 +656,8 @@ export function createPlayerController(
   const clampPitch = (p: number) => Math.max(-MAX_PITCH, Math.min(MAX_PITCH, p));
 
   const applyLookInput = (deltaYaw: number, deltaPitch: number) => {
-    const busyReloadOrCheck = combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
+    const busyReloadOrCheck =
+      combatStats.isReloading || Boolean(combatStats.isMagCheckBusy) || isSlidePullBusyNow();
     const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !busyReloadOrCheck;
     if (aimingNow || (!isDead && busyReloadOrCheck)) {
       targetYaw += deltaYaw;
@@ -569,16 +717,41 @@ export function createPlayerController(
 
   const onMouseMove = (e: MouseEvent) => {
     if (!pointerLocked || isDead) return;
+    if (mouseDragSlidePullActive) {
+      const canvas = scene.getEngine().getRenderingCanvas();
+      const rect = canvas?.getBoundingClientRect();
+      const dx = e.clientX - lastMouseDragX;
+      const dy = e.clientY - lastMouseDragY;
+      lastMouseDragX = e.clientX;
+      lastMouseDragY = e.clientY;
+      if (rect && rect.width > 0 && rect.height > 0) {
+        slidePullHandlers?.drag(dx / rect.width, dy / rect.height);
+      }
+      return;
+    }
     const hasLock = document.pointerLockElement !== null;
     if (!hasLock && !isDragging) return;
+    const rawDx = Number.isFinite(e.movementX) ? Math.max(-350, Math.min(350, e.movementX)) : 0;
+    const rawDy = Number.isFinite(e.movementY) ? Math.max(-350, Math.min(350, e.movementY)) : 0;
+    if (keySlidePullActive || inspectMouseSlidePullActive) {
+      const canvas = scene.getEngine().getRenderingCanvas();
+      const rect = canvas?.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const dnx = rawDx / rect.width;
+        const dny = rawDy / rect.height;
+        if (keySlidePullActive) {
+          pressCheckDragAccum += Math.hypot(dnx, dny);
+        }
+        slidePullHandlers?.drag(dnx, dny);
+      }
+      return;
+    }
     const aimingNow = isAimInputHeld();
     const sniperZoomFactor = aimingNow && currentWeapon === 'sniper' ? 0.34 : 1;
     const sensScale =
       (aimingNow ? controlSettings.sensitivity.mouseAds : controlSettings.sensitivity.mouseNormal) *
       sniperZoomFactor;
     const sensitivity = 0.00185 * sensScale;
-    const rawDx = Number.isFinite(e.movementX) ? Math.max(-350, Math.min(350, e.movementX)) : 0;
-    const rawDy = Number.isFinite(e.movementY) ? Math.max(-350, Math.min(350, e.movementY)) : 0;
     applyPlayerLookWithRecoilComp(rawDx * sensitivity, rawDy * sensitivity);
   };
 
@@ -586,6 +759,7 @@ export function createPlayerController(
     keys.clear();
     activeMouseButtons.clear();
     isDragging = false;
+    endSlidePullAll();
     virtualFireHeld = false;
     gamepadAimHeld = false;
     gamepadFireHeld = false;
@@ -771,11 +945,14 @@ export function createPlayerController(
     setPauseHandler(handler: (() => void) | null) {
       pauseHandler = handler;
     },
+    setSlidePullHandlers(handlers: SlidePullHandlers | null) {
+      slidePullHandlers = handlers;
+    },
     setControlSettings(settings: ControlSettings) {
       controlSettings = settings;
     },
     triggerReload() {
-      if (!isDead) reloadHandler?.();
+      if (!isDead && !isSlidePullBusyNow()) reloadHandler?.();
     },
     beginReloadHold() {
       beginReloadHoldInput();
@@ -783,20 +960,57 @@ export function createPlayerController(
     endReloadHold() {
       endReloadHoldInput();
     },
+    tryBeginSlidePull(clientX: number, clientY: number) {
+      if (isDead || !slidePullHandlers || isSlidePullBusyNow()) return false;
+      const canvas = scene.getEngine().getRenderingCanvas();
+      if (!canvas) return false;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const normX = (clientX - rect.left) / rect.width;
+      const normY = (clientY - rect.top) / rect.height;
+      if (!slidePullHandlers.tryBeginAtPoint(normX, normY)) return false;
+      pointerSlidePullActive = true;
+      fireTapBufferTimer = 0;
+      cancelReloadHoldInput();
+      return true;
+    },
+    updateSlidePullDrag(dxPx: number, dyPx: number) {
+      if (!pointerSlidePullActive || !slidePullHandlers) return;
+      const canvas = scene.getEngine().getRenderingCanvas();
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      slidePullHandlers.drag(dxPx / rect.width, dyPx / rect.height);
+    },
+    endSlidePull() {
+      endSlidePullAll();
+    },
+    toggleWeaponInspect() {
+      if (isDead || isSlidePullBusyNow()) return false;
+      return slidePullHandlers?.toggleInspect?.() ?? false;
+    },
     setCombatStats(stats: CombatStatsSnapshot) {
       combatStats = stats;
     },
     wantsFire() {
-      return !isDead && pointerLocked && isFireInputHeld();
+      const blockGlockInspectFire =
+        !touchControlsActive &&
+        Boolean(combatStats.isInspectingWeapon) &&
+        currentWeapon === 'glock';
+      return !isDead && pointerLocked && !isSlidePullBusyNow() && !blockGlockInspectFire && isFireInputHeld();
     },
     hasBufferedShotTap() {
-      return !isDead && pointerLocked && fireTapBufferTimer > 0;
+      const blockGlockInspectFire =
+        !touchControlsActive &&
+        Boolean(combatStats.isInspectingWeapon) &&
+        currentWeapon === 'glock';
+      return !isDead && pointerLocked && !isSlidePullBusyNow() && !blockGlockInspectFire && fireTapBufferTimer > 0;
     },
     consumeBufferedShotTap() {
       fireTapBufferTimer = 0;
     },
     isAiming() {
-      return !isDead && pointerLocked && isAimInputHeld();
+      return !isDead && pointerLocked && !isSlidePullBusyNow() && isAimInputHeld();
     },
     isDeadState() {
       return isDead;
@@ -916,6 +1130,7 @@ export function createPlayerController(
         vel.z += bDirZ * kbSpeed;
 
         activeMouseButtons.clear();
+        endSlidePullAll();
         virtualFireHeld = false;
         virtualAimToggled = false;
         gamepadAimHeld = false;
@@ -946,7 +1161,8 @@ export function createPlayerController(
         pointerLocked &&
         isAimInputHeld() &&
         !combatStats.isReloading &&
-        !combatStats.isMagCheckBusy;
+        !combatStats.isMagCheckBusy &&
+        !isSlidePullBusyNow();
 
       if (timeSinceLastShot > 0.55) {
         burstShotCount = 0;
@@ -1045,6 +1261,9 @@ export function createPlayerController(
     toggleAim() {
       if (isDead) return false;
       virtualAimToggled = !virtualAimToggled;
+      if (virtualAimToggled) {
+        slidePullHandlers?.setInspect?.(false);
+      }
       return virtualAimToggled;
     },
     setPointerLocked(locked: boolean) {
@@ -1052,6 +1271,8 @@ export function createPlayerController(
       if (!locked) {
         keys.clear();
         activeMouseButtons.clear();
+        isDragging = false;
+        endSlidePullAll();
         virtualFireHeld = false;
         gamepadAimHeld = false;
         gamepadFireHeld = false;
@@ -1230,6 +1451,9 @@ export function createPlayerController(
       const subDt = clampedDt / springSteps;
       touchControlsActive = optics.touchControls;
       currentWeapon = optics.selectedWeapon;
+      if (currentWeapon !== 'glock') {
+        endSlidePullAll();
+      }
 
       timeSinceHit += clampedDt;
       damageFlash = Math.max(0, damageFlash - clampedDt * 0.85);
@@ -1408,7 +1632,8 @@ export function createPlayerController(
       const forcedCrouch = ceilingY - pos.y < STAND_HEIGHT + 0.04;
       const isCrouching = crouchToggled || forcedCrouch || isDead;
       effectiveCrouching = isCrouching;
-      const busyReloadOrCheck = combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
+      const busyReloadOrCheck =
+        combatStats.isReloading || Boolean(combatStats.isMagCheckBusy) || isSlidePullBusyNow();
       const aimingNow =
         !isDead && pointerLocked && isAimInputHeld() && !busyReloadOrCheck;
 
@@ -1614,7 +1839,11 @@ export function createPlayerController(
         stance = wantsWalkSlow ? 'TACTICAL' : 'WALK';
       }
 
-      const blockLean = isDead || combatStats.isReloading || Boolean(combatStats.isMagCheckBusy);
+      const blockLean =
+        isDead ||
+        combatStats.isReloading ||
+        Boolean(combatStats.isMagCheckBusy) ||
+        isSlidePullBusyNow();
       const kbLean = blockLean ? 0 : (isActionHeld('leanRight') ? 1 : 0) - (isActionHeld('leanLeft') ? 1 : 0);
       const gpLean = blockLean ? 0 : (gamepadLeanRightHeld ? 1 : 0) - (gamepadLeanLeftHeld ? 1 : 0);
       const leanInput = blockLean
@@ -2115,6 +2344,10 @@ export function createPlayerController(
           shotJitterRoll
       );
       camera.computeWorldMatrix();
+      const targetMinZ = combatStats.isInspectingWeapon || isSlidePullBusyNow() ? 0.02 : 0.05;
+      if (camera.minZ !== targetMinZ) {
+        camera.minZ = targetMinZ;
+      }
 
       // Dynamic velocity & ADS scaled FOV
       const speedFovBoost = stance === 'SPRINT' ? 6.5 : stance === 'SLIDE' ? 8.5 : 0;
@@ -2221,8 +2454,11 @@ export function createPlayerController(
           isCrouching,
           ammo: combatStats.ammo,
           maxAmmo: combatStats.maxAmmo,
+          magAmmo: combatStats.magAmmo,
+          chambered: combatStats.chambered,
           isReloading: combatStats.isReloading,
           isCheckingMag: combatStats.isCheckingMag,
+          isInspectingWeapon: Boolean(combatStats.isInspectingWeapon),
           isAiming: aimingNow,
           playerHp: Math.round(playerHp),
           isDead,

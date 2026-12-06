@@ -4,6 +4,7 @@ import {
   ChevronRight,
   ChevronsDown,
   Crosshair,
+  Eye,
   Flame,
   Flashlight,
   Lock,
@@ -28,6 +29,7 @@ import {
 interface MobileControlsProps {
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
   isAiming: boolean;
+  isInspectingWeapon?: boolean;
   flashlightOn: boolean;
   tacticalDevice: TacticalDeviceMode;
   isCrouching: boolean;
@@ -90,6 +92,7 @@ function touchTransformStyle(t: HudElementTransform, origin = 'center center'): 
 export const MobileControls = memo(function MobileControls({
   controllerRef,
   isAiming,
+  isInspectingWeapon = false,
   flashlightOn,
   tacticalDevice,
   isCrouching,
@@ -110,6 +113,7 @@ export const MobileControls = memo(function MobileControls({
 
   const lookPointerId = useRef<number | null>(null);
   const lastLookPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const slidePullPointerActive = useRef(false);
 
   const firePointerId = useRef<number | null>(null);
   const fireStartPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -144,6 +148,7 @@ export const MobileControls = memo(function MobileControls({
       ctrl.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false, lean: 0 });
       ctrl.current?.setVirtualFire(false);
       ctrl.current?.endReloadHold();
+      ctrl.current?.endSlidePull();
     };
   }, [controllerRef]);
 
@@ -289,6 +294,11 @@ export const MobileControls = memo(function MobileControls({
     lookPointerId.current = e.pointerId;
     lastLookPos.current = { x: e.clientX, y: e.clientY };
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (selectedWeapon === 'glock' && controllerRef.current?.tryBeginSlidePull(e.clientX, e.clientY)) {
+      slidePullPointerActive.current = true;
+    } else {
+      slidePullPointerActive.current = false;
+    }
   };
 
   const handleLookPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -297,13 +307,21 @@ export const MobileControls = memo(function MobileControls({
     const dx = e.clientX - lastLookPos.current.x;
     const dy = e.clientY - lastLookPos.current.y;
     lastLookPos.current = { x: e.clientX, y: e.clientY };
-    controllerRef.current?.addLookDelta(dx, dy);
+    if (slidePullPointerActive.current) {
+      controllerRef.current?.updateSlidePullDrag(dx, dy);
+    } else {
+      controllerRef.current?.addLookDelta(dx, dy);
+    }
   };
 
   const handleLookPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== lookPointerId.current) return;
     e.preventDefault();
     lookPointerId.current = null;
+    if (slidePullPointerActive.current) {
+      slidePullPointerActive.current = false;
+      controllerRef.current?.endSlidePull();
+    }
   };
 
   const updateLeanStick = (clientX: number) => {
@@ -465,6 +483,7 @@ export const MobileControls = memo(function MobileControls({
         onPointerMove={handleLookPointerMove}
         onPointerUp={handleLookPointerUp}
         onPointerCancel={handleLookPointerUp}
+        onLostPointerCapture={handleLookPointerUp}
         className="pointer-events-auto absolute inset-0 touch-none"
         aria-label="Touch camera look area"
       />
@@ -514,6 +533,23 @@ export const MobileControls = memo(function MobileControls({
           className="min-w-[44px] min-h-[44px] px-3 flex items-center justify-center rounded-lg bg-black/72 border border-white/15 text-xs font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
         >
           {selectedWeapon === 'ak' ? 'AK-74' : selectedWeapon === 'sniper' ? 'SNIPER' : 'GLOCK'}
+        </button>
+
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            controllerRef.current?.toggleWeaponInspect();
+          }}
+          aria-label="Mostrar Arma na Tela"
+          className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center gap-1.5 rounded-lg border text-xs font-mono font-semibold active:scale-95 transition-transform cursor-pointer ${
+            isInspectingWeapon
+              ? 'bg-amber-400/28 border-amber-400 text-amber-200'
+              : 'bg-black/72 border-white/15 text-zinc-100'
+          }`}
+        >
+          <Eye className="w-4 h-4 text-amber-300" />
+          <span>ARMA</span>
         </button>
       </div>
 

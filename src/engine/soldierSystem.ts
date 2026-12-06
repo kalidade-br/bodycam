@@ -345,6 +345,15 @@ interface FirstPersonWeaponRig {
     showBullets?: boolean,
     breathPhase?: number
   ) => void;
+  setSlidePullPose?: (
+    grabBlend: number | null,
+    pull01?: number,
+    bulletState?: { mode: 'hidden' | 'chamber' | 'feed'; feedFrac: number; hasMagAmmo: boolean }
+  ) => void;
+  getGlockSlideScreenRect?: (
+    camera: Camera,
+    lensDistortion: number
+  ) => { minX: number; maxX: number; minY: number; maxY: number; pullDirX: number; pullDirY: number } | null;
   getMagazineWorldPose: (outPos: Vector3, outRot: Quaternion) => boolean;
   getMagazineTopWorldPos: (outPos: Vector3, camUp: Vector3) => boolean;
   spawnDroppedEmptyMag: (
@@ -695,6 +704,12 @@ export interface SoldierSystemHandle {
   getSniperScopeState: () => SniperScopeState;
   triggerReload: () => void;
   setMagCheckHeld: (holding: boolean) => void;
+  tryBeginGlockSlidePullAtScreenPoint: (normX: number, normY: number) => boolean;
+  beginGlockSlidePullKeyHold: () => boolean;
+  dragGlockSlidePull: (deltaNormX: number, deltaNormY: number) => void;
+  endGlockSlidePull: () => void;
+  toggleWeaponInspect: () => boolean;
+  setWeaponInspect: (active: boolean) => void;
   resetCombat: () => void;
   getDynamicObstacles: () => DynamicObstacle[];
   getCombatTelemetry: () => CombatStatsSnapshot;
@@ -2232,6 +2247,7 @@ function createFirstPersonWeaponRig(
     scopeNode: TransformNode | null;
     slideNode: TransformNode | null;
     slideCatchNode: TransformNode | null;
+    pistolRootNode: TransformNode | null;
     bulletMeshes: AbstractMesh[];
   } = {
     akGunNode: null,
@@ -2245,9 +2261,11 @@ function createFirstPersonWeaponRig(
     scopeNode: null,
     slideNode: null,
     slideCatchNode: null,
+    pistolRootNode: null,
     bulletMeshes: [],
   };
 
+  let glockMagTopBulletMesh: AbstractMesh | null = null;
   const fpMeshes: AbstractMesh[] = [];
   const walk = (node: TransformNode | AbstractMesh) => {
     if (node instanceof AbstractMesh) {
@@ -2263,6 +2281,9 @@ function createFirstPersonWeaponRig(
           fpMeshes.push(node);
           if (weaponId === 'ak' && /mag_ak74/i.test(node.name)) weaponRigNodes.magMesh = node;
           else if (weaponId === 'glock' && /clip_Mat/i.test(node.name)) weaponRigNodes.magMesh = node;
+          if (weaponId === 'glock' && /bullet_Mat/i.test(node.name) && !glockMagTopBulletMesh) {
+            glockMagTopBulletMesh = node;
+          }
           if (!isSniper && /bullet/i.test(node.name)) weaponRigNodes.bulletMeshes.push(node);
         }
       }
@@ -2303,6 +2324,7 @@ function createFirstPersonWeaponRig(
       if (weaponId === 'ak' && node.name.endsWith('_mag')) weaponRigNodes.magNode = node;
       else if (isSniper && node.name.endsWith('_mag')) weaponRigNodes.akRefMagNode = node;
       else if (weaponId === 'glock' && node.name.endsWith('_clip')) weaponRigNodes.magNode = node;
+      else if (weaponId === 'glock' && node.name.endsWith('_BPpistol')) weaponRigNodes.pistolRootNode = node;
       else if (weaponId === 'glock' && node.name.endsWith('_slide')) weaponRigNodes.slideNode = node;
       else if (weaponId === 'glock' && node.name.endsWith('_slidecatch')) weaponRigNodes.slideCatchNode = node;
     }
@@ -2313,6 +2335,31 @@ function createFirstPersonWeaponRig(
   inst.rootNodes.forEach((rn) => {
     if (rn instanceof TransformNode || rn instanceof AbstractMesh) walk(rn);
   });
+
+  const pistolRootNode = weaponRigNodes.pistolRootNode;
+  let glockChamberBulletNode: TransformNode | null = null;
+  let glockChamberBulletMesh: AbstractMesh | null = null;
+  if (weaponId === 'glock' && pistolRootNode && glockMagTopBulletMesh) {
+    glockChamberBulletNode = new TransformNode('fpGlockChamberBulletNode', scene);
+    glockChamberBulletNode.parent = pistolRootNode;
+    const clonedChamberBullet = (glockMagTopBulletMesh as AbstractMesh).clone(
+      'fpGlockChamberBulletMesh',
+      glockChamberBulletNode,
+      true
+    );
+    if (clonedChamberBullet) {
+      clonedChamberBullet.position.set(0, 0, 0);
+      clonedChamberBullet.rotationQuaternion = null;
+      clonedChamberBullet.rotation.set(0, 0, 0);
+      clonedChamberBullet.scaling.setAll(0.86);
+      clonedChamberBullet.isPickable = false;
+      clonedChamberBullet.receiveShadows = true;
+      clonedChamberBullet.alwaysSelectAsActiveMesh = true;
+      clonedChamberBullet.isVisible = false;
+      glockChamberBulletMesh = clonedChamberBullet;
+      fpMeshes.push(clonedChamberBullet);
+    }
+  }
 
   if (sniperInst) {
     const walkSniper = (node: TransformNode | AbstractMesh) => {
@@ -3120,6 +3167,16 @@ function createFirstPersonWeaponRig(
     pos: Vector3;
     rot: Quaternion | null;
   }> = [];
+  const glockIdleLockTransforms: Array<{
+    node: TransformNode;
+    pos: Vector3;
+    rot: Quaternion | null;
+  }> = [];
+  let glockLArmPos358: Vector3 | null = null;
+  let glockLArmRot358: Quaternion | null = null;
+  let glockLArmSlidePos: Vector3 | null = null;
+  let glockLArmSlideRot: Quaternion | null = null;
+  const _glockSlidePosTmp = new Vector3();
   let akGunFrame16Pos: Vector3 | null = null;
   let akGunFrame16Rot: Quaternion | null = null;
   const akMagInWristMat = Matrix.Identity();
@@ -3209,10 +3266,73 @@ function createFirstPersonWeaponRig(
         hasAkMagInWristMat = true;
       }
     } else if (weaponId === 'glock' && lWristNode && weaponRigNodes.magNode) {
+      const idleRange = FP_CLIPS[weaponId].idle;
+      animGroup.stop();
+      animGroup.start(false, 1.0, idleRange.from, idleRange.to, false);
+      animGroup.pause();
+      animGroup.goToFrame(358);
+      const gLockNodes: Array<TransformNode | null> = [
+        pistolRootNode,
+        rightArmRig.arm,
+        rightArmRig.elbow,
+        rightArmRig.wrist,
+        rightArmRig.thumb1,
+        rightArmRig.thumb2,
+        rightArmRig.thumb3,
+        rightArmRig.point1,
+        rightArmRig.point2,
+        rightArmRig.point3,
+        rightArmRig.mid1,
+        rightArmRig.mid2,
+        rightArmRig.mid3,
+      ];
+      for (let i = 0; i < gLockNodes.length; i++) {
+        const gn = gLockNodes[i];
+        if (!gn) continue;
+        glockIdleLockTransforms.push({
+          node: gn,
+          pos: gn.position.clone(),
+          rot: gn.rotationQuaternion ? gn.rotationQuaternion.clone() : null,
+        });
+      }
+      if (lArmNode) {
+        glockLArmPos358 = lArmNode.position.clone();
+        glockLArmRot358 = lArmNode.rotationQuaternion ? lArmNode.rotationQuaternion.clone() : null;
+      }
+      const bpMat358 = pistolRootNode
+        ? Matrix.Compose(
+            pistolRootNode.scaling,
+            pistolRootNode.rotationQuaternion ?? Quaternion.Identity(),
+            pistolRootNode.position
+          )
+        : null;
+
       const reloadRange = FP_CLIPS[weaponId].reload;
       animGroup.stop();
       animGroup.start(false, 1.0, reloadRange.from, reloadRange.to, false);
       animGroup.pause();
+      animGroup.goToFrame(110);
+      if (pistolRootNode && lArmNode && bpMat358) {
+        const bpMat110 = Matrix.Compose(
+          pistolRootNode.scaling,
+          pistolRootNode.rotationQuaternion ?? Quaternion.Identity(),
+          pistolRootNode.position
+        );
+        const lArmMat110 = Matrix.Compose(
+          lArmNode.scaling,
+          lArmNode.rotationQuaternion ?? Quaternion.Identity(),
+          lArmNode.position
+        );
+        const bp110Inv = bpMat110.clone().invert();
+        const targetLMat = lArmMat110.multiply(bp110Inv).multiply(bpMat358);
+        const tmpS = new Vector3();
+        const tmpQ = new Quaternion();
+        const tmpP = new Vector3();
+        targetLMat.decompose(tmpS, tmpQ, tmpP);
+        glockLArmSlidePos = tmpP;
+        glockLArmSlideRot = tmpQ;
+      }
+
       animGroup.goToFrame(63.5);
       root.computeWorldMatrix(true);
       lWristNode.computeWorldMatrix(true);
@@ -4390,6 +4510,19 @@ function createFirstPersonWeaponRig(
     weaponRigNodes.boltNode.markAsDirty();
   };
 
+  const _slViewProj = new Matrix();
+  const _slLocalPt = new Vector3();
+  const _slWorldPt = new Vector3();
+  const _slNdc = new Vector3();
+  const cachedSlideRect = {
+    minX: 0,
+    maxX: 0,
+    minY: 0,
+    maxY: 0,
+    pullDirX: -0.82,
+    pullDirY: 0.56,
+  };
+
   const playAnim = (clip: FpAnimClip, loop?: boolean, speed = 1.0) => {
     const range = FP_CLIPS[weaponId][clip];
     const isLoop = loop ?? range.loop;
@@ -4407,6 +4540,17 @@ function createFirstPersonWeaponRig(
     if (weaponRigNodes.magMesh) weaponRigNodes.magMesh.isVisible = true;
     for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
       weaponRigNodes.bulletMeshes[i].isVisible = true;
+    }
+    if (glockChamberBulletMesh) {
+      glockChamberBulletMesh.isVisible = false;
+    }
+    if (weaponId === 'glock' && clip !== 'reload' && weaponRigNodes.slideNode) {
+      weaponRigNodes.slideNode.position.z = 7.91;
+      weaponRigNodes.slideNode.markAsDirty();
+      if (weaponRigNodes.slideCatchNode) {
+        weaponRigNodes.slideCatchNode.position.y = 5.28;
+        weaponRigNodes.slideCatchNode.markAsDirty();
+      }
     }
     if (animGroup) {
       restoreShoulderRestPos();
@@ -4513,6 +4657,9 @@ function createFirstPersonWeaponRig(
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
       hasPendingHandMagDelta = false;
+      if (glockChamberBulletMesh) {
+        glockChamberBulletMesh.isVisible = false;
+      }
       if (weaponRigNodes.magMesh) {
         weaponRigNodes.magMesh.isVisible = !magHidden;
       }
@@ -4762,6 +4909,9 @@ function createFirstPersonWeaponRig(
       magInspectWeight = 0;
       magInspectRigidWeight = 0;
       magInspectBreath = breathPhase;
+      if (glockChamberBulletMesh) {
+        glockChamberBulletMesh.isVisible = false;
+      }
       if (weaponRigNodes.magMesh) {
         weaponRigNodes.magMesh.isVisible = true;
       }
@@ -4945,6 +5095,175 @@ function createFirstPersonWeaponRig(
       }
 
       if (canUntwistAkElbow) untwistLeftElbow();
+    },
+    setSlidePullPose(
+      grabBlend: number | null,
+      pull01 = 0,
+      bulletState?: { mode: 'hidden' | 'chamber' | 'feed'; feedFrac: number; hasMagAmmo: boolean }
+    ) {
+      if (weaponId !== 'glock') return;
+      hasPendingHandMagDelta = false;
+      magInspectWeight = 0;
+      magInspectRigidWeight = 0;
+      if (weaponRigNodes.magMesh) {
+        weaponRigNodes.magMesh.isVisible = true;
+      }
+      const hasMag = bulletState ? bulletState.hasMagAmmo : true;
+      for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
+        weaponRigNodes.bulletMeshes[i].isVisible = hasMag;
+      }
+      if (grabBlend === null || !animGroup) {
+        customReloadControlled = false;
+        if (glockChamberBulletMesh) {
+          glockChamberBulletMesh.isVisible = false;
+        }
+        if (weaponRigNodes.slideNode) {
+          weaponRigNodes.slideNode.position.z = 7.91;
+          weaponRigNodes.slideNode.markAsDirty();
+        }
+        if (weaponRigNodes.slideCatchNode) {
+          weaponRigNodes.slideCatchNode.position.y = 5.28;
+          weaponRigNodes.slideCatchNode.markAsDirty();
+        }
+        return;
+      }
+      if (currentClip !== 'reload') {
+        playAnim('reload', false, 1.0);
+      }
+      customReloadControlled = true;
+      const gb = Math.max(0, Math.min(1, grabBlend));
+      const pull = Math.max(0, Math.min(1, pull01));
+      const sb = smooth01Scalar(gb);
+      restoreShoulderRestPos();
+      goToBlendedFrames(358, 110, gb);
+
+      for (let i = 0; i < glockIdleLockTransforms.length; i++) {
+        const entry = glockIdleLockTransforms[i];
+        entry.node.position.copyFrom(entry.pos);
+        if (entry.rot && entry.node.rotationQuaternion) {
+          entry.node.rotationQuaternion.copyFrom(entry.rot);
+        }
+        entry.node.markAsDirty();
+      }
+      if (lArmNode && glockLArmPos358 && glockLArmSlidePos) {
+        Vector3.LerpToRef(glockLArmPos358, glockLArmSlidePos, sb, _glockSlidePosTmp);
+        _glockSlidePosTmp.z += (7.91 - 2.046) * (1 - pull) * sb;
+        lArmNode.position.copyFrom(_glockSlidePosTmp);
+        if (glockLArmRot358 && glockLArmSlideRot && lArmNode.rotationQuaternion) {
+          Quaternion.SlerpToRef(glockLArmRot358, glockLArmSlideRot, sb, lArmNode.rotationQuaternion);
+        }
+        lArmNode.markAsDirty();
+      }
+
+      if (weaponRigNodes.slideNode) {
+        weaponRigNodes.slideNode.position.z = 7.91 + (2.046 - 7.91) * pull;
+        weaponRigNodes.slideNode.markAsDirty();
+      }
+      if (weaponRigNodes.slideCatchNode) {
+        weaponRigNodes.slideCatchNode.position.y = 5.28 + (5.525 - 5.28) * pull;
+        weaponRigNodes.slideCatchNode.markAsDirty();
+      }
+
+      if (glockChamberBulletNode && glockChamberBulletMesh) {
+        if (!bulletState || bulletState.mode === 'hidden' || pull < 0.04) {
+          glockChamberBulletMesh.isVisible = false;
+        } else if (bulletState.mode === 'chamber') {
+          glockChamberBulletMesh.isVisible = true;
+          const extractZ = 5.05 - 2.55 * pull;
+          const tiltPull = Math.max(0, Math.min(1, (pull - 0.12) / 0.65));
+          glockChamberBulletNode.position.set(-0.18 * tiltPull, 7.46 + 0.14 * tiltPull, extractZ);
+          glockChamberBulletNode.rotation.set(-0.04 * tiltPull, -0.09 * tiltPull, -0.10 * tiltPull);
+          glockChamberBulletNode.markAsDirty();
+        } else {
+          glockChamberBulletMesh.isVisible = true;
+          const ff = Math.max(0, Math.min(1, bulletState.feedFrac));
+          const fSmooth = ff * ff * (3 - 2 * ff);
+          const feedZ = 2.60 + fSmooth * (5.05 - 2.60);
+          const feedY = 5.95 + fSmooth * (7.46 - 5.95);
+          const feedRx = -0.34 * (1 - Math.pow(fSmooth, 1.25));
+          glockChamberBulletNode.position.set(-0.08 * (1 - fSmooth), feedY, feedZ);
+          glockChamberBulletNode.rotation.set(feedRx, 0, 0);
+          glockChamberBulletNode.markAsDirty();
+        }
+      }
+    },
+    getGlockSlideScreenRect(camera: Camera, lensDistortion: number) {
+      if (weaponId !== 'glock' || !weaponRigNodes.slideNode || fpRigHidden) return null;
+      root.computeWorldMatrix(true);
+      weaponRigNodes.slideNode.computeWorldMatrix(true);
+      const wm = weaponRigNodes.slideNode.getWorldMatrix();
+      const engine = scene.getEngine();
+      const aspect = engine.getRenderWidth() / Math.max(1, engine.getRenderHeight());
+      const kDistort = lensDistortion * 1.45;
+      const edgeScale = 1 / (1 + kDistort * (0.25 * aspect * aspect + 0.25) * 0.42);
+      camera.computeWorldMatrix();
+      camera.getViewMatrix(true).multiplyToRef(camera.getProjectionMatrix(), _slViewProj);
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      const hx = 2.05;
+      const hy = 3.05;
+      const hz = 12.8;
+      for (let ix = -1; ix <= 1; ix += 2) {
+        for (let iy = -1; iy <= 1; iy += 2) {
+          for (let iz = -1; iz <= 1; iz += 2) {
+            _slLocalPt.set(ix * hx, iy * hy, iz * hz);
+            Vector3.TransformCoordinatesToRef(_slLocalPt, wm, _slWorldPt);
+            const pt = projectWorldToDistortedHtmlPoint(
+              _slWorldPt,
+              _slViewProj,
+              aspect,
+              kDistort,
+              edgeScale,
+              _slNdc
+            );
+            if (_slNdc.z > 1) continue;
+            if (pt.x < minX) minX = pt.x;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.y > maxY) maxY = pt.y;
+          }
+        }
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null;
+
+      _slLocalPt.set(0, 0, 0);
+      Vector3.TransformCoordinatesToRef(_slLocalPt, wm, _slWorldPt);
+      const pFront = projectWorldToDistortedHtmlPoint(
+        _slWorldPt,
+        _slViewProj,
+        aspect,
+        kDistort,
+        edgeScale,
+        _slNdc
+      );
+      _slLocalPt.set(0, 0, -10);
+      Vector3.TransformCoordinatesToRef(_slLocalPt, wm, _slWorldPt);
+      const pBack = projectWorldToDistortedHtmlPoint(
+        _slWorldPt,
+        _slViewProj,
+        aspect,
+        kDistort,
+        edgeScale,
+        _slNdc
+      );
+      const dx = pBack.x - pFront.x;
+      const dy = pBack.y - pFront.y;
+      const len = Math.hypot(dx, dy);
+      if (len > 1e-4) {
+        cachedSlideRect.pullDirX = dx / len;
+        cachedSlideRect.pullDirY = dy / len;
+      } else {
+        cachedSlideRect.pullDirX = -0.82;
+        cachedSlideRect.pullDirY = 0.56;
+      }
+      cachedSlideRect.minX = Math.max(0, minX - 0.028);
+      cachedSlideRect.maxX = Math.min(1, maxX + 0.028);
+      cachedSlideRect.minY = Math.max(0, minY - 0.032);
+      cachedSlideRect.maxY = Math.min(1, maxY + 0.032);
+      return cachedSlideRect;
     },
     getMagazineWorldPose(outPos: Vector3, outRot: Quaternion): boolean {
       const m = weaponRigNodes.magMesh;
@@ -5286,6 +5605,8 @@ function createFirstPersonWeaponRig(
       laserAnchor.dispose();
       flashAnchor.dispose();
       akRailClamp?.dispose();
+      glockChamberBulletMesh?.dispose();
+      glockChamberBulletNode?.dispose();
       flashMesh.dispose();
       muzzleAnchor.dispose();
       boltKnobAnchor?.dispose();
@@ -9699,15 +10020,33 @@ export function createSoldierSystem(
   let reloadMagInFired = false;
   let reloadMagTapFired = false;
   let reloadBoltPullFired = false;
+  let reloadChamberEjected = false;
   let reloadBoltFired = false;
   let reloadRefilled = false;
   let reloadIsMagCheck = false;
+  let pendingChamberEject: { kind: 'live' | 'spent'; weaponId: WeaponId } | null = null;
   let magCheckHeld = false;
   let magCheckActive = false;
   let magCheckT = 0;
   let magCheckAbortReverse = false;
   let magCheckCatchFired = false;
   let magCheckOutFired = false;
+  let slidePullActive = false;
+  let slidePullMode: 'pointer' | 'key' | null = null;
+  let slidePullTarget = 0;
+  let slidePullCurrent = 0;
+  let slideGrabBlend = 0;
+  let slideGrabReleasing = false;
+  let slidePullDirX = -0.82;
+  let slidePullDirY = 0.56;
+  let slidePullOpenedSound = false;
+  let slidePullHadOpened = false;
+  let slidePullEjectedThisPull = false;
+  let slidePullCanFeedOnClose = false;
+  let weaponInspectActive = false;
+  let weaponInspectBlend = 0;
+  let lastActiveCamera: Camera | null = null;
+  let lastActiveLensDistortion = 0.34;
   let reloadBumpX = 0;
   let reloadBumpXVel = 0;
   let reloadBumpY = 0;
@@ -9721,7 +10060,11 @@ export function createSoldierSystem(
   let reloadBumpRoll = 0;
   let reloadBumpRollVel = 0;
 
-  const ammoByWeapon: Record<WeaponId, number> = { ak: 30, glock: 17, sniper: 5 };
+  const getWeaponMaxMag = (w: WeaponId): number => (w === 'ak' ? 30 : w === 'sniper' ? 5 : 17);
+  const magAmmoByWeapon: Record<WeaponId, number> = { ak: 29, glock: 16, sniper: 4 };
+  const chamberByWeapon: Record<WeaponId, boolean> = { ak: true, glock: true, sniper: true };
+  let sniperSpentCaseInChamber = false;
+  const getTotalAmmo = (w: WeaponId): number => magAmmoByWeapon[w] + (chamberByWeapon[w] ? 1 : 0);
   let playerFireCooldown = 0;
   let sniperBoltTimer = -1;
   let sniperBoltSliceUsesSample = false;
@@ -10021,43 +10364,43 @@ export function createSoldierSystem(
   flashJetMaster.isPickable = false;
   flashJetMaster.isVisible = false;
 
-  const buildCasingMaster = (isAk: boolean): Mesh => {
-    const paintCasingPart = (
-      part: Mesh,
-      bodyColor: [number, number, number],
-      topCapColor?: [number, number, number],
-      bottomCapColor?: [number, number, number]
-    ) => {
-      const pos = part.getVerticesData(VertexBuffer.PositionKind);
-      const norm = part.getVerticesData(VertexBuffer.NormalKind);
-      if (!pos) return part;
-      const vCount = Math.floor(pos.length / 3);
-      const colors = new Float32Array(vCount * 4);
-      for (let vi = 0; vi < vCount; vi++) {
-        const ny = norm ? norm[vi * 3 + 1] : 0;
-        let col = bodyColor;
-        if (topCapColor && ny > 0.72) col = topCapColor;
-        else if (bottomCapColor && ny < -0.72) col = bottomCapColor;
-        colors[vi * 4] = col[0];
-        colors[vi * 4 + 1] = col[1];
-        colors[vi * 4 + 2] = col[2];
-        colors[vi * 4 + 3] = 1.0;
-      }
-      part.setVerticesData(VertexBuffer.ColorKind, colors);
-      part.computeWorldMatrix(true);
-      return part;
-    };
+  const paintCartridgePart = (
+    part: Mesh,
+    bodyColor: [number, number, number],
+    topCapColor?: [number, number, number],
+    bottomCapColor?: [number, number, number]
+  ) => {
+    const pos = part.getVerticesData(VertexBuffer.PositionKind);
+    const norm = part.getVerticesData(VertexBuffer.NormalKind);
+    if (!pos) return part;
+    const vCount = Math.floor(pos.length / 3);
+    const colors = new Float32Array(vCount * 4);
+    for (let vi = 0; vi < vCount; vi++) {
+      const ny = norm ? norm[vi * 3 + 1] : 0;
+      let col = bodyColor;
+      if (topCapColor && ny > 0.72) col = topCapColor;
+      else if (bottomCapColor && ny < -0.72) col = bottomCapColor;
+      colors[vi * 4] = col[0];
+      colors[vi * 4 + 1] = col[1];
+      colors[vi * 4 + 2] = col[2];
+      colors[vi * 4 + 3] = 1.0;
+    }
+    part.setVerticesData(VertexBuffer.ColorKind, colors);
+    part.computeWorldMatrix(true);
+    return part;
+  };
 
+  const buildCasingMaster = (isAk: boolean): Mesh => {
     const parts: Mesh[] = [];
     if (isAk) {
       // 5.45/7.62 AK bottleneck rifle brass casing (~7.4 cm long, ~2.2 cm body diameter)
       const rim = MeshBuilder.CreateCylinder('akShRim', { diameter: 0.023, height: 0.005, tessellation: 10 }, scene);
       rim.position.y = -0.0345;
-      parts.push(paintCasingPart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
+      parts.push(paintCartridgePart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
 
       const groove = MeshBuilder.CreateCylinder('akShGrv', { diameter: 0.019, height: 0.003, tessellation: 10 }, scene);
       groove.position.y = -0.0305;
-      parts.push(paintCasingPart(groove, [0.62, 0.54, 0.42]));
+      parts.push(paintCartridgePart(groove, [0.62, 0.54, 0.42]));
 
       const body = MeshBuilder.CreateCylinder(
         'akShBody',
@@ -10065,7 +10408,7 @@ export function createSoldierSystem(
         scene
       );
       body.position.y = -0.0065;
-      parts.push(paintCasingPart(body, [1.0, 0.98, 0.90]));
+      parts.push(paintCartridgePart(body, [1.0, 0.98, 0.90]));
 
       const shoulder = MeshBuilder.CreateCylinder(
         'akShShould',
@@ -10073,20 +10416,20 @@ export function createSoldierSystem(
         scene
       );
       shoulder.position.y = 0.0215;
-      parts.push(paintCasingPart(shoulder, [0.80, 0.72, 0.60]));
+      parts.push(paintCartridgePart(shoulder, [0.80, 0.72, 0.60]));
 
       const neck = MeshBuilder.CreateCylinder('akShNeck', { diameter: 0.014, height: 0.010, tessellation: 10 }, scene);
       neck.position.y = 0.032;
-      parts.push(paintCasingPart(neck, [0.74, 0.65, 0.54], [0.14, 0.12, 0.10]));
+      parts.push(paintCartridgePart(neck, [0.74, 0.65, 0.54], [0.14, 0.12, 0.10]));
     } else {
       // 9x19mm Glock straight-wall pistol brass casing (~3.7 cm long, ~1.75 cm diameter)
       const rim = MeshBuilder.CreateCylinder('glShRim', { diameter: 0.0185, height: 0.004, tessellation: 10 }, scene);
       rim.position.y = -0.0165;
-      parts.push(paintCasingPart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
+      parts.push(paintCartridgePart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
 
       const groove = MeshBuilder.CreateCylinder('glShGrv', { diameter: 0.0155, height: 0.003, tessellation: 10 }, scene);
       groove.position.y = -0.013;
-      parts.push(paintCasingPart(groove, [0.62, 0.54, 0.42]));
+      parts.push(paintCartridgePart(groove, [0.62, 0.54, 0.42]));
 
       const body = MeshBuilder.CreateCylinder(
         'glShBody',
@@ -10094,7 +10437,7 @@ export function createSoldierSystem(
         scene
       );
       body.position.y = 0.0035;
-      parts.push(paintCasingPart(body, [1.0, 0.98, 0.90], [0.14, 0.12, 0.10]));
+      parts.push(paintCartridgePart(body, [1.0, 0.98, 0.90], [0.14, 0.12, 0.10]));
     }
 
     const merged = Mesh.MergeMeshes(
@@ -10117,8 +10460,142 @@ export function createSoldierSystem(
     return merged;
   };
 
+  const buildLiveRoundMaster = (kind: WeaponId): Mesh => {
+    const parts: Mesh[] = [];
+    if (kind === 'ak') {
+      // Complete unfired 5.45x39mm cartridge (brass casing + copper FMJ Spitzer bullet tip)
+      const rim = MeshBuilder.CreateCylinder('akLvRim', { diameter: 0.023, height: 0.005, tessellation: 10 }, scene);
+      rim.position.y = -0.0445;
+      parts.push(paintCartridgePart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
+
+      const groove = MeshBuilder.CreateCylinder('akLvGrv', { diameter: 0.019, height: 0.003, tessellation: 10 }, scene);
+      groove.position.y = -0.0405;
+      parts.push(paintCartridgePart(groove, [0.62, 0.54, 0.42]));
+
+      const body = MeshBuilder.CreateCylinder(
+        'akLvBody',
+        { diameterBottom: 0.022, diameterTop: 0.0195, height: 0.045, tessellation: 10 },
+        scene
+      );
+      body.position.y = -0.0165;
+      parts.push(paintCartridgePart(body, [1.0, 0.98, 0.90]));
+
+      const shoulder = MeshBuilder.CreateCylinder(
+        'akLvShould',
+        { diameterBottom: 0.0195, diameterTop: 0.014, height: 0.011, tessellation: 10 },
+        scene
+      );
+      shoulder.position.y = 0.0115;
+      parts.push(paintCartridgePart(shoulder, [0.88, 0.80, 0.66]));
+
+      const neck = MeshBuilder.CreateCylinder('akLvNeck', { diameter: 0.014, height: 0.010, tessellation: 10 }, scene);
+      neck.position.y = 0.022;
+      parts.push(paintCartridgePart(neck, [0.90, 0.82, 0.68]));
+
+      const bulletCone = MeshBuilder.CreateCylinder(
+        'akLvBullet',
+        { diameterBottom: 0.0136, diameterTop: 0.0022, height: 0.032, tessellation: 10 },
+        scene
+      );
+      bulletCone.position.y = 0.043;
+      parts.push(paintCartridgePart(bulletCone, [0.86, 0.40, 0.14], [0.86, 0.40, 0.14]));
+    } else if (kind === 'sniper') {
+      // Complete unfired 7.62x51mm (.308) match cartridge
+      const rim = MeshBuilder.CreateCylinder('snLvRim', { diameter: 0.025, height: 0.0055, tessellation: 10 }, scene);
+      rim.position.y = -0.052;
+      parts.push(paintCartridgePart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
+
+      const groove = MeshBuilder.CreateCylinder('snLvGrv', { diameter: 0.021, height: 0.0035, tessellation: 10 }, scene);
+      groove.position.y = -0.0475;
+      parts.push(paintCartridgePart(groove, [0.62, 0.54, 0.42]));
+
+      const body = MeshBuilder.CreateCylinder(
+        'snLvBody',
+        { diameterBottom: 0.024, diameterTop: 0.0215, height: 0.052, tessellation: 10 },
+        scene
+      );
+      body.position.y = -0.0198;
+      parts.push(paintCartridgePart(body, [1.0, 0.98, 0.90]));
+
+      const shoulder = MeshBuilder.CreateCylinder(
+        'snLvShould',
+        { diameterBottom: 0.0215, diameterTop: 0.0155, height: 0.012, tessellation: 10 },
+        scene
+      );
+      shoulder.position.y = 0.0122;
+      parts.push(paintCartridgePart(shoulder, [0.88, 0.80, 0.66]));
+
+      const neck = MeshBuilder.CreateCylinder('snLvNeck', { diameter: 0.0155, height: 0.011, tessellation: 10 }, scene);
+      neck.position.y = 0.0237;
+      parts.push(paintCartridgePart(neck, [0.90, 0.82, 0.68]));
+
+      const bulletCone = MeshBuilder.CreateCylinder(
+        'snLvBullet',
+        { diameterBottom: 0.015, diameterTop: 0.0022, height: 0.038, tessellation: 10 },
+        scene
+      );
+      bulletCone.position.y = 0.0482;
+      parts.push(paintCartridgePart(bulletCone, [0.86, 0.40, 0.14], [0.86, 0.40, 0.14]));
+    } else {
+      // Complete unfired 9x19mm Glock FMJ cartridge (brass case + copper round-nose bullet)
+      const rim = MeshBuilder.CreateCylinder('glLvRim', { diameter: 0.0185, height: 0.004, tessellation: 10 }, scene);
+      rim.position.y = -0.0225;
+      parts.push(paintCartridgePart(rim, [0.95, 0.90, 0.78], undefined, [0.46, 0.38, 0.30]));
+
+      const groove = MeshBuilder.CreateCylinder('glLvGrv', { diameter: 0.0155, height: 0.003, tessellation: 10 }, scene);
+      groove.position.y = -0.019;
+      parts.push(paintCartridgePart(groove, [0.62, 0.54, 0.42]));
+
+      const body = MeshBuilder.CreateCylinder(
+        'glLvBody',
+        { diameterBottom: 0.0175, diameterTop: 0.017, height: 0.030, tessellation: 10 },
+        scene
+      );
+      body.position.y = -0.0025;
+      parts.push(paintCartridgePart(body, [1.0, 0.98, 0.90]));
+
+      const bulletBody = MeshBuilder.CreateCylinder(
+        'glLvBulletBody',
+        { diameterBottom: 0.0168, diameterTop: 0.012, height: 0.012, tessellation: 10 },
+        scene
+      );
+      bulletBody.position.y = 0.0185;
+      parts.push(paintCartridgePart(bulletBody, [0.86, 0.40, 0.14], [0.86, 0.40, 0.14]));
+
+      const bulletTip = MeshBuilder.CreateCylinder(
+        'glLvBulletTip',
+        { diameterBottom: 0.012, diameterTop: 0.0045, height: 0.006, tessellation: 10 },
+        scene
+      );
+      bulletTip.position.y = 0.0275;
+      parts.push(paintCartridgePart(bulletTip, [0.86, 0.40, 0.14], [0.86, 0.40, 0.14]));
+    }
+
+    const merged = Mesh.MergeMeshes(
+      parts,
+      true,
+      true,
+      undefined,
+      false,
+      false
+    ) ?? MeshBuilder.CreateCylinder(`${kind}LiveFallback`, {
+      diameter: kind === 'glock' ? 0.0175 : 0.022,
+      height: kind === 'glock' ? 0.056 : 0.095,
+      tessellation: 10,
+    }, scene);
+    merged.name = `${kind}LiveRoundMaster`;
+    merged.material = brassMat;
+    merged.isPickable = false;
+    merged.receiveShadows = true;
+    merged.isVisible = false;
+    return merged;
+  };
+
   const akShellMaster = buildCasingMaster(true);
   const glockShellMaster = buildCasingMaster(false);
+  const akLiveRoundMaster = buildLiveRoundMaster('ak');
+  const glockLiveRoundMaster = buildLiveRoundMaster('glock');
+  const sniperLiveRoundMaster = buildLiveRoundMaster('sniper');
 
   const sparkMat = new StandardMaterial('helmetSparkMat', scene);
   sparkMat.emissiveColor = new Color3(1.0, 0.72, 0.22);
@@ -11758,7 +12235,8 @@ export function createSoldierSystem(
     wUp: Vector3,
     wFwd: Vector3,
     isAk: boolean,
-    safeOrigin?: Vector3
+    safeOrigin?: Vector3,
+    liveWeaponId?: WeaponId
   ) => {
     const startPos = ejectPos.clone();
     if (safeOrigin) {
@@ -11784,7 +12262,16 @@ export function createSoldierSystem(
       }
     }
 
-    const shell = (isAk ? akShellMaster : glockShellMaster).createInstance(`sh_${vfxSeq++}`);
+    const masterMesh = liveWeaponId
+      ? liveWeaponId === 'ak'
+        ? akLiveRoundMaster
+        : liveWeaponId === 'sniper'
+          ? sniperLiveRoundMaster
+          : glockLiveRoundMaster
+      : isAk
+        ? akShellMaster
+        : glockShellMaster;
+    const shell = masterMesh.createInstance(`sh_${vfxSeq++}`);
     shell.isPickable = false;
     shell.receiveShadows = true;
     shell.position.copyFrom(startPos);
@@ -11796,9 +12283,17 @@ export function createSoldierSystem(
       Math.random() * Math.PI * 2
     );
 
-    const sideSpd = (isAk ? 2.35 : 1.75) + Math.random() * 0.95;
-    const upSpd = (isAk ? 1.65 : 1.85) + Math.random() * 0.70;
-    const fwdSpd = isAk ? 0.35 + Math.random() * 0.75 : -0.35 + (Math.random() - 0.5) * 0.45;
+    const sideSpd = liveWeaponId
+      ? (liveWeaponId === 'glock' ? 1.25 : 1.55) + Math.random() * 0.45
+      : (isAk ? 2.35 : 1.75) + Math.random() * 0.95;
+    const upSpd = liveWeaponId
+      ? 1.35 + Math.random() * 0.45
+      : (isAk ? 1.65 : 1.85) + Math.random() * 0.70;
+    const fwdSpd = liveWeaponId
+      ? (Math.random() - 0.35) * 0.45
+      : isAk
+        ? 0.35 + Math.random() * 0.75
+        : -0.35 + (Math.random() - 0.5) * 0.45;
     const shellVel = wRight.scale(sideSpd).add(wUp.scale(upSpd)).add(wFwd.scale(fwdSpd));
 
     const inTun = world.getTunnelDarkness(startPos.x, startPos.z, startPos.y) > 0.35;
@@ -11816,7 +12311,7 @@ export function createSoldierSystem(
         (Math.random() - 0.5) * 26
       ),
       restDir: new Vector3(Math.cos(restAngle), 0, Math.sin(restAngle)),
-      radius: (isAk ? 0.011 : 0.009) * casingJitter,
+      radius: (isAk || liveWeaponId === 'sniper' ? 0.011 : 0.009) * casingJitter,
       bounces: 0,
       age: 0,
       settled: false,
@@ -12512,10 +13007,51 @@ export function createSoldierSystem(
     npc.instance.dispose();
   };
 
+  const resetSlidePullState = () => {
+    slidePullActive = false;
+    slidePullMode = null;
+    slidePullTarget = 0;
+    slidePullCurrent = 0;
+    slideGrabBlend = 0;
+    slideGrabReleasing = false;
+    slidePullOpenedSound = false;
+    slidePullHadOpened = false;
+    slidePullEjectedThisPull = false;
+    slidePullCanFeedOnClose = false;
+  };
+
+  const setWeaponInspect = (active: boolean) => {
+    if (!active) {
+      weaponInspectActive = false;
+      return;
+    }
+    if (
+      loadState !== 'ready' ||
+      !playerWeapon ||
+      menuOpenState ||
+      reloadTimer >= 0 ||
+      magCheckActive ||
+      cameraAdjustTimer >= 0
+    ) {
+      return;
+    }
+    weaponInspectActive = true;
+  };
+
+  const toggleWeaponInspect = (): boolean => {
+    if (weaponInspectActive) {
+      weaponInspectActive = false;
+      return false;
+    }
+    setWeaponInspect(true);
+    return weaponInspectActive;
+  };
+
   const triggerReload = () => {
-    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive) return;
-    const maxMag = selectedWeapon === 'ak' ? 30 : selectedWeapon === 'sniper' ? 5 : 17;
-    if (ammoByWeapon[selectedWeapon] >= maxMag) return;
+    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive || slidePullActive || slideGrabReleasing) return;
+    weaponInspectActive = false;
+    const maxMag = getWeaponMaxMag(selectedWeapon);
+    if (getTotalAmmo(selectedWeapon) >= maxMag) return;
     sniperBoltTimer = -1;
     sniperBoltSliceUsesSample = false;
     audio.stopSniperBoltSlice();
@@ -12552,15 +13088,52 @@ export function createSoldierSystem(
     reloadMagInFired = false;
     reloadMagTapFired = false;
     reloadBoltPullFired = false;
+    reloadChamberEjected = false;
     reloadBoltFired = false;
     reloadRefilled = false;
+    pendingChamberEject = null;
+    playerWeapon.playAnim('reload', false, 1.0);
+  };
+
+  const triggerQuickChamberRack = () => {
+    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive || slidePullActive || slideGrabReleasing) return;
+    const isAkOnly = playerWeapon.weaponId === 'ak';
+    const isSniperOnly = playerWeapon.weaponId === 'sniper';
+    if (isSniperOnly) {
+      sniperBoltTimer = 0;
+      sniperBoltSliceUsesSample = false;
+      sniperBoltPullPlayed = false;
+      sniperBoltShellEjected = !sniperSpentCaseInChamber;
+      sniperBoltRackPlayed = false;
+      return;
+    }
+    reloadIsMagCheck = true;
+    akReloadUsesSample = false;
+    sniperReloadUsesSample = false;
+    reloadDuration = isAkOnly ? 3.92 : 3.60;
+    reloadTimer = (isAkOnly ? 0.78 : 0.85) * reloadDuration;
+    reloadCatchFired = true;
+    reloadMagOutFired = true;
+    reloadMagDropped = true;
+    reloadFumble1Fired = true;
+    reloadFumble2Fired = true;
+    reloadFumble3Fired = true;
+    reloadMagHookFired = true;
+    reloadMagInFired = true;
+    reloadMagTapFired = true;
+    reloadBoltPullFired = false;
+    reloadChamberEjected = false;
+    reloadBoltFired = false;
+    reloadRefilled = true;
+    pendingChamberEject = null;
     playerWeapon.playAnim('reload', false, 1.0);
   };
 
   const setMagCheckHeld = (holding: boolean) => {
     magCheckHeld = holding;
     if (!holding) return;
-    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive) return;
+    if (loadState !== 'ready' || !playerWeapon || reloadTimer >= 0 || magCheckActive || slidePullActive || slideGrabReleasing) return;
+    weaponInspectActive = false;
     sniperBoltTimer = -1;
     sniperBoltSliceUsesSample = false;
     audio.stopSniperBoltSlice();
@@ -12578,10 +13151,110 @@ export function createSoldierSystem(
     playerWeapon.playAnim('reload', false, 1.0);
   };
 
+  const initGlockSlidePull = (mode: 'pointer' | 'key', dirX: number, dirY: number) => {
+    if (!playerWeapon) return;
+    sniperBoltTimer = -1;
+    sniperBoltSliceUsesSample = false;
+    continuousMagShots = 0;
+    cameraAdjustTimer = -1;
+    cameraAdjustNudgeFired = false;
+    cameraAdjustSecondNudgeFired = false;
+    playerWeapon.setCameraAdjustProgress(null);
+    slidePullActive = true;
+    slidePullMode = mode;
+    slideGrabReleasing = false;
+    slidePullDirX = dirX;
+    slidePullDirY = dirY;
+    if (slidePullCurrent <= 0.04) {
+      slidePullTarget = 0;
+      slidePullOpenedSound = false;
+      slidePullHadOpened = false;
+      slidePullEjectedThisPull = false;
+      slidePullCanFeedOnClose = !chamberByWeapon.glock && magAmmoByWeapon.glock > 0;
+    } else {
+      slidePullTarget = slidePullCurrent;
+    }
+    playerWeapon.playAnim('reload', false, 1.0);
+  };
+
+  const tryBeginGlockSlidePullAtScreenPoint = (normX: number, normY: number): boolean => {
+    if (
+      loadState !== 'ready' ||
+      !playerWeapon ||
+      selectedWeapon !== 'glock' ||
+      reloadTimer >= 0 ||
+      magCheckActive ||
+      menuOpenState ||
+      tabletRaiseBlend >= 0.05 ||
+      cameraAdjustTimer >= 0 ||
+      !lastActiveCamera ||
+      !playerWeapon.getGlockSlideScreenRect
+    ) {
+      return false;
+    }
+    const rect = playerWeapon.getGlockSlideScreenRect(lastActiveCamera, lastActiveLensDistortion);
+    if (!rect) return false;
+    if (normX < rect.minX || normX > rect.maxX || normY < rect.minY || normY > rect.maxY) {
+      return false;
+    }
+    initGlockSlidePull('pointer', rect.pullDirX, rect.pullDirY);
+    return true;
+  };
+
+  const beginGlockSlidePullKeyHold = (): boolean => {
+    if (
+      loadState !== 'ready' ||
+      !playerWeapon ||
+      selectedWeapon !== 'glock' ||
+      reloadTimer >= 0 ||
+      magCheckActive ||
+      menuOpenState ||
+      tabletRaiseBlend >= 0.05 ||
+      cameraAdjustTimer >= 0
+    ) {
+      return false;
+    }
+    let dirX = -0.82;
+    let dirY = 0.56;
+    if (lastActiveCamera && playerWeapon.getGlockSlideScreenRect) {
+      const rect = playerWeapon.getGlockSlideScreenRect(lastActiveCamera, lastActiveLensDistortion);
+      if (rect) {
+        dirX = rect.pullDirX;
+        dirY = rect.pullDirY;
+      }
+    }
+    initGlockSlidePull('key', dirX, dirY);
+    return true;
+  };
+
+  const dragGlockSlidePull = (deltaNormX: number, deltaNormY: number) => {
+    if (!slidePullActive) return;
+    const proj = deltaNormX * slidePullDirX + deltaNormY * slidePullDirY;
+    const sens = slidePullMode === 'key' ? 2.6 : 3.6;
+    const prevTarget = slidePullTarget;
+    slidePullTarget = Math.max(0, Math.min(1, slidePullTarget + proj * sens));
+    if (slidePullTarget < 0.10 && prevTarget >= 0.10 && !chamberByWeapon.glock && magAmmoByWeapon.glock > 0 && slidePullHadOpened) {
+      slidePullCanFeedOnClose = true;
+    }
+  };
+
+  const endGlockSlidePull = () => {
+    if (!slidePullActive) return;
+    slidePullActive = false;
+    slidePullMode = null;
+    slidePullTarget = 0;
+    slideGrabReleasing = true;
+  };
+
   const rebuildPlayerWeapon = () => {
     if (disposed || loadState !== 'ready') return;
+    weaponInspectActive = false;
+    weaponInspectBlend = 0;
+    resetSlidePullState();
     reloadTimer = -1;
     reloadIsMagCheck = false;
+    reloadChamberEjected = false;
+    pendingChamberEject = null;
     magCheckHeld = false;
     magCheckActive = false;
     magCheckT = 0;
@@ -13694,9 +14367,13 @@ export function createSoldierSystem(
     const isAk = selectedWeapon === 'ak';
     const isSniper = selectedWeapon === 'sniper';
     const isRifle = isAk || isSniper;
-    if (ammoByWeapon[selectedWeapon] <= 0) {
+    if (!chamberByWeapon[selectedWeapon]) {
       audio.playEmptyClick();
-      triggerReload();
+      if (magAmmoByWeapon[selectedWeapon] > 0) {
+        triggerQuickChamberRack();
+      } else {
+        triggerReload();
+      }
       return;
     }
 
@@ -13706,8 +14383,16 @@ export function createSoldierSystem(
     continuousMagShots += 1;
     lastPlayerShotElapsed = shotElapsedSec;
 
-    ammoByWeapon[selectedWeapon] -= 1;
-    if (ammoByWeapon[selectedWeapon] <= 0 && continuousMagShots >= (isSniper ? 4 : isAk ? 24 : 13)) {
+    chamberByWeapon[selectedWeapon] = false;
+    if (isSniper) {
+      sniperSpentCaseInChamber = true;
+    } else if (magAmmoByWeapon[selectedWeapon] > 0) {
+      // Automatic / semi-auto blowback feeds next round from magazine into chamber
+      magAmmoByWeapon[selectedWeapon] -= 1;
+      chamberByWeapon[selectedWeapon] = true;
+    }
+
+    if (getTotalAmmo(selectedWeapon) <= 0 && continuousMagShots >= (isSniper ? 4 : isAk ? 24 : 13)) {
       continuousMagShots = 0;
       cameraAdjustTimer = 0;
       cameraAdjustNudgeFired = false;
@@ -13721,7 +14406,7 @@ export function createSoldierSystem(
         ? Math.max(0.045, 0.090 + playerFireCooldown)
         : 0;
     if (isSniper) {
-      sniperBoltTimer = ammoByWeapon[selectedWeapon] > 0 ? 0 : -1;
+      sniperBoltTimer = magAmmoByWeapon[selectedWeapon] > 0 ? 0 : -1;
       sniperBoltSliceUsesSample = false;
       sniperBoltPullPlayed = false;
       sniperBoltShellEjected = false;
@@ -14788,12 +15473,27 @@ export function createSoldierSystem(
     },
     triggerReload,
     setMagCheckHeld,
+    tryBeginGlockSlidePullAtScreenPoint,
+    beginGlockSlidePullKeyHold,
+    dragGlockSlidePull,
+    endGlockSlidePull,
+    toggleWeaponInspect,
+    setWeaponInspect,
     resetCombat() {
-      ammoByWeapon.ak = 30;
-      ammoByWeapon.glock = 17;
-      ammoByWeapon.sniper = 5;
+      weaponInspectActive = false;
+      weaponInspectBlend = 0;
+      resetSlidePullState();
+      magAmmoByWeapon.ak = 29;
+      magAmmoByWeapon.glock = 16;
+      magAmmoByWeapon.sniper = 4;
+      chamberByWeapon.ak = true;
+      chamberByWeapon.glock = true;
+      chamberByWeapon.sniper = true;
+      sniperSpentCaseInChamber = false;
       reloadTimer = -1;
       reloadIsMagCheck = false;
+      reloadChamberEjected = false;
+      pendingChamberEject = null;
       magCheckHeld = false;
       magCheckActive = false;
       magCheckT = 0;
@@ -14911,11 +15611,15 @@ export function createSoldierSystem(
         if (n.status === 'active') enemiesRemaining++;
       }
       return {
-        ammo: ammoByWeapon[selectedWeapon],
-        maxAmmo: selectedWeapon === 'ak' ? 30 : selectedWeapon === 'sniper' ? 5 : 17,
+        ammo: getTotalAmmo(selectedWeapon),
+        maxAmmo: getWeaponMaxMag(selectedWeapon),
+        magAmmo: magAmmoByWeapon[selectedWeapon],
+        chambered: chamberByWeapon[selectedWeapon],
         isReloading: reloadTimer >= 0,
         isCheckingMag: magCheckActive && !magCheckAbortReverse && magCheckT >= 0.72,
         isMagCheckBusy: magCheckActive,
+        isSlidePullBusy: slidePullActive || slideGrabReleasing,
+        isInspectingWeapon: weaponInspectActive,
         friendlyFireTimer: 0,
         enemiesRemaining,
         alliesRemaining: 0,
@@ -14961,6 +15665,8 @@ export function createSoldierSystem(
       onShotTapConsumed?: () => void,
       lensDistortion = 0.34
     ): FaceBlurBox[] {
+      lastActiveCamera = camera;
+      lastActiveLensDistortion = lensDistortion;
       const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
       const vmSteps = clampedDt > 0.02 ? 4 : 2;
       const vmSubDt = clampedDt / vmSteps;
@@ -15538,6 +16244,8 @@ export function createSoldierSystem(
         !isSprinting &&
         reloadTimer < 0 &&
         !magCheckActive &&
+        !slidePullActive &&
+        !slideGrabReleasing &&
         !playerState.isDead;
       // Unconditionally stable 2nd-order shoulder-pocket ADS spring
       const aimTarget = wantAim ? 1 : 0;
@@ -15681,6 +16389,8 @@ export function createSoldierSystem(
           if (reloadTimer >= 0) {
             reloadTimer = -1;
             reloadIsMagCheck = false;
+            reloadChamberEjected = false;
+            pendingChamberEject = null;
             akReloadUsesSample = false;
             sniperReloadUsesSample = false;
             audio.stopAkReload();
@@ -15695,6 +16405,12 @@ export function createSoldierSystem(
             magCheckAbortReverse = false;
             playerWeapon.setMagCheckPose(null);
           }
+          if (slidePullActive || slideGrabReleasing) {
+            resetSlidePullState();
+            playerWeapon.setSlidePullPose?.(null);
+          }
+          weaponInspectActive = false;
+          weaponInspectBlend = 0;
           if (cameraAdjustTimer >= 0) {
             cameraAdjustTimer = -1;
             cameraAdjustNudgeFired = false;
@@ -15706,7 +16422,27 @@ export function createSoldierSystem(
           weaponMount.position.set(0.06 + dropEase * 0.22, -0.04 - dropEase * 0.86, 0.05 + dropEase * 0.08);
           weaponMount.rotation.set(dropEase * 0.55, dropEase * -0.25, dropEase * 0.75);
         } else {
-          const targetReloadLock = reloadTimer >= 0 || magCheckActive ? 1 : 0;
+          if (playerState.isAiming || menuOpenState || reloadTimer >= 0 || magCheckActive || cameraAdjustTimer >= 0) {
+            weaponInspectActive = false;
+          }
+          const wantWeaponInspect =
+            weaponInspectActive &&
+            !isSprinting;
+          weaponInspectBlend +=
+            ((wantWeaponInspect ? 1 : 0) - weaponInspectBlend) *
+            (1 - Math.exp(-(wantWeaponInspect ? 11.5 : 13.0) * clampedDt));
+          if (Math.abs((wantWeaponInspect ? 1 : 0) - weaponInspectBlend) < 0.002) {
+            weaponInspectBlend = wantWeaponInspect ? 1 : 0;
+          }
+
+          const targetReloadLock =
+            reloadTimer >= 0 ||
+            magCheckActive ||
+            slidePullActive ||
+            slideGrabReleasing ||
+            weaponInspectBlend > 0.02
+              ? 1
+              : 0;
           reloadPoseLock += (targetReloadLock - reloadPoseLock) * (1 - Math.exp(-16 * clampedDt));
           if (Math.abs(targetReloadLock - reloadPoseLock) < 0.002) reloadPoseLock = targetReloadLock;
           const nonReloadWeight = Math.max(0, 1 - reloadPoseLock);
@@ -15717,7 +16453,7 @@ export function createSoldierSystem(
           playerWeapon.updateAnim(
             clampedDt,
             aimClamped,
-            playerState.flashlightOn && !playerState.isDead,
+            playerState.flashlightOn && !playerState.isDead && !weaponInspectActive && !slidePullActive && !slideGrabReleasing,
             playerState.leanValue * nonReloadWeight,
             playerState.exertion
           );
@@ -15938,7 +16674,7 @@ export function createSoldierSystem(
               }
             }
 
-            const showBullets = ammoByWeapon[selectedWeapon] > 0;
+            const showBullets = magAmmoByWeapon[selectedWeapon] > 0;
             playerWeapon.setMagCheckPose(magCheckT, showBullets, elapsedSec);
 
             if (!magCheckAbortReverse) {
@@ -16017,8 +16753,10 @@ export function createSoldierSystem(
               reloadMagInFired = false;
               reloadMagTapFired = false;
               reloadBoltPullFired = false;
+              reloadChamberEjected = false;
               reloadBoltFired = false;
               reloadRefilled = true;
+              pendingChamberEject = null;
             }
           }
 
@@ -16091,13 +16829,14 @@ export function createSoldierSystem(
             const refillThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.80 : 0.596;
             const magTapThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.82 : 0.596;
             const boltPullThreshold = isAkOnly ? 0.842 : isGlockOnly ? 0.910 : 0.829;
+            const chamberEjectThreshold = isAkOnly ? 0.868 : isGlockOnly ? 0.922 : 0.842;
             const boltThreshold = isAkOnly ? 0.895 : isGlockOnly ? 0.950 : 0.902;
 
             // Empty mag leaves the gun at magDropThreshold and stays hidden during pouch reach until magShowThreshold
             const magHidden = !reloadIsMagCheck && rT >= magDropThreshold && rT < magShowThreshold;
-            // On mag-check put-back preserve actual round visibility; on reload empty mag has 0 rounds and fresh mag has full brass
+            // On mag-check put-back preserve actual magazine round visibility; on reload empty mag has 0 rounds and fresh mag has full brass
             const showBullets = reloadIsMagCheck
-              ? ammoByWeapon[selectedWeapon] > 0
+              ? magAmmoByWeapon[selectedWeapon] > 0
               : rT >= magShowThreshold;
 
             playerWeapon.setReloadPose(rT, combatStress, magHidden, showBullets, reloadIsMagCheck);
@@ -16117,6 +16856,9 @@ export function createSoldierSystem(
             }
             if (rT >= magDropThreshold && !reloadMagDropped) {
               reloadMagDropped = true;
+              if (!reloadIsMagCheck) {
+                magAmmoByWeapon[selectedWeapon] = 0;
+              }
               weaponMount.computeWorldMatrix(true);
               let mat = droppedMagMats.get(playerWeapon.weaponId) ?? null;
               const spawned = playerWeapon.spawnDroppedEmptyMag(vfxSeq++, mat);
@@ -16246,7 +16988,7 @@ export function createSoldierSystem(
             }
             if (rT >= refillThreshold && !reloadRefilled) {
               reloadRefilled = true;
-              ammoByWeapon[selectedWeapon] = isSniper ? 5 : isAk ? 30 : 17;
+              magAmmoByWeapon[selectedWeapon] = getWeaponMaxMag(selectedWeapon);
             }
             if (rT >= magTapThreshold && !reloadMagTapFired) {
               reloadMagTapFired = true;
@@ -16263,8 +17005,22 @@ export function createSoldierSystem(
               reloadBumpRollVel -= isSniperOnly ? 0.36 : 0.82;
               reloadBumpYawVel += isSniperOnly ? 0.22 : 0.35;
             }
+            if (rT >= chamberEjectThreshold && !reloadChamberEjected) {
+              reloadChamberEjected = true;
+              if (chamberByWeapon[selectedWeapon]) {
+                chamberByWeapon[selectedWeapon] = false;
+                pendingChamberEject = { kind: 'live', weaponId: playerWeapon.weaponId };
+              } else if (isSniperOnly && sniperSpentCaseInChamber) {
+                sniperSpentCaseInChamber = false;
+                pendingChamberEject = { kind: 'spent', weaponId: 'sniper' };
+              }
+            }
             if (rT >= boltThreshold && !reloadBoltFired) {
               reloadBoltFired = true;
+              if (!chamberByWeapon[selectedWeapon] && magAmmoByWeapon[selectedWeapon] > 0) {
+                magAmmoByWeapon[selectedWeapon] -= 1;
+                chamberByWeapon[selectedWeapon] = true;
+              }
               playWeaponReloadStage('boltRack');
               reloadBumpZVel += isAkOnly ? 0.32 : isSniperOnly ? 0.18 : isAk ? 0.30 : 0.22;
               reloadBumpPitchVel -= isAkOnly ? 0.88 : isSniperOnly ? 0.58 : isAk ? 0.85 : 0.72;
@@ -16330,6 +17086,124 @@ export function createSoldierSystem(
               sniperReloadUsesSample = false;
               playerWeapon.setReloadPose(null);
               playerWeapon.playAnim('idle', true, 1.0);
+            }
+          }
+
+          if (
+            (slidePullActive || slideGrabReleasing) &&
+            playerWeapon.weaponId === 'glock' &&
+            reloadTimer < 0 &&
+            !magCheckActive
+          ) {
+            if (slidePullActive) {
+              slideGrabBlend = Math.min(1, slideGrabBlend + clampedDt / 0.16);
+              const pullAlpha = 1 - Math.exp(-32 * clampedDt);
+              slidePullCurrent += (slidePullTarget - slidePullCurrent) * pullAlpha;
+            } else {
+              // Released: return slide forward cleanly under recoil spring tension
+              slidePullCurrent = Math.max(0, slidePullCurrent - clampedDt * (2.6 + 1.6 * (1 - slidePullCurrent)));
+              if (slidePullCurrent <= 0.015) {
+                slidePullCurrent = 0;
+                slideGrabBlend = Math.max(0, slideGrabBlend - clampedDt / 0.16);
+              }
+            }
+
+            if (slidePullCurrent >= 0.14 && !slidePullOpenedSound) {
+              slidePullOpenedSound = true;
+              audio.playGlockReloadStage('boltPull');
+              reloadBumpZVel -= 0.08;
+              reloadBumpRollVel -= 0.12;
+            }
+            if (slidePullCurrent >= 0.54) {
+              slidePullHadOpened = true;
+              if (!chamberByWeapon.glock && magAmmoByWeapon.glock > 0) {
+                slidePullCanFeedOnClose = true;
+              }
+            }
+            if (slidePullCurrent >= 0.80 && !slidePullEjectedThisPull) {
+              slidePullEjectedThisPull = true;
+              if (chamberByWeapon.glock) {
+                chamberByWeapon.glock = false;
+                pendingChamberEject = { kind: 'live', weaponId: 'glock' };
+                reloadBumpRollVel -= 0.24;
+                reloadBumpZVel -= 0.08;
+              }
+              if (magAmmoByWeapon.glock > 0) {
+                slidePullCanFeedOnClose = true;
+              }
+            }
+            if (slidePullCurrent <= 0.05 && slidePullOpenedSound) {
+              slidePullOpenedSound = false;
+              if (slidePullHadOpened) {
+                slidePullHadOpened = false;
+                if (slidePullCanFeedOnClose && !chamberByWeapon.glock && magAmmoByWeapon.glock > 0) {
+                  magAmmoByWeapon.glock -= 1;
+                  chamberByWeapon.glock = true;
+                  slidePullCanFeedOnClose = false;
+                }
+                audio.playGlockReloadStage('boltRack');
+                reloadBumpZVel += 0.18;
+                reloadBumpPitchVel -= 0.42;
+                reloadBumpRollVel -= 0.24;
+              } else {
+                audio.playGlockReloadStage('magCatch');
+              }
+            }
+
+            let bulletMode: 'hidden' | 'chamber' | 'feed' = 'hidden';
+            let feedFrac = 0;
+            if (chamberByWeapon.glock) {
+              bulletMode = 'chamber';
+            } else if (magAmmoByWeapon.glock > 0 && (slidePullHadOpened || slidePullCurrent >= 0.30)) {
+              bulletMode = 'feed';
+              feedFrac = slidePullHadOpened
+                ? Math.max(0, Math.min(1, (0.76 - slidePullCurrent) / 0.72))
+                : 0;
+            }
+
+            playerWeapon.setSlidePullPose?.(slideGrabBlend, slidePullCurrent, {
+              mode: bulletMode,
+              feedFrac,
+              hasMagAmmo: magAmmoByWeapon.glock > 0,
+            });
+            if (slidePullActive && playerWeapon.getGlockSlideScreenRect) {
+              const liveRect = playerWeapon.getGlockSlideScreenRect(camera, lensDistortion);
+              if (liveRect) {
+                slidePullDirX = liveRect.pullDirX;
+                slidePullDirY = liveRect.pullDirY;
+              }
+            }
+
+            if (!slidePullActive && slidePullCurrent <= 0.002 && slideGrabBlend <= 0.002) {
+              resetSlidePullState();
+              playerWeapon.setSlidePullPose?.(null);
+              playerWeapon.playAnim('idle', true, 1.0);
+            }
+          }
+
+          const presentRaw = Math.max(
+            weaponInspectBlend,
+            playerWeapon.weaponId === 'glock' ? slideGrabBlend : 0
+          );
+          let glockPhotoPresentEase = 0;
+          if (presentRaw > 0.001 && reloadTimer < 0 && !magCheckActive) {
+            const pEase = presentRaw * presentRaw * (3 - 2 * presentRaw);
+            if (playerWeapon.weaponId === 'glock') {
+              glockPhotoPresentEase = pEase;
+              const pullNudge = slidePullActive || slideGrabReleasing ? slidePullCurrent : 0;
+              reloadCantPosX += 0.0837 * pEase;
+              reloadCantPosY += (-0.0035 + 0.006 * pullNudge) * pEase;
+              reloadCantPosZ += (-0.0334 - 0.004 * pullNudge) * pEase;
+              reloadCantPitch += (-1.3604 + 0.03 * pullNudge) * pEase;
+              reloadCantYaw += -0.7346 * pEase;
+              reloadCantRoll += (1.7367 + 0.03 * pullNudge) * pEase;
+            } else {
+              reloadCantPosX += -0.028 * pEase;
+              reloadCantPosY += 0.092 * pEase;
+              reloadCantPosZ += -0.024 * pEase;
+              reloadCantPitch += -0.12 * pEase;
+              reloadCantYaw += -0.44 * pEase;
+              reloadCantRoll += 0.46 * pEase;
             }
           }
 
@@ -16481,18 +17355,20 @@ export function createSoldierSystem(
               hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           } else {
+            const glockIdleWeight = 1 - glockPhotoPresentEase;
             const hipX =
-              0.036 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85;
+              0.046 + (bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85) * glockIdleWeight;
             const hipY =
-              -0.195 +
-              bobY +
-              freePivotY -
-              sprintBlend * reloadSprintDamp * 0.045 +
-              sprintSwingY -
-              crouchBlendVm * 0.010 +
-              hipCantY * 0.9;
+              -0.170 +
+              (bobY +
+                freePivotY -
+                sprintBlend * reloadSprintDamp * 0.045 +
+                sprintSwingY -
+                crouchBlendVm * 0.010 +
+                hipCantY * 0.9) *
+                glockIdleWeight;
             const hipZ =
-              0.165 - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ;
+              0.178 + (-sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ) * glockIdleWeight;
 
             weaponMount.position.set(
               hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
@@ -16501,12 +17377,13 @@ export function createSoldierSystem(
             );
 
             const hipRx =
-              sprintBlend * reloadSprintDamp * 0.24 +
-              sprintSwingPitch +
-              slideBlendVm * reloadSprintDamp * 0.14 +
-              hipCantPitch;
-            const hipRy = -sprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw;
-            const hipRz = sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll;
+              (sprintBlend * reloadSprintDamp * 0.24 +
+                sprintSwingPitch +
+                slideBlendVm * reloadSprintDamp * 0.14 +
+                hipCantPitch) *
+              glockIdleWeight;
+            const hipRy = (-sprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw) * glockIdleWeight;
+            const hipRz = (sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll) * glockIdleWeight;
 
             weaponMount.rotation.set(
               hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
@@ -16520,6 +17397,27 @@ export function createSoldierSystem(
           let targetLaserGlareV = laserGlareV;
 
           weaponMount.computeWorldMatrix(true);
+          if (pendingChamberEject) {
+            const ejectReq = pendingChamberEject;
+            pendingChamberEject = null;
+            const wm = weaponMount.getWorldMatrix();
+            if (ejectReq.weaponId === 'sniper') _fireEjectLocal.set(0.019, 0.128, 0.165);
+            else if (ejectReq.weaponId === 'ak') _fireEjectLocal.set(0.017, 0.122, 0.189);
+            else _fireEjectLocal.set(0.014, 0.141, 0.196);
+            Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
+            Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
+            Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
+            Vector3.TransformNormalToRef(Vector3.Forward(), wm, _fireWFwd).normalize();
+            spawnPhysicalCasing(
+              _fireEjectWorld,
+              _fireWRight,
+              _fireWUp,
+              _fireWFwd,
+              ejectReq.weaponId === 'ak' || ejectReq.weaponId === 'sniper',
+              camera.position,
+              ejectReq.kind === 'live' ? ejectReq.weaponId : undefined
+            );
+          }
           if (
             menuStowEase < 0.25 &&
             playerState.flashlightOn &&
@@ -16550,7 +17448,9 @@ export function createSoldierSystem(
 
             // Multi-km bullet-centered tactical red laser: dot-only on matte surfaces, specular reflection off puddles/metal/helmets
             const suppressLaserInSwapOrReload =
-              (!isAk && (reloadTimer >= 0 || magCheckActive)) || swapMotion > 0.65;
+              (!isAk && (reloadTimer >= 0 || magCheckActive || slidePullActive || slideGrabReleasing)) ||
+              weaponInspectBlend > 0.05 ||
+              swapMotion > 0.65;
             if (tacticalDevice === 'laser' && !suppressLaserInSwapOrReload) {
               playerWeapon.getMuzzleWorld(_laserAimOrigin, _laserAimDir);
               Vector3.TransformNormalToRef(_UNIT_UP, weaponMount.getWorldMatrix(), _laserWUp);
@@ -17014,28 +17914,55 @@ export function createSoldierSystem(
             canTriggerShot &&
             reloadTimer < 0 &&
             !magCheckActive &&
+            !slidePullActive &&
+            !slideGrabReleasing &&
             cameraAdjustTimer < 0 &&
             cooldownClear &&
             !isSprinting
           ) {
             onShotTapConsumed?.();
-            const wm = weaponMount.getWorldMatrix();
-            if (isAk) _fireEjectLocal.set(0.017, 0.122, 0.189);
-            else _fireEjectLocal.set(0.014, 0.141, 0.196);
-            playerWeapon.getMuzzleWorld(_fireMuzzleWorld, _fireWFwd);
-            Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
-            Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
-            Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
-            firePlayerBullet(
-              camera,
-              playerState,
-              _fireMuzzleWorld,
-              _fireEjectWorld,
-              _fireWRight,
-              _fireWUp,
-              _fireWFwd,
-              elapsedSec
-            );
+            if (weaponInspectActive) {
+              weaponInspectActive = false;
+              if (playerWeapon.weaponId === 'glock') {
+                // Lower Glock back to firing stance first instead of shooting sideways
+              } else {
+                const wm = weaponMount.getWorldMatrix();
+                if (isAk) _fireEjectLocal.set(0.017, 0.122, 0.189);
+                else _fireEjectLocal.set(0.014, 0.141, 0.196);
+                playerWeapon.getMuzzleWorld(_fireMuzzleWorld, _fireWFwd);
+                Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
+                Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
+                Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
+                firePlayerBullet(
+                  camera,
+                  playerState,
+                  _fireMuzzleWorld,
+                  _fireEjectWorld,
+                  _fireWRight,
+                  _fireWUp,
+                  _fireWFwd,
+                  elapsedSec
+                );
+              }
+            } else {
+              const wm = weaponMount.getWorldMatrix();
+              if (isAk) _fireEjectLocal.set(0.017, 0.122, 0.189);
+              else _fireEjectLocal.set(0.014, 0.141, 0.196);
+              playerWeapon.getMuzzleWorld(_fireMuzzleWorld, _fireWFwd);
+              Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
+              Vector3.TransformNormalToRef(Vector3.Right(), wm, _fireWRight).normalize();
+              Vector3.TransformNormalToRef(Vector3.Up(), wm, _fireWUp).normalize();
+              firePlayerBullet(
+                camera,
+                playerState,
+                _fireMuzzleWorld,
+                _fireEjectWorld,
+                _fireWRight,
+                _fireWUp,
+                _fireWFwd,
+                elapsedSec
+              );
+            }
           }
 
           // Animate sniper bolt-action cycle & delayed .308 brass casing ejection synced to real MP3 bolt slice
@@ -17099,6 +18026,7 @@ export function createSoldierSystem(
 
             if (boltElapsed >= 0.455 && !sniperBoltShellEjected) {
               sniperBoltShellEjected = true;
+              sniperSpentCaseInChamber = false;
               const wm = weaponMount.getWorldMatrix();
               _fireEjectLocal.set(0.019, 0.128, 0.165);
               Vector3.TransformCoordinatesToRef(_fireEjectLocal, wm, _fireEjectWorld);
@@ -17111,6 +18039,10 @@ export function createSoldierSystem(
             }
             if (boltElapsed >= 0.653 && !sniperBoltRackPlayed) {
               sniperBoltRackPlayed = true;
+              if (!chamberByWeapon.sniper && magAmmoByWeapon.sniper > 0) {
+                magAmmoByWeapon.sniper -= 1;
+                chamberByWeapon.sniper = true;
+              }
               if (!sniperBoltSliceUsesSample) {
                 audio.playReloadStage('boltRack');
               }
@@ -18958,6 +19890,9 @@ export function createSoldierSystem(
       flashJetMaster.dispose();
       akShellMaster.dispose();
       glockShellMaster.dispose();
+      akLiveRoundMaster.dispose();
+      glockLiveRoundMaster.dispose();
+      sniperLiveRoundMaster.dispose();
       sparkMaster.dispose();
       tracerMat.dispose();
       tracerTrailMat.dispose();

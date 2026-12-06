@@ -180,8 +180,11 @@ export interface TelemetryState {
   isCrouching: boolean;
   ammo: number;
   maxAmmo: number;
+  magAmmo?: number;
+  chambered?: boolean;
   isReloading: boolean;
   isCheckingMag: boolean;
+  isInspectingWeapon?: boolean;
   isAiming: boolean;
   playerHp: number; // 0 to 100
   isDead: boolean;
@@ -227,6 +230,7 @@ export type KeyAction =
   | 'leanLeft'
   | 'leanRight'
   | 'reload'
+  | 'pressCheck'
   | 'flashlight'
   | 'switchTacticalMode'
   | 'weaponPrimary'
@@ -340,6 +344,7 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     leanLeft: 'KeyQ',
     leanRight: 'KeyE',
     reload: 'KeyR',
+    pressCheck: 'KeyG',
     flashlight: 'KeyF',
     switchTacticalMode: 'KeyL',
     weaponPrimary: 'Digit1',

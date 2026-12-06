@@ -58,7 +58,10 @@ export function BodycamHud({
                   : 'text-white/95'
             }`}
           >
-            {telemetry.ammo}
+            {telemetry.magAmmo ?? telemetry.ammo}
+            {telemetry.chambered && (
+              <span className="text-[9px] text-amber-300/95 ml-0.5">+1</span>
+            )}
           </span>
         </div>
       )}
