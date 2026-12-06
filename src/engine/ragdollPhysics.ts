@@ -1314,7 +1314,10 @@ export async function createRagdollPhysicsManager(
     const partBodies = new Map<RagdollBodyPart, PhysicsBody>();
     const partShapes = new Map<RagdollBodyPart, PhysicsShapeBox | PhysicsShapeCapsule | PhysicsShapeSphere>();
     const partNodes = new Map<RagdollBodyPart, TransformNode>();
-    const jointsByName = new Map<string, { def: JointDef; constraint: Physics6DoFConstraint; severed: boolean }>();
+    const jointsByName = new Map<
+      string,
+      { def: JointDef; constraint: Physics6DoFConstraint; severed: boolean; activeMotors: Set<PhysicsConstraintAxis> }
+    >();
 
     // Ensure matrices up to date at spawn
     nodes.root.computeWorldMatrix(true);
@@ -1428,7 +1431,7 @@ export async function createRagdollPhysicsManager(
         scene
       );
       pBody.addConstraint(cBody, constraint);
-      jointsByName.set(jd.name, { def: jd, constraint, severed: false });
+      jointsByName.set(jd.name, { def: jd, constraint, severed: false, activeMotors: new Set() });
     }
 
     const disablePartBody = (partName: RagdollBodyPart) => {
@@ -1490,9 +1493,14 @@ export async function createRagdollPhysicsManager(
       if (!entry || entry.severed) return;
       const c = entry.constraint;
       if (maxForce <= 0.001) {
-        c.setAxisMotorType(axis, PhysicsConstraintMotorType.NONE);
+        if (entry.activeMotors.has(axis)) {
+          c.setAxisMotorMaxForce(axis, 0);
+        }
       } else {
-        c.setAxisMotorType(axis, PhysicsConstraintMotorType.POSITION);
+        if (!entry.activeMotors.has(axis)) {
+          c.setAxisMotorType(axis, PhysicsConstraintMotorType.POSITION);
+          entry.activeMotors.add(axis);
+        }
         c.setAxisMotorMaxForce(axis, maxForce);
         c.setAxisMotorTarget(axis, targetRad);
       }
@@ -1502,9 +1510,9 @@ export async function createRagdollPhysicsManager(
       jointsByName.forEach((entry) => {
         if (entry.severed) return;
         const c = entry.constraint;
-        c.setAxisMotorType(PhysicsConstraintAxis.ANGULAR_X, PhysicsConstraintMotorType.NONE);
-        c.setAxisMotorType(PhysicsConstraintAxis.ANGULAR_Y, PhysicsConstraintMotorType.NONE);
-        c.setAxisMotorType(PhysicsConstraintAxis.ANGULAR_Z, PhysicsConstraintMotorType.NONE);
+        entry.activeMotors.forEach((axis) => {
+          c.setAxisMotorMaxForce(axis, 0);
+        });
       });
     };
 
