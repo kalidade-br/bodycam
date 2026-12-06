@@ -6,7 +6,10 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    assetsInclude: ['**/*.glb', '**/*.gltf'],
+    assetsInclude: ['**/*.glb', '**/*.gltf', '**/*.wasm'],
+    optimizeDeps: {
+      exclude: ['@babylonjs/havok'],
+    },
     plugins: [
       react(),
       tailwindcss(),

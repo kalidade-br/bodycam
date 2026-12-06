@@ -80,6 +80,49 @@ export interface TreeCrashEvent {
   length: number;
 }
 
+export interface PhysicsOrientedBox {
+  cx: number;
+  cy: number;
+  cz: number;
+  halfW: number;
+  halfH: number;
+  halfD: number;
+  nx: number;
+  nz: number;
+  dirX: number;
+  dirZ: number;
+  pitch?: number;
+}
+
+export interface PhysicsTrunkCapsule {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  radius: number;
+}
+
+export interface PhysicsWorldSnapshot {
+  heights: Float32Array;
+  stride: number;
+  gridRes: number;
+  cellSize: number;
+  terrainHalf: number;
+  staticBoxes: ColliderBox[];
+  orientedBoxes: PhysicsOrientedBox[];
+  staticCapsules: PhysicsTrunkCapsule[];
+  treeStandingColliders: ColliderBox[];
+}
+
+export interface PhysicsDynamicTreeDelta {
+  version: number;
+  disabledStandingIndices: number[];
+  activeStumpColliders: ColliderBox[];
+  fallenCapsules: PhysicsTrunkCapsule[];
+}
+
 export interface TrenchWorld {
   colliders: ColliderBox[];
   queryCollidersInAABB: (minX: number, maxX: number, minZ: number, maxZ: number, out: ColliderBox[]) => void;
@@ -101,6 +144,8 @@ export interface TrenchWorld {
   ) => { felledNow: boolean; cutY: number };
   getTreeAttachNode: (treeId: number, worldY?: number) => TransformNode | null;
   consumeTreeEvents: () => TreeCrashEvent[];
+  getPhysicsWorldSnapshot: () => PhysicsWorldSnapshot;
+  getPhysicsDynamicTreeDelta: () => PhysicsDynamicTreeDelta;
   resetDestructibles: () => void;
   applyLightingPreset: (preset: LightingPreset) => void;
   applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
@@ -1139,12 +1184,14 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     surface: DebrisSurfaceKind;
     skipDebris?: boolean;
     isTreeTrunkCollider?: boolean;
+    excludeFromPhysics?: boolean;
   }> = [];
   const debrisObbs: OrientedDebrisBox[] = [];
   const trunkCapsules: TrunkCapsule[] = [];
   const trees: DestructibleTreeState[] = [];
   const activeAnimatingTreeIds = new Set<number>();
   const pendingTreeEvents: TreeCrashEvent[] = [];
+  let physicsTreeVersion = 1;
 
   // 2D Spatial Hash Grid covering [-64, 64]m in 4m x 4m cells for O(1) collision & DDA raycasts
   const SPATIAL_MIN = -64;
@@ -1222,10 +1269,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     box: ColliderBox,
     surface: DebrisSurfaceKind,
     skipDebris = false,
-    isTreeTrunkCollider = false
+    isTreeTrunkCollider = false,
+    excludeFromPhysics = false
   ): number => {
     colliders.push(box);
-    colliderMeta.push({ surface, skipDebris, isTreeTrunkCollider });
+    colliderMeta.push({ surface, skipDebris, isTreeTrunkCollider, excludeFromPhysics });
     const idx = colliders.length - 1;
     registerColliderInGrid(idx);
     return idx;
@@ -2568,6 +2616,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         maxZ: cl.z + rz,
       },
       'sandbag',
+      true,
+      false,
       true
     );
   });
@@ -3023,6 +3073,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             maxZ: pz + radius * 1.15,
           },
           'tree',
+          true,
+          false,
           true
         );
       } else {
@@ -3039,6 +3091,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
             maxZ: pz + radius * 1.15,
           },
           'tree',
+          true,
+          false,
           true
         );
       }
@@ -3138,6 +3192,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           maxZ: cz + rz,
         },
         surface,
+        true,
+        false,
         true
       );
     }
@@ -4458,6 +4514,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       'tree',
       true
     );
+    physicsTreeVersion++;
 
     const pivot = new TransformNode(`treeFallPivot_${tr.id}`, scene);
     pivot.position.set(tr.x, tr.cutY, tr.z);
@@ -4564,10 +4621,50 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       if (pendingTreeEvents.length === 0) return [];
       return pendingTreeEvents.splice(0, pendingTreeEvents.length);
     },
+    getPhysicsWorldSnapshot(): PhysicsWorldSnapshot {
+      const staticBoxes: ColliderBox[] = [];
+      for (let i = 0; i < colliders.length; i++) {
+        const meta = colliderMeta[i];
+        if (meta?.excludeFromPhysics || meta?.isTreeTrunkCollider) continue;
+        staticBoxes.push(colliders[i]);
+      }
+      const treeStandingColliders: ColliderBox[] = trees.map((tr) => colliders[tr.colliderIdx]);
+      return {
+        heights,
+        stride,
+        gridRes: GRID_RES,
+        cellSize: CELL_SIZE,
+        terrainHalf: TERRAIN_HALF,
+        staticBoxes,
+        orientedBoxes: debrisObbs,
+        staticCapsules: trunkCapsules.slice(0, staticCapsuleCount),
+        treeStandingColliders,
+      };
+    },
+    getPhysicsDynamicTreeDelta(): PhysicsDynamicTreeDelta {
+      const disabledStandingIndices: number[] = [];
+      const activeStumpColliders: ColliderBox[] = [];
+      for (let i = 0; i < trees.length; i++) {
+        const tr = trees[i];
+        if (colliders[tr.colliderIdx].disabled) {
+          disabledStandingIndices.push(i);
+        }
+        if (tr.stumpColliderIdx >= 0 && !colliders[tr.stumpColliderIdx].disabled) {
+          activeStumpColliders.push(colliders[tr.stumpColliderIdx]);
+        }
+      }
+      return {
+        version: physicsTreeVersion,
+        disabledStandingIndices,
+        activeStumpColliders,
+        fallenCapsules: trunkCapsules.slice(staticCapsuleCount),
+      };
+    },
     resetDestructibles() {
       pendingTreeEvents.length = 0;
       activeAnimatingTreeIds.clear();
       trunkCapsules.length = staticCapsuleCount;
+      physicsTreeVersion++;
       rebuildCapsuleGrid();
       for (let i = 0; i < trees.length; i++) {
         const tr = trees[i];
@@ -4714,10 +4811,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
                       maxZ: pz + rSeg,
                     },
                     'tree',
+                    true,
+                    false,
                     true
                   );
                   tr.fallenColliderIdxs.push(cIdx);
                 }
+                physicsTreeVersion++;
               }
             }
 

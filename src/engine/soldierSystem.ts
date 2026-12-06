@@ -57,6 +57,17 @@ import {
   type WeaponId,
 } from '../types/bodycam';
 import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './playerController';
+import {
+  calibrateHumanoidRig,
+  createPreDeathSnapshotBuffer,
+  type HumanoidRigCalibration,
+  type PreDeathBodyState,
+  type PreDeathSnapshotBuffer,
+  type RagdollBodyPart,
+  type RagdollInstanceHandle,
+  type RagdollPhysicsManager,
+  type RagdollSkeletonNodes,
+} from './ragdollPhysics';
 import type { ColliderBox, DebrisFloorSample, DebrisHit, DebrisSurfaceKind, TreeCrashEvent, TrenchWorld } from './trenchWorld';
 
 const IS_MOBILE = detectTouchDevice();
@@ -404,6 +415,7 @@ interface SoldierInstance {
   balaclavaTex?: DynamicTexture;
   uniqueGeoMeshes: Set<AbstractMesh>;
   bloodStainMaterials: Map<AbstractMesh, BloodStainSlot>;
+  ragdollCalibration?: HumanoidRigCalibration;
   dispose: () => void;
   heldWeapon?: WeaponAttachment;
   leftFlashlight?: {
@@ -579,6 +591,12 @@ interface NpcSoldier {
   deathStartCrouchBlend: number;
   sightExposure: number;
   suspicionLookTimer: number;
+  ragdoll: RagdollInstanceHandle | null;
+  preDeathBuf: PreDeathSnapshotBuffer;
+  latestPreDeathState: PreDeathBodyState | null;
+  moveVelX: number;
+  moveVelY: number;
+  moveVelZ: number;
 }
 
 interface InstancedMeshPool {
@@ -677,6 +695,7 @@ export interface SoldierSystemHandle {
   ) => FaceBlurBox[];
   getLoadState: () => 'loading' | 'ready' | 'error';
   retryLoad: () => void;
+  setRagdollPhysics: (mgr: RagdollPhysicsManager | null) => void;
   dispose: () => void;
 }
 
@@ -6366,6 +6385,32 @@ function createSoldierInstance(
     balaclavaTex,
     uniqueGeoMeshes,
     bloodStainMaterials,
+    ragdollCalibration: isRigged
+      ? calibrateHumanoidRig({
+          root,
+          pivot,
+          hips: joints.hips,
+          spineLower: joints.spineLower,
+          spine: joints.spine,
+          spineUpper: joints.spineUpper,
+          neck: joints.neck,
+          head: joints.head,
+          leftArm: joints.leftArm,
+          leftForeArm: joints.leftForeArm,
+          leftHand: joints.leftHand,
+          rightArm: joints.rightArm,
+          rightForeArm: joints.rightForeArm,
+          rightHand: joints.rightHand,
+          leftUpLeg: joints.leftUpLeg,
+          leftLeg: joints.leftLeg,
+          leftFoot: joints.leftFoot,
+          leftToe: joints.leftToe,
+          rightUpLeg: joints.rightUpLeg,
+          rightLeg: joints.rightLeg,
+          rightFoot: joints.rightFoot,
+          rightToe: joints.rightToe,
+        })
+      : undefined,
     heldWeapon,
     leftFlashlight,
     dispose() {
@@ -8897,6 +8942,10 @@ export function createSoldierSystem(
   let laserGlareV = 0.5;
   let laserGlareIntensity = 0;
   let disposed = false;
+  let ragdollPhysics: RagdollPhysicsManager | null = null;
+  const _ragPelvisTmp = new Vector3();
+  const _ragImpulseTmp = new Vector3();
+  const _ragLocomotionTmp = new Vector3();
 
   let weaponMount: TransformNode | null = null;
   let playerWeapon: FirstPersonWeaponRig | null = null;
@@ -11755,6 +11804,8 @@ export function createSoldierSystem(
   };
 
   const disposeNpcVisuals = (npc: NpcSoldier) => {
+    npc.ragdoll?.dispose();
+    npc.ragdoll = null;
     world.setOutdoorLightsExcluded(collectNpcAllMeshes(npc), false);
     npc.tunnelClonedMats.forEach((entry) => entry.mat.dispose());
     npc.tunnelClonedMats = [];
@@ -12090,6 +12141,12 @@ export function createSoldierSystem(
         deathStartCrouchBlend: 0,
         sightExposure: 0,
         suspicionLookTimer: 0,
+        ragdoll: null,
+        preDeathBuf: createPreDeathSnapshotBuffer(),
+        latestPreDeathState: null,
+        moveVelX: 0,
+        moveVelY: 0,
+        moveVelZ: 0,
       };
       if (world.getTunnelDarkness(sx, sz, sy) > 0.35) {
         syncNpcTunnelDarkness(npc, true);
@@ -12333,6 +12390,105 @@ export function createSoldierSystem(
 
   startAssetLoad(true, true);
 
+  const buildRagdollSkeletonNodes = (inst: SoldierInstance): RagdollSkeletonNodes => {
+    const j = inst.joints;
+    return {
+      root: inst.root,
+      pivot: inst.pivot,
+      hips: j.hips,
+      spineLower: j.spineLower,
+      spine: j.spine,
+      spineUpper: j.spineUpper,
+      neck: j.neck,
+      head: j.head,
+      leftArm: j.leftArm,
+      leftForeArm: j.leftForeArm,
+      leftHand: j.leftHand,
+      rightArm: j.rightArm,
+      rightForeArm: j.rightForeArm,
+      rightHand: j.rightHand,
+      leftUpLeg: j.leftUpLeg,
+      leftLeg: j.leftLeg,
+      leftFoot: j.leftFoot,
+      leftToe: j.leftToe,
+      rightUpLeg: j.rightUpLeg,
+      rightLeg: j.rightLeg,
+      rightFoot: j.rightFoot,
+      rightToe: j.rightToe,
+    };
+  };
+
+  const mapHitZoneToRagdollPart = (
+    hitZone: HitZone,
+    organZone: 'chest' | 'abdomen' | 'none' = 'none'
+  ): RagdollBodyPart => {
+    switch (hitZone) {
+      case 'head':
+        return 'head';
+      case 'leftArm':
+        return 'forearmL';
+      case 'rightArm':
+        return 'forearmR';
+      case 'leftLeg':
+        return 'thighL';
+      case 'rightLeg':
+        return 'thighR';
+      case 'torso':
+      default:
+        return organZone === 'abdomen' ? 'abdomen' : 'chest';
+    }
+  };
+
+  const computeBallisticImpulse = (
+    shotDir: Vector3 | undefined,
+    bDirX: number,
+    bDirZ: number,
+    hitZone: HitZone,
+    damage: number,
+    isCorpse = false
+  ): Vector3 => {
+    const dir = shotDir
+      ? shotDir
+      : _ragImpulseTmp.set(bDirX, hitZone === 'head' ? 0.14 : 0.06, bDirZ).normalize();
+    const baseMag = damage >= 95 ? 6.8 : damage >= 42 ? 4.4 : 2.9;
+    const zoneMul = hitZone === 'head' ? 0.62 : hitZone === 'torso' ? 1.0 : 0.72;
+    const corpseMul = isCorpse ? 0.52 : 1.0;
+    return dir.scale(baseMag * zoneMul * corpseMul);
+  };
+
+  const ensureNpcHavokRagdoll = (
+    npc: NpcSoldier,
+    mode: 'agony_downed' | 'agony_crawling' | 'dead',
+    hitPart?: RagdollBodyPart,
+    impactPoint?: Vector3,
+    hitImpulse?: Vector3
+  ) => {
+    if (!ragdollPhysics || !npc.instance.isRigged || !npc.instance.ragdollCalibration) {
+      return;
+    }
+    if (!npc.ragdoll) {
+      npc.ragdoll = ragdollPhysics.createRagdoll({
+        nodes: buildRagdollSkeletonNodes(npc.instance),
+        calibration: npc.instance.ragdollCalibration,
+        preDeath: npc.latestPreDeathState ?? undefined,
+        mode,
+        agonyType: npc.agonyType,
+        severedParts: npc.severedParts,
+        hitPart,
+        hitWorldPoint: impactPoint,
+        hitImpulse,
+        locomotionVel: _ragLocomotionTmp.set(npc.moveVelX, npc.moveVelY, npc.moveVelZ),
+        phaseOffset: npc.phaseOffset,
+      });
+    } else {
+      npc.ragdoll.setMode(mode, npc.agonyType);
+      npc.ragdoll.applySeveredParts(npc.severedParts);
+      if (hitImpulse && impactPoint) {
+        npc.ragdoll.applyImpulse(hitPart ?? null, impactPoint, hitImpulse);
+      }
+    }
+  };
+
   // Zero-teleport death transition: capture exact live bone/pivot orientation so dying or finishing NEVER teleports or flips!
   const enterDeadState = (
     npc: NpcSoldier,
@@ -12340,7 +12496,11 @@ export function createSoldierSystem(
     zone: HitZone,
     bDirX: number,
     bDirZ: number,
-    bLocalFwd: number
+    bLocalFwd: number,
+    impactPoint?: Vector3,
+    shotDir?: Vector3,
+    shotDamage = 45,
+    organZone: 'chest' | 'abdomen' | 'none' = 'none'
   ) => {
     npc.deadSeed = Math.random();
     npc.deathStartCrouchBlend = Math.max(
@@ -12370,6 +12530,14 @@ export function createSoldierSystem(
     if (npc.fatalZone !== 'head') {
       npc.fatalZone = zone;
     }
+
+    // Activate genuine Havok ragdoll from live skeleton pose & velocities
+    const hitPart = mapHitZoneToRagdollPart(zone, organZone);
+    const impulse =
+      impactPoint || shotDir
+        ? computeBallisticImpulse(shotDir, bDirX, bDirZ, zone, shotDamage, false)
+        : undefined;
+    ensureNpcHavokRagdoll(npc, 'dead', hitPart, impactPoint, impulse);
 
     if (prevStatus === 'downed') {
       // Preserve supine vs prone posture while relaxing straight down in place with zero lateral snap
@@ -12517,7 +12685,8 @@ export function createSoldierSystem(
     attackerX: number,
     attackerZ: number,
     isPlayerShot: boolean,
-    organZone: 'chest' | 'abdomen' | 'none' = 'none'
+    organZone: 'chest' | 'abdomen' | 'none' = 'none',
+    shotDir?: Vector3
   ) => {
     const npcFwdX = Math.sin(npc.yaw);
     const npcFwdZ = Math.cos(npc.yaw);
@@ -12545,10 +12714,14 @@ export function createSoldierSystem(
     spawnImpactBurst(impactPoint, true, hitZone === 'head' ? 2 : 1);
 
     const isLimb = hitZone === 'leftArm' || hitZone === 'rightArm' || hitZone === 'leftLeg' || hitZone === 'rightLeg';
+    const ragdollHitPart = mapHitZoneToRagdollPart(hitZone, organZone);
 
-    // Pure conservation-of-momentum & friction physics: an 80kg dead body on mud barely twitches & NEVER slides up walls!
+    // Pure conservation-of-momentum & friction physics: an 80kg dead body on mud reacts realistically without flying
     if (npc.status === 'dead') {
-      if (hitZone === 'head') {
+      if (npc.ragdoll) {
+        const corpseImp = computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, true);
+        npc.ragdoll.applyImpulse(ragdollHitPart, impactPoint, corpseImp);
+      } else if (hitZone === 'head') {
         npc.hitHeadVelP += bLocalFwd * 2.0 + (Math.random() - 0.5) * 0.7;
         npc.hitHeadVelR += bLocalRight * 2.3 + (isLeftSide ? -0.5 : 0.5);
       } else if (hitZone === 'leftLeg' || hitZone === 'rightLeg') {
@@ -12618,7 +12791,7 @@ export function createSoldierSystem(
       const prevStatus = npc.status;
       npc.hp = 0;
       npc.fatalZone = 'head';
-      enterDeadState(npc, prevStatus, 'head', bDirX, bDirZ, bLocalFwd);
+      enterDeadState(npc, prevStatus, 'head', bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
       if (!npc.severedParts.head) {
         npc.pendingHeadGore = true;
       }
@@ -12655,6 +12828,13 @@ export function createSoldierSystem(
         );
         npc.agonyGroanTimer = 0.4 + Math.random() * 0.7;
         npc.crouching = false;
+        ensureNpcHavokRagdoll(
+          npc,
+          'agony_crawling',
+          ragdollHitPart,
+          impactPoint,
+          computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false)
+        );
         audio.playLanding(5.0, { x: npc.x, y: npc.y, z: npc.z });
         if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
           audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
@@ -12668,7 +12848,7 @@ export function createSoldierSystem(
       ) {
         // Fatal vital-organ / chest hit: drop to ground in bullet direction and agonize clutching wound before bleeding out
         if (npc.severedParts.torsoRuptured || damage >= 95) {
-          enterDeadState(npc, 'active', 'torso', bDirX, bDirZ, bLocalFwd);
+          enterDeadState(npc, 'active', 'torso', bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
           audio.playLanding(6.0, { x: npc.x, y: npc.y, z: npc.z });
         } else {
           npc.deathStartCrouchBlend = Math.max(npc.instance.crouchBlend, npc.crouching ? 0.85 : 0);
@@ -12685,6 +12865,13 @@ export function createSoldierSystem(
           );
           npc.agonyGroanTimer = 0.25 + Math.random() * 0.45;
           npc.crouching = false;
+          ensureNpcHavokRagdoll(
+            npc,
+            'agony_downed',
+            ragdollHitPart,
+            impactPoint,
+            computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false)
+          );
           audio.playLanding(5.4, { x: npc.x, y: npc.y, z: npc.z });
           if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
             audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
@@ -12706,17 +12893,28 @@ export function createSoldierSystem(
         npc.bleedRate = Math.max(npc.bleedRate, 2.6 + Math.random() * 1.2);
         npc.agonyGroanTimer = 0.35 + Math.random() * 0.6;
         npc.crouching = false;
+        ensureNpcHavokRagdoll(
+          npc,
+          'agony_downed',
+          ragdollHitPart,
+          impactPoint,
+          computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false)
+        );
         audio.playLanding(5.4, { x: npc.x, y: npc.y, z: npc.z });
         if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
           audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
         }
       }
     } else {
-      // Follow-up shot on downed or crawling soldier -> accelerates bleeding or finishes cleanly in place!
+      // Follow-up shot on downed or crawling soldier -> imparts physical impulse & accelerates bleeding or finishes in place
+      if (npc.ragdoll) {
+        const hitImp = computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false);
+        npc.ragdoll.applyImpulse(ragdollHitPart, impactPoint, hitImp);
+      }
       npc.bleedRate = Math.min(9.5, npc.bleedRate + (hitZone === 'torso' ? 1.5 : 0.8));
       if (npc.hp <= 0) {
         const prevStatus = npc.status;
-        enterDeadState(npc, prevStatus, hitZone, bDirX, bDirZ, bLocalFwd);
+        enterDeadState(npc, prevStatus, hitZone, bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
         audio.playLanding(4.5, { x: npc.x, y: npc.y, z: npc.z });
       }
     }
@@ -12747,7 +12945,9 @@ export function createSoldierSystem(
       impactPoint,
       attackerX,
       attackerZ,
-      true
+      true,
+      'none',
+      shotDir
     );
   };
 
@@ -13250,7 +13450,8 @@ export function createSoldierSystem(
           playerState.x,
           playerState.z,
           true,
-          hitOrganZone
+          hitOrganZone,
+          curDir
         );
         const bodyCost = hitZone === 'torso' ? 0.21 : hitZone === 'head' ? 0.16 : 0.11;
         if (penPower > bodyCost + 0.03) {
@@ -13953,6 +14154,30 @@ export function createSoldierSystem(
     },
     retryLoad() {
       startAssetLoad(true, true);
+    },
+    setRagdollPhysics(mgr: RagdollPhysicsManager | null) {
+      if (ragdollPhysics && ragdollPhysics !== mgr) {
+        npcSoldiers.forEach((n) => {
+          n.ragdoll?.dispose();
+          n.ragdoll = null;
+        });
+      }
+      ragdollPhysics = mgr;
+      if (mgr) {
+        // Attach physics ragdolls to any NPCs already downed/crawling/dead before WASM finished loading
+        for (let i = 0; i < npcSoldiers.length; i++) {
+          const n = npcSoldiers[i];
+          if (n.status !== 'active' && !n.ragdoll) {
+            const mode =
+              n.status === 'downed'
+                ? 'agony_downed'
+                : n.status === 'crawling'
+                  ? 'agony_crawling'
+                  : 'dead';
+            ensureNpcHavokRagdoll(n, mode);
+          }
+        }
+      }
     },
     update(
       dt: number,
@@ -16143,106 +16368,117 @@ export function createSoldierSystem(
           npc.bloodPool.mesh.scaling.set(s, s, s);
         }
 
-        // Soft viscoelastic corpse springs (gentle flesh/limb jolt on hit) vs lively combat flinch springs
-        const isCorpse = npc.status === 'dead';
-        const impK = isCorpse ? 96 : 92;
-        const impDamp = isCorpse ? 14.5 : 13.5;
-        npc.hitHeadVelP += (-impK * npc.hitHeadOffP - impDamp * npc.hitHeadVelP) * clampedDt;
-        npc.hitHeadOffP += npc.hitHeadVelP * clampedDt;
-        npc.hitHeadVelR += (-impK * npc.hitHeadOffR - impDamp * npc.hitHeadVelR) * clampedDt;
-        npc.hitHeadOffR += npc.hitHeadVelR * clampedDt;
+        // Soft viscoelastic springs (only used if physics engine hasn't attached yet)
+        if (!npc.ragdoll) {
+          const isCorpse = npc.status === 'dead';
+          const impK = isCorpse ? 96 : 92;
+          const impDamp = isCorpse ? 14.5 : 13.5;
+          npc.hitHeadVelP += (-impK * npc.hitHeadOffP - impDamp * npc.hitHeadVelP) * clampedDt;
+          npc.hitHeadOffP += npc.hitHeadVelP * clampedDt;
+          npc.hitHeadVelR += (-impK * npc.hitHeadOffR - impDamp * npc.hitHeadVelR) * clampedDt;
+          npc.hitHeadOffR += npc.hitHeadVelR * clampedDt;
 
-        npc.hitTorsoVelP += (-impK * npc.hitTorsoOffP - impDamp * npc.hitTorsoVelP) * clampedDt;
-        npc.hitTorsoOffP += npc.hitTorsoVelP * clampedDt;
-        npc.hitTorsoVelR += (-impK * npc.hitTorsoOffR - impDamp * npc.hitTorsoVelR) * clampedDt;
-        npc.hitTorsoOffR += npc.hitTorsoVelR * clampedDt;
+          npc.hitTorsoVelP += (-impK * npc.hitTorsoOffP - impDamp * npc.hitTorsoVelP) * clampedDt;
+          npc.hitTorsoOffP += npc.hitTorsoVelP * clampedDt;
+          npc.hitTorsoVelR += (-impK * npc.hitTorsoOffR - impDamp * npc.hitTorsoVelR) * clampedDt;
+          npc.hitTorsoOffR += npc.hitTorsoVelR * clampedDt;
 
-        npc.hitLimbVelL += (-impK * npc.hitLimbOffL - impDamp * npc.hitLimbVelL) * clampedDt;
-        npc.hitLimbOffL += npc.hitLimbVelL * clampedDt;
-        npc.hitLimbVelR += (-impK * npc.hitLimbOffR - impDamp * npc.hitLimbVelR) * clampedDt;
-        npc.hitLimbOffR += npc.hitLimbVelR * clampedDt;
+          npc.hitLimbVelL += (-impK * npc.hitLimbOffL - impDamp * npc.hitLimbVelL) * clampedDt;
+          npc.hitLimbOffL += npc.hitLimbVelL * clampedDt;
+          npc.hitLimbVelR += (-impK * npc.hitLimbOffR - impDamp * npc.hitLimbVelR) * clampedDt;
+          npc.hitLimbOffR += npc.hitLimbVelR * clampedDt;
 
-        if (isCorpse) {
-          npc.hitHeadOffP = Math.max(-0.18, Math.min(0.18, npc.hitHeadOffP));
-          npc.hitHeadOffR = Math.max(-0.20, Math.min(0.20, npc.hitHeadOffR));
-          npc.hitTorsoOffP = Math.max(-0.085, Math.min(0.085, npc.hitTorsoOffP));
-          npc.hitTorsoOffR = Math.max(-0.095, Math.min(0.095, npc.hitTorsoOffR));
-          npc.hitLimbOffL = Math.max(-0.22, Math.min(0.22, npc.hitLimbOffL));
-          npc.hitLimbOffR = Math.max(-0.22, Math.min(0.22, npc.hitLimbOffR));
-          npc.hitSlideVx = 0;
-          npc.hitSlideVz = 0;
+          if (isCorpse) {
+            npc.hitHeadOffP = Math.max(-0.18, Math.min(0.18, npc.hitHeadOffP));
+            npc.hitHeadOffR = Math.max(-0.20, Math.min(0.20, npc.hitHeadOffR));
+            npc.hitTorsoOffP = Math.max(-0.085, Math.min(0.085, npc.hitTorsoOffP));
+            npc.hitTorsoOffR = Math.max(-0.095, Math.min(0.095, npc.hitTorsoOffR));
+            npc.hitLimbOffL = Math.max(-0.22, Math.min(0.22, npc.hitLimbOffL));
+            npc.hitLimbOffR = Math.max(-0.22, Math.min(0.22, npc.hitLimbOffR));
+            npc.hitSlideVx = 0;
+            npc.hitSlideVz = 0;
+          }
+
+          if (Math.abs(npc.hitSlideVx) > 0.004 || Math.abs(npc.hitSlideVz) > 0.004) {
+            const slResolved = resolveNpcWorldCollision(
+              world,
+              npc.x,
+              npc.z,
+              npc.x + npc.hitSlideVx * clampedDt,
+              npc.z + npc.hitSlideVz * clampedDt,
+              npc.y,
+              0.28,
+              npc.status === 'active' ? NPC_HEIGHT : 0.65,
+              npc.status === 'active' ? 0.24 : 0.04,
+              npc.status === 'active' ? 0.68 : 0.24,
+              0.28
+            );
+            npc.x = slResolved.x;
+            npc.z = slResolved.z;
+            const slideFric = Math.exp(-11 * clampedDt);
+            npc.hitSlideVx *= slideFric;
+            npc.hitSlideVz *= slideFric;
+          }
         }
 
-        if (Math.abs(npc.hitSlideVx) > 0.004 || Math.abs(npc.hitSlideVz) > 0.004) {
-          const slResolved = resolveNpcWorldCollision(
-            world,
-            npc.x,
-            npc.z,
-            npc.x + npc.hitSlideVx * clampedDt,
-            npc.z + npc.hitSlideVz * clampedDt,
-            npc.y,
-            0.28,
-            npc.status === 'active' ? NPC_HEIGHT : 0.65,
-            npc.status === 'active' ? 0.24 : 0.04,
-            npc.status === 'active' ? 0.68 : 0.24,
-            0.28
-          );
-          npc.x = slResolved.x;
-          npc.z = slResolved.z;
-          const slideFric = Math.exp(-11 * clampedDt);
-          npc.hitSlideVx *= slideFric;
-          npc.hitSlideVz *= slideFric;
-        }
-
+        const prevNpcX = npc.x;
+        const prevNpcY = npc.y;
+        const prevNpcZ = npc.z;
         let npcSpeed = 0;
         let headScan = 0;
 
         if (npc.status === 'dead') {
           npc.aimPitch = 0;
           const prevDp = npc.deathProgress;
-          // Realistic heavy gravity collapse duration (smooth inverted-pendulum acceleration; softer exhale if bleeding out from agony)
-          const wasGroundedKill =
-            npc.deathStartHipDropM > 0.45 || Math.abs(npc.deathStartPitch) > 0.55;
-          const fallSpeed = npc.diedFromAgony
-            ? 1.35
-            : wasGroundedKill
-              ? 2.15
-              : npc.deathStyle === 'knee_drop_forward'
-                ? 0.68
-                : npc.deathStyle === 'blown_back'
-                  ? 0.92
-                  : npc.deathStyle === 'spin_collapse'
-                    ? 0.78
-                    : npc.fatalZone === 'head'
-                      ? 0.84
-                      : 0.74;
-          npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * fallSpeed);
-          if (prevDp < 0.82 && npc.deathProgress >= 0.82 && !npc.diedFromAgony) {
-            audio.playLanding(3.8, { x: npc.x, y: npc.y, z: npc.z });
-          }
+          if (npc.ragdoll) {
+            npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * 1.15);
+            if (prevDp < 0.55 && npc.deathProgress >= 0.55 && !npc.diedFromAgony) {
+              audio.playLanding(3.8, { x: npc.x, y: npc.y, z: npc.z });
+            }
+          } else {
+            const wasGroundedKill =
+              npc.deathStartHipDropM > 0.45 || Math.abs(npc.deathStartPitch) > 0.55;
+            const fallSpeed = npc.diedFromAgony
+              ? 1.35
+              : wasGroundedKill
+                ? 2.15
+                : npc.deathStyle === 'knee_drop_forward'
+                  ? 0.68
+                  : npc.deathStyle === 'blown_back'
+                    ? 0.92
+                    : npc.deathStyle === 'spin_collapse'
+                      ? 0.78
+                      : npc.fatalZone === 'head'
+                        ? 0.84
+                        : 0.74;
+            npc.deathProgress = Math.min(1, npc.deathProgress + clampedDt * fallSpeed);
+            if (prevDp < 0.82 && npc.deathProgress >= 0.82 && !npc.diedFromAgony) {
+              audio.playLanding(3.8, { x: npc.x, y: npc.y, z: npc.z });
+            }
 
-          if (npc.deathStyle !== 'wall_slump' && (Math.abs(npc.fallVelX) > 0.01 || Math.abs(npc.fallVelZ) > 0.01)) {
-            const resolved = resolveNpcWorldCollision(
-              world,
-              npc.x,
-              npc.z,
-              npc.x + npc.fallVelX * clampedDt,
-              npc.z + npc.fallVelZ * clampedDt,
-              npc.y,
-              0.28,
-              0.85,
-              0.04,
-              0.24,
-              0.28
-            );
-            npc.x = resolved.x;
-            npc.z = resolved.z;
-            const fallDamp = Math.exp(-7.5 * clampedDt);
-            npc.fallVelX *= fallDamp;
-            npc.fallVelZ *= fallDamp;
-            if (npc.deathProgress >= 0.80) {
-              npc.fallVelX *= Math.exp(-16 * clampedDt);
-              npc.fallVelZ *= Math.exp(-16 * clampedDt);
+            if (npc.deathStyle !== 'wall_slump' && (Math.abs(npc.fallVelX) > 0.01 || Math.abs(npc.fallVelZ) > 0.01)) {
+              const resolved = resolveNpcWorldCollision(
+                world,
+                npc.x,
+                npc.z,
+                npc.x + npc.fallVelX * clampedDt,
+                npc.z + npc.fallVelZ * clampedDt,
+                npc.y,
+                0.28,
+                0.85,
+                0.04,
+                0.24,
+                0.28
+              );
+              npc.x = resolved.x;
+              npc.z = resolved.z;
+              const fallDamp = Math.exp(-7.5 * clampedDt);
+              npc.fallVelX *= fallDamp;
+              npc.fallVelZ *= fallDamp;
+              if (npc.deathProgress >= 0.80) {
+                npc.fallVelX *= Math.exp(-16 * clampedDt);
+                npc.fallVelZ *= Math.exp(-16 * clampedDt);
+              }
             }
           }
         } else if (npc.status === 'downed') {
@@ -16252,6 +16488,13 @@ export function createSoldierSystem(
           // Continuous blood loss & agonized breathing until bleeding out right on the spot
           const activeBleed = Math.max(1.8, npc.bleedRate);
           npc.hp = Math.max(0, npc.hp - activeBleed * clampedDt);
+          npc.ragdoll?.setAgonyDrive(
+            Math.max(0.05, Math.min(1, npc.hp / 26)),
+            Math.sin(npc.yaw),
+            Math.cos(npc.yaw),
+            npc.crawlPhase,
+            elapsedSec
+          );
           npc.agonyGroanTimer -= clampedDt;
           if (npc.agonyGroanTimer <= 0) {
             npc.agonyGroanTimer = 1.55 + Math.random() * 1.55;
@@ -16281,8 +16524,9 @@ export function createSoldierSystem(
             npc.agonyType = 'limb';
             npc.fallPitchDir = 1;
             npc.bleedRate = Math.max(npc.bleedRate, 3.8);
+            npc.ragdoll?.setMode('agony_downed', 'limb');
           } else {
-            // Prone belly-down hand-pull crawl: face crawl direction & surge forward with arm pull strokes
+            // Prone belly-down hand-pull crawl: face crawl direction & pull across real Havok terrain/obstacles
             const awayX = npc.x - npc.lastThreatX;
             const awayZ = npc.z - npc.lastThreatZ;
             const awayDist = Math.hypot(awayX, awayZ);
@@ -16294,65 +16538,73 @@ export function createSoldierSystem(
             const pullEffort = singleArmCrawl
               ? Math.max(0, Math.sin(npc.crawlPhase)) * 0.72
               : Math.abs(Math.sin(npc.crawlPhase));
-            const crawlSpeed = (0.08 + pullEffort * 0.44) * fatigue;
-            const step = crawlSpeed * clampedDt;
-            const resolved = resolveNpcWorldCollision(
-              world,
-              npc.x,
-              npc.z,
-              npc.x + dirX * step,
-              npc.z + dirZ * step,
-              npc.y,
-              0.38,
-              0.95,
-              0.05,
-              0.34,
-              0.46
-            );
-            const moved = Math.hypot(resolved.x - npc.x, resolved.z - npc.z);
-            npc.x = resolved.x;
-            npc.z = resolved.z;
 
-            // Keep crawling soldier clear of other active/crawling/fallen soldiers so limbs never pass through enemies
-            for (let j = 0; j < npcSoldiers.length; j++) {
-              if (i === j) continue;
-              const other = npcSoldiers[j];
-              const odx = npc.x - other.x;
-              const odz = npc.z - other.z;
-              const oDist = Math.hypot(odx, odz);
-              const minSep = other.status === 'dead' ? 0.72 : 0.66;
-              if (oDist < minSep && oDist > 0.001) {
-                const push = (minSep - oDist) * 0.75;
-                const pushed = resolveNpcWorldCollision(
-                  world,
-                  npc.x,
-                  npc.z,
-                  npc.x + (odx / oDist) * push,
-                  npc.z + (odz / oDist) * push,
-                  npc.y,
-                  0.36,
-                  0.95,
-                  0.05,
-                  0.34,
-                  0.42
-                );
-                npc.x = pushed.x;
-                npc.z = pushed.z;
+            if (npc.ragdoll) {
+              npc.ragdoll.setAgonyDrive(fatigue, dirX, dirZ, npc.crawlPhase, elapsedSec);
+              npc.crawlBloodAccum += clampedDt * (0.14 + pullEffort * 0.22);
+              if (npc.crawlBloodAccum >= 0.26) {
+                npc.crawlBloodAccum = 0;
+                spawnGroundBloodSmear(npc.x, npc.z, 0.21 + Math.random() * 0.10);
               }
-            }
+            } else {
+              const crawlSpeed = (0.08 + pullEffort * 0.44) * fatigue;
+              const step = crawlSpeed * clampedDt;
+              const resolved = resolveNpcWorldCollision(
+                world,
+                npc.x,
+                npc.z,
+                npc.x + dirX * step,
+                npc.z + dirZ * step,
+                npc.y,
+                0.38,
+                0.95,
+                0.05,
+                0.34,
+                0.46
+              );
+              const moved = Math.hypot(resolved.x - npc.x, resolved.z - npc.z);
+              npc.x = resolved.x;
+              npc.z = resolved.z;
 
-            npc.crawlBloodAccum += moved + clampedDt * 0.04;
-            if (npc.crawlBloodAccum >= 0.26) {
-              npc.crawlBloodAccum = 0;
-              spawnGroundBloodSmear(npc.x, npc.z, 0.21 + Math.random() * 0.10);
-            }
+              for (let j = 0; j < npcSoldiers.length; j++) {
+                if (i === j) continue;
+                const other = npcSoldiers[j];
+                const odx = npc.x - other.x;
+                const odz = npc.z - other.z;
+                const oDist = Math.hypot(odx, odz);
+                const minSep = other.status === 'dead' ? 0.72 : 0.66;
+                if (oDist < minSep && oDist > 0.001) {
+                  const push = (minSep - oDist) * 0.75;
+                  const pushed = resolveNpcWorldCollision(
+                    world,
+                    npc.x,
+                    npc.z,
+                    npc.x + (odx / oDist) * push,
+                    npc.z + (odz / oDist) * push,
+                    npc.y,
+                    0.36,
+                    0.95,
+                    0.05,
+                    0.34,
+                    0.42
+                  );
+                  npc.x = pushed.x;
+                  npc.z = pushed.z;
+                }
+              }
 
-            // Face forward along the crawl path while dragging belly-down with hands
-            const targetYaw = Math.atan2(dirX, dirZ);
-            let diff = targetYaw - npc.yaw;
-            while (diff > Math.PI) diff -= Math.PI * 2;
-            while (diff < -Math.PI) diff += Math.PI * 2;
-            npc.yaw += diff * (1 - Math.exp(-4.8 * clampedDt));
+              npc.crawlBloodAccum += moved + clampedDt * 0.04;
+              if (npc.crawlBloodAccum >= 0.26) {
+                npc.crawlBloodAccum = 0;
+                spawnGroundBloodSmear(npc.x, npc.z, 0.21 + Math.random() * 0.10);
+              }
+
+              const targetYaw = Math.atan2(dirX, dirZ);
+              let diff = targetYaw - npc.yaw;
+              while (diff > Math.PI) diff -= Math.PI * 2;
+              while (diff < -Math.PI) diff += Math.PI * 2;
+              npc.yaw += diff * (1 - Math.exp(-4.8 * clampedDt));
+            }
 
             // Heavy bleeding while dragging -> die right there on the mud when blood runs out
             const activeBleed = Math.max(1.8, npc.bleedRate) * (0.85 + 0.35 * pullEffort);
@@ -16807,9 +17059,20 @@ export function createSoldierSystem(
           }
         }
 
-        // Apply Newtonian vertical gravity + inclined-plane mud friction to all NPCs
-        if (!npc.settledDead) {
+        // Apply Newtonian vertical gravity + inclined-plane mud friction ONLY for non-Havok NPCs
+        if (!npc.settledDead && !npc.ragdoll) {
           applyNpcGravityAndSlopePhysics(npc, world, clampedDt, audio);
+        }
+
+        if (npc.status === 'active') {
+          const invFrameDt = clampedDt > 1e-4 ? 1 / clampedDt : 0;
+          npc.moveVelX = (npc.x - prevNpcX) * invFrameDt;
+          npc.moveVelY = (npc.y - prevNpcY) * invFrameDt;
+          npc.moveVelZ = (npc.z - prevNpcZ) * invFrameDt;
+        } else {
+          npc.moveVelX = 0;
+          npc.moveVelY = 0;
+          npc.moveVelZ = 0;
         }
 
         // Synchronized 3D spatial footsteps for moving active NPCs (soft & muffled from afar/behind walls)
@@ -16847,7 +17110,7 @@ export function createSoldierSystem(
           npc.prevStrideSin = curStrideSin;
         }
 
-        if (!npc.settledDead) {
+        if (!npc.settledDead && !npc.ragdoll) {
           npc.instance.root.position.set(npc.x, npc.y, npc.z);
           if (!npc.instance.root.rotationQuaternion) {
             npc.instance.root.rotationQuaternion = new Quaternion();
@@ -16896,14 +17159,21 @@ export function createSoldierSystem(
             }
           );
 
-          // Enforce floor & wall collision across live skeleton bones so bodies never clip through ground or walls
+          // Enforce floor & wall collision across live skeleton bones when fallback kinematics run
           conformNpcToTerrainAndWalls(npc, world);
           if (npc.status === 'dead' || npc.status === 'downed' || npc.status === 'crawling') {
             conformDeadLegsToGround(npc, world);
             solveDeadRagdollArms(npc, world, elapsedSec);
+          } else if (ragdollPhysics && npc.instance.isRigged && npc.instance.ragdollCalibration) {
+            npc.latestPreDeathState = ragdollPhysics.capturePreDeathSnapshot(
+              buildRagdollSkeletonNodes(npc.instance),
+              npc.instance.ragdollCalibration,
+              npc.preDeathBuf,
+              clampedDt,
+              _ragLocomotionTmp.set(npc.moveVelX, npc.moveVelY, npc.moveVelZ)
+            );
           }
 
-          // Wait until fallen body/head actually hits the ground before spawning gore & expanding blood pool directly beneath the fallen wound/head
           if (npc.instance.downBlend >= 0.78 && (npc.status !== 'dead' || npc.deathProgress >= 0.74)) {
             if (npc.pendingHeadGore) {
               npc.pendingHeadGore = false;
@@ -16915,6 +17185,7 @@ export function createSoldierSystem(
               ensureBloodPool(npc, 0.44 + bleedFrac * 0.42);
             }
           }
+        }
 
           // Physical weapon drop & terrain/NPC clearance for enemy weapons
           const held = npc.instance.heldWeapon;
@@ -17409,47 +17680,91 @@ export function createSoldierSystem(
             hRoot.rotationQuaternion.copyFrom(hd.rotQ);
           }
 
-          // Mark fully settled corpses only when COM and torso are genuinely resting supported on ground/floor
-          const hipsSupported =
-            !npc.instance.joints.hips ||
-            getNpcFloorY(
-              world,
-              npc.instance.joints.hips.absolutePosition.x,
-              npc.instance.joints.hips.absolutePosition.z,
-              npc.y + 0.35,
-              0.18
-            ) >=
-              npc.y - 0.14;
-          const spineSupported =
-            !npc.instance.joints.spine ||
-            getNpcFloorY(
-              world,
-              npc.instance.joints.spine.absolutePosition.x,
-              npc.instance.joints.spine.absolutePosition.z,
-              npc.y + 0.45,
-              0.18
-            ) >=
-              npc.y - 0.22;
-          if (
-            npc.status === 'dead' &&
-            npc.grounded &&
-            hipsSupported &&
-            spineSupported &&
-            npc.deathProgress >= 1 &&
-            npc.instance.downBlend > 0.995 &&
-            !npc.pendingHeadGore &&
-            (!held || !npc.weaponDropState || npc.weaponDropState.settled) &&
-            (!npc.helmetDropState || npc.helmetDropState.settled) &&
-            Math.abs(npc.fallVelX) + Math.abs(npc.fallVelZ) < 0.01 &&
-            Math.abs(npc.slopeVx) + Math.abs(npc.slopeVz) < 0.012 &&
-            Math.abs(npc.hitHeadVelP) + Math.abs(npc.hitHeadOffP) +
-              Math.abs(npc.hitTorsoVelP) + Math.abs(npc.hitTorsoOffP) +
-              Math.abs(npc.hitLimbVelL) + Math.abs(npc.hitLimbVelR) +
-              Math.abs(npc.hitSlideVx) + Math.abs(npc.hitSlideVz) <
-              0.002
-          ) {
-            npc.settledDead = true;
+          if (!npc.ragdoll && !npc.settledDead) {
+            // Legacy fallback settlement if Havok hasn't attached
+            const hipsSupported =
+              !npc.instance.joints.hips ||
+              getNpcFloorY(
+                world,
+                npc.instance.joints.hips.absolutePosition.x,
+                npc.instance.joints.hips.absolutePosition.z,
+                npc.y + 0.35,
+                0.18
+              ) >=
+                npc.y - 0.14;
+            const spineSupported =
+              !npc.instance.joints.spine ||
+              getNpcFloorY(
+                world,
+                npc.instance.joints.spine.absolutePosition.x,
+                npc.instance.joints.spine.absolutePosition.z,
+                npc.y + 0.45,
+                0.18
+              ) >=
+                npc.y - 0.22;
+            if (
+              npc.status === 'dead' &&
+              npc.grounded &&
+              hipsSupported &&
+              spineSupported &&
+              npc.deathProgress >= 1 &&
+              npc.instance.downBlend > 0.995 &&
+              !npc.pendingHeadGore &&
+              (!held || !npc.weaponDropState || npc.weaponDropState.settled) &&
+              (!npc.helmetDropState || npc.helmetDropState.settled) &&
+              Math.abs(npc.fallVelX) + Math.abs(npc.fallVelZ) < 0.01 &&
+              Math.abs(npc.slopeVx) + Math.abs(npc.slopeVz) < 0.012 &&
+              Math.abs(npc.hitHeadVelP) + Math.abs(npc.hitHeadOffP) +
+                Math.abs(npc.hitTorsoVelP) + Math.abs(npc.hitTorsoOffP) +
+                Math.abs(npc.hitLimbVelL) + Math.abs(npc.hitLimbVelR) +
+                Math.abs(npc.hitSlideVx) + Math.abs(npc.hitSlideVz) <
+                0.002
+            ) {
+              npc.settledDead = true;
+            }
           }
+      }
+
+      // Step Havok rigid-body physics once for all ragdolls & sync live skeleton transforms immediately before render/censor!
+      if (ragdollPhysics) {
+        ragdollPhysics.stepPhysics(clampedDt);
+      }
+      for (let i = 0; i < npcSoldiers.length; i++) {
+        const npc = npcSoldiers[i];
+        if (!npc.ragdoll) continue;
+        if (!npc.ragdoll.isSleeping) {
+          npc.ragdoll.writePoseToRig(npc.instance.basePivotPos, npc.instance.basePivotRot);
+          npc.ragdoll.getPelvisWorldPos(_ragPelvisTmp);
+          npc.x = _ragPelvisTmp.x;
+          npc.z = _ragPelvisTmp.z;
+          npc.y = _ragPelvisTmp.y - 0.14;
+          npc.instance.downBlend = Math.min(1, npc.instance.downBlend + clampedDt * 1.65);
+
+          const floorAtPelvis = getNpcFloorY(world, npc.x, npc.z, npc.y + 0.35, 0.18);
+          const nearSupport = _ragPelvisTmp.y <= floorAtPelvis + 0.38 || npc.deathProgress >= 0.65;
+          if (nearSupport && npc.instance.downBlend >= 0.55) {
+            if (npc.pendingHeadGore) {
+              npc.pendingHeadGore = false;
+              spawnHeadshotGore(npc);
+            } else if (npc.status === 'dead') {
+              ensureBloodPool(npc, npc.fatalZone === 'head' ? 0.98 : npc.diedFromAgony ? 0.90 : 0.76);
+            } else if (npc.status === 'downed') {
+              const bleedFrac = 1 - Math.max(0, Math.min(1, npc.hp / 28));
+              ensureBloodPool(npc, 0.44 + bleedFrac * 0.42);
+            }
+          }
+        }
+        const heldRag = npc.instance.heldWeapon;
+        if (
+          npc.status === 'dead' &&
+          npc.ragdoll.isSleeping &&
+          !npc.pendingHeadGore &&
+          (!heldRag || !npc.weaponDropState || npc.weaponDropState.settled) &&
+          (!npc.helmetDropState || npc.helmetDropState.settled)
+        ) {
+          npc.settledDead = true;
+        } else {
+          npc.settledDead = false;
         }
       }
 
@@ -17804,6 +18119,8 @@ export function createSoldierSystem(
       weaponMount = null;
       npcSoldiers.forEach(disposeNpcVisuals);
       npcSoldiers = [];
+      ragdollPhysics?.disposeAllRagdolls();
+      ragdollPhysics = null;
       tabletContainer?.dispose();
       tabletContainer = null;
       enemyContainer?.dispose();

@@ -4,6 +4,10 @@ import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess, type BodycamPostProcessHandle } from '../engine/bodycamShader';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
 import {
+  createRagdollPhysicsManager,
+  type RagdollPhysicsManager,
+} from '../engine/ragdollPhysics';
+import {
   createSoldierSystem,
   type SoldierAssetProgressSnapshot,
   type SoldierSystemHandle,
@@ -116,6 +120,7 @@ export function BodycamViewport({
   const worldRef = useRef<TrenchWorld | null>(null);
   const audioRef = useRef<ProceduralAudio | null>(null);
   const soldiersRef = useRef<SoldierSystemHandle | null>(null);
+  const ragdollPhysicsRef = useRef<RagdollPhysicsManager | null>(null);
   const postProcessRef = useRef<BodycamPostProcessHandle | null>(null);
   const wasPointerLockedRef = useRef(false);
   const lastResetSignalRef = useRef(resetSignal);
@@ -171,6 +176,7 @@ export function BodycamViewport({
     let effectDisposed = false;
     let worldReady = false;
     let audioReady = false;
+    let physicsReady = false;
     let shadersReady = false;
     let shaderWarmupStarted = false;
     let maxReportedPercent = 4;
@@ -199,10 +205,11 @@ export function BodycamViewport({
 
       const rawPercent =
         (worldReady ? 7 : 2) +
-        (audioReady ? 7 : 2) +
-        (soldierSnap.enemies === 'ready' ? 16 : soldierSnap.enemiesProgress * 15) +
-        (soldierSnap.ak === 'ready' ? 18 : soldierSnap.akProgress * 17) +
-        (soldierSnap.glock === 'ready' ? 18 : soldierSnap.glockProgress * 17) +
+        (audioReady ? 6 : 2) +
+        (physicsReady ? 6 : 1) +
+        (soldierSnap.enemies === 'ready' ? 15 : soldierSnap.enemiesProgress * 14) +
+        (soldierSnap.ak === 'ready' ? 16 : soldierSnap.akProgress * 15) +
+        (soldierSnap.glock === 'ready' ? 16 : soldierSnap.glockProgress * 15) +
         (soldierSnap.sniper === 'ready' ? 14 : soldierSnap.sniperProgress * 13) +
         (soldierSnap.tablet === 'ready' ? 10 : soldierSnap.tabletProgress * 9) +
         (shadersReady ? 10 : shaderWarmupStarted ? 5 : 0);
@@ -210,6 +217,7 @@ export function BodycamViewport({
       const ready =
         worldReady &&
         audioReady &&
+        physicsReady &&
         soldierSnap.enemies === 'ready' &&
         soldierSnap.ak === 'ready' &&
         soldierSnap.glock === 'ready' &&
@@ -242,6 +250,8 @@ export function BodycamViewport({
         stageLabel = 'Carregando tablet tático 3D e interface...';
       } else if (!audioReady) {
         stageLabel = 'Carregando efeitos sonoros táticos...';
+      } else if (!physicsReady) {
+        stageLabel = 'Inicializando motor de física Havok 3D...';
       } else if (!shadersReady) {
         stageLabel = 'Compilando shaders e preparando cena 3D...';
       }
@@ -270,6 +280,7 @@ export function BodycamViewport({
         shaderWarmupStarted ||
         !worldReady ||
         !audioReady ||
+        !physicsReady ||
         !soldierSnap.actorsBuilt ||
         soldierSnap.enemies !== 'ready' ||
         soldierSnap.ak !== 'ready' ||
@@ -344,6 +355,26 @@ export function BodycamViewport({
       emitBootProgress();
       maybeStartShaderWarmup();
     });
+
+    void createRagdollPhysicsManager(scene, world)
+      .then((mgr) => {
+        if (effectDisposed) {
+          mgr.dispose();
+          return;
+        }
+        ragdollPhysicsRef.current = mgr;
+        soldiers.setRagdollPhysics(mgr);
+        physicsReady = true;
+        emitBootProgress();
+        maybeStartShaderWarmup();
+      })
+      .catch((err) => {
+        console.error('[BodycamViewport] Havok physics init failed:', err);
+        if (effectDisposed) return;
+        physicsReady = true;
+        emitBootProgress();
+        maybeStartShaderWarmup();
+      });
 
     controller.setReloadHandler(() => soldiers.triggerReload());
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
@@ -550,6 +581,8 @@ export function BodycamViewport({
       window.removeEventListener('resize', onResize);
       engine.stopRenderLoop();
       soldiers.dispose();
+      ragdollPhysicsRef.current?.dispose();
+      ragdollPhysicsRef.current = null;
       postProcess.dispose();
       controller.dispose();
       world.dispose();

@@ -9,7 +9,7 @@ export const TABLET_REMOTE_FALLBACK_URL = 'https://kalidade-br.github.io/bodycam
 
 export function resolvePublicAssetUrl(assetPath: string): string {
   const cleanRel = assetPath.replace(/^\/+/, '');
-  const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '/');
+  const base = (import.meta.env?.BASE_URL || '/').replace(/\/+$/, '/');
   return `${base}${cleanRel}`;
 }
 
