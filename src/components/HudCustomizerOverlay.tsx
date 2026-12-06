@@ -8,7 +8,9 @@ import {
   Eye,
   Flame,
   Flashlight,
+  Lock,
   Move,
+  MoveHorizontal,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
@@ -39,6 +41,7 @@ const HUD_LABELS: Record<HudElementId, string> = {
   touchFire: 'Botão Atirar (FIRE)',
   touchAim: 'Botão Mirar (AIM)',
   touchLean: 'Barra Inclinar (LEAN)',
+  touchLeanLock: 'Trava / Estreifar Analógico',
   touchFlashlight: 'Botão Lanterna',
   touchReload: 'Botão Recarregar',
   touchCrouch: 'Botão Agachar',
@@ -206,6 +209,25 @@ export function HudCustomizerOverlay({
           >
             <Flame className="w-5 h-5 text-amber-200" />
             <span className="text-[10px] font-mono font-bold">FIRE</span>
+          </div>
+
+          {/* LEAN LOCK + ANALOG LEAN TOGGLE */}
+          <div
+            onPointerDown={(e) => handleDragStart('touchLeanLock', e)}
+            onPointerMove={(e) => handleDragMove('touchLeanLock', e)}
+            onPointerUp={handleDragEnd}
+            onPointerCancel={handleDragEnd}
+            style={elementStyle(hudLayout.touchLeanLock, 'right center')}
+            className={`fixed bottom-[136px] sm:bottom-[148px] right-[164px] sm:right-[176px] z-30 flex items-center gap-1.5 rounded-xl p-0.5 cursor-grab active:cursor-grabbing will-change-transform ${highlightClass('touchLeanLock')}`}
+          >
+            <div className="min-w-[48px] min-h-[42px] px-1.5 rounded-xl border border-amber-400/50 bg-amber-400/20 text-amber-300 flex flex-col items-center justify-center gap-0.5">
+              <Lock className="w-3.5 h-3.5" />
+              <span className="text-[7px] font-mono font-bold">TRAVA</span>
+            </div>
+            <div className="min-w-[48px] min-h-[42px] px-1.5 rounded-xl border border-white/20 bg-black/75 text-zinc-200 flex flex-col items-center justify-center gap-0.5">
+              <MoveHorizontal className="w-3.5 h-3.5" />
+              <span className="text-[7px] font-mono font-bold">ANALÓG.</span>
+            </div>
           </div>
 
           {/* FLASHLIGHT */}

@@ -6,12 +6,15 @@ import {
   Crosshair,
   Flame,
   Flashlight,
+  Lock,
   Maximize,
   Minimize,
+  MoveHorizontal,
   RotateCw,
   SlidersHorizontal,
+  Unlock,
 } from 'lucide-react';
-import { memo, useRef, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { PlayerControllerHandle } from '../engine/playerController';
 import {
   createDefaultHudLayout,
@@ -43,6 +46,38 @@ const JOYSTICK_RADIUS = 56;
 const DEADZONE = 0.12;
 const LEAN_TRAVEL = 46;
 const LEAN_DEADZONE = 0.08;
+const LEAN_PREFS_STORAGE_KEY = 'bodycam_touch_lean_prefs_v1';
+
+interface TouchLeanPrefs {
+  leanLockMode: boolean;
+  analogAutoLean: boolean;
+}
+
+function loadTouchLeanPrefs(): TouchLeanPrefs {
+  if (typeof window === 'undefined') {
+    return { leanLockMode: true, analogAutoLean: false };
+  }
+  try {
+    const raw = window.localStorage.getItem(LEAN_PREFS_STORAGE_KEY);
+    if (!raw) return { leanLockMode: true, analogAutoLean: false };
+    const parsed = JSON.parse(raw) as Partial<TouchLeanPrefs>;
+    return {
+      leanLockMode: typeof parsed.leanLockMode === 'boolean' ? parsed.leanLockMode : true,
+      analogAutoLean: typeof parsed.analogAutoLean === 'boolean' ? parsed.analogAutoLean : false,
+    };
+  } catch {
+    return { leanLockMode: true, analogAutoLean: false };
+  }
+}
+
+function saveTouchLeanPrefs(prefs: TouchLeanPrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(LEAN_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function touchTransformStyle(t: HudElementTransform, origin = 'center center'): CSSProperties {
   return {
@@ -76,13 +111,75 @@ export const MobileControls = memo(function MobileControls({
   const lookPointerId = useRef<number | null>(null);
   const lastLookPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
+  const firePointerId = useRef<number | null>(null);
+  const fireStartPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const fireLastPos = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const fireDragLookActive = useRef(false);
+
   const leanTrackRef = useRef<HTMLDivElement | null>(null);
   const leanKnobRef = useRef<HTMLDivElement | null>(null);
   const leanFillLeftRef = useRef<HTMLDivElement | null>(null);
   const leanFillRightRef = useRef<HTMLDivElement | null>(null);
   const leanCenterXRef = useRef<number | null>(null);
   const leanPointerId = useRef<number | null>(null);
+  const leanTapStartXRef = useRef<number>(0);
+  const leanWasLockedOnDownRef = useRef<number>(0);
+  const currentLeanRef = useRef<number>(0);
+  const lockedLeanRef = useRef<number>(0);
+
+  const [initialPrefs] = useState<TouchLeanPrefs>(() => loadTouchLeanPrefs());
+  const [leanLockMode, setLeanLockMode] = useState<boolean>(initialPrefs.leanLockMode);
+  const [analogAutoLean, setAnalogAutoLean] = useState<boolean>(initialPrefs.analogAutoLean);
   const [isLeaning, setIsLeaning] = useState(false);
+  const [hasLockedLean, setHasLockedLean] = useState(false);
+
+  useEffect(() => {
+    saveTouchLeanPrefs({ leanLockMode, analogAutoLean });
+  }, [leanLockMode, analogAutoLean]);
+
+  useEffect(() => {
+    const ctrl = controllerRef;
+    return () => {
+      ctrl.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false, lean: 0 });
+      ctrl.current?.setVirtualFire(false);
+    };
+  }, [controllerRef]);
+
+  const applyLeanVisuals = (leanVal: number, customDxPx?: number) => {
+    const clamped = Math.max(-1, Math.min(1, leanVal));
+    const dx =
+      customDxPx !== undefined
+        ? Math.max(-LEAN_TRAVEL, Math.min(LEAN_TRAVEL, customDxPx))
+        : clamped * LEAN_TRAVEL;
+    if (leanKnobRef.current) {
+      leanKnobRef.current.style.transform = `translate3d(${dx}px, 0px, 0)`;
+    }
+    if (leanFillLeftRef.current) {
+      leanFillLeftRef.current.style.width = clamped < -0.02 ? `${Math.abs(clamped) * 50}%` : '0%';
+    }
+    if (leanFillRightRef.current) {
+      leanFillRightRef.current.style.width = clamped > 0.02 ? `${clamped * 50}%` : '0%';
+    }
+  };
+
+  const commitLeanValue = (leanVal: number, lockIt: boolean, customDxPx?: number) => {
+    const clamped = Math.max(-1, Math.min(1, leanVal));
+    currentLeanRef.current = clamped;
+    if (lockIt) {
+      lockedLeanRef.current = clamped;
+      setHasLockedLean(Math.abs(clamped) > 0.02);
+    }
+    applyLeanVisuals(clamped, customDxPx);
+    controllerRef.current?.setVirtualInput({ lean: clamped });
+  };
+
+  const computeStickAutoLean = (normX: number, sprintActive: boolean): number => {
+    if (!analogAutoLean || sprintActive) return 0;
+    const absX = Math.abs(normX);
+    if (absX <= 0.18) return 0;
+    const t = Math.min(1, (absX - 0.18) / (1 - 0.18));
+    return Math.sign(normX) * Math.min(1, t * 1.08);
+  };
 
   const updateJoystick = (clientX: number, clientY: number) => {
     let center = stickCenterRef.current;
@@ -110,20 +207,38 @@ export const MobileControls = memo(function MobileControls({
     const normX = dx / JOYSTICK_RADIUS;
     const normY = -dy / JOYSTICK_RADIUS;
     const mag = Math.hypot(normX, normY);
+    const manualLeanActive =
+      leanPointerId.current !== null || Math.abs(lockedLeanRef.current) > 0.04;
 
     if (mag < DEADZONE) {
       setIsAutoSprint((prev) => (prev ? false : prev));
+      if (analogAutoLean && !manualLeanActive) {
+        commitLeanValue(0, false);
+      }
       controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false });
       return;
     }
 
     const sprintActive = mag > 0.84 && normY > 0.55;
     setIsAutoSprint((prev) => (prev === sprintActive ? prev : sprintActive));
-    controllerRef.current?.setVirtualInput({
-      moveX: normX,
-      moveY: normY,
-      sprint: sprintActive,
-    });
+
+    if (analogAutoLean && !manualLeanActive) {
+      const stickLean = computeStickAutoLean(normX, sprintActive);
+      currentLeanRef.current = stickLean;
+      applyLeanVisuals(stickLean);
+      controllerRef.current?.setVirtualInput({
+        moveX: normX,
+        moveY: normY,
+        sprint: sprintActive,
+        lean: stickLean,
+      });
+    } else {
+      controllerRef.current?.setVirtualInput({
+        moveX: normX,
+        moveY: normY,
+        sprint: sprintActive,
+      });
+    }
   };
 
   const resetJoystick = () => {
@@ -133,7 +248,15 @@ export const MobileControls = memo(function MobileControls({
       knobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
     }
     setIsAutoSprint(false);
-    controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false });
+    const manualLeanActive =
+      leanPointerId.current !== null || Math.abs(lockedLeanRef.current) > 0.04;
+    if (analogAutoLean && !manualLeanActive) {
+      currentLeanRef.current = 0;
+      applyLeanVisuals(0);
+      controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false, lean: 0 });
+    } else {
+      controllerRef.current?.setVirtualInput({ moveX: 0, moveY: 0, sprint: false });
+    }
   };
 
   const handleStickPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -193,10 +316,6 @@ export const MobileControls = memo(function MobileControls({
 
     const leanScale = Math.max(0.4, hudLayout.touchLean.scale || 1);
     const dx = Math.max(-LEAN_TRAVEL, Math.min(LEAN_TRAVEL, (clientX - centerX) / leanScale));
-    if (leanKnobRef.current) {
-      leanKnobRef.current.style.transform = `translate3d(${dx}px, 0px, 0)`;
-    }
-
     const raw = dx / LEAN_TRAVEL;
     const absRaw = Math.abs(raw);
     let lean = 0;
@@ -205,26 +324,16 @@ export const MobileControls = memo(function MobileControls({
       lean = Math.sign(raw) * (t * 0.72 + t * t * 0.28);
     }
 
-    if (leanFillLeftRef.current) {
-      leanFillLeftRef.current.style.width = lean < -0.02 ? `${Math.abs(lean) * 50}%` : '0%';
-    }
-    if (leanFillRightRef.current) {
-      leanFillRightRef.current.style.width = lean > 0.02 ? `${lean * 50}%` : '0%';
-    }
-
-    controllerRef.current?.setVirtualInput({ lean });
+    commitLeanValue(lean, false, dx);
   };
 
   const resetLeanStick = () => {
     leanPointerId.current = null;
     leanCenterXRef.current = null;
     setIsLeaning(false);
-    if (leanKnobRef.current) {
-      leanKnobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
-    }
-    if (leanFillLeftRef.current) leanFillLeftRef.current.style.width = '0%';
-    if (leanFillRightRef.current) leanFillRightRef.current.style.width = '0%';
-    controllerRef.current?.setVirtualInput({ lean: 0 });
+    lockedLeanRef.current = 0;
+    setHasLockedLean(false);
+    commitLeanValue(0, false, 0);
   };
 
   const handleLeanPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -233,6 +342,8 @@ export const MobileControls = memo(function MobileControls({
     leanPointerId.current = e.pointerId;
     const rect = e.currentTarget.getBoundingClientRect();
     leanCenterXRef.current = rect.left + rect.width / 2;
+    leanTapStartXRef.current = e.clientX;
+    leanWasLockedOnDownRef.current = lockedLeanRef.current;
     e.currentTarget.setPointerCapture(e.pointerId);
     setIsLeaning(true);
     updateLeanStick(e.clientX);
@@ -247,7 +358,101 @@ export const MobileControls = memo(function MobileControls({
   const handleLeanPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerId !== leanPointerId.current) return;
     e.stopPropagation();
-    resetLeanStick();
+
+    if (!leanLockMode) {
+      resetLeanStick();
+      return;
+    }
+
+    leanPointerId.current = null;
+    setIsLeaning(false);
+    const centerX = leanCenterXRef.current;
+    leanCenterXRef.current = null;
+
+    const movedPx = Math.abs(e.clientX - leanTapStartXRef.current);
+    const prevLocked = leanWasLockedOnDownRef.current;
+
+    if (movedPx < 6) {
+      const leanScale = Math.max(0.4, hudLayout.touchLean.scale || 1);
+      const relDx = centerX !== null ? (e.clientX - centerX) / leanScale : 0;
+      const tapSide = Math.abs(relDx) < 12 ? 0 : Math.sign(relDx);
+
+      // Tapping center or tapping the same already-locked side smoothly returns to upright
+      if (tapSide === 0 || (Math.abs(prevLocked) > 0.08 && tapSide === Math.sign(prevLocked))) {
+        commitLeanValue(0, true, 0);
+        return;
+      }
+
+      // Quick tap left (<) or right (>) snaps & locks full tactical peek to that side
+      commitLeanValue(tapSide, true, tapSide * LEAN_TRAVEL);
+      return;
+    }
+
+    // Drag release keeps the exact lean angle locked (or snaps to 0 if centered near middle)
+    const held = Math.abs(currentLeanRef.current) < 0.08 ? 0 : currentLeanRef.current;
+    commitLeanValue(held, true, held * LEAN_TRAVEL);
+  };
+
+  const handleToggleLeanLockMode = () => {
+    setLeanLockMode((prev) => {
+      const next = !prev;
+      if (!next) {
+        lockedLeanRef.current = 0;
+        setHasLockedLean(false);
+        if (leanPointerId.current === null) {
+          commitLeanValue(0, false, 0);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleToggleAnalogAutoLean = () => {
+    setAnalogAutoLean((prev) => {
+      const next = !prev;
+      if (!next && leanPointerId.current === null && Math.abs(lockedLeanRef.current) <= 0.04) {
+        commitLeanValue(0, false, 0);
+      }
+      return next;
+    });
+  };
+
+  const handleFirePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (firePointerId.current !== null) return;
+    firePointerId.current = e.pointerId;
+    fireStartPos.current = { x: e.clientX, y: e.clientY };
+    fireLastPos.current = { x: e.clientX, y: e.clientY };
+    fireDragLookActive.current = false;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    controllerRef.current?.setVirtualFire(true);
+  };
+
+  const handleFirePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerId !== firePointerId.current) return;
+    e.stopPropagation();
+    if (!fireDragLookActive.current) {
+      const travel = Math.hypot(
+        e.clientX - fireStartPos.current.x,
+        e.clientY - fireStartPos.current.y
+      );
+      if (travel < 4) return;
+      fireDragLookActive.current = true;
+      fireLastPos.current = { x: e.clientX, y: e.clientY };
+      return;
+    }
+    const dx = e.clientX - fireLastPos.current.x;
+    const dy = e.clientY - fireLastPos.current.y;
+    fireLastPos.current = { x: e.clientX, y: e.clientY };
+    controllerRef.current?.addLookDelta(dx, dy);
+  };
+
+  const handleFirePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerId !== firePointerId.current) return;
+    e.stopPropagation();
+    firePointerId.current = null;
+    fireDragLookActive.current = false;
+    controllerRef.current?.setVirtualFire(false);
   };
 
   return (
@@ -310,7 +515,7 @@ export const MobileControls = memo(function MobileControls({
         </button>
       </div>
 
-      {/* Left Thumb: Analog Movement Pad */}
+      {/* Left Thumb: Analog Movement Pad (+ optional Auto-Lean) */}
       <div
         ref={stickRef}
         onPointerDown={handleStickPointerDown}
@@ -321,22 +526,32 @@ export const MobileControls = memo(function MobileControls({
         className={`pointer-events-auto fixed bottom-5 left-5 sm:bottom-8 sm:left-8 z-20 w-[124px] h-[124px] rounded-full border flex items-center justify-center touch-none transition-colors will-change-transform ${
           isAutoSprint
             ? 'border-amber-400/75 bg-amber-400/18'
-            : 'border-white/25 bg-black/55'
+            : analogAutoLean
+              ? 'border-emerald-400/65 bg-emerald-950/35'
+              : 'border-white/25 bg-black/55'
         }`}
         aria-label="Movement Joystick"
       >
         <div className="absolute inset-4 rounded-full border border-white/10 pointer-events-none" />
-        {isAutoSprint && (
+        {isAutoSprint ? (
           <span className="absolute top-1.5 text-[9px] font-mono font-semibold tracking-wider text-amber-300 pointer-events-none">
             SPRINT
           </span>
+        ) : (
+          analogAutoLean && (
+            <span className="absolute top-1.5 text-[8px] font-mono font-semibold tracking-wider text-emerald-300 pointer-events-none">
+              AUTO-LEAN
+            </span>
+          )
         )}
         <div
           ref={knobRef}
           className={`w-12 h-12 rounded-full border shadow-lg pointer-events-none transition-colors will-change-transform ${
             isAutoSprint
               ? 'bg-amber-400/55 border-amber-300'
-              : 'bg-white/30 border-white/60'
+              : analogAutoLean
+                ? 'bg-emerald-400/40 border-emerald-300/80'
+                : 'bg-white/30 border-white/60'
           }`}
           style={{ transform: 'translate3d(0px, 0px, 0)' }}
         />
@@ -362,21 +577,14 @@ export const MobileControls = memo(function MobileControls({
         <span className="text-[10px] font-mono font-semibold tracking-tight">AIM</span>
       </button>
 
-      {/* FIRE */}
+      {/* FIRE (Supports simultaneous drag-to-aim camera tracking for 2-finger play) */}
       <button
         type="button"
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          e.currentTarget.setPointerCapture(e.pointerId);
-          controllerRef.current?.setVirtualFire(true);
-        }}
-        onPointerUp={(e) => {
-          e.stopPropagation();
-          controllerRef.current?.setVirtualFire(false);
-        }}
-        onPointerCancel={() => {
-          controllerRef.current?.setVirtualFire(false);
-        }}
+        onPointerDown={handleFirePointerDown}
+        onPointerMove={handleFirePointerMove}
+        onPointerUp={handleFirePointerUp}
+        onPointerCancel={handleFirePointerUp}
+        onLostPointerCapture={handleFirePointerUp}
         style={touchTransformStyle(hudLayout.touchFire)}
         aria-label="Fire Weapon"
         className="pointer-events-auto fixed bottom-[134px] sm:bottom-[146px] right-5 sm:right-8 z-20 min-w-[68px] min-h-[68px] rounded-full border-2 border-red-400/80 bg-red-600/58 text-white flex flex-col items-center justify-center gap-0.5 active:scale-92 active:bg-red-500/80 transition-transform cursor-pointer shadow-lg touch-none will-change-transform"
@@ -384,6 +592,50 @@ export const MobileControls = memo(function MobileControls({
         <Flame className="w-5 h-5 text-amber-200" />
         <span className="text-[10px] font-mono font-bold tracking-wider">FIRE</span>
       </button>
+
+      {/* LEAN LOCK & ANALOG-STICK LEAN TOGGLES */}
+      <div
+        style={touchTransformStyle(hudLayout.touchLeanLock, 'right center')}
+        className="pointer-events-auto fixed bottom-[136px] sm:bottom-[148px] right-[164px] sm:right-[176px] z-20 flex items-center gap-1.5 touch-none will-change-transform"
+      >
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            handleToggleLeanLockMode();
+          }}
+          aria-label="Trancar Inclinação (Lean Lock)"
+          className={`min-w-[48px] min-h-[44px] px-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none ${
+            leanLockMode
+              ? hasLockedLean
+                ? 'bg-amber-400/35 border-amber-400 text-amber-200 shadow-[0_0_10px_rgba(245,158,11,0.3)]'
+                : 'bg-amber-400/22 border-amber-400/70 text-amber-300'
+              : 'bg-black/70 border-white/15 text-zinc-300'
+          }`}
+        >
+          {leanLockMode ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+          <span className="text-[7px] font-mono font-bold tracking-wider">
+            {leanLockMode ? (hasLockedLean ? 'TRAVADO' : 'TRAVAR') : 'LIVRE'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            handleToggleAnalogAutoLean();
+          }}
+          aria-label="Estreifar com o Analógico"
+          className={`min-w-[48px] min-h-[44px] px-1.5 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none ${
+            analogAutoLean
+              ? 'bg-emerald-500/28 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.28)]'
+              : 'bg-black/70 border-white/15 text-zinc-300'
+          }`}
+        >
+          <MoveHorizontal className="w-3.5 h-3.5" />
+          <span className="text-[7px] font-mono font-bold tracking-wider">ANALÓG.</span>
+        </button>
+      </div>
 
       {/* FLASHLIGHT / RED LASER CLUSTER */}
       <div
@@ -445,7 +697,7 @@ export const MobileControls = memo(function MobileControls({
         </button>
       </div>
 
-      {/* ANALOG LEAN SLIDER */}
+      {/* ANALOG LEAN SLIDER (Supports Tap-Lock & Drag-Lock when TRAVAR active) */}
       <div
         ref={leanTrackRef}
         onPointerDown={handleLeanPointerDown}
@@ -456,9 +708,11 @@ export const MobileControls = memo(function MobileControls({
         style={touchTransformStyle(hudLayout.touchLean)}
         aria-label="Analog Lean Slider"
         className={`pointer-events-auto fixed bottom-[82px] sm:bottom-[94px] right-5 sm:right-8 z-20 w-[136px] h-[44px] rounded-xl border flex items-center justify-center overflow-hidden touch-none cursor-ew-resize transition-colors will-change-transform ${
-          isLeaning
+          isLeaning || hasLockedLean
             ? 'border-amber-400/80 bg-black/82'
-            : 'border-white/20 bg-black/70'
+            : leanLockMode
+              ? 'border-amber-400/35 bg-black/72'
+              : 'border-white/20 bg-black/70'
         }`}
       >
         <div
@@ -476,13 +730,14 @@ export const MobileControls = memo(function MobileControls({
         <ChevronRight className="absolute right-1.5 w-4 h-4 text-zinc-400 pointer-events-none" />
         <div
           ref={leanKnobRef}
-          className={`relative z-10 w-9 h-7 rounded-lg border flex items-center justify-center pointer-events-none will-change-transform ${
-            isLeaning
+          className={`relative z-10 w-10 h-7 rounded-lg border flex items-center justify-center gap-0.5 pointer-events-none will-change-transform ${
+            isLeaning || hasLockedLean
               ? 'bg-amber-400/50 border-amber-300 text-amber-100 transition-none'
               : 'bg-white/25 border-white/50 text-zinc-200 transition-transform duration-150 ease-out'
           }`}
           style={{ transform: 'translate3d(0px, 0px, 0)' }}
         >
+          {leanLockMode && <Lock className="w-2.5 h-2.5 shrink-0" />}
           <span className="text-[8px] font-mono font-semibold tracking-wider">LEAN</span>
         </div>
       </div>

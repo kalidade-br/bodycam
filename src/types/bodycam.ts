@@ -288,6 +288,7 @@ export type HudElementId =
   | 'touchFire'
   | 'touchAim'
   | 'touchLean'
+  | 'touchLeanLock'
   | 'touchFlashlight'
   | 'touchReload'
   | 'touchCrouch'
@@ -417,6 +418,7 @@ export function createDefaultHudLayout(): HudLayoutConfig {
     touchFire: base(),
     touchAim: base(),
     touchLean: base(),
+    touchLeanLock: base(),
     touchFlashlight: base(),
     touchReload: base(),
     touchCrouch: base(),

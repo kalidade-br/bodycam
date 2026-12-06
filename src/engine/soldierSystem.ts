@@ -13,12 +13,14 @@ import {
   Effect,
   Engine,
   FreeCamera,
+  Frustum,
   InstancedMesh,
   Matrix,
   Mesh,
   MeshBuilder,
   Node as BabylonNode,
   PBRMaterial,
+  Plane,
   PointLight,
   Quaternion,
   RenderTargetTexture,
@@ -364,6 +366,7 @@ interface FirstPersonWeaponRig {
     overridePose?: { handW: number; lift: number; pull: number }
   ) => void;
   setScopeFade?: (fade01: number) => void;
+  setGraphicsQuality?: (quality: GraphicsQuality) => void;
   updateSniperScopeOptic?: (
     camera: Camera,
     aimBlend: number,
@@ -2093,7 +2096,9 @@ function createFirstPersonWeaponRig(
   weaponId: WeaponId,
   container: AssetContainer,
   scene: Scene,
-  armsContainer?: AssetContainer
+  armsContainer?: AssetContainer,
+  initialGraphicsQuality: GraphicsQuality = 'medium',
+  scopeNpcMeshLookup?: WeakMap<AbstractMesh, { x: number; y: number; z: number }>
 ): FirstPersonWeaponRig {
   const isSniper = weaponId === 'sniper';
   const isRifle = weaponId === 'ak' || isSniper;
@@ -2363,6 +2368,24 @@ function createFirstPersonWeaponRig(
   let sniperScopeCamera: FreeCamera | null = null;
   let sniperScopeRTT: RenderTargetTexture | null = null;
   let scopeRttAttached = false;
+  let currentScopeQuality: GraphicsQuality = initialGraphicsQuality;
+  const getScopeRtSize = (quality: GraphicsQuality): number => {
+    switch (quality) {
+      case 'performance':
+        return IS_MOBILE ? 192 : 224;
+      case 'low':
+        return IS_MOBILE ? 224 : 256;
+      case 'medium':
+        return IS_MOBILE ? 256 : 320;
+      case 'high':
+        return IS_MOBILE ? 304 : 384;
+      case 'ultra':
+      case 'dlss5':
+      default:
+        return IS_MOBILE ? 336 : 448;
+    }
+  };
+  let currentScopeRtSize = getScopeRtSize(currentScopeQuality);
   const scopeChain: BabylonNode[] = [];
   const _scopeWorldPos = new Vector3();
   const _scopeCamPos = new Vector3();
@@ -2373,6 +2396,9 @@ function createFirstPersonWeaponRig(
   const _scopeCamRight = new Vector3();
   const _scopeCamUp = new Vector3();
   const _scopeRotMat = new Matrix();
+  const _scopeVpMat = new Matrix();
+  const _scopeFallbackPlanes: Plane[] = Array.from({ length: 6 }, () => new Plane(0, 0, 0, 0));
+  const _scopeCustomRenderList: AbstractMesh[] = [];
   const fpMeshSet = new Set<AbstractMesh>();
 
   if (isSniper && weaponRigNodes.scopeNode) {
@@ -2395,6 +2421,7 @@ function createFirstPersonWeaponRig(
       uniform float uEyeShiftX;
       uniform float uEyeShiftY;
       uniform float uDotGlow;
+      uniform float uDotPixelR;
       uniform float uGlassLight;
       uniform float uIrMode;
 
@@ -2445,16 +2472,22 @@ function createFirstPersonWeaponRig(
         vec3 col = mix(glassRefl, scopeCol, viewMix);
         col += vec3(0.032, 0.065, 0.085) * reflDiag * smoothstep(0.60, 0.98, r) * uGlassLight * 0.55 * (1.0 - viewMix * 0.78);
 
-        // Crisp illuminated small red dot ONLY in the exact center (no crosshairs; never disappears while breathing)
-        float dotVis = smoothstep(0.10, 0.45, uAimBlend) * uDotGlow;
-        float dotHalo = exp(-r * 58.0) * 0.40 * dotVis;
-        float dotCore = (1.0 - smoothstep(0.0085, 0.0165, r)) * dotVis;
-        float dotHot = (1.0 - smoothstep(0.002, 0.0085, r)) * dotVis;
+        // Crisp illuminated red dot with guaranteed screen-pixel footprint so it never drops between pixels or washes out
+        float dotVis = max(smoothstep(0.01, 0.10, uAimBlend), smoothstep(0.01, 0.05, viewMix)) * uDotGlow;
+        float pxR = max(0.012, uDotPixelR);
+        float rCore = max(0.018, pxR * 1.65);
+        float rEdge = rCore + max(0.010, pxR * 1.15);
+        float rHot = max(0.008, pxR * 0.75);
+        float haloSigma = max(0.036, pxR * 3.5);
+        float dotHalo = exp(-r / haloSigma) * 0.52 * dotVis;
+        float dotCore = (1.0 - smoothstep(rCore, rEdge, r)) * dotVis;
+        float dotHot = (1.0 - smoothstep(0.0, rHot, r)) * dotVis;
 
-        vec3 redLed = uIrMode > 0.5 ? vec3(1.0, 0.25, 0.22) : vec3(1.0, 0.05, 0.04);
+        vec3 redLed = uIrMode > 0.5 ? vec3(1.0, 0.28, 0.22) : vec3(1.0, 0.03, 0.02);
+        col = mix(col, col * 0.58, clamp(dotHalo * 0.65 + dotCore * 0.45, 0.0, 0.65));
         col += redLed * dotHalo;
-        col = mix(col, redLed, clamp(dotCore * 0.96, 0.0, 1.0));
-        col += vec3(1.0, 0.58, 0.52) * (dotHot * 0.54);
+        col = mix(col, redLed, clamp(dotCore, 0.0, 1.0));
+        col += vec3(0.45, 0.04, 0.03) * (dotHot * 0.45);
 
         gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
       }
@@ -2462,14 +2495,13 @@ function createFirstPersonWeaponRig(
 
     sniperScopeCamera = new FreeCamera('fpSniperScopeCam', new Vector3(0, 0, 0), scene);
     sniperScopeCamera.fov = 0.255;
-    sniperScopeCamera.minZ = 0.08;
-    sniperScopeCamera.maxZ = 340;
+    sniperScopeCamera.minZ = 0.25;
+    sniperScopeCamera.maxZ = 210;
     sniperScopeCamera.rotationQuaternion = new Quaternion();
 
-    const scopeRtSize = IS_MOBILE ? 448 : 640;
     sniperScopeRTT = new RenderTargetTexture(
       'fpSniperScopeRTT',
-      { width: scopeRtSize, height: scopeRtSize },
+      { width: currentScopeRtSize, height: currentScopeRtSize },
       scene,
       {
         generateMipMaps: false,
@@ -2479,11 +2511,74 @@ function createFirstPersonWeaponRig(
         generateDepthBuffer: true,
       }
     );
-    sniperScopeRTT.renderListPredicate = (mesh) => !fpMeshSet.has(mesh);
     sniperScopeRTT.activeCamera = sniperScopeCamera;
     sniperScopeRTT.useCameraPostProcesses = false;
     sniperScopeRTT.ignoreCameraViewport = true;
+    sniperScopeRTT.renderParticles = false;
+    sniperScopeRTT.renderSprites = false;
     sniperScopeRTT.samples = 1;
+    // Clear renderList & renderListPredicate so ObjectRenderer does not trigger 2x scene-wide _markSubMeshesAsLightDirty() per frame
+    sniperScopeRTT.renderListPredicate = undefined as unknown as (mesh: AbstractMesh) => boolean;
+    sniperScopeRTT.renderList = null;
+    sniperScopeRTT.getCustomRenderList = () => {
+      _scopeCustomRenderList.length = 0;
+      if (!sniperScopeCamera) return _scopeCustomRenderList;
+      let frustumPlanes = scene.frustumPlanes;
+      if (!frustumPlanes || frustumPlanes.length < 6) {
+        sniperScopeCamera
+          .getViewMatrix()
+          .multiplyToRef(sniperScopeCamera.getProjectionMatrix(), _scopeVpMat);
+        Frustum.GetPlanesToRef(_scopeVpMat, _scopeFallbackPlanes);
+        frustumPlanes = _scopeFallbackPlanes;
+      }
+      const skipGrass = currentScopeQuality !== 'ultra' && currentScopeQuality !== 'dlss5';
+      const camX = _scopeCamPos.x;
+      const camY = _scopeCamPos.y;
+      const camZ = _scopeCamPos.z;
+      const allMeshes = scene.meshes;
+      for (let i = 0; i < allMeshes.length; i++) {
+        const m = allMeshes[i];
+        if (!m.isEnabled() || !m.isVisible || m.isBlocked || !m.subMeshes || m.subMeshes.length === 0) {
+          continue;
+        }
+        if (fpMeshSet.has(m)) continue;
+        if (m.name.startsWith('fpTab') || m.name.startsWith('fp_')) continue;
+        if (skipGrass && m.name === 'dryGrassTuftsMerged') continue;
+
+        if (m.skeleton !== null) {
+          const npcPose = scopeNpcMeshLookup?.get(m);
+          if (npcPose) {
+            const cx = npcPose.x;
+            const cy = npcPose.y + 0.85;
+            const cz = npcPose.z;
+            let inside = true;
+            for (let p = 0; p < 6; p++) {
+              const pl = frustumPlanes[p];
+              if (pl.normal.x * cx + pl.normal.y * cy + pl.normal.z * cz + pl.d < -2.6) {
+                inside = false;
+                break;
+              }
+            }
+            if (!inside) continue;
+          }
+        } else {
+          if (!m.isInFrustum(frustumPlanes)) continue;
+          const bs = m.getBoundingInfo().boundingSphere;
+          if (
+            bs.radiusWorld < 0.08 &&
+            !m.name.startsWith('tacLaser') &&
+            !m.name.startsWith('tracer')
+          ) {
+            const dx = bs.centerWorld.x - camX;
+            const dy = bs.centerWorld.y - camY;
+            const dz = bs.centerWorld.z - camZ;
+            if (dx * dx + dy * dy + dz * dz > 484) continue;
+          }
+        }
+        _scopeCustomRenderList.push(m);
+      }
+      return _scopeCustomRenderList;
+    };
 
     sniperScopeShaderMat = new ShaderMaterial(
       'fpSniperScopeShaderMat',
@@ -2497,6 +2592,7 @@ function createFirstPersonWeaponRig(
           'uEyeShiftX',
           'uEyeShiftY',
           'uDotGlow',
+          'uDotPixelR',
           'uGlassLight',
           'uIrMode',
         ],
@@ -2510,6 +2606,7 @@ function createFirstPersonWeaponRig(
     sniperScopeShaderMat.setFloat('uEyeShiftX', 0);
     sniperScopeShaderMat.setFloat('uEyeShiftY', 0);
     sniperScopeShaderMat.setFloat('uDotGlow', 1);
+    sniperScopeShaderMat.setFloat('uDotPixelR', 0.028);
     sniperScopeShaderMat.setFloat('uGlassLight', 1);
     sniperScopeShaderMat.setFloat('uIrMode', 0);
 
@@ -4404,10 +4501,30 @@ function createFirstPersonWeaponRig(
         syncScopeRttAttached(false);
       }
     },
+    setGraphicsQuality(quality: GraphicsQuality) {
+      currentScopeQuality = quality;
+      const nextSize = getScopeRtSize(quality);
+      if (sniperScopeRTT && nextSize !== currentScopeRtSize) {
+        currentScopeRtSize = nextSize;
+        sniperScopeRTT.resize({ width: nextSize, height: nextSize });
+      }
+    },
     updateSniperScopeOptic(camera: Camera, aimBlend: number, irMode: boolean, lightFactor: number) {
       if (!isSniper || !weaponRigNodes.scopeNode || !sniperScopeGlass || !sniperScopeShaderMat || !sniperScopeCamera) {
         return;
       }
+      const clampedBlend = Math.max(0, Math.min(1, aimBlend));
+      sniperScopeShaderMat.setFloat('uAimBlend', clampedBlend);
+      sniperScopeShaderMat.setFloat('uDotGlow', 1);
+      sniperScopeShaderMat.setFloat('uGlassLight', Math.max(0.18, Math.min(1.2, lightFactor)));
+      sniperScopeShaderMat.setFloat('uIrMode', irMode ? 1 : 0);
+
+      const shouldRenderScope = !fpRigHidden && clampedBlend > 0.03;
+      syncScopeRttAttached(shouldRenderScope);
+      if (!shouldRenderScope) {
+        return;
+      }
+
       for (let i = 0; i < scopeChain.length; i++) {
         scopeChain[i].computeWorldMatrix(true);
       }
@@ -4452,15 +4569,19 @@ function createFirstPersonWeaponRig(
       const shiftX = Math.max(-0.22, Math.min(0.22, latX * 2.0 + angX * 2.5));
       const shiftY = Math.max(-0.22, Math.min(0.22, latY * 2.0 + angY * 2.5));
 
-      const clampedBlend = Math.max(0, Math.min(1, aimBlend));
-      sniperScopeShaderMat.setFloat('uAimBlend', clampedBlend);
+      const renderH = Math.max(240, scene.getEngine().getRenderHeight());
+      const scopeRadiusW = Math.max(
+        0.008,
+        sniperScopeGlass.getBoundingInfo().boundingSphere.radiusWorld || 0.012
+      );
+      const halfFov = Math.max(0.15, (camera.fov || 1.2) * 0.5);
+      const viewHalfH = Math.max(0.02, eyeDist * Math.tan(halfFov));
+      const discPxRadius = (scopeRadiusW / viewHalfH) * (renderH * 0.5);
+      const dotPixelR = Math.max(0.012, Math.min(0.095, 1.0 / Math.max(8, discPxRadius)));
+
       sniperScopeShaderMat.setFloat('uEyeShiftX', shiftX);
       sniperScopeShaderMat.setFloat('uEyeShiftY', shiftY);
-      sniperScopeShaderMat.setFloat('uDotGlow', 1);
-      sniperScopeShaderMat.setFloat('uGlassLight', Math.max(0.18, Math.min(1.2, lightFactor)));
-      sniperScopeShaderMat.setFloat('uIrMode', irMode ? 1 : 0);
-
-      syncScopeRttAttached(!fpRigHidden && clampedBlend > 0.03);
+      sniperScopeShaderMat.setFloat('uDotPixelR', dotPixelR);
     },
     getScopeWorld(outPos: Vector3, outFwd: Vector3): boolean {
       if (!isSniper || !weaponRigNodes.scopeNode || !sniperScopeGlass) return false;
@@ -9061,6 +9182,8 @@ export function createSoldierSystem(
   let cameraAdjustSecondNudgeFired = false;
   const CAMERA_ADJUST_DURATION = 1.08;
   let performanceMode = false;
+  let currentGraphicsQuality: GraphicsQuality = 'medium';
+  const npcMeshLookup = new WeakMap<AbstractMesh, NpcSoldier>();
 
   const muzzleLight = new PointLight('muzzleFlashLight', new Vector3(0, -100, 0), scene);
   muzzleLight.diffuse = new Color3(1.0, 0.72, 0.34);
@@ -11939,7 +12062,14 @@ export function createSoldierSystem(
     const akArms = weaponContainers.get('ak');
     if (wc && (selectedWeapon !== 'sniper' || akArms)) {
       weaponMount = new TransformNode('fpWeaponMount', scene);
-      playerWeapon = createFirstPersonWeaponRig(selectedWeapon, wc, scene, akArms);
+      playerWeapon = createFirstPersonWeaponRig(
+        selectedWeapon,
+        wc,
+        scene,
+        akArms,
+        currentGraphicsQuality,
+        npcMeshLookup
+      );
       playerWeapon.setDeviceMode(tacticalDevice, false);
       playerWeapon.setHidden(weaponHideBlend > 0.96);
       playerWeapon.root.parent = weaponMount;
@@ -12150,6 +12280,12 @@ export function createSoldierSystem(
       };
       if (world.getTunnelDarkness(sx, sz, sy) > 0.35) {
         syncNpcTunnelDarkness(npc, true);
+      }
+      for (let mIdx = 0; mIdx < inst.meshes.length; mIdx++) {
+        npcMeshLookup.set(inst.meshes[mIdx], npc);
+      }
+      if (inst.balaclavaMesh) {
+        npcMeshLookup.set(inst.balaclavaMesh, npc);
       }
       npcSoldiers.push(npc);
     });
@@ -13936,6 +14072,8 @@ export function createSoldierSystem(
       nightModeActive = enabled;
     },
     setGraphicsQuality(quality: GraphicsQuality) {
+      currentGraphicsQuality = quality;
+      playerWeapon?.setGraphicsQuality?.(quality);
       const nextPerf = quality === 'performance';
       if (nextPerf === performanceMode) return;
       performanceMode = nextPerf;
