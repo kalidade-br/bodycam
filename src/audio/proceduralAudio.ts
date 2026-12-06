@@ -1800,6 +1800,86 @@ export class ProceduralAudio {
     src.start(now, startOffset, playDur);
   }
 
+  public playNpcReload(
+    weapon: 'ak' | 'glock',
+    worldPos: AudioVec3,
+    distanceM: number,
+    occluded: boolean
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') {
+      return;
+    }
+    const dist = Math.max(0, distanceM);
+    if (dist > 22) return;
+
+    const now = this.ctx.currentTime;
+    const rawAtten = 1.0 / (1.0 + Math.pow(dist / 3.8, 1.42));
+    const edgeFade = dist <= 15 ? 1.0 : Math.max(0, 1.0 - (dist - 15) / 7.0);
+    const tailSmooth = edgeFade * edgeFade * (3.0 - 2.0 * edgeFade);
+    const occlMul = occluded ? 0.45 : 1.0;
+    const gainLevel = Math.min(0.46, 0.42 * rawAtten * tailSmooth * occlMul);
+    if (gainLevel < 0.005) return;
+
+    const airCutoff = Math.max(850, 7600 * Math.exp(-dist * 0.11));
+    const finalCutoff = Math.max(480, airCutoff * (occluded ? 0.44 : 1.0));
+    const drySend = Math.max(0.42, 0.92 - dist * 0.018) * (occluded ? 0.72 : 1.0);
+    const wetSend = Math.min(0.56, 0.18 + dist * 0.016 + (occluded ? 0.12 : 0));
+
+    const slot = weapon === 'ak' ? this.samples.akReload : this.samples.glockReload;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady(weapon === 'ak' ? 'akReload' : 'glockReload');
+      // Subtle procedural metallic mag-out + rack clicks at reload start & finish
+      if (this.noiseBuffer) {
+        [0.25, weapon === 'ak' ? 1.45 : 1.0, weapon === 'ak' ? 2.35 : 1.65].forEach((offsetSec, idx) => {
+          if (!this.ctx || !this.noiseBuffer) return;
+          const t = now + offsetSec;
+          const osc = this.ctx.createOscillator();
+          const g = this.ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(idx === 2 ? 1280 : 620, t);
+          osc.frequency.exponentialRampToValueAtTime(240, t + 0.045);
+          g.gain.setValueAtTime(0.001, t);
+          g.gain.linearRampToValueAtTime(gainLevel * 0.48, t + 0.004);
+          g.gain.exponentialRampToValueAtTime(0.0005, t + 0.055);
+          osc.connect(g);
+          this.routeToAcousticBus(g, drySend, wetSend, worldPos);
+          osc.start(t);
+          osc.stop(t + 0.06);
+        });
+      }
+      return;
+    }
+
+    const startOffset = Math.max(0, Math.min(slot.trimStart, slot.buffer.duration - 0.5));
+    const availableDur = Math.max(0.25, slot.buffer.duration - startOffset);
+    const rate = weapon === 'ak' ? 1.28 : 1.02;
+    const targetPlaySec = weapon === 'ak' ? 2.85 : 2.05;
+    const bufferSliceSec = Math.min(availableDur, targetPlaySec * rate);
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = rate;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(finalCutoff, now);
+    lp.Q.setValueAtTime(0.65, now);
+
+    const gain = this.ctx.createGain();
+    const outDur = bufferSliceSec / rate;
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(gainLevel, now + 0.015);
+    if (outDur > 0.25) {
+      gain.gain.setValueAtTime(gainLevel, now + outDur - 0.14);
+      gain.gain.linearRampToValueAtTime(0.0005, now + outDur);
+    }
+
+    src.connect(lp);
+    lp.connect(gain);
+    this.routeToAcousticBus(gain, drySend, wetSend, worldPos);
+    src.start(now, startOffset, bufferSliceSec);
+  }
+
   public playReloadStage(
     stage:
       | 'magCatch'

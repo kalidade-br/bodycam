@@ -771,17 +771,37 @@ export function createPlayerController(
       playerBleedDuration = Math.max(playerBleedDuration, 3.0 + woundSeverity * 5.8);
       playerBleedTimer = playerBleedDuration;
 
-      // Directional flinch punch toward threat + crooked bodycam jolt
+      // True horizontal bullet travel vector (shooter -> player)
+      const shotDist = Math.max(0.25, Math.hypot(pos.x - fromX, pos.z - fromZ));
+      const bDirX = (pos.x - fromX) / shotDist;
+      const bDirZ = (pos.z - fromZ) / shotDist;
+      const pFwdX = Math.sin(smoothYaw);
+      const pFwdZ = Math.cos(smoothYaw);
+      const pRightX = Math.cos(smoothYaw);
+      const pRightZ = -Math.sin(smoothYaw);
+      const bLocalFwd = bDirX * pFwdX + bDirZ * pFwdZ;
+      const bLocalRight = bDirX * pRightX + bDirZ * pRightZ;
+
       const dx = fromX - pos.x;
       const dz = fromZ - pos.z;
       const threatYaw = Math.atan2(dx, dz);
       const rel = threatYaw - smoothYaw;
       const flinchMul = 0.75 + zoneSev * 0.45;
-      recoilVelPitch -= 0.72 * flinchMul;
-      recoilVelYaw += Math.sin(rel) * 0.48 * flinchMul;
-      const hitSkewSign = Math.sin(rel) >= 0 ? 1 : -1;
+      recoilVelPitch += (bLocalFwd < 0 ? -0.78 : 0.68) * flinchMul;
+      recoilVelYaw += -bLocalRight * 0.48 * flinchMul;
+      const hitSkewSign =
+        Math.abs(bLocalRight) > 0.12
+          ? bLocalRight > 0
+            ? -1
+            : 1
+          : Math.sin(rel) >= 0
+            ? -1
+            : 1;
       camSkewRoll = Math.max(-0.21, Math.min(0.21, camSkewRoll + hitSkewSign * 0.085 * flinchMul));
-      camSkewPitch = Math.max(-0.095, Math.min(0.095, camSkewPitch - 0.042 * flinchMul));
+      camSkewPitch = Math.max(
+        -0.095,
+        Math.min(0.095, camSkewPitch + (bLocalFwd < 0 ? -0.046 : 0.042) * flinchMul)
+      );
       adjustPending = true;
       adjustDelayTimer = 0.32;
       adjustPulseStage = 0;
@@ -791,6 +811,12 @@ export function createPlayerController(
         audio.playBreath(true, Math.max(0.82, exertion), true);
         breathInhale = false;
         breathTimer = 0.28;
+
+        const nonLethalStagger =
+          (weaponId === 'sniper' ? 1.05 : weaponId === 'ak' ? 0.72 : 0.48) *
+          (0.75 + zoneSev * 0.35);
+        vel.x += bDirX * nonLethalStagger;
+        vel.z += bDirZ * nonLethalStagger;
       }
 
       if (playerHp <= 0) {
@@ -799,19 +825,33 @@ export function createPlayerController(
         deathImpactPlayed = false;
         deathHeartbeatStage = 0;
         deathStartCamY = camMountY;
-        deathFallSide = Math.abs(Math.sin(rel)) > 0.18 ? (Math.sin(rel) >= 0 ? -1 : 1) : Math.random() > 0.5 ? 1 : -1;
-        deathFallStyle = Math.floor(Math.random() * 3);
-        deathTargetRoll = deathFallSide * (1.20 + Math.random() * 0.22);
-        deathTargetPitch =
-          deathFallStyle === 2 ? 0.32 + Math.random() * 0.14 : -0.36 - Math.random() * 0.22;
-        deathTargetYawOffset = deathFallSide * (0.30 + Math.random() * 0.38);
 
-        const shotDist = Math.max(0.25, Math.hypot(pos.x - fromX, pos.z - fromZ));
+        deathFallSide =
+          Math.abs(bLocalRight) > 0.14
+            ? bLocalRight > 0
+              ? -1
+              : 1
+            : Math.random() > 0.5
+              ? 1
+              : -1;
+        deathFallStyle = bLocalFwd > 0.28 ? 2 : Math.floor(Math.random() * 2);
+        deathTargetRoll = deathFallSide * (1.20 + Math.random() * 0.22);
+        if (bLocalFwd < -0.15) {
+          // Shot from front -> falls backward in bullet travel direction (looking up)
+          deathTargetPitch = -0.40 - Math.random() * 0.22;
+        } else if (bLocalFwd > 0.15) {
+          // Shot from behind -> falls forward in bullet travel direction (toward mud)
+          deathTargetPitch = 0.36 + Math.random() * 0.18;
+        } else {
+          deathTargetPitch = -0.18 - Math.random() * 0.14;
+        }
+        deathTargetYawOffset = deathFallSide * (0.28 + Math.random() * 0.36);
+
         const kbSpeed =
-          (weaponId === 'sniper' ? 3.1 : weaponId === 'ak' ? 2.3 : 1.6) *
+          (weaponId === 'sniper' ? 3.2 : weaponId === 'ak' ? 2.4 : 1.7) *
           (hitZone === 'head' ? 1.15 : 1.0);
-        vel.x += ((pos.x - fromX) / shotDist) * kbSpeed;
-        vel.z += ((pos.z - fromZ) / shotDist) * kbSpeed;
+        vel.x += bDirX * kbSpeed;
+        vel.z += bDirZ * kbSpeed;
 
         activeMouseButtons.clear();
         virtualFireHeld = false;
@@ -1274,7 +1314,8 @@ export function createPlayerController(
       const forcedCrouch = ceilingY - pos.y < STAND_HEIGHT + 0.04;
       const isCrouching = crouchToggled || forcedCrouch || isDead;
       effectiveCrouching = isCrouching;
-      const aimingNow = !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
+      const aimingNow =
+        !isDead && pointerLocked && isAimInputHeld() && !combatStats.isReloading;
 
       const kbFwdCode = controlSettings.keyBindings.moveForward;
       const kbBackCode = controlSettings.keyBindings.moveBackward;
@@ -1566,14 +1607,14 @@ export function createPlayerController(
         }
       }
 
-      const targetMountY = isDead
-        ? deadMountTarget
-        : slideTimer > 0
+      const baseMountTargetY =
+        slideTimer > 0
           ? SLIDE_CAM_OFFSET
           : isCrouching
             ? CROUCH_CAM_OFFSET
             : STAND_CAM_OFFSET;
-      const mountK = isDead ? 96 : 118;
+      const targetMountY = isDead ? deadMountTarget : baseMountTargetY;
+      const mountK = isDead ? 102 : 118;
       const mountDamp = isDead ? 14.5 : 17.6;
       const mountDenom = 1 + subDt * mountDamp + subDt * subDt * mountK;
 
