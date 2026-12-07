@@ -348,6 +348,11 @@ interface FirstPersonWeaponRig {
     shotgunExtra?: {
       shellWeight: number;
       portReach: number;
+      chestReach: number;
+      shellFlip01: number;
+      missX: number;
+      missY: number;
+      missZ: number;
       showHandShell: boolean;
       pumpPull: number;
     }
@@ -1848,7 +1853,7 @@ function createNormalizedWeapon(
           node.isVisible = false;
         } else {
           node.isVisible = true;
-          node.receiveShadows = true;
+          if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
           if (alwaysActive) node.alwaysSelectAsActiveMesh = true;
           if (castShadow) world.addShadowCaster(node);
           visibleGunMeshes.push(node);
@@ -2331,7 +2336,7 @@ function createFirstPersonWeaponRig(
           if (isSniper && /mag_ak74/i.test(node.name)) weaponRigNodes.akRefMagMesh = node;
         } else {
           node.isVisible = true;
-          node.receiveShadows = true;
+          if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
           node.alwaysSelectAsActiveMesh = true;
           fpMeshes.push(node);
           if (weaponId === 'ak' && /mag_ak74/i.test(node.name)) weaponRigNodes.magMesh = node;
@@ -2410,7 +2415,7 @@ function createFirstPersonWeaponRig(
       clonedChamberBullet.rotation.set(0, 0, 0);
       clonedChamberBullet.scaling.setAll(0.86);
       clonedChamberBullet.isPickable = false;
-      clonedChamberBullet.receiveShadows = true;
+      if (!(clonedChamberBullet instanceof InstancedMesh)) clonedChamberBullet.receiveShadows = true;
       clonedChamberBullet.alwaysSelectAsActiveMesh = true;
       clonedChamberBullet.isVisible = false;
       glockChamberBulletMesh = clonedChamberBullet;
@@ -2424,7 +2429,7 @@ function createFirstPersonWeaponRig(
         if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
           node.isPickable = false;
           node.isVisible = true;
-          node.receiveShadows = true;
+          if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
           node.alwaysSelectAsActiveMesh = true;
           fpMeshes.push(node);
           if (/mag_sniper/i.test(node.name)) weaponRigNodes.magMesh = node;
@@ -2486,7 +2491,7 @@ function createFirstPersonWeaponRig(
         if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
           node.isPickable = false;
           node.isVisible = true;
-          node.receiveShadows = true;
+          if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
           node.alwaysSelectAsActiveMesh = true;
           fpMeshes.push(node);
         }
@@ -2504,8 +2509,8 @@ function createFirstPersonWeaponRig(
     if (leftArmRig.wrist) {
       shotgunHandShellNode = new TransformNode('fpShotgunHandShellNode', scene);
       shotgunHandShellNode.parent = leftArmRig.wrist;
-      shotgunHandShellNode.position.set(-1.35, -1.65, -7.8);
-      shotgunHandShellNode.rotation.set(Math.PI * 0.48, 0.18, -0.25);
+      shotgunHandShellNode.position.set(-0.25, 4.35, -13.5);
+      shotgunHandShellNode.rotation.set(-Math.PI * 0.56, 0.0, 0.03);
 
       shotgunHandShellMat = new PBRMaterial('fpShotgunHandShellMat', scene);
       shotgunHandShellMat.albedoColor = new Color3(1, 1, 1);
@@ -2544,6 +2549,8 @@ function createFirstPersonWeaponRig(
       if (shotgunHandShellMesh) {
         shotgunHandShellMesh.name = 'fpShotgunHandShellMesh';
         shotgunHandShellMesh.parent = shotgunHandShellNode;
+        shotgunHandShellMesh.rotationQuaternion = null;
+        shotgunHandShellMesh.rotation.set(0, 0, 0);
         shotgunHandShellMesh.material = shotgunHandShellMat;
         shotgunHandShellMesh.isPickable = false;
         shotgunHandShellMesh.receiveShadows = true;
@@ -3410,26 +3417,45 @@ function createFirstPersonWeaponRig(
   if (rightArmRig.thumb2) rBoltThumbJoints.push({ node: rightArmRig.thumb2, weight: 0.9 });
   if (rightArmRig.thumb3) rBoltThumbJoints.push({ node: rightArmRig.thumb3, weight: 0.7 });
 
-  const lCamFingerJoints: Array<{ node: TransformNode; weight: number; sgMul: number }> = [];
-  const pushCamFinger = (n: TransformNode | null, w: number, sgMul = 1.0) => {
-    if (n) lCamFingerJoints.push({ node: n, weight: w, sgMul });
+  const lCamFingerJoints: Array<{
+    node: TransformNode;
+    weight: number;
+    sgForendAngle: number;
+    sgReloadAngle: number;
+    restQ: Quaternion | null;
+  }> = [];
+  const pushCamFinger = (
+    n: TransformNode | null,
+    w: number,
+    sgForendAngle: number,
+    sgReloadAngle: number
+  ) => {
+    if (n) {
+      lCamFingerJoints.push({
+        node: n,
+        weight: w,
+        sgForendAngle,
+        sgReloadAngle,
+        restQ: null,
+      });
+    }
   };
-  pushCamFinger(leftArmRig.point1, 0.55, 1.0);
-  pushCamFinger(leftArmRig.point2, 0.95, 1.0);
-  pushCamFinger(leftArmRig.point3, 0.85, 1.0);
-  pushCamFinger(leftArmRig.mid1, 0.6, 1.24);
-  pushCamFinger(leftArmRig.mid2, 1.0, 1.24);
-  pushCamFinger(leftArmRig.mid3, 0.9, 1.24);
-  pushCamFinger(leftArmRig.ring1, 0.65, 1.36);
-  pushCamFinger(leftArmRig.ring2, 1.0, 1.36);
-  pushCamFinger(leftArmRig.ring3, 0.85, 1.36);
-  pushCamFinger(leftArmRig.pink1, 0.65, 1.36);
-  pushCamFinger(leftArmRig.pink2, 0.95, 1.36);
-  pushCamFinger(leftArmRig.pink3, 0.8, 1.36);
-  const lCamThumbJoints: Array<{ node: TransformNode; weight: number }> = [];
-  if (leftArmRig.thumb1) lCamThumbJoints.push({ node: leftArmRig.thumb1, weight: 0.75 });
-  if (leftArmRig.thumb2) lCamThumbJoints.push({ node: leftArmRig.thumb2, weight: 0.9 });
-  if (leftArmRig.thumb3) lCamThumbJoints.push({ node: leftArmRig.thumb3, weight: 0.7 });
+  pushCamFinger(leftArmRig.point1, 0.55, -0.26, -0.22);
+  pushCamFinger(leftArmRig.point2, 0.95, -0.26, -0.22);
+  pushCamFinger(leftArmRig.point3, 0.85, -0.26, -0.22);
+  pushCamFinger(leftArmRig.mid1, 0.6, -0.12, -0.10);
+  pushCamFinger(leftArmRig.mid2, 1.0, -0.12, -0.10);
+  pushCamFinger(leftArmRig.mid3, 0.9, -0.12, -0.10);
+  pushCamFinger(leftArmRig.ring1, 0.65, -0.22, -0.22);
+  pushCamFinger(leftArmRig.ring2, 1.0, -0.22, -0.22);
+  pushCamFinger(leftArmRig.ring3, 0.85, -0.22, -0.22);
+  pushCamFinger(leftArmRig.pink1, 0.65, -0.22, -0.22);
+  pushCamFinger(leftArmRig.pink2, 0.95, -0.22, -0.22);
+  pushCamFinger(leftArmRig.pink3, 0.8, -0.22, -0.22);
+  const lCamThumbJoints: Array<{ node: TransformNode; weight: number; restQ: Quaternion | null }> = [];
+  if (leftArmRig.thumb1) lCamThumbJoints.push({ node: leftArmRig.thumb1, weight: 0.75, restQ: null });
+  if (leftArmRig.thumb2) lCamThumbJoints.push({ node: leftArmRig.thumb2, weight: 0.9, restQ: null });
+  if (leftArmRig.thumb3) lCamThumbJoints.push({ node: leftArmRig.thumb3, weight: 0.7, restQ: null });
 
   const rArmFrame16Transforms: Array<{
     node: TransformNode;
@@ -3464,6 +3490,14 @@ function createFirstPersonWeaponRig(
     animGroup.goToFrame(setupFrame);
     if (canUntwistAkElbow) untwistLeftElbow();
     root.computeWorldMatrix(true);
+    for (let i = 0; i < lCamFingerJoints.length; i++) {
+      const q = lCamFingerJoints[i].node.rotationQuaternion;
+      if (q) lCamFingerJoints[i].restQ = q.clone();
+    }
+    for (let i = 0; i < lCamThumbJoints.length; i++) {
+      const q = lCamThumbJoints[i].node.rotationQuaternion;
+      if (q) lCamThumbJoints[i].restQ = q.clone();
+    }
 
     if (canPinLeftArm && lArmNode && lElbowNode && lWristNode) {
       lArmNode.computeWorldMatrix(true);
@@ -3634,6 +3668,11 @@ function createFirstPersonWeaponRig(
   let shotgunPumpPull01 = 0;
   let shotgunReloadShellWeight = 0;
   let shotgunReloadPortReach = 0;
+  let shotgunReloadChestReach = 0;
+  let shotgunReloadShellFlip01 = 0;
+  let shotgunReloadMissX = 0;
+  let shotgunReloadMissY = 0;
+  let shotgunReloadMissZ = 0;
 
   const _fpShWorld = new Vector3();
   const _fpPoleWorld = new Vector3();
@@ -3692,6 +3731,12 @@ function createFirstPersonWeaponRig(
   const _fpMagThumbUpW = new Vector3();
   const _fpMagTargetWristQ = new Quaternion();
   const _fpLocalMat = new Matrix();
+  const _fpChestWristCam = new Vector3();
+  const _fpChestWristWorld = new Vector3();
+  const _fpChestFwdCam = new Vector3();
+  const _fpChestThCam = new Vector3();
+  const _fpChestFwdW = new Vector3();
+  const _fpChestThW = new Vector3();
 
   const applyLeanShoulderOffset = (baseCam: Vector3, lean: number, aim: number, out: Vector3) => {
     if (Math.abs(lean) < 1e-4) {
@@ -3898,13 +3943,18 @@ function createFirstPersonWeaponRig(
       const sgWM = shotgunFrame.getWorldMatrix();
       const shellW = Math.max(0, Math.min(1, shotgunReloadShellWeight));
       const portR = Math.max(0, Math.min(1, shotgunReloadPortReach));
-      // Forend spans Z=37.7..58.8; tuck wrist slightly under-left so palm cups the bottom and fingers/thumb wrap flush without entering the sight line
-      const forendX = -4.85 - 0.15 * shotgunPumpPull01;
-      const forendY = 5.40;
-      const forendZ = 37.35 - 8.60 * shotgunPumpPull01;
-      const loadX = -5.6 + (-3.8 - -5.6) * portR;
-      const loadY = -7.2 + (-3.4 - -7.2) * portR;
-      const loadZ = 11.5 + (14.8 - 11.5) * portR;
+      const chestR = Math.max(0, Math.min(1, shotgunReloadChestReach)) * shellW;
+      // Forend spans Z=36..58, X=-2.3..+2.3, Y=6.49..11.32; cup palm underneath so thumb sits flush on left cheek and fingers stay well below the sight line
+      const forendX = -2.7 - 0.15 * shotgunPumpPull01;
+      const forendY = 2.7;
+      const forendZ = 39.2 - 8.6 * shotgunPumpPull01;
+      const enterT = Math.min(1, portR / 0.55);
+      const seatT = Math.max(0, Math.min(1, (portR - 0.50) / 0.50));
+      const sEnter = enterT * enterT * (3 - 2 * enterT);
+      const sSeat = seatT * seatT * (3 - 2 * seatT);
+      const loadX = 0.05 + 0.35 * sEnter + 0.15 * sSeat + shotgunReloadMissX;
+      const loadY = -5.75 + 4.95 * sEnter + 1.45 * sSeat + shotgunReloadMissY;
+      const loadZ = 5.40 + 5.80 * sEnter + 4.90 * sSeat + shotgunReloadMissZ;
       _fpCamAdjWristLocal.set(
         forendX + (loadX - forendX) * shellW,
         forendY + (loadY - forendY) * shellW,
@@ -3912,12 +3962,12 @@ function createFirstPersonWeaponRig(
       );
       Vector3.TransformCoordinatesToRef(_fpCamAdjWristLocal, sgWM, _fpTgtWristPos);
 
-      const fwdForendX = 0.58;
-      const fwdForendY = -0.06;
-      const fwdForendZ = 0.81;
-      const fwdLoadX = 0.50;
-      const fwdLoadY = 0.74;
-      const fwdLoadZ = 0.45;
+      const fwdForendX = 0.32;
+      const fwdForendY = -0.10;
+      const fwdForendZ = 0.94;
+      const fwdLoadX = -0.06 - 0.03 * sEnter;
+      const fwdLoadY = 0.46 - 0.34 * sEnter - 0.05 * sSeat;
+      const fwdLoadZ = 0.89 + 0.06 * sEnter + 0.03 * sSeat;
       _fpCamAdjHandFwdCam
         .set(
           fwdForendX + (fwdLoadX - fwdForendX) * shellW,
@@ -3926,12 +3976,12 @@ function createFirstPersonWeaponRig(
         )
         .normalize();
 
-      const thForendX = -0.14;
-      const thForendY = 0.78;
+      const thForendX = -0.46;
+      const thForendY = 0.64;
       const thForendZ = 0.61;
-      const thLoadX = -0.22;
-      const thLoadY = 0.54;
-      const thLoadZ = 0.81;
+      const thLoadX = -0.34 + 0.14 * sEnter;
+      const thLoadY = 0.80 + 0.08 * sEnter;
+      const thLoadZ = -0.49 + 0.24 * sEnter;
       _fpCamAdjThumbUpCam
         .set(
           thForendX + (thLoadX - thForendX) * shellW,
@@ -3944,13 +3994,31 @@ function createFirstPersonWeaponRig(
       if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
       Vector3.TransformNormalToRef(_fpCamAdjThumbUpCam, sgWM, _fpCamAdjThumbUpW);
       if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
-      const wrUpX = -0.20 + (-0.28 - -0.20) * shellW;
-      const wrUpY = 0.78 + (0.76 - 0.78) * shellW;
-      const wrUpZ = 0.59 + (0.58 - 0.59) * shellW;
+      const wrUpX = -0.42 + (thLoadX - -0.42) * shellW;
+      const wrUpY = 0.68 + (thLoadY - 0.68) * shellW;
+      const wrUpZ = 0.60 + (thLoadZ - 0.60) * shellW;
       _fpTgtWristUp.set(wrUpX, wrUpY, wrUpZ).normalize();
       Vector3.TransformNormalToRef(_fpTgtWristUp, sgWM, _fpTgtWristUp);
       if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
       else _fpTgtWristUp.copyFrom(_fpCamAdjThumbUpW);
+
+      if (chestR > 1e-4) {
+        _fpChestWristCam.set(-0.065, -0.305, 0.125);
+        Vector3.TransformCoordinatesToRef(_fpChestWristCam, camWM, _fpChestWristWorld);
+        Vector3.LerpToRef(_fpTgtWristPos, _fpChestWristWorld, chestR, _fpTgtWristPos);
+
+        _fpChestFwdCam.set(0.35, -0.78, 0.52).normalize();
+        _fpChestThCam.set(-0.70, 0.25, -0.66).normalize();
+        Vector3.TransformNormalToRef(_fpChestFwdCam, camWM, _fpChestFwdW);
+        Vector3.TransformNormalToRef(_fpChestThCam, camWM, _fpChestThW);
+
+        Vector3.LerpToRef(_fpCamAdjHandFwdW, _fpChestFwdW, chestR, _fpCamAdjHandFwdW);
+        if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
+        Vector3.LerpToRef(_fpCamAdjThumbUpW, _fpChestThW, chestR, _fpCamAdjThumbUpW);
+        if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
+        Vector3.LerpToRef(_fpTgtWristUp, _fpChestThW, chestR, _fpTgtWristUp);
+        if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
+      }
     } else if (isMagPalmLeft && sniperMagBottomAnchor) {
       root.computeWorldMatrix(true);
       sniperMagBottomAnchor.computeWorldMatrix(true);
@@ -4204,24 +4272,38 @@ function createFirstPersonWeaponRig(
       wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
       orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpCamAdjHandFwdW, _fpCamAdjThumbUpW, lThumbRefLocal);
       const shellW = Math.max(0, Math.min(1, shotgunReloadShellWeight));
-      const baseGripWrap = -0.28 - 0.04 * shotgunPumpPull01;
-      const reloadOpenWrap = 0.08;
+      const portR = Math.max(0, Math.min(1, shotgunReloadPortReach));
+      const seatT = Math.max(0, Math.min(1, (portR - 0.50) / 0.50));
+      const sSeat = seatT * seatT * (3 - 2 * seatT);
+      const chestR = Math.max(0, Math.min(1, shotgunReloadChestReach)) * shellW;
+      const spinArc = Math.sin(Math.max(0, Math.min(1, shotgunReloadShellFlip01)) * Math.PI);
+      const pumpCurl = -0.02 * shotgunPumpPull01;
+      const fingerRelax = -0.22 * chestR - 0.18 * spinArc - 0.14 * sSeat;
       for (let i = 0; i < lCamFingerJoints.length; i++) {
         const fj = lCamFingerJoints[i];
         if (!fj.node.rotationQuaternion) continue;
-        const gripAngle = baseGripWrap * fj.sgMul;
-        const finalAngle = gripAngle + (reloadOpenWrap - gripAngle) * shellW;
+        if (fj.restQ) fj.node.rotationQuaternion.copyFrom(fj.restQ);
+        const gripAngle = fj.sgForendAngle + pumpCurl;
+        const reloadFingerAngle = fj.sgReloadAngle + fingerRelax;
+        const finalAngle = gripAngle + (reloadFingerAngle - gripAngle) * shellW;
         Quaternion.RotationAxisToRef(Vector3.Up(), finalAngle * fj.weight, _fpCamAdjFingerCurlQ);
         fj.node.rotationQuaternion.multiplyInPlace(_fpCamAdjFingerCurlQ);
         fj.node.markAsDirty();
       }
-      const thumbYaw = 0.13 * (1 - shellW);
+      for (let i = 0; i < lCamThumbJoints.length; i++) {
+        const tj = lCamThumbJoints[i];
+        if (tj.node.rotationQuaternion && tj.restQ) {
+          tj.node.rotationQuaternion.copyFrom(tj.restQ);
+        }
+      }
+      const thumbYaw = 0.14 * (1 - shellW);
       if (leftArmRig.thumb1?.rotationQuaternion && Math.abs(thumbYaw) > 1e-4) {
         Quaternion.RotationAxisToRef(Vector3.Up(), thumbYaw, _fpCamAdjThumbCurlQ);
         leftArmRig.thumb1.rotationQuaternion.multiplyInPlace(_fpCamAdjThumbCurlQ);
         leftArmRig.thumb1.markAsDirty();
       }
-      const thumbWrap = -0.17 * (1 - shellW) + 0.16 * shellW;
+      const thumbOpen = -0.16 * chestR - 0.14 * spinArc - 0.06 * sSeat;
+      const thumbWrap = (-0.02 - 0.01 * shotgunPumpPull01) * (1 - shellW) + (0.14 + thumbOpen) * shellW;
       for (let i = 0; i < lCamThumbJoints.length; i++) {
         const tj = lCamThumbJoints[i];
         if (!tj.node.rotationQuaternion) continue;
@@ -4317,7 +4399,22 @@ function createFirstPersonWeaponRig(
       let poleCam = lPoleCam;
       let maxReach = isShotgun ? 0.975 : isRifle ? 0.955 : 0.985;
       let animElbBlend = isShotgun ? 0.14 : isRifle ? 0.24 : 0.18;
-      if (isRifle && !isShotgun && akReloadBlend > 0.001) {
+      if (isShotgun && shotgunReloadShellWeight > 0.001) {
+        const sw = Math.max(0, Math.min(1, shotgunReloadShellWeight));
+        _fpReloadSh.set(
+          lShoulderShotgunCam.x + (-0.175 - lShoulderShotgunCam.x) * sw,
+          lShoulderShotgunCam.y + (-0.245 - lShoulderShotgunCam.y) * sw,
+          lShoulderShotgunCam.z + (-0.09 - lShoulderShotgunCam.z) * sw
+        );
+        _fpReloadPole.set(
+          lPoleCam.x,
+          lPoleCam.y,
+          lPoleCam.z + (-0.12 - lPoleCam.z) * sw
+        );
+        shCam = _fpReloadSh;
+        poleCam = _fpReloadPole;
+        animElbBlend = 0.14 * (1 - sw);
+      } else if (isRifle && !isShotgun && akReloadBlend > 0.001) {
         Vector3.LerpToRef(lShoulderCam, lShoulderAkReloadCam, akReloadBlend, _fpReloadSh);
         Vector3.LerpToRef(lPoleCam, lPoleAkReloadCam, akReloadBlend, _fpReloadPole);
         shCam = _fpReloadSh;
@@ -4929,7 +5026,15 @@ function createFirstPersonWeaponRig(
       hasPendingHandMagDelta = false;
       shotgunReloadShellWeight = 0;
       shotgunReloadPortReach = 0;
-      if (shotgunHandShellMesh) shotgunHandShellMesh.isVisible = false;
+      shotgunReloadChestReach = 0;
+      shotgunReloadShellFlip01 = 0;
+      shotgunReloadMissX = 0;
+      shotgunReloadMissY = 0;
+      shotgunReloadMissZ = 0;
+      if (shotgunHandShellMesh) {
+        shotgunHandShellMesh.isVisible = false;
+        shotgunHandShellMesh.rotation.x = 0;
+      }
     }
     if (weaponRigNodes.magMesh) weaponRigNodes.magMesh.isVisible = true;
     for (let i = 0; i < weaponRigNodes.bulletMeshes.length; i++) {
@@ -4962,7 +5067,7 @@ function createFirstPersonWeaponRig(
       } else if (clip === 'reload') {
         animGroup.start(false, 1.0, range.from, range.to, false);
         animGroup.pause();
-        animGroup.goToFrame(range.from);
+        animGroup.goToFrame(isShotgun ? 398 : range.from);
       } else {
         animGroup.start(isLoop, speed, range.from, range.to, false);
         animGroup.goToFrame(range.from);
@@ -5058,6 +5163,11 @@ function createFirstPersonWeaponRig(
       shotgunExtra?: {
         shellWeight: number;
         portReach: number;
+        chestReach: number;
+        shellFlip01: number;
+        missX: number;
+        missY: number;
+        missZ: number;
         showHandShell: boolean;
         pumpPull: number;
       }
@@ -5081,9 +5191,15 @@ function createFirstPersonWeaponRig(
         sniperMagSlapOffset = 0;
         shotgunReloadShellWeight = 0;
         shotgunReloadPortReach = 0;
+        shotgunReloadChestReach = 0;
+        shotgunReloadShellFlip01 = 0;
+        shotgunReloadMissX = 0;
+        shotgunReloadMissY = 0;
+        shotgunReloadMissZ = 0;
         shotgunPumpPull01 = 0;
         if (shotgunHandShellMesh) {
           shotgunHandShellMesh.isVisible = false;
+          shotgunHandShellMesh.rotation.x = 0;
         }
         if (isSniper && weaponRigNodes.magNode) {
           weaponRigNodes.magNode.position.copyFrom(sniperMagRestPos);
@@ -5100,15 +5216,27 @@ function createFirstPersonWeaponRig(
       if (isShotgun) {
         shotgunReloadShellWeight = shotgunExtra?.shellWeight ?? 0;
         shotgunReloadPortReach = shotgunExtra?.portReach ?? 0;
+        shotgunReloadChestReach = shotgunExtra?.chestReach ?? 0;
+        shotgunReloadShellFlip01 = shotgunExtra?.shellFlip01 ?? 0;
+        shotgunReloadMissX = shotgunExtra?.missX ?? 0;
+        shotgunReloadMissY = shotgunExtra?.missY ?? 0;
+        shotgunReloadMissZ = shotgunExtra?.missZ ?? 0;
         shotgunPumpPull01 = shotgunExtra?.pumpPull ?? 0;
         if (shotgunHandShellMesh) {
           shotgunHandShellMesh.isVisible = Boolean(shotgunExtra?.showHandShell) && !fpRigHidden;
+          shotgunHandShellMesh.rotation.x = shotgunReloadShellFlip01 * Math.PI;
         }
       } else {
         shotgunReloadShellWeight = 0;
         shotgunReloadPortReach = 0;
+        shotgunReloadChestReach = 0;
+        shotgunReloadShellFlip01 = 0;
+        shotgunReloadMissX = 0;
+        shotgunReloadMissY = 0;
+        shotgunReloadMissZ = 0;
         if (shotgunHandShellMesh) {
           shotgunHandShellMesh.isVisible = false;
+          shotgunHandShellMesh.rotation.x = 0;
         }
       }
       const frame = isShotgun
@@ -5343,8 +5471,14 @@ function createFirstPersonWeaponRig(
       magInspectBreath = breathPhase;
       shotgunReloadShellWeight = 0;
       shotgunReloadPortReach = 0;
+      shotgunReloadChestReach = 0;
+      shotgunReloadShellFlip01 = 0;
+      shotgunReloadMissX = 0;
+      shotgunReloadMissY = 0;
+      shotgunReloadMissZ = 0;
       if (shotgunHandShellMesh) {
         shotgunHandShellMesh.isVisible = false;
+        shotgunHandShellMesh.rotation.x = 0;
       }
       if (glockChamberBulletMesh) {
         glockChamberBulletMesh.isVisible = false;
@@ -6203,7 +6337,7 @@ function createFirstPersonTabletRig(
       if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
         node.isPickable = false;
         node.isVisible = true;
-        node.receiveShadows = true;
+        if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
         node.alwaysSelectAsActiveMesh = true;
         registerClonedMat(node);
         allMeshes.push(node);
@@ -6317,7 +6451,7 @@ function createFirstPersonTabletRig(
         const isArm = isArmOverlayMesh(node);
         node.isPickable = false;
         node.isVisible = isArm;
-        node.receiveShadows = isArm;
+        if (!(node instanceof InstancedMesh)) node.receiveShadows = isArm;
         node.alwaysSelectAsActiveMesh = isArm;
         if (isArm) {
           if (node instanceof Mesh && node.skeleton) {
@@ -7400,7 +7534,7 @@ function createSoldierInstance(
   const collectMeshes = (node: TransformNode | AbstractMesh) => {
     if (node instanceof AbstractMesh) {
       node.isPickable = false;
-      node.receiveShadows = true;
+      if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
       allMeshes.push(node);
     }
     node.getChildren().forEach((c) => {
@@ -10542,6 +10676,16 @@ export function createSoldierSystem(
   let shotgunReloadNeedsPump = false;
   let shotgunReloadPumpBackPlayed = false;
   let shotgunReloadPumpFwdPlayed = false;
+  let latestPlayerSuppression = 0;
+  let shotgunShellPhaseEnd = 0;
+  let shotgunReloadSchedule: Array<{
+    startSec: number;
+    endSec: number;
+    hasFumble: boolean;
+    pickSoundPlayed: boolean;
+    fumbleSoundPlayed: boolean;
+    fumbleSideSign: number;
+  }> = [];
   let sniperBoltTimer = -1;
   let sniperBoltSliceUsesSample = false;
   let sniperBoltPullPlayed = false;
@@ -11680,24 +11824,28 @@ export function createSoldierSystem(
   );
   concreteRebarMaster.material = rawRebarMat;
   concreteRebarMaster.isPickable = false;
+  concreteRebarMaster.receiveShadows = true;
   concreteRebarMaster.isVisible = false;
 
   const dirtClodMaster = MeshBuilder.CreatePolyhedron('dirtClodMaster', { type: 1, size: 0.032 }, scene);
   dirtClodMaster.scaling.set(1.25, 0.78, 1.05);
   dirtClodMaster.material = rawDirtClodMat;
   dirtClodMaster.isPickable = false;
+  dirtClodMaster.receiveShadows = true;
   dirtClodMaster.isVisible = false;
 
   const concreteChunkMaster = MeshBuilder.CreatePolyhedron('concreteChunkMaster', { type: 2, size: 0.030 }, scene);
   concreteChunkMaster.scaling.set(1.3, 0.68, 0.95);
   concreteChunkMaster.material = rawConcreteChunkMat;
   concreteChunkMaster.isPickable = false;
+  concreteChunkMaster.receiveShadows = true;
   concreteChunkMaster.isVisible = false;
 
   const brickChipMaster = MeshBuilder.CreatePolyhedron('brickChipMaster', { type: 2, size: 0.028 }, scene);
   brickChipMaster.scaling.set(1.35, 0.62, 0.92);
   brickChipMaster.material = rawBrickChipMat;
   brickChipMaster.isPickable = false;
+  brickChipMaster.receiveShadows = true;
   brickChipMaster.isVisible = false;
 
   const woodSplinterMaster = MeshBuilder.CreateBox(
@@ -11707,6 +11855,7 @@ export function createSoldierSystem(
   );
   woodSplinterMaster.material = rawSplinterMat;
   woodSplinterMaster.isPickable = false;
+  woodSplinterMaster.receiveShadows = true;
   woodSplinterMaster.isVisible = false;
 
   const barkFlakeMaster = MeshBuilder.CreateBox(
@@ -11716,6 +11865,7 @@ export function createSoldierSystem(
   );
   barkFlakeMaster.material = rawBarkFlakeMat;
   barkFlakeMaster.isPickable = false;
+  barkFlakeMaster.receiveShadows = true;
   barkFlakeMaster.isVisible = false;
 
   interface WorldDamageEntry {
@@ -11830,7 +11980,6 @@ export function createSoldierSystem(
 
       const inst = master.createInstance(`wDeb_${vfxSeq++}`);
       inst.isPickable = false;
-      inst.receiveShadows = true;
       const startPos = origin
         .add(outDir.scale(0.025))
         .addInPlaceFromFloats(
@@ -12004,7 +12153,6 @@ export function createSoldierSystem(
 
     const mainMesh = mainMaster.createInstance(`wd_${vfxSeq++}`);
     mainMesh.isPickable = false;
-    mainMesh.receiveShadows = true;
     mainMesh.position.copyFrom(placePos).addInPlace(placeNorm.scale(mainOffset));
     mainMesh.rotationQuaternion = baseQuat.clone();
     if (surface === 'tree') {
@@ -12030,7 +12178,6 @@ export function createSoldierSystem(
     if (surface === 'concrete' && !isExit && (clusterCount >= 1 || hitPower >= 1.1) && Math.random() < 0.45) {
       const rebar = concreteRebarMaster.createInstance(`wdR_${vfxSeq++}`);
       rebar.isPickable = false;
-      rebar.receiveShadows = true;
       rebar.position.copyFrom(placePos).addInPlace(placeNorm.scale(0.001));
       const tilt = Quaternion.RotationYawPitchRoll(
         Math.random() * Math.PI,
@@ -12819,7 +12966,6 @@ export function createSoldierSystem(
           : glockShellMaster;
     const shell = masterMesh.createInstance(`sh_${vfxSeq++}`);
     shell.isPickable = false;
-    shell.receiveShadows = true;
     shell.position.copyFrom(startPos);
     const casingJitter = 0.96 + Math.random() * 0.08;
     shell.scaling.set(casingJitter, casingJitter, casingJitter);
@@ -13633,7 +13779,36 @@ export function createSoldierSystem(
       shotgunReloadNeedsPump = !chamberByWeapon.shotgun || shotgunSpentHullInChamber;
       shotgunReloadPumpBackPlayed = false;
       shotgunReloadPumpFwdPlayed = false;
-      reloadDuration = 0.34 + shotgunReloadShellsToAdd * 0.44 + (shotgunReloadNeedsPump ? 0.56 : 0.22);
+      let activeHostilesAtReload = 0;
+      for (let k = 0; k < npcSoldiers.length; k++) {
+        if (npcSoldiers[k].status === 'active') activeHostilesAtReload++;
+      }
+      const isInCombat =
+        activeHostilesAtReload > 0 || latestPlayerSuppression > 0.14 || recoilHeat > 0.18;
+      const stressLevel = Math.min(
+        1,
+        latestPlayerSuppression * 0.65 +
+          recoilHeat * 0.35 +
+          (activeHostilesAtReload > 0 ? 0.22 : 0)
+      );
+      const fumbleProb = isInCombat ? Math.min(0.42, 0.18 + stressLevel * 0.24) : 0;
+      shotgunReloadSchedule = [];
+      let cursorSec = 0.20;
+      for (let s = 0; s < shotgunReloadShellsToAdd; s++) {
+        const hasFumble = isInCombat && Math.random() < fumbleProb;
+        const stepDur = hasFumble ? 0.84 : 0.54;
+        shotgunReloadSchedule.push({
+          startSec: cursorSec,
+          endSec: cursorSec + stepDur,
+          hasFumble,
+          pickSoundPlayed: false,
+          fumbleSoundPlayed: false,
+          fumbleSideSign: Math.random() < 0.5 ? -1 : 1,
+        });
+        cursorSec += stepDur;
+      }
+      shotgunShellPhaseEnd = cursorSec;
+      reloadDuration = shotgunShellPhaseEnd + (shotgunReloadNeedsPump ? 0.68 : 0.22);
     } else {
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
@@ -16962,6 +17137,7 @@ export function createSoldierSystem(
         if (Math.abs(vmClimbYaw) < 0.0002) vmClimbYaw = 0;
       }
       recoilHeat *= Math.exp(-3.4 * clampedDt);
+      latestPlayerSuppression = playerState.suppression;
       playerGunshotRevealTimer = Math.max(0, playerGunshotRevealTimer - clampedDt);
 
       // Subtle ongoing wound blood drips while player is bleeding, plus modest resting spot after fatal collapse
@@ -17485,38 +17661,137 @@ export function createSoldierSystem(
             };
 
             if (isShotgunOnly) {
-              const shellPhaseEnd = 0.24 + shotgunReloadShellsToAdd * 0.44;
-              const cantW = smooth01(0.0, 0.22, reloadTimer) * (1 - smooth01(shellPhaseEnd - 0.04, shellPhaseEnd + 0.14, reloadTimer));
+              const shellPhaseEnd = shotgunShellPhaseEnd;
+              const firstStepStart = shotgunReloadSchedule.length > 0 ? shotgunReloadSchedule[0].startSec : 0.20;
+              const cantW =
+                smooth01(0.0, 0.20, reloadTimer) *
+                (1 - smooth01(shellPhaseEnd, shellPhaseEnd + 0.20, reloadTimer));
               let shellWeight = 0;
               let portReach = 0;
+              let chestReach = 0;
+              let shellFlip01 = 0;
+              let missX = 0;
+              let missY = 0;
+              let missZ = 0;
               let showHandShell = false;
               let pumpPull = 0;
 
-              if (reloadTimer < shellPhaseEnd + 0.12) {
-                shellWeight = smooth01(0.06, 0.24, reloadTimer) * (1 - smooth01(shellPhaseEnd - 0.02, shellPhaseEnd + 0.12, reloadTimer));
-                if (reloadTimer >= 0.24 && shotgunReloadShellsAdded < shotgunReloadShellsToAdd) {
-                  const shellIdx = Math.min(
-                    shotgunReloadShellsToAdd - 1,
-                    Math.max(0, Math.floor((reloadTimer - 0.24) / 0.44))
-                  );
-                  const localT = Math.max(0, Math.min(1, (reloadTimer - (0.24 + shellIdx * 0.44)) / 0.44));
-                  portReach = Math.sin(localT * Math.PI);
-                  showHandShell = localT < 0.72;
-                  if (localT >= 0.56 && shotgunReloadShellsAdded <= shellIdx) {
-                    shotgunReloadShellsAdded = shellIdx + 1;
-                    if (getTotalAmmo('shotgun') < getWeaponMaxMag('shotgun')) {
-                      magAmmoByWeapon.shotgun += 1;
+              if (reloadTimer < shellPhaseEnd + 0.14) {
+                shellWeight =
+                  smooth01(0.02, 0.18, reloadTimer) *
+                  (1 - smooth01(shellPhaseEnd, shellPhaseEnd + 0.14, reloadTimer));
+                if (reloadTimer < firstStepStart) {
+                  chestReach = smooth01(0.03, firstStepStart - 0.01, reloadTimer);
+                  showHandShell = false;
+                } else if (reloadTimer < shellPhaseEnd) {
+                  let activeIdx = shotgunReloadSchedule.length - 1;
+                  for (let si = 0; si < shotgunReloadSchedule.length; si++) {
+                    if (reloadTimer <= shotgunReloadSchedule[si].endSec) {
+                      activeIdx = si;
+                      break;
                     }
-                    audio.playShotgunPumpStage('shellIn');
-                    reloadBumpYVel += 0.22;
-                    reloadBumpPitchVel += 0.45;
-                    reloadBumpRollVel += 0.32;
+                  }
+                  const step = shotgunReloadSchedule[activeIdx];
+                  if (step) {
+                    const isLastStep = activeIdx === shotgunReloadSchedule.length - 1;
+                    const stepDur = Math.max(1e-4, step.endSec - step.startSec);
+                    const u = Math.max(0, Math.min(1, (reloadTimer - step.startSec) / stepDur));
+                    if (u >= 0.05 && !step.pickSoundPlayed) {
+                      step.pickSoundPlayed = true;
+                      audio.playShotgunPumpStage('shellPick');
+                    }
+                    if (!step.hasFumble) {
+                      shellFlip01 = 0;
+                      if (u < 0.08) {
+                        chestReach = 1;
+                        portReach = 0;
+                      } else if (u < 0.32) {
+                        chestReach = 1 - smooth01(0.08, 0.32, u);
+                        portReach = 0.10 * smooth01(0.20, 0.32, u);
+                      } else if (u < 0.50) {
+                        chestReach = 0;
+                        portReach = 0.10 + 0.44 * smooth01(0.32, 0.50, u);
+                      } else if (u < 0.70) {
+                        chestReach = 0;
+                        portReach = 0.54 + 0.46 * smooth01(0.50, 0.70, u);
+                      } else {
+                        portReach = 1 - smooth01(0.70, 0.96, u);
+                        chestReach = isLastStep ? 0 : smooth01(0.74, 0.98, u);
+                      }
+                      showHandShell = u >= 0.05 && u < 0.70;
+                      if (u >= 0.68 && shotgunReloadShellsAdded <= activeIdx) {
+                        shotgunReloadShellsAdded = activeIdx + 1;
+                        if (getTotalAmmo('shotgun') < getWeaponMaxMag('shotgun')) {
+                          magAmmoByWeapon.shotgun += 1;
+                        }
+                        audio.playShotgunPumpStage('shellIn');
+                        reloadBumpYVel += 0.24;
+                        reloadBumpPitchVel += 0.48;
+                        reloadBumpRollVel += 0.32;
+                      }
+                    } else {
+                      if (u < 0.08) {
+                        chestReach = 1;
+                        portReach = 0;
+                        shellFlip01 = 1;
+                      } else if (u < 0.26) {
+                        chestReach = 1 - smooth01(0.08, 0.26, u);
+                        portReach = 0.10 * smooth01(0.16, 0.26, u);
+                        shellFlip01 = 1;
+                      } else if (u < 0.40) {
+                        chestReach = 0;
+                        portReach = 0.10 + 0.32 * smooth01(0.26, 0.40, u);
+                        const missW = smooth01(0.26, 0.39, u);
+                        missX = -1.65 * step.fumbleSideSign * missW;
+                        missY = -1.35 * missW;
+                        missZ = -1.65 * missW;
+                        shellFlip01 = 1;
+                      } else if (u < 0.60) {
+                        chestReach = 0;
+                        portReach = 0.42 - 0.30 * smooth01(0.40, 0.52, u);
+                        const clearMiss = 1 - smooth01(0.40, 0.52, u);
+                        missX = -1.65 * step.fumbleSideSign * clearMiss;
+                        missY = -1.35 * clearMiss;
+                        missZ = -1.65 * clearMiss;
+                        shellFlip01 = 1 - smooth01(0.44, 0.60, u);
+                      } else if (u < 0.71) {
+                        chestReach = 0;
+                        portReach = 0.12 + 0.42 * smooth01(0.60, 0.71, u);
+                        shellFlip01 = 0;
+                      } else if (u < 0.83) {
+                        chestReach = 0;
+                        portReach = 0.54 + 0.46 * smooth01(0.71, 0.83, u);
+                        shellFlip01 = 0;
+                      } else {
+                        portReach = 1 - smooth01(0.83, 0.98, u);
+                        chestReach = isLastStep ? 0 : smooth01(0.84, 0.99, u);
+                        shellFlip01 = 0;
+                      }
+                      if (u >= 0.38 && !step.fumbleSoundPlayed) {
+                        step.fumbleSoundPlayed = true;
+                        audio.playShotgunPumpStage('shellFumble');
+                        reloadBumpPitchVel += 0.52;
+                        reloadBumpRollVel -= 0.68 * step.fumbleSideSign;
+                        reloadBumpXVel -= 0.15 * step.fumbleSideSign;
+                      }
+                      showHandShell = u >= 0.05 && u < 0.83;
+                      if (u >= 0.81 && shotgunReloadShellsAdded <= activeIdx) {
+                        shotgunReloadShellsAdded = activeIdx + 1;
+                        if (getTotalAmmo('shotgun') < getWeaponMaxMag('shotgun')) {
+                          magAmmoByWeapon.shotgun += 1;
+                        }
+                        audio.playShotgunPumpStage('shellIn');
+                        reloadBumpYVel += 0.24;
+                        reloadBumpPitchVel += 0.48;
+                        reloadBumpRollVel += 0.32;
+                      }
+                    }
                   }
                 }
               }
 
-              if (shotgunReloadNeedsPump && reloadTimer >= shellPhaseEnd + 0.04) {
-                const pumpT = reloadTimer - (shellPhaseEnd + 0.04);
+              if (shotgunReloadNeedsPump && reloadTimer >= shellPhaseEnd + 0.10) {
+                const pumpT = reloadTimer - (shellPhaseEnd + 0.10);
                 if (pumpT >= 0.10 && pumpT < 0.24) {
                   pumpPull = smooth01(0.10, 0.24, pumpT);
                 } else if (pumpT >= 0.24 && pumpT < 0.32) {
@@ -17555,16 +17830,21 @@ export function createSoldierSystem(
               playerWeapon.setReloadPose(rT, combatStress, false, false, false, {
                 shellWeight,
                 portReach,
+                chestReach,
+                shellFlip01,
+                missX,
+                missY,
+                missZ,
                 showHandShell,
                 pumpPull,
               });
 
-              reloadCantPosX = -0.024 * cantW;
-              reloadCantPosY = 0.040 * cantW;
-              reloadCantPosZ = 0.018 * cantW - 0.012 * pumpPull;
-              reloadCantPitch = -0.16 * cantW + 0.035 * pumpPull;
-              reloadCantYaw = 0.14 * cantW;
-              reloadCantRoll = -0.78 * cantW + 0.12 * pumpPull;
+              reloadCantPosX = 0.115 * cantW;
+              reloadCantPosY = 0.025 * cantW;
+              reloadCantPosZ = 0.025 * cantW - 0.012 * pumpPull;
+              reloadCantPitch = -0.56 * cantW + 0.035 * pumpPull;
+              reloadCantYaw = -0.72 * cantW;
+              reloadCantRoll = -0.76 * cantW + 0.12 * pumpPull;
             } else {
               const catchThreshold = isAkOnly ? 0.068 : isGlockOnly ? 0.075 : 0.018;
               const magOutThreshold = isAkOnly ? 0.128 : isGlockOnly ? 0.12 : 0.058;
@@ -20829,8 +21109,9 @@ function buildSwatCamoTextureSync(
   const ctx = dynTex.getContext() as unknown as CanvasRenderingContext2D;
 
   if (srcCanvas) {
-    ctx.drawImage(srcCanvas, 0, 0, w, h);
-    const img = ctx.getImageData(0, 0, w, h);
+    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    if (!srcCtx) return dynTex;
+    const img = srcCtx.getImageData(0, 0, w, h);
     const d = img.data;
 
     // Remap enemy olive/brown camo pixels into SWAT MultiCam-Black / Slate-Charcoal
@@ -20963,7 +21244,7 @@ export function createLobbyRiggedSoldier(
           const canvas = document.createElement('canvas');
           canvas.width = bmp.width || 512;
           canvas.height = bmp.height || 512;
-          const ctx = canvas.getContext('2d');
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (ctx) {
             ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
           }

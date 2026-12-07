@@ -9,6 +9,7 @@ import {
   Effect,
   Engine,
   HemisphericLight,
+  InstancedMesh,
   Matrix,
   Mesh,
   MeshBuilder,
@@ -291,7 +292,7 @@ function buildNormalizedLobbyWeapon(
           node.setEnabled(false);
         } else {
           node.isVisible = true;
-          node.receiveShadows = true;
+          if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
           shadowGen?.addShadowCaster(node, false);
           visibleMeshes.push(node);
         }

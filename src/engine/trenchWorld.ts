@@ -422,7 +422,7 @@ function createMudTexture(
         const offscreen = document.createElement('canvas');
         offscreen.width = bumpW;
         offscreen.height = bumpH;
-        const octx = offscreen.getContext('2d');
+        const octx = offscreen.getContext('2d', { willReadFrequently: true });
         if (!octx) return;
         octx.drawImage(img, 0, 0, bumpW, bumpH);
         const src = octx.getImageData(0, 0, bumpW, bumpH).data;
@@ -835,6 +835,7 @@ function buildDeadTreeArchetype(
   const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
   merged.name = name;
   merged.material = mat;
+  merged.receiveShadows = true;
   merged.isVisible = false;
   return merged;
 }
@@ -965,6 +966,7 @@ function buildCutTreeArchetype(
   stumpParts.push(stTrunk);
   const stumpBark = Mesh.MergeMeshes(stumpParts, true, true, undefined, false, false)!;
   stumpBark.material = barkMat;
+  stumpBark.receiveShadows = true;
   stumpBark.isVisible = false;
 
   // Stump top splintered inner-wood spikes at y = 0
@@ -991,6 +993,7 @@ function buildCutTreeArchetype(
   }
   const stumpCore = Mesh.MergeMeshes(stCoreParts, true, true, undefined, false, false)!;
   stumpCore.material = innerWoodMat;
+  stumpCore.receiveShadows = true;
   stumpCore.isVisible = false;
 
   // Upper cut trunk (starts at y = 0 fracture butt, rises upward)
@@ -1023,6 +1026,7 @@ function buildCutTreeArchetype(
   }
   const upperBark = Mesh.MergeMeshes(upParts, true, true, undefined, false, false)!;
   upperBark.material = barkMat;
+  upperBark.receiveShadows = true;
   upperBark.isVisible = false;
 
   // Splintered raw inner wood butt on the bottom of the falling upper trunk
@@ -1049,6 +1053,7 @@ function buildCutTreeArchetype(
   }
   const upperCore = Mesh.MergeMeshes(upCoreParts, true, true, undefined, false, false)!;
   upperCore.material = innerWoodMat;
+  upperCore.receiveShadows = true;
   upperCore.isVisible = false;
 
   return { stumpBark, stumpCore, upperBark, upperCore };
@@ -1104,6 +1109,7 @@ function buildBarbedWireUnit(
   const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false)!;
   merged.name = 'barbedWireUnitMaster';
   merged.material = steelMat;
+  merged.receiveShadows = true;
   merged.isVisible = false;
   return merged;
 }
@@ -2851,7 +2857,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     tree.scaling.set(scaleW, scaleH, scaleW);
     tree.rotation.set(rotX, rotY, rotZ);
     tree.isPickable = false;
-    tree.receiveShadows = true;
     tree.doNotSyncBoundingInfo = true;
     tree.freezeWorldMatrix();
     const shadowLimX = IS_MOBILE ? 24 : 34;
@@ -3300,7 +3305,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const wInst = wireMaster.createInstance(`barbedWire_${idx}`);
     wInst.position.set(wp.x, wy, wp.z);
     wInst.rotation.y = wp.yaw;
-    wInst.receiveShadows = true;
     wInst.doNotSyncBoundingInfo = true;
     wInst.freezeWorldMatrix();
     shadowGen.addShadowCaster(wInst, false);
@@ -4491,7 +4495,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     stBark.scaling.set(tr.scaleW, 1.0, tr.scaleW);
     stBark.rotation.set(0, tr.rotY, 0);
     stBark.isPickable = false;
-    stBark.receiveShadows = true;
     tr.stumpBarkMesh = stBark;
 
     const stCore = cutArch.stumpCore.createInstance(`stumpCore_${tr.id}`);
@@ -4499,7 +4502,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     stCore.scaling.set(tr.scaleW, 1.0, tr.scaleW);
     stCore.rotation.set(0, tr.rotY, 0);
     stCore.isPickable = false;
-    stCore.receiveShadows = true;
     tr.stumpCoreMesh = stCore;
 
     tr.stumpColliderIdx = pushCollider(
@@ -4527,7 +4529,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     upBark.scaling.set(tr.scaleW, tr.scaleH, tr.scaleW);
     upBark.rotation.set(0, tr.rotY, 0);
     upBark.isPickable = false;
-    upBark.receiveShadows = true;
     if (tr.castsShadow) setShadowCaster(upBark, true);
     tr.upperBarkMesh = upBark;
 
@@ -4537,7 +4538,6 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     upCore.scaling.set(tr.scaleW, 1.0, tr.scaleW);
     upCore.rotation.set(0, tr.rotY, 0);
     upCore.isPickable = false;
-    upCore.receiveShadows = true;
     tr.upperCoreMesh = upCore;
 
     // Transfer any bullet wounds above cutY onto the falling trunk!

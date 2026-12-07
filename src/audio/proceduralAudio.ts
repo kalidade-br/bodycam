@@ -56,9 +56,15 @@ interface WeaponSampleSlot {
 type SampleSlotKey =
   | 'glock'
   | 'ak'
+  | 'shotgun'
   | 'akReload'
   | 'glockReload'
   | 'sniperReload'
+  | 'shotgunPumpBack'
+  | 'shotgunPumpFwd'
+  | 'shotgunShellIn'
+  | 'shotgunShellFumble'
+  | 'shotgunShellPick'
   | 'headshot'
   | 'npcAgonyBreath'
   | 'bulletFlybyA'
@@ -79,6 +85,14 @@ export class ProceduralAudio {
     },
     ak: {
       url: resolvePublicAssetUrl('/assets/audio/ak_shot.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgun: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_shot.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -106,6 +120,46 @@ export class ProceduralAudio {
       rawBytes: null,
       buffer: null,
       trimStart: 0.02,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgunPumpBack: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_pump_back.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgunPumpFwd: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_pump_fwd.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgunShellIn: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_shell_in.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgunShellFumble: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_shell_fumble.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    shotgunShellPick: {
+      url: resolvePublicAssetUrl('/assets/audio/shotgun_shell_pick.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
       fetchStarted: false,
       decoding: false,
     },
@@ -214,9 +268,15 @@ export class ProceduralAudio {
     this.prefetchPromises = [
       this.prefetchSample('glock'),
       this.prefetchSample('ak'),
+      this.prefetchSample('shotgun'),
       this.prefetchSample('akReload'),
       this.prefetchSample('glockReload'),
       this.prefetchSample('sniperReload'),
+      this.prefetchSample('shotgunPumpBack'),
+      this.prefetchSample('shotgunPumpFwd'),
+      this.prefetchSample('shotgunShellIn'),
+      this.prefetchSample('shotgunShellFumble'),
+      this.prefetchSample('shotgunShellPick'),
       this.prefetchSample('headshot'),
       this.prefetchSample('npcAgonyBreath'),
       this.prefetchSample('bulletFlybyA'),
@@ -257,7 +317,16 @@ export class ProceduralAudio {
       .decodeAudioData(copy)
       .then((decoded) => {
         slot.buffer = decoded;
-        if (key === 'headshot' || key === 'npcAgonyBreath') {
+        if (
+          key === 'headshot' ||
+          key === 'npcAgonyBreath' ||
+          key === 'shotgun' ||
+          key === 'shotgunPumpBack' ||
+          key === 'shotgunPumpFwd' ||
+          key === 'shotgunShellIn' ||
+          key === 'shotgunShellFumble' ||
+          key === 'shotgunShellPick'
+        ) {
           slot.trimStart = 0;
           return;
         }
@@ -610,9 +679,15 @@ export class ProceduralAudio {
     }
     this.prefetchSample('glock');
     this.prefetchSample('ak');
+    this.prefetchSample('shotgun');
     this.prefetchSample('akReload');
     this.prefetchSample('glockReload');
     this.prefetchSample('sniperReload');
+    this.prefetchSample('shotgunPumpBack');
+    this.prefetchSample('shotgunPumpFwd');
+    this.prefetchSample('shotgunShellIn');
+    this.prefetchSample('shotgunShellFumble');
+    this.prefetchSample('shotgunShellPick');
     this.prefetchSample('headshot');
     this.prefetchSample('npcAgonyBreath');
     this.prefetchSample('bulletFlybyA');
@@ -620,9 +695,15 @@ export class ProceduralAudio {
     this.prefetchSample('footsteps');
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
+    this.decodeSampleIfReady('shotgun');
     this.decodeSampleIfReady('akReload');
     this.decodeSampleIfReady('glockReload');
     this.decodeSampleIfReady('sniperReload');
+    this.decodeSampleIfReady('shotgunPumpBack');
+    this.decodeSampleIfReady('shotgunPumpFwd');
+    this.decodeSampleIfReady('shotgunShellIn');
+    this.decodeSampleIfReady('shotgunShellFumble');
+    this.decodeSampleIfReady('shotgunShellPick');
     this.decodeSampleIfReady('headshot');
     this.decodeSampleIfReady('npcAgonyBreath');
     this.decodeSampleIfReady('bulletFlybyA');
@@ -1942,11 +2023,100 @@ export class ProceduralAudio {
     src.start(now, startOffset, playDur);
   }
 
-  public playShotgunPumpStage(stage: 'shellIn' | 'pumpBack' | 'pumpForward'): void {
+  public playShotgunPumpStage(
+    stage: 'shellIn' | 'pumpBack' | 'pumpForward' | 'shellFumble' | 'shellPick'
+  ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
     }
     const now = this.ctx.currentTime;
+
+    const slotMap: Record<
+      'shellIn' | 'pumpBack' | 'pumpForward' | 'shellFumble' | 'shellPick',
+      { key: SampleSlotKey; gain: number; jitter: number; wet: number }
+    > = {
+      shellPick: { key: 'shotgunShellPick', gain: 0.72, jitter: 0.05, wet: 0.10 },
+      shellFumble: { key: 'shotgunShellFumble', gain: 1.15, jitter: 0.04, wet: 0.14 },
+      shellIn: { key: 'shotgunShellIn', gain: 1.45, jitter: 0.035, wet: 0.16 },
+      pumpBack: { key: 'shotgunPumpBack', gain: 1.18, jitter: 0.025, wet: 0.18 },
+      pumpForward: { key: 'shotgunPumpFwd', gain: 1.24, jitter: 0.025, wet: 0.18 },
+    };
+    const cfg = slotMap[stage];
+    const slot = this.samples[cfg.key];
+    if (!slot.buffer) {
+      this.decodeSampleIfReady(cfg.key);
+    } else {
+      const src = this.ctx.createBufferSource();
+      src.buffer = slot.buffer;
+      src.playbackRate.value = 1.0 + (Math.random() - 0.5) * cfg.jitter * 2;
+      const g = this.ctx.createGain();
+      const dur = slot.buffer.duration;
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(cfg.gain, now + 0.004);
+      if (dur > 0.025) {
+        g.gain.setValueAtTime(cfg.gain, now + dur - 0.014);
+        g.gain.linearRampToValueAtTime(0.0005, now + dur);
+      }
+      src.connect(g);
+      this.routeToAcousticBus(g, 0.96, cfg.wet);
+      this.glockStageSources.add(src);
+      src.onended = () => {
+        this.glockStageSources.delete(src);
+      };
+      src.start(now, 0, dur);
+      return;
+    }
+
+    if (stage === 'shellPick') {
+      const pick = this.ctx.createBufferSource();
+      pick.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2200 + Math.random() * 260, now);
+      bp.Q.setValueAtTime(1.8, now);
+      const pGain = this.ctx.createGain();
+      pGain.gain.setValueAtTime(0.001, now);
+      pGain.gain.linearRampToValueAtTime(0.08, now + 0.005);
+      pGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.042);
+      pick.connect(bp);
+      bp.connect(pGain);
+      this.routeToAcousticBus(pGain, 0.95, 0.10);
+      pick.start(now, Math.random() * 0.4, 0.05);
+      return;
+    }
+
+    if (stage === 'shellFumble') {
+      // Brass shell rim clacking against receiver loading-port edge + frantic glove-on-hull spin
+      const jitter = 0.90 + Math.random() * 0.22;
+      const tapOsc = this.ctx.createOscillator();
+      const tapGain = this.ctx.createGain();
+      tapOsc.type = 'triangle';
+      tapOsc.frequency.setValueAtTime(1640 * jitter, now);
+      tapOsc.frequency.exponentialRampToValueAtTime(520 * jitter, now + 0.032);
+      tapGain.gain.setValueAtTime(0.001, now);
+      tapGain.gain.linearRampToValueAtTime(0.16, now + 0.003);
+      tapGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.038);
+      tapOsc.connect(tapGain);
+      this.routeToAcousticBus(tapGain, 0.96, 0.14);
+      tapOsc.start(now);
+      tapOsc.stop(now + 0.044);
+
+      const spinNoise = this.ctx.createBufferSource();
+      spinNoise.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2600 * jitter, now + 0.045);
+      bp.Q.setValueAtTime(2.3, now + 0.045);
+      const sGain = this.ctx.createGain();
+      sGain.gain.setValueAtTime(0.001, now + 0.042);
+      sGain.gain.linearRampToValueAtTime(0.11, now + 0.056);
+      sGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.125);
+      spinNoise.connect(bp);
+      bp.connect(sGain);
+      this.routeToAcousticBus(sGain, 0.95, 0.14);
+      spinNoise.start(now + 0.042, Math.random() * 0.4, 0.09);
+      return;
+    }
 
     if (stage === 'shellIn') {
       // Brass & polymer 12ga hull sliding past tube shell-stop detent
@@ -2344,7 +2514,48 @@ export class ProceduralAudio {
     }
 
     if (isShotgun) {
-      // Heavy 12-gauge Remington 870 blast: thick sub punch + deep barrel bark + buckshot crack
+      // Heavy 12-gauge Remington 870 blast: cleaned real shotgun shot sample + subtle trench boom tail
+      const sgSlot = this.samples.shotgun;
+      if (!sgSlot.buffer) {
+        this.decodeSampleIfReady('shotgun');
+      }
+      if (sgSlot.buffer) {
+        const src = this.ctx.createBufferSource();
+        src.buffer = sgSlot.buffer;
+        src.playbackRate.value = 0.985 + Math.random() * 0.03;
+
+        const airLp = this.ctx.createBiquadFilter();
+        airLp.type = 'lowpass';
+        const sgCutoff = isPlayerShot
+          ? 16500
+          : Math.max(380, 11800 * Math.exp(-distanceM * 0.04) * occlCutoffMul);
+        airLp.frequency.setValueAtTime(sgCutoff, now);
+
+        const mainGain = this.ctx.createGain();
+        mainGain.gain.setValueAtTime((isPlayerShot ? 0.98 : 0.88) * atten, now);
+
+        src.connect(airLp);
+        airLp.connect(mainGain);
+        this.routeToAcousticBus(mainGain, dryScale, wetSend, worldPos);
+        src.start(now, 0, sgSlot.buffer.duration);
+
+        const tailNoise = this.ctx.createBufferSource();
+        tailNoise.buffer = this.noiseBuffer;
+        const tailLp = this.ctx.createBiquadFilter();
+        tailLp.type = 'lowpass';
+        tailLp.frequency.setValueAtTime(980 * (occluded ? 0.52 : 1.0), now + 0.08);
+        tailLp.frequency.exponentialRampToValueAtTime(140, now + 0.52);
+        const tailGain = this.ctx.createGain();
+        tailGain.gain.setValueAtTime(0.0005, now);
+        tailGain.gain.linearRampToValueAtTime(0.22 * atten, now + 0.09);
+        tailGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.54);
+        tailNoise.connect(tailLp);
+        tailLp.connect(tailGain);
+        this.routeToAcousticBus(tailGain, dryScale * 0.65, wetSend, worldPos);
+        tailNoise.start(now + 0.02, Math.random() * 0.4, 0.56);
+        return;
+      }
+
       const akSlot = this.samples.ak;
       if (akSlot.buffer) {
         const src = this.ctx.createBufferSource();
