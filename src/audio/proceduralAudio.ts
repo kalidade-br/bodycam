@@ -78,7 +78,7 @@ export class ProceduralAudio {
       decoding: false,
     },
     ak: {
-      url: resolvePublicAssetUrl('/assets/aistudio/sovetsky_rastov72-ak74-sound-effect-351437_5ee165b8.mp3'),
+      url: resolvePublicAssetUrl('/assets/audio/ak_shot.mp3'),
       rawBytes: null,
       buffer: null,
       trimStart: 0,
@@ -2235,10 +2235,10 @@ export class ProceduralAudio {
 
     // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo; Glock stays dry outdoors and adapts to tunnels/distance
     const wetSend = isPlayerShot
-      ? (isSniper ? 0.48 : isAk ? 0.36 : 0.14)
+      ? (isSniper ? 0.48 : isAk ? 0.28 : 0.14)
       : Math.min(
           0.98,
-          (isSniper ? 0.56 : isAk ? 0.42 : 0.22) +
+          (isSniper ? 0.56 : isAk ? 0.36 : 0.22) +
             Math.min(0.45, distanceM * 0.018) +
             (occluded ? 0.24 : 0)
         );
@@ -2343,8 +2343,8 @@ export class ProceduralAudio {
       const mainGain = this.ctx.createGain();
       const baseVol = isAk
         ? isPlayerShot
-          ? 0.78
-          : 0.74
+          ? 0.88
+          : 0.80
         : isPlayerShot
           ? 1.10
           : 0.92;
