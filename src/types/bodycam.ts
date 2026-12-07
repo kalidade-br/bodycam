@@ -1,6 +1,6 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
-export type WeaponId = 'ak' | 'glock' | 'sniper';
+export type WeaponId = 'ak' | 'glock' | 'sniper' | 'shotgun';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
@@ -55,6 +55,11 @@ export const WEAPON_PROFILES: WeaponProfile[] = [
     id: 'sniper',
     name: 'M24 Sniper',
     url: '/soldado/sniper.glb',
+  },
+  {
+    id: 'shotgun',
+    name: 'Remington 870',
+    url: '/soldado/shotgun.glb',
   },
 ];
 
@@ -120,6 +125,7 @@ export interface BootLoadProgress {
     ak: AssetStageStatus;
     glock: AssetStageStatus;
     sniper: AssetStageStatus;
+    shotgun: AssetStageStatus;
     tablet: AssetStageStatus;
     shaders: 'loading' | 'ready';
   };
@@ -236,6 +242,7 @@ export type KeyAction =
   | 'weaponPrimary'
   | 'weaponSecondary'
   | 'weaponTertiary'
+  | 'weaponQuaternary'
   | 'fire'
   | 'aim';
 
@@ -350,6 +357,7 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     weaponPrimary: 'Digit1',
     weaponSecondary: 'Digit2',
     weaponTertiary: 'Digit3',
+    weaponQuaternary: 'Digit4',
     fire: 'Mouse0',
     aim: 'Mouse2',
   };
@@ -792,7 +800,7 @@ const VALID_GRAPHICS: readonly GraphicsQuality[] = [
 ];
 const VALID_SHADOWS: readonly ShadowQuality[] = ['off', 'low', 'high', 'ultra'];
 const VALID_LIGHTING: readonly LightingPreset[] = ['overcast', 'dusk', 'night'];
-const VALID_WEAPONS: readonly WeaponId[] = ['ak', 'glock', 'sniper'];
+const VALID_WEAPONS: readonly WeaponId[] = ['ak', 'glock', 'sniper', 'shotgun'];
 const VALID_DEVICES: readonly TacticalDeviceMode[] = ['flashlight', 'laser'];
 
 function clampNum(val: unknown, fallback: number, min: number, max: number): number {

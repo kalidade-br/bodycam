@@ -70,6 +70,7 @@ const CAMERA_FOCUS_OPTIONS: Array<{ id: LobbyCameraFocus; label: string }> = [
   { id: 'full', label: 'Corpo Inteiro' },
   { id: 'ak', label: 'AK-74 (Mãos)' },
   { id: 'sniper', label: 'M24 Sniper (Costas)' },
+  { id: 'shotgun', label: 'Remington 870 (12 GA)' },
   { id: 'glock', label: 'Glock 19 (Perna)' },
 ];
 
@@ -77,6 +78,7 @@ const WEAPON_SLOT_META: Record<WeaponId, { slotLabel: string; focus: LobbyCamera
   ak: { slotLabel: 'Nas mãos', focus: 'ak' },
   glock: { slotLabel: 'Coldre na perna', focus: 'glock' },
   sniper: { slotLabel: 'Nas costas', focus: 'sniper' },
+  shotgun: { slotLabel: 'Calibre 12 Pump', focus: 'shotgun' },
 };
 
 const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string }> = [
@@ -125,6 +127,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'weaponPrimary', label: 'AK-74' },
   { action: 'weaponSecondary', label: 'Glock 19' },
   { action: 'weaponTertiary', label: 'M24 Sniper' },
+  { action: 'weaponQuaternary', label: 'Remington 870 (12 GA)' },
 ];
 
 export function SafeLobbyScreen({
@@ -444,7 +447,7 @@ export function SafeLobbyScreen({
                       {WEAPON_PROFILES.find((w) => w.id === optics.selectedWeapon)?.name}
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     {WEAPON_PROFILES.map((wp) => {
                       const active = optics.selectedWeapon === wp.id;
                       const meta = WEAPON_SLOT_META[wp.id];
@@ -478,7 +481,7 @@ export function SafeLobbyScreen({
 
                 <section className="pt-3 border-t border-white/10">
                   <h3 className="text-xs font-semibold text-zinc-200 mb-2">
-                    Acessório Tático na AK-74
+                    Acessório Tático na Arma
                   </h3>
                   <div className="grid grid-cols-2 gap-2">
                     <button
