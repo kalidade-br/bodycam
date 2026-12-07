@@ -117,6 +117,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'moveRight', label: 'Direita' },
   { action: 'sprint', label: 'Correr' },
   { action: 'crouch', label: 'Agachar' },
+  { action: 'prone', label: 'Deitar / Rastejar' },
   { action: 'jump', label: 'Pular' },
   { action: 'leanLeft', label: 'Inclinar Esq.' },
   { action: 'leanRight', label: 'Inclinar Dir.' },

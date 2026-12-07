@@ -1,4 +1,5 @@
 import {
+  ArrowDownToLine,
   ArrowUp,
   ChevronLeft,
   ChevronRight,
@@ -33,6 +34,7 @@ interface MobileControlsProps {
   flashlightOn: boolean;
   tacticalDevice: TacticalDeviceMode;
   isCrouching: boolean;
+  isProne: boolean;
   isSprinting: boolean;
   selectedWeapon: WeaponId;
   screenMode: ScreenDisplayMode;
@@ -96,6 +98,7 @@ export const MobileControls = memo(function MobileControls({
   flashlightOn,
   tacticalDevice,
   isCrouching,
+  isProne,
   isSprinting,
   selectedWeapon,
   screenMode,
@@ -785,6 +788,25 @@ export const MobileControls = memo(function MobileControls({
           <span className="text-[8px] font-mono font-semibold tracking-wider">LEAN</span>
         </div>
       </div>
+
+      {/* PRONE / CRAWL */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.triggerProne();
+        }}
+        style={touchTransformStyle(hudLayout.touchProne)}
+        aria-label="Deitar (Prone / Crawl)"
+        className={`pointer-events-auto fixed bottom-5 sm:bottom-8 right-[198px] sm:right-[210px] z-20 min-w-[48px] min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none will-change-transform ${
+          isProne
+            ? 'bg-amber-400/32 border-amber-400 text-amber-300'
+            : 'bg-black/70 border-white/15 text-zinc-100'
+        }`}
+      >
+        <ArrowDownToLine className="w-4 h-4" />
+        <span className="text-[9px] font-mono font-medium tracking-tight">PRONE</span>
+      </button>
 
       {/* RELOAD (Tap to Reload, Hold to Check Magazine Count) */}
       <button

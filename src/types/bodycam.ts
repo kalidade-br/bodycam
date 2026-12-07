@@ -69,6 +69,8 @@ export type MovementStance =
   | 'TACTICAL'
   | 'SPRINT'
   | 'CROUCH'
+  | 'PRONE'
+  | 'CRAWL'
   | 'SLIDE'
   | 'AIRBORNE';
 
@@ -184,6 +186,8 @@ export interface TelemetryState {
   headingDeg: number;
   distanceTraveled: number;
   isCrouching: boolean;
+  isProne: boolean;
+  isCrawling: boolean;
   ammo: number;
   maxAmmo: number;
   magAmmo?: number;
@@ -232,6 +236,7 @@ export type KeyAction =
   | 'sprint'
   | 'slowWalk'
   | 'crouch'
+  | 'prone'
   | 'jump'
   | 'leanLeft'
   | 'leanRight'
@@ -261,6 +266,7 @@ export type GamepadAction =
   | 'aim'
   | 'jump'
   | 'crouch'
+  | 'prone'
   | 'reload'
   | 'switchWeapon'
   | 'sprint'
@@ -304,6 +310,7 @@ export type HudElementId =
   | 'touchFlashlight'
   | 'touchReload'
   | 'touchCrouch'
+  | 'touchProne'
   | 'touchJump';
 
 export interface HudElementTransform {
@@ -347,6 +354,7 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     sprint: 'ShiftLeft',
     slowWalk: 'AltLeft',
     crouch: 'KeyC',
+    prone: 'KeyZ',
     jump: 'Space',
     leanLeft: 'KeyQ',
     leanRight: 'KeyE',
@@ -377,6 +385,7 @@ export function createDefaultGamepadBindings(): GamepadBindingsConfig {
     aim: { kind: 'button', index: 6 }, // LT / L2
     jump: { kind: 'button', index: 0 }, // A / Cross
     crouch: { kind: 'button', index: 1 }, // B / Circle
+    prone: { kind: 'button', index: 13 }, // D-Pad Down
     reload: { kind: 'button', index: 2 }, // X / Square
     switchWeapon: { kind: 'button', index: 3 }, // Y / Triangle
     sprint: { kind: 'button', index: 10 }, // L3
@@ -401,6 +410,7 @@ export function createPs2GamepadBindings(): GamepadBindingsConfig {
     aim: { kind: 'button', index: 6 }, // L1 (PS2 DirectInput)
     jump: { kind: 'button', index: 2 }, // ✕ Cross (PS2 DirectInput)
     crouch: { kind: 'button', index: 1 }, // ○ Circle (PS2 DirectInput)
+    prone: { kind: 'button', index: 13 }, // D-Pad Down
     reload: { kind: 'button', index: 3 }, // □ Square (PS2 DirectInput)
     switchWeapon: { kind: 'button', index: 0 }, // △ Triangle (PS2 DirectInput)
     sprint: { kind: 'button', index: 10 }, // L3
@@ -436,6 +446,7 @@ export function createDefaultHudLayout(): HudLayoutConfig {
     touchFlashlight: base(),
     touchReload: base(),
     touchCrouch: base(),
+    touchProne: base(),
     touchJump: base(),
   };
 }

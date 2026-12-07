@@ -232,8 +232,13 @@ interface HandIKNodes {
 interface RiggedJoints {
   hips?: TransformNode;
   hipsRestPos?: Vector3;
+  hipsRestRot?: Quaternion;
   hipsUnitsPerMeter: number;
   hipsDownLocal?: Vector3;
+  hipsRightLocal?: Vector3;
+  hipsYaw?: AxisCalibration;
+  hipsFwd?: AxisCalibration;
+  hipsRoll?: AxisCalibration;
   spine?: TransformNode;
   spineRest?: Quaternion;
   spineLeanFwd?: AxisCalibration;
@@ -384,7 +389,13 @@ interface FirstPersonWeaponRig {
     aimBlend?: number,
     flashlightOn?: boolean,
     leanAmount?: number,
-    exertion?: number
+    exertion?: number,
+    proneBlend?: number,
+    crawlBlend?: number,
+    crawlPhase?: number,
+    floorWorldY?: number,
+    crawlDirFwd?: number,
+    crawlDirStrafe?: number
   ) => void;
   consumeGlockSlideSlam?: () => boolean;
   setDeviceMode: (mode: TacticalDeviceMode, animateSwap?: boolean) => void;
@@ -3127,6 +3138,12 @@ function createFirstPersonWeaponRig(
 
   let currentAimBlend = 0;
   let currentLeanAmount = 0;
+  let currentProneBlend = 0;
+  let currentCrawlBlend = 0;
+  let currentCrawlPhase = 0;
+  let currentCrawlDirFwd = 0;
+  let currentCrawlDirStrafe = 0;
+  let currentFloorWorldY: number | null = null;
   let flashPoseBlend = 0;
   let flashBreathPhase = 0;
   let currentDeviceMode: TacticalDeviceMode = 'flashlight';
@@ -3648,10 +3665,11 @@ function createFirstPersonWeaponRig(
   }
 
   const lShoulderCam = isRifle ? new Vector3(-0.17, -0.24, -0.06) : new Vector3(-0.17, -0.16, -0.22);
-  const lShoulderShotgunCam = new Vector3(-0.155, -0.225, 0.03);
+  const lShoulderShotgunCam = new Vector3(-0.168, -0.232, -0.072);
   const lShoulderAkReloadCam = new Vector3(-0.18, -0.20, -0.14);
   const rShoulderCam = isRifle ? new Vector3(0.08, -0.18, -0.22) : new Vector3(0.07, -0.15, -0.23);
   const lPoleCam = new Vector3(-0.46, -0.62, -0.06);
+  const lPoleShotgunCam = new Vector3(-0.42, -0.58, -0.04);
   const lPoleAkReloadCam = new Vector3(-0.38, -0.48, -0.08);
   const rPoleCam = new Vector3(0.36, -0.34, 0.04);
   const rPoleBoltCam = new Vector3(0.43, -0.23, -0.04);
@@ -3705,6 +3723,12 @@ function createFirstPersonWeaponRig(
   const _fpLeanLPole = new Vector3();
   const _fpLeanRSh = new Vector3();
   const _fpLeanRPole = new Vector3();
+  const _fpProneLSh = new Vector3();
+  const _fpProneLPole = new Vector3();
+  const _fpProneRSh = new Vector3();
+  const _fpProneRPole = new Vector3();
+  const _fpUpPerp = new Vector3();
+  const _fpFloorDirTmp = new Vector3();
   const _fpCamAdjSh = new Vector3();
   const _fpCamAdjPole = new Vector3();
   const _fpCamAdjWristLocal = new Vector3();
@@ -3738,23 +3762,29 @@ function createFirstPersonWeaponRig(
   const _fpChestFwdW = new Vector3();
   const _fpChestThW = new Vector3();
 
-  const applyLeanShoulderOffset = (baseCam: Vector3, lean: number, aim: number, out: Vector3) => {
+  const applyLeanShoulderOffset = (
+    baseCam: Vector3,
+    lean: number,
+    aim: number,
+    out: Vector3,
+    prone = 0
+  ) => {
     if (Math.abs(lean) < 1e-4) {
       out.copyFrom(baseCam);
       return;
     }
     const absLean = Math.abs(lean);
     const pivX = 0;
-    const pivY = -0.20;
-    const rz = -lean * (0.48 - 0.12 * aim);
+    const pivY = -0.20 + 0.05 * prone;
+    const rz = -lean * ((0.48 + 0.20 * prone) - 0.12 * aim);
     const cosR = Math.cos(rz);
     const sinR = Math.sin(rz);
     const dx = baseCam.x - pivX;
     const dy = baseCam.y - pivY;
-    // Head peeks further out than the torso/shoulders, placing the camera over the peeking shoulder while both arms shift smoothly to the opposite side
-    const shiftX = -lean * (0.068 - 0.028 * aim);
-    const shiftY = -absLean * (0.024 - 0.008 * aim);
-    const shiftZ = -absLean * 0.018;
+    // Head peeks further out than the torso/shoulders, while prone shoulders lift cleanly clear of the floor
+    const shiftX = -lean * ((0.068 + 0.032 * prone) - 0.028 * aim);
+    const shiftY = -absLean * ((0.024 * (1 - 0.85 * prone)) - 0.008 * aim) + absLean * (0.032 * prone);
+    const shiftZ = -absLean * (0.018 + 0.014 * prone);
     out.set(
       pivX + (dx * cosR - dy * sinR) + shiftX,
       pivY + (dx * sinR + dy * cosR) + shiftY,
@@ -3944,10 +3974,10 @@ function createFirstPersonWeaponRig(
       const shellW = Math.max(0, Math.min(1, shotgunReloadShellWeight));
       const portR = Math.max(0, Math.min(1, shotgunReloadPortReach));
       const chestR = Math.max(0, Math.min(1, shotgunReloadChestReach)) * shellW;
-      // Forend spans Z=36..58, X=-2.3..+2.3, Y=6.49..11.32; cup palm underneath so thumb sits flush on left cheek and fingers stay well below the sight line
-      const forendX = -2.7 - 0.15 * shotgunPumpPull01;
-      const forendY = 2.7;
-      const forendZ = 39.2 - 8.6 * shotgunPumpPull01;
+      // Forend spans Z=36..58, X=-2.3..+2.3, Y=6.49..11.32; cup palm flush underneath so thumb grips left cheek and shoulder stays anchored behind camera
+      const forendX = -2.30 - 0.15 * shotgunPumpPull01;
+      const forendY = 3.55;
+      const forendZ = 36.2 - 7.4 * shotgunPumpPull01;
       const enterT = Math.min(1, portR / 0.55);
       const seatT = Math.max(0, Math.min(1, (portR - 0.50) / 0.50));
       const sEnter = enterT * enterT * (3 - 2 * enterT);
@@ -4130,6 +4160,19 @@ function createFirstPersonWeaponRig(
     Vector3.TransformCoordinatesToRef(shoulderCam, camWM, _fpShWorld);
     Vector3.TransformCoordinatesToRef(poleCam, camWM, _fpPoleWorld);
 
+    // Keep prone shoulders and elbow poles above the floor before clamping reach so wrists always stay glued to the weapon
+    const floorProtect = currentFloorWorldY !== null && currentProneBlend > 0.02 ? currentProneBlend : 0;
+    if (floorProtect > 0 && currentFloorWorldY !== null) {
+      const minShWorldY = currentFloorWorldY + 0.145;
+      if (_fpShWorld.y < minShWorldY) {
+        _fpShWorld.y += (minShWorldY - _fpShWorld.y) * floorProtect;
+      }
+      const minPoleWorldY = currentFloorWorldY + 0.072;
+      if (_fpPoleWorld.y < minPoleWorldY) {
+        _fpPoleWorld.y += (minPoleWorldY - _fpPoleWorld.y) * floorProtect;
+      }
+    }
+
     _fpTgtWristPos.subtractToRef(_fpShWorld, _fpToW0);
     const rawD0 = _fpToW0.length();
     if (rawD0 < 1e-4) return;
@@ -4183,6 +4226,32 @@ function createFirstPersonWeaponRig(
     arm.absolutePosition.addToRef(_fpScaled, _fpElbowPos);
     _fpPerp.scaleToRef(sinA * uLen, _fpScaled);
     _fpElbowPos.addInPlace(_fpScaled);
+
+    if (floorProtect > 0 && currentFloorWorldY !== null) {
+      const minElbowWorldY = currentFloorWorldY + 0.068;
+      if (_fpElbowPos.y < minElbowWorldY) {
+        _fpDir.scaleToRef(_fpDir.y, _fpFloorDirTmp);
+        _UNIT_UP.subtractToRef(_fpFloorDirTmp, _fpUpPerp);
+        if (_fpUpPerp.lengthSquared() > 1e-5) {
+          _fpUpPerp.normalize();
+          const denomY = (_fpUpPerp.y - _fpPerp.y) * Math.max(1e-4, sinA * uLen);
+          const neededT =
+            denomY > 1e-4
+              ? Math.max(0, Math.min(1, ((minElbowWorldY - _fpElbowPos.y) / denomY) * floorProtect))
+              : floorProtect;
+          _fpPerp.x += (_fpUpPerp.x - _fpPerp.x) * neededT;
+          _fpPerp.y += (_fpUpPerp.y - _fpPerp.y) * neededT;
+          _fpPerp.z += (_fpUpPerp.z - _fpPerp.z) * neededT;
+          if (_fpPerp.lengthSquared() > 1e-5) {
+            _fpPerp.normalize();
+            _fpDir.scaleToRef(cosA * uLen, _fpScaled);
+            arm.absolutePosition.addToRef(_fpScaled, _fpElbowPos);
+            _fpPerp.scaleToRef(sinA * uLen, _fpScaled);
+            _fpElbowPos.addInPlace(_fpScaled);
+          }
+        }
+      }
+    }
 
     _fpElbowPos.subtractToRef(arm.absolutePosition, _fpUDir);
     _fpUDir.normalize();
@@ -4396,8 +4465,8 @@ function createFirstPersonWeaponRig(
     root.computeWorldMatrix(true);
     if (canPinLeftArm && lArmNode && lElbowNode && lWristNode && lArmRestPos) {
       let shCam = isShotgun ? lShoulderShotgunCam : lShoulderCam;
-      let poleCam = lPoleCam;
-      let maxReach = isShotgun ? 0.975 : isRifle ? 0.955 : 0.985;
+      let poleCam = isShotgun ? lPoleShotgunCam : lPoleCam;
+      let maxReach = isShotgun ? 0.985 : isRifle ? 0.955 : 0.985;
       let animElbBlend = isShotgun ? 0.14 : isRifle ? 0.24 : 0.18;
       if (isShotgun && shotgunReloadShellWeight > 0.001) {
         const sw = Math.max(0, Math.min(1, shotgunReloadShellWeight));
@@ -4407,9 +4476,9 @@ function createFirstPersonWeaponRig(
           lShoulderShotgunCam.z + (-0.09 - lShoulderShotgunCam.z) * sw
         );
         _fpReloadPole.set(
-          lPoleCam.x,
-          lPoleCam.y,
-          lPoleCam.z + (-0.12 - lPoleCam.z) * sw
+          lPoleShotgunCam.x,
+          lPoleShotgunCam.y,
+          lPoleShotgunCam.z + (-0.12 - lPoleShotgunCam.z) * sw
         );
         shCam = _fpReloadSh;
         poleCam = _fpReloadPole;
@@ -4425,10 +4494,39 @@ function createFirstPersonWeaponRig(
           animElbBlend *= 1 - 0.55 * sniperMagPalmWeight;
         }
       }
+      if (currentProneBlend > 0.001) {
+        const pb = currentProneBlend;
+        const cb = currentCrawlBlend * (1 - akReloadBlend);
+        const reachL = Math.sin(currentCrawlPhase);
+        const recoveryL = Math.max(0, Math.cos(currentCrawlPhase));
+        const pullL = Math.max(0, -Math.cos(currentCrawlPhase));
+        const strafeInL = Math.max(0, -currentCrawlDirStrafe);
+        const backBias = Math.max(0, -currentCrawlDirFwd);
+        // Keep left shoulder safely behind camera (-Z) so the sleeve cuff never slices or floats in view
+        const targetShX = -0.22 - 0.014 * recoveryL * cb + 0.012 * strafeInL * cb;
+        const targetShY = -0.185 + 0.016 * recoveryL * cb - 0.015 * pullL * cb;
+        const targetShZ = -0.125 + 0.022 * reachL * cb - 0.012 * backBias * cb;
+        const targetPoleX = -0.47 - 0.055 * cb - 0.028 * recoveryL * cb;
+        const targetPoleY = -0.255 + 0.045 * recoveryL * cb - 0.024 * pullL * cb;
+        const targetPoleZ = 0.13 + 0.115 * reachL * cb;
+        _fpProneLSh.set(
+          shCam.x + (targetShX - shCam.x) * pb,
+          shCam.y + (targetShY - shCam.y) * pb,
+          shCam.z + (targetShZ - shCam.z) * pb
+        );
+        _fpProneLPole.set(
+          poleCam.x + (targetPoleX - poleCam.x) * pb,
+          poleCam.y + (targetPoleY - poleCam.y) * pb,
+          poleCam.z + (targetPoleZ - poleCam.z) * pb
+        );
+        shCam = _fpProneLSh;
+        poleCam = _fpProneLPole;
+        animElbBlend *= 1 - 0.65 * pb;
+      }
       const effLean = currentLeanAmount * (1 - akReloadBlend);
       if (Math.abs(effLean) > 1e-4) {
-        applyLeanShoulderOffset(shCam, effLean, currentAimBlend, _fpLeanLSh);
-        applyLeanShoulderOffset(poleCam, effLean, currentAimBlend, _fpLeanLPole);
+        applyLeanShoulderOffset(shCam, effLean, currentAimBlend, _fpLeanLSh, currentProneBlend);
+        applyLeanShoulderOffset(poleCam, effLean, currentAimBlend, _fpLeanLPole, currentProneBlend);
         shCam = _fpLeanLSh;
         poleCam = _fpLeanLPole;
       }
@@ -4494,10 +4592,37 @@ function createFirstPersonWeaponRig(
         _fpBoltPole.z -= 0.11 * sniperBoltPullAmt * sniperBoltHandWeight;
         rPlCam = _fpBoltPole;
       }
+      if (currentProneBlend > 0.001) {
+        const pb = currentProneBlend;
+        const cb = currentCrawlBlend * (1 - akReloadBlend);
+        const reachR = -Math.sin(currentCrawlPhase);
+        const recoveryR = Math.max(0, -Math.cos(currentCrawlPhase));
+        const pullR = Math.max(0, Math.cos(currentCrawlPhase));
+        const strafeInR = Math.max(0, currentCrawlDirStrafe);
+        const backBias = Math.max(0, -currentCrawlDirFwd);
+        const targetRShX = 0.17 + 0.014 * recoveryR * cb + 0.012 * strafeInR * cb;
+        const targetRShY = -0.165 + 0.016 * recoveryR * cb - 0.015 * pullR * cb;
+        const targetRShZ = -0.145 + 0.022 * reachR * cb - 0.012 * backBias * cb;
+        const targetRPoleX = 0.46 + 0.055 * cb + 0.028 * recoveryR * cb;
+        const targetRPoleY = -0.225 + 0.045 * recoveryR * cb - 0.024 * pullR * cb;
+        const targetRPoleZ = 0.09 + 0.115 * reachR * cb;
+        _fpProneRSh.set(
+          rShCam.x + (targetRShX - rShCam.x) * pb,
+          rShCam.y + (targetRShY - rShCam.y) * pb,
+          rShCam.z + (targetRShZ - rShCam.z) * pb
+        );
+        _fpProneRPole.set(
+          rPlCam.x + (targetRPoleX - rPlCam.x) * pb,
+          rPlCam.y + (targetRPoleY - rPlCam.y) * pb,
+          rPlCam.z + (targetRPoleZ - rPlCam.z) * pb
+        );
+        rShCam = _fpProneRSh;
+        rPlCam = _fpProneRPole;
+      }
       const effLean = currentLeanAmount * (1 - akReloadBlend);
       if (Math.abs(effLean) > 1e-4) {
-        applyLeanShoulderOffset(rShCam, effLean, currentAimBlend, _fpLeanRSh);
-        applyLeanShoulderOffset(rPlCam, effLean, currentAimBlend, _fpLeanRPole);
+        applyLeanShoulderOffset(rShCam, effLean, currentAimBlend, _fpLeanRSh, currentProneBlend);
+        applyLeanShoulderOffset(rPlCam, effLean, currentAimBlend, _fpLeanRPole, currentProneBlend);
         rShCam = _fpLeanRSh;
         rPlCam = _fpLeanRPole;
       }
@@ -6049,7 +6174,19 @@ function createFirstPersonWeaponRig(
       glockSlamTriggered = false;
       return true;
     },
-    updateAnim(dt: number, aimBlend = 0, flashlightOn = false, leanAmount = 0, exertion = 0) {
+    updateAnim(
+      dt: number,
+      aimBlend = 0,
+      flashlightOn = false,
+      leanAmount = 0,
+      exertion = 0,
+      proneBlend = 0,
+      crawlBlend = 0,
+      crawlPhase = 0,
+      floorWorldY?: number,
+      crawlDirFwd = 0,
+      crawlDirStrafe = 0
+    ) {
       glockLocalClock += dt;
       if (weaponId === 'glock') {
         if (glockBlowbackActive) {
@@ -6079,6 +6216,12 @@ function createFirstPersonWeaponRig(
       }
       currentAimBlend = Math.max(0, Math.min(1, Number.isFinite(aimBlend) ? aimBlend : 0));
       currentLeanAmount = Math.max(-1.1, Math.min(1.1, Number.isFinite(leanAmount) ? leanAmount : 0));
+      currentProneBlend = Math.max(0, Math.min(1, Number.isFinite(proneBlend) ? proneBlend : 0));
+      currentCrawlBlend = Math.max(0, Math.min(1, Number.isFinite(crawlBlend) ? crawlBlend : 0));
+      currentCrawlPhase = Number.isFinite(crawlPhase) ? crawlPhase : 0;
+      currentCrawlDirFwd = Number.isFinite(crawlDirFwd) ? Math.max(-1, Math.min(1, crawlDirFwd)) : 0;
+      currentCrawlDirStrafe = Number.isFinite(crawlDirStrafe) ? Math.max(-1, Math.min(1, crawlDirStrafe)) : 0;
+      currentFloorWorldY = Number.isFinite(floorWorldY) ? (floorWorldY as number) : null;
       const ex = Math.max(0, Math.min(1.5, Number.isFinite(exertion) ? exertion : 0));
       const targetAkReload = isRifle && !isShotgun && currentClip === 'reload' ? 1 : 0;
       akReloadBlend += (targetAkReload - akReloadBlend) * (1 - Math.exp(-16 * dt));
@@ -7716,10 +7859,16 @@ function createSoldierInstance(
     const parentWM = hips.parent ? hips.parent.getWorldMatrix() : Matrix.Identity();
     const worldPerUnit = Vector3.TransformNormal(Vector3.Up(), parentWM).length();
     joints.hipsUnitsPerMeter = worldPerUnit > 1e-5 ? 1 / worldPerUnit : 1;
-    joints.hipsDownLocal = Vector3.TransformNormal(Vector3.Down(), Matrix.Invert(parentWM));
+    const invParentWM = Matrix.Invert(parentWM);
+    joints.hipsDownLocal = Vector3.TransformNormal(Vector3.Down(), invParentWM);
+    joints.hipsRightLocal = Vector3.TransformNormal(Vector3.Right(), invParentWM);
 
     joints.hips = hips;
     joints.hipsRestPos = hips.position.clone();
+    joints.hipsRestRot = captureRestQuaternion(hips);
+    joints.hipsYaw = calibratePureWorldAxis(hips, Vector3.Up());
+    joints.hipsFwd = calibratePureWorldAxis(hips, Vector3.Right());
+    joints.hipsRoll = calibratePureWorldAxis(hips, Vector3.Forward());
 
     if (spineLower && spineLower !== spine) {
       joints.spineLower = spineLower;
@@ -10494,6 +10643,569 @@ function conformDeadLegsToGround(npc: NpcSoldier, world: TrenchWorld): void {
   }
 }
 
+function preparePlayerBodyForFPV(inst: SoldierInstance, world: TrenchWorld): void {
+  const hideMesh = (m: AbstractMesh | undefined) => {
+    if (!m) return;
+    m.isVisible = false;
+    m.setEnabled(false);
+    world.removeShadowCaster(m);
+  };
+  hideMesh(inst.balaclavaMesh);
+  hideMesh(inst.helmetMesh);
+  for (let i = 0; i < inst.meshes.length; i++) {
+    const m = inst.meshes[i];
+    if (/Object_10|Object_11|Object_6|Object_9|Object_12/i.test(m.name)) {
+      hideMesh(m);
+      continue;
+    }
+    if (m instanceof Mesh && /Object_8/i.test(m.name) && m.skeleton) {
+      const skeleton = m.skeleton;
+      const rawPos = m.getVerticesData(VertexBuffer.PositionKind);
+      const rawInd = m.getIndices();
+      const bi = m.getVerticesData(VertexBuffer.MatricesIndicesKind);
+      const bw = m.getVerticesData(VertexBuffer.MatricesWeightsKind);
+      if (rawPos && rawInd && bi && bw) {
+        m.makeGeometryUnique();
+        skeleton.prepare();
+        m.computeWorldMatrix(true);
+        const meshWM = m.getWorldMatrix();
+        const boneMats = skeleton.getTransformMatrices(m);
+        const stripArmNeckBones = new Set<number>();
+        const stripShoulderBones = new Set<number>();
+        for (let b = 0; b < skeleton.bones.length; b++) {
+          const bName = skeleton.bones[b].name;
+          if (/Neck|Head|LeftArm|LeftForeArm|LeftHand|RightArm|RightForeArm|RightHand/i.test(bName)) {
+            stripArmNeckBones.add(b);
+          } else if (/LeftShoulder|RightShoulder/i.test(bName)) {
+            stripShoulderBones.add(b);
+          }
+        }
+        const nVerts = rawPos.length / 3;
+        const vertInvalid = new Uint8Array(nVerts);
+        const bm0 = new Matrix();
+        const vLocal = new Vector3();
+        const vWorld = new Vector3();
+        for (let vi = 0; vi < nVerts; vi++) {
+          let armNeckWeight = 0;
+          let shoulderWeight = 0;
+          for (let slot = 0; slot < 4; slot++) {
+            const bIdx = Math.max(0, Math.min(skeleton.bones.length - 1, bi[vi * 4 + slot]));
+            const w = bw[vi * 4 + slot];
+            if (stripArmNeckBones.has(bIdx)) armNeckWeight += w;
+            else if (stripShoulderBones.has(bIdx)) shoulderWeight += w;
+          }
+          if (armNeckWeight > 0.22 || shoulderWeight > 0.44) {
+            vertInvalid[vi] = 1;
+            continue;
+          }
+          const b0 = Math.max(0, Math.min(skeleton.bones.length - 1, bi[vi * 4]));
+          Matrix.FromArrayToRef(boneMats, b0 * 16, bm0);
+          bm0.multiplyToRef(meshWM, bm0);
+          vLocal.set(rawPos[vi * 3], rawPos[vi * 3 + 1], rawPos[vi * 3 + 2]);
+          Vector3.TransformCoordinatesToRef(vLocal, bm0, vWorld);
+          if (vWorld.y > 1.365) {
+            vertInvalid[vi] = 1;
+          }
+        }
+        const kept: number[] = [];
+        for (let t = 0; t < rawInd.length; t += 3) {
+          const ia = rawInd[t];
+          const ib = rawInd[t + 1];
+          const ic = rawInd[t + 2];
+          if (vertInvalid[ia] || vertInvalid[ib] || vertInvalid[ic]) continue;
+          kept.push(ia, ib, ic);
+        }
+        m.setIndices(kept);
+      }
+    }
+  }
+}
+
+const _pBodyFwd = new Vector3();
+const _pBodyRight = new Vector3();
+const _pBodyHipsLat = new Vector3();
+const _pBodyHipsDown = new Vector3();
+const _pBodyWallQuery: ColliderBox[] = [];
+const _pBodySlopeVecA = new Vector3();
+const _pBodySlopeVecB = new Vector3();
+const _pBodySlopeNormal = new Vector3();
+const _pBodySlopeQ = new Quaternion();
+const _pBodyYawQ = new Quaternion();
+const _pBodyLegLift = new Vector3();
+const _pBodySepDir = new Vector3();
+
+function posePlayerFullBody(
+  inst: SoldierInstance,
+  playerState: PlayerBodyState,
+  hipYaw: number,
+  world: TrenchWorld,
+  elapsedSec: number
+): void {
+  const j = inst.joints;
+  if (!inst.isRigged || !j.hips) return;
+
+  const pb = Math.max(0, Math.min(1, playerState.proneBlend));
+  const isCrawling = playerState.isCrawling && pb > 0.25;
+  const crawlAct = isCrawling
+    ? Math.max(0, Math.min(1, Math.min(1, playerState.speedMs / 0.72) * pb))
+    : 0;
+  const idleProne = pb * (1 - crawlAct * 0.75);
+
+  const cb = !playerState.isProne && playerState.isCrouching ? 1 - pb : 0;
+  const sb = playerState.isSliding ? 1 - pb : 0;
+  const uprightWeight = Math.max(0, 1 - pb);
+  const upMove = uprightWeight * Math.min(1.25, playerState.speedMs / 3.8);
+
+  const phase = playerState.stridePhase;
+  const sinP = Math.sin(phase);
+  const cosP = Math.cos(phase);
+
+  // 1. Root & torso pitch/roll orientation (prone leopard-crawl vs standing/crouching)
+  if (!inst.pivot.rotationQuaternion) {
+    inst.pivot.rotationQuaternion = inst.basePivotRot.clone();
+  }
+  if (pb > 0.005) {
+    const pronePitch = (1.435 + 0.050 * crawlAct) * pb;
+    const proneRoll = (-sinP * 0.11 + playerState.crawlDirStrafe * 0.14) * crawlAct * pb;
+    composeLyingPivotQuat(pronePitch, 0, proneRoll, _poseQuat);
+    inst.basePivotRot.multiplyToRef(_poseQuat, inst.pivot.rotationQuaternion);
+  } else {
+    inst.pivot.rotationQuaternion.copyFrom(inst.basePivotRot);
+  }
+  inst.pivot.position.set(
+    inst.basePivotPos.x,
+    inst.basePivotPos.y + 0.014 * pb * (1 - crawlAct * 0.4),
+    inst.basePivotPos.z
+  );
+
+  // 2. Pelvis (hips) translation + yaw/roll rotation synced with crawl pushes
+  const upHipDrop =
+    (Math.abs(sinP) * 0.036 * upMove + 0.46 * cb * (1 - sb) + 0.56 * sb) * uprightWeight;
+  const proneHipDrop = (0.018 + 0.024 * crawlAct) * pb;
+  const totalHipDropM = upHipDrop + proneHipDrop;
+  const hipLatM = -sinP * 0.034 * crawlAct;
+  if (j.hips && j.hipsRestPos) {
+    if (j.hipsDownLocal) {
+      j.hipsDownLocal.scaleToRef(totalHipDropM, _pBodyHipsDown);
+    } else {
+      _pBodyHipsDown.set(0, -totalHipDropM * j.hipsUnitsPerMeter, 0);
+    }
+    if (j.hipsRightLocal) {
+      j.hipsRightLocal.scaleToRef(hipLatM, _pBodyHipsLat);
+    } else {
+      _pBodyHipsLat.set(hipLatM * j.hipsUnitsPerMeter, 0, 0);
+    }
+    j.hips.position.set(
+      j.hipsRestPos.x + _pBodyHipsDown.x + _pBodyHipsLat.x,
+      j.hipsRestPos.y + _pBodyHipsDown.y + _pBodyHipsLat.y,
+      j.hipsRestPos.z + _pBodyHipsDown.z + _pBodyHipsLat.z
+    );
+  }
+  if (j.hips && j.hipsRestRot) {
+    const hipTwistYaw = -sinP * 0.145 * crawlAct;
+    const hipRoll = cosP * 0.082 * crawlAct;
+    applyJointRotation(
+      j.hips,
+      j.hipsRestRot,
+      { cal: j.hipsYaw, angle: hipTwistYaw },
+      { cal: j.hipsRoll, angle: hipRoll }
+    );
+  }
+
+  // 3. Thoracic & lumbar spine: chest propped when stationary prone, counter-rotating & flexing during crawl
+  const breathe = Math.sin(elapsedSec * (1.65 + playerState.exertion * 1.4)) * 0.022;
+  const upSpineFwd = (0.08 * upMove + 0.24 * cb * (1 - sb) - 0.22 * sb) * uprightWeight;
+  const proneSpineFwd = (-0.21 * idleProne - (0.08 + Math.abs(sinP) * 0.05) * crawlAct) * pb;
+  const spineFwd = Math.max(-0.42, Math.min(1.10, upSpineFwd + proneSpineFwd + breathe));
+  const spineSide = Math.max(
+    -0.48,
+    Math.min(0.48, (-cosP * 0.125 * crawlAct + playerState.leanValue * 0.22) * pb)
+  );
+  const spineTwist = Math.max(
+    -0.55,
+    Math.min(0.55, (sinP * 0.21 * crawlAct + playerState.leanValue * 0.16) * pb)
+  );
+
+  if (j.spineLower && j.spineUpper && j.spine !== j.spineLower) {
+    applyJointRotation(
+      j.spineLower,
+      j.spineLowerRest,
+      { cal: j.spineLowerLeanFwd, angle: spineFwd * 0.34 },
+      { cal: j.spineLowerLeanSide, angle: spineSide * 0.30 },
+      { cal: j.spineLowerTwist, angle: spineTwist * 0.28 }
+    );
+    applyJointRotation(
+      j.spine,
+      j.spineRest,
+      { cal: j.spineLeanFwd, angle: spineFwd * 0.38 },
+      { cal: j.spineLeanSide, angle: spineSide * 0.38 },
+      { cal: j.spineTwist, angle: spineTwist * 0.40 }
+    );
+    applyJointRotation(
+      j.spineUpper,
+      j.spineUpperRest,
+      { cal: j.spineUpperLeanFwd, angle: spineFwd * 0.28 },
+      { cal: j.spineUpperLeanSide, angle: spineSide * 0.32 },
+      { cal: j.spineUpperTwist, angle: spineTwist * 0.32 }
+    );
+  } else {
+    applyJointRotation(
+      j.spine,
+      j.spineRest,
+      { cal: j.spineLeanFwd, angle: spineFwd },
+      { cal: j.spineLeanSide, angle: spineSide },
+      { cal: j.spineTwist, angle: spineTwist }
+    );
+  }
+
+  // Clavicles follow arm protraction/retraction subtly
+  const clavFwdL = sinP * 0.18 * crawlAct;
+  const clavFwdR = -sinP * 0.18 * crawlAct;
+  if (j.leftClavicle && j.leftClavicleRest) {
+    applyJointRotation(
+      j.leftClavicle,
+      j.leftClavicleRest,
+      { cal: j.leftClavicleDrop, angle: 0.06 * pb },
+      { cal: j.leftClavicleFwd, angle: clavFwdL }
+    );
+  }
+  if (j.rightClavicle && j.rightClavicleRest) {
+    applyJointRotation(
+      j.rightClavicle,
+      j.rightClavicleRest,
+      { cal: j.rightClavicleDrop, angle: 0.06 * pb },
+      { cal: j.rightClavicleFwd, angle: clavFwdR }
+    );
+  }
+
+  // 4. Upright legs vs AAA Alternating Leopard-Crawl Legs (contralateral hip flexion, abduction, knee bend, ankle push)
+  const airThigh = playerState.isAirborne ? 0.32 : 0;
+  const airKnee = playerState.isAirborne ? 0.60 : 0;
+  const upSwing = Math.sin(phase) * 0.54 * upMove;
+  const upKneeL = Math.max(0, -cosP) * 0.78 * upMove;
+  const upKneeR = Math.max(0, cosP) * 0.78 * upMove;
+  const upThighL = (upSwing * (1 - sb) + 1.18 * cb * (1 - sb) + 1.15 * sb + airThigh) * uprightWeight;
+  const upThighR = (-upSwing * (1 - sb) + 1.18 * cb * (1 - sb) + 0.32 * sb + airThigh * 0.7) * uprightWeight;
+  const upBendL = (upKneeL * (1 - sb) + 2.08 * cb * (1 - sb) + 0.30 * sb + airKnee) * uprightWeight;
+  const upBendR = (upKneeR * (1 - sb) + 2.08 * cb * (1 - sb) + 1.62 * sb + airKnee * 1.1) * uprightWeight;
+
+  // Contralateral leg phases: Left leg drives opposite Left arm (phase + PI), Right leg matches (phase)
+  const computeCrawlLeg = (legPhase: number, isLeftLeg: boolean) => {
+    const s = Math.sin(legPhase);
+    const c = Math.cos(legPhase);
+    // Smooth recovery cocking curve (0..1 when drawing knee forward & outward) vs drive push (1..0)
+    const rawCock = Math.max(0, Math.min(1, 0.5 + 0.5 * Math.sin(legPhase - 0.32)));
+    const cock = rawCock * rawCock * (3 - 2 * rawCock);
+    const recovery = Math.max(0, c);
+    const push = Math.max(0, -c);
+    const strafeMag = Math.abs(playerState.crawlDirStrafe);
+    const outerSideBias = isLeftLeg
+      ? Math.max(0, -playerState.crawlDirStrafe)
+      : Math.max(0, playerState.crawlDirStrafe);
+
+    const idleOut = isLeftLeg ? 0.19 : 0.21;
+    const idleFwd = isLeftLeg ? 0.05 : 0.08;
+    const idleKnee = isLeftLeg ? 0.16 : 0.22;
+    const idleFoot = isLeftLeg ? 0.34 : 0.38;
+
+    const crawlFwd = 0.03 + 0.76 * cock + 0.10 * recovery;
+    const crawlOut = 0.20 + 0.36 * cock + 0.14 * outerSideBias + 0.08 * strafeMag;
+    const crawlTwist = 0.22 + 0.34 * cock;
+    const crawlKnee = 0.14 + 1.14 * cock + 0.12 * Math.max(0, s);
+    // Dorsiflex during forward knee recovery so toe skims cleanly; plantarflex hard during push-off!
+    const crawlFoot = -0.14 * recovery + 0.44 * push + 0.14 * (1 - cock);
+    const crawlToe = Math.max(0, 0.34 * push + 0.10 * (1 - cock));
+
+    return {
+      fwd: idleFwd + (crawlFwd - idleFwd) * crawlAct,
+      out: idleOut + (crawlOut - idleOut) * crawlAct,
+      twist: 0.20 + (crawlTwist - 0.20) * crawlAct,
+      knee: idleKnee + (crawlKnee - idleKnee) * crawlAct,
+      foot: idleFoot + (crawlFoot - idleFoot) * crawlAct,
+      toe: 0.16 + (crawlToe - 0.16) * crawlAct,
+    };
+  };
+
+  const legL = computeCrawlLeg(phase + Math.PI, true);
+  const legR = computeCrawlLeg(phase, false);
+
+  applyJointRotation(
+    j.leftUpLeg,
+    j.leftUpLegRest,
+    { cal: j.leftUpLegFwd, angle: Math.max(-0.40, Math.min(2.02, upThighL + legL.fwd * pb)) },
+    { cal: j.leftUpLegOut, angle: Math.max(-0.20, Math.min(0.76, 0.08 * uprightWeight + legL.out * pb)) },
+    { cal: j.leftUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legL.twist * pb)) }
+  );
+  applyJointRotation(
+    j.rightUpLeg,
+    j.rightUpLegRest,
+    { cal: j.rightUpLegFwd, angle: Math.max(-0.40, Math.min(2.02, upThighR + legR.fwd * pb)) },
+    { cal: j.rightUpLegOut, angle: Math.max(-0.20, Math.min(0.76, 0.08 * uprightWeight + legR.out * pb)) },
+    { cal: j.rightUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legR.twist * pb)) }
+  );
+
+  applyJointRotation(j.leftLeg, j.leftLegRest, {
+    cal: j.leftLegBend,
+    angle: Math.max(0.04, Math.min(2.30, upBendL + legL.knee * pb)),
+  });
+  applyJointRotation(j.rightLeg, j.rightLegRest, {
+    cal: j.rightLegBend,
+    angle: Math.max(0.04, Math.min(2.30, upBendR + legR.knee * pb)),
+  });
+
+  if (j.leftFoot && j.leftFootRest) {
+    applyJointRotation(j.leftFoot, j.leftFootRest, {
+      cal: j.leftFootDrop,
+      angle: Math.max(-0.26, Math.min(0.75, legL.foot * pb)),
+    });
+  }
+  if (j.rightFoot && j.rightFootRest) {
+    applyJointRotation(j.rightFoot, j.rightFootRest, {
+      cal: j.rightFootDrop,
+      angle: Math.max(-0.26, Math.min(0.75, legR.foot * pb)),
+    });
+  }
+  if (j.leftToe && j.leftToeRest) {
+    applyJointRotation(j.leftToe, j.leftToeRest, {
+      cal: j.leftToeCurl,
+      angle: Math.max(0, Math.min(0.65, legL.toe * pb)),
+    });
+  }
+  if (j.rightToe && j.rightToeRest) {
+    applyJointRotation(j.rightToe, j.rightToeRest, {
+      cal: j.rightToeCurl,
+      angle: Math.max(0, Math.min(0.65, legR.toe * pb)),
+    });
+  }
+
+  // 5. Anchor chest (prone) or hips (upright) precisely to player camera rig + resolve ground slope & walls
+  const sinCamY = Math.sin(playerState.yaw);
+  const cosCamY = Math.cos(playerState.yaw);
+  const rightCamX = cosCamY;
+  const rightCamZ = -sinCamY;
+
+  inst.root.position.set(playerState.x, playerState.y, playerState.z);
+  if (!inst.root.rotationQuaternion) inst.root.rotationQuaternion = new Quaternion();
+  Quaternion.FromEulerAnglesToRef(0, hipYaw, 0, inst.root.rotationQuaternion);
+  inst.root.computeWorldMatrix(true);
+
+  const chestAnchor = j.spineUpper ?? j.spine ?? j.hips;
+  if (chestAnchor) {
+    chestAnchor.computeWorldMatrix(true);
+    const cp = chestAnchor.absolutePosition;
+    const targetChestOffsetBack = 0.08 * pb + (0.18 + 0.06 * cb) * uprightWeight;
+    const targetLatShift = playerState.leanValue * (0.14 * pb + 0.16 * uprightWeight);
+    const targetX = playerState.x - sinCamY * targetChestOffsetBack + rightCamX * targetLatShift;
+    const targetZ = playerState.z - cosCamY * targetChestOffsetBack + rightCamZ * targetLatShift;
+    inst.root.position.x += targetX - cp.x;
+    inst.root.position.z += targetZ - cp.z;
+    inst.root.computeWorldMatrix(true);
+  }
+
+  // If rear prone body overlaps a trench wall behind player, nudge forward cleanly so boots don't pierce concrete/wood
+  if (pb > 0.18) {
+    const checkBones = [j.hips, j.leftFoot, j.rightFoot];
+    for (let bi = 0; bi < checkBones.length; bi++) {
+      const b = checkBones[bi];
+      if (!b) continue;
+      b.computeWorldMatrix(true);
+      const wp = b.absolutePosition;
+      const pad = 0.12;
+      world.queryCollidersInAABB(wp.x - pad, wp.x + pad, wp.z - pad, wp.z + pad, _pBodyWallQuery);
+      for (let ci = 0; ci < _pBodyWallQuery.length; ci++) {
+        const box = _pBodyWallQuery[ci];
+        if (wp.y + 0.04 >= box.maxY || wp.y + 0.24 <= box.minY) continue;
+        if (wp.x + pad > box.minX && wp.x - pad < box.maxX && wp.z + pad > box.minZ && wp.z - pad < box.maxZ) {
+          const pushL = wp.x + pad - box.minX;
+          const pushR = box.maxX - (wp.x - pad);
+          const pushB = wp.z + pad - box.minZ;
+          const pushF = box.maxZ - (wp.z - pad);
+          const m = Math.min(pushL, pushR, pushB, pushF);
+          let dx = 0;
+          let dz = 0;
+          if (m === pushL) dx = -Math.min(0.18, pushL + 0.005);
+          else if (m === pushR) dx = Math.min(0.18, pushR + 0.005);
+          else if (m === pushB) dz = -Math.min(0.18, pushB + 0.005);
+          else dz = Math.min(0.18, pushF + 0.005);
+          inst.root.position.x += dx;
+          inst.root.position.z += dz;
+          inst.root.computeWorldMatrix(true);
+        }
+      }
+    }
+
+    // Terrain slope conformity across pelvis -> chest
+    const hp = j.hips.absolutePosition;
+    const endPos = (j.spineUpper ?? j.spine ?? j.hips).absolutePosition;
+    const span = Math.hypot(endPos.x - hp.x, endPos.z - hp.z);
+    if (span > 0.18) {
+      _pBodyFwd.set((endPos.x - hp.x) / span, 0, (endPos.z - hp.z) / span);
+    } else {
+      _pBodyFwd.set(Math.sin(hipYaw), 0, Math.cos(hipYaw));
+    }
+    _pBodyRight.set(_pBodyFwd.z, 0, -_pBodyFwd.x);
+    const probeF = 0.44;
+    const probeS = 0.28;
+    const gCenter = getNpcFloorY(world, hp.x, hp.z, playerState.y + 0.08, 0.14);
+    const gF = getNpcFloorY(world, hp.x + _pBodyFwd.x * probeF, hp.z + _pBodyFwd.z * probeF, playerState.y + 0.08, 0.12);
+    const gB = getNpcFloorY(world, hp.x - _pBodyFwd.x * probeF, hp.z - _pBodyFwd.z * probeF, playerState.y + 0.08, 0.12);
+    const gR = getNpcFloorY(world, hp.x + _pBodyRight.x * probeS, hp.z + _pBodyRight.z * probeS, playerState.y + 0.08, 0.12);
+    const gL = getNpcFloorY(world, hp.x - _pBodyRight.x * probeS, hp.z - _pBodyRight.z * probeS, playerState.y + 0.08, 0.12);
+
+    const hF = Math.max(gCenter - 0.65, Math.min(gCenter + 0.65, gF));
+    const hB = Math.max(gCenter - 0.65, Math.min(gCenter + 0.65, gB));
+    const hR = Math.max(gCenter - 0.45, Math.min(gCenter + 0.45, gR));
+    const hL = Math.max(gCenter - 0.45, Math.min(gCenter + 0.45, gL));
+
+    _pBodySlopeVecA.set(_pBodyFwd.x * (probeF * 2), hF - hB, _pBodyFwd.z * (probeF * 2));
+    _pBodySlopeVecB.set(_pBodyRight.x * (probeS * 2), hR - hL, _pBodyRight.z * (probeS * 2));
+    Vector3.CrossToRef(_pBodySlopeVecB, _pBodySlopeVecA, _pBodySlopeNormal);
+    if (_pBodySlopeNormal.y < 0) _pBodySlopeNormal.scaleInPlace(-1);
+    if (_pBodySlopeNormal.lengthSquared() > 1e-5) {
+      _pBodySlopeNormal.normalize();
+      if (_pBodySlopeNormal.y < 0.62) {
+        const horiz = Math.hypot(_pBodySlopeNormal.x, _pBodySlopeNormal.z);
+        const tH = Math.sqrt(1 - 0.62 * 0.62);
+        if (horiz > 1e-5) {
+          _pBodySlopeNormal.x = (_pBodySlopeNormal.x / horiz) * tH;
+          _pBodySlopeNormal.z = (_pBodySlopeNormal.z / horiz) * tH;
+        }
+        _pBodySlopeNormal.y = 0.62;
+      }
+      Quaternion.FromUnitVectorsToRef(_UNIT_UP, _pBodySlopeNormal, _pBodySlopeQ);
+      Quaternion.SlerpToRef(Quaternion.Identity(), _pBodySlopeQ, pb, _pBodySlopeQ);
+      Quaternion.FromEulerAnglesToRef(0, hipYaw, 0, _pBodyYawQ);
+      _pBodySlopeQ.multiplyToRef(_pBodyYawQ, inst.root.rotationQuaternion);
+      inst.root.computeWorldMatrix(true);
+    }
+
+    // Clamp whole body vertical contact strictly to ground (no hovering & no sinking under mud/duckboards)
+    let maxDeficit = -Infinity;
+    let sampled = 0;
+    const sampleFloor = (node: TransformNode | undefined, clearance: number) => {
+      if (!node) return;
+      node.computeWorldMatrix(true);
+      const wp = node.absolutePosition;
+      const gy = getNpcFloorY(world, wp.x, wp.z, playerState.y + 0.08, 0.10);
+      if (Math.abs(gy - gCenter) > 0.45) return;
+      const def = gy + clearance - wp.y;
+      if (def > maxDeficit) maxDeficit = def;
+      sampled++;
+    };
+    sampleFloor(j.hips, 0.084);
+    sampleFloor(j.spine, 0.088);
+    sampleFloor(j.leftLeg, 0.068);
+    sampleFloor(j.rightLeg, 0.068);
+    sampleFloor(j.leftFoot, 0.054);
+    sampleFloor(j.rightFoot, 0.054);
+
+    if (sampled > 0 && Number.isFinite(maxDeficit)) {
+      if (maxDeficit > 0.002) {
+        inst.pivot.position.y += Math.min(0.40, maxDeficit) * pb;
+        inst.root.computeWorldMatrix(true);
+      } else if (maxDeficit < -0.004) {
+        inst.pivot.position.y += Math.max(-0.45, maxDeficit) * pb;
+        inst.root.computeWorldMatrix(true);
+      }
+    }
+
+    // Per-leg IK chain terrain & wall clamping so knees and boots hug mud & slopes without clipping
+    const clampPlayerLegChain = (
+      upLeg: TransformNode | undefined,
+      leg: TransformNode | undefined,
+      foot: TransformNode | undefined
+    ) => {
+      if (!upLeg || !leg || !foot) return;
+      upLeg.computeWorldMatrix(true);
+      leg.computeWorldMatrix(true);
+      const upPos = upLeg.absolutePosition;
+      const kneePos = leg.absolutePosition;
+      const gKnee = getNpcFloorY(world, kneePos.x, kneePos.z, playerState.y + 0.08, 0.09);
+      if (gKnee - playerState.y <= 0.35) {
+        const minKneeY = gKnee + 0.068;
+        if (kneePos.y < minKneeY) {
+          const dx = kneePos.x - upPos.x;
+          const dz = kneePos.z - upPos.z;
+          const dy = kneePos.y - upPos.y;
+          const len = Math.hypot(dx, dy, dz);
+          if (len > 0.08) {
+            const desiredDy = Math.min(len * 0.90, minKneeY - upPos.y);
+            const horizSq = Math.max(0.0004, len * len - desiredDy * desiredDy);
+            const curHoriz = Math.hypot(dx, dz);
+            const hScale = curHoriz > 1e-4 ? Math.sqrt(horizSq) / curHoriz : 0;
+            _pBodyLegLift.set(dx * hScale, desiredDy, dz * hScale);
+            orientBoneToWorldDir(upLeg, leg, _pBodyLegLift);
+          }
+        }
+      }
+      leg.computeWorldMatrix(true);
+      foot.computeWorldMatrix(true);
+      const curKneePos = leg.absolutePosition;
+      const footPos = foot.absolutePosition;
+      const gFoot = getNpcFloorY(world, footPos.x, footPos.z, playerState.y + 0.08, 0.08);
+      if (gFoot - playerState.y <= 0.35) {
+        const minFootY = gFoot + 0.055;
+        if (footPos.y < minFootY) {
+          const dx = footPos.x - curKneePos.x;
+          const dz = footPos.z - curKneePos.z;
+          const dy = footPos.y - curKneePos.y;
+          const len = Math.hypot(dx, dy, dz);
+          if (len > 0.08) {
+            const desiredDy = Math.min(len * 0.90, minFootY - curKneePos.y);
+            const horizSq = Math.max(0.0004, len * len - desiredDy * desiredDy);
+            const curHoriz = Math.hypot(dx, dz);
+            const hScale = curHoriz > 1e-4 ? Math.sqrt(horizSq) / curHoriz : 0;
+            _pBodyLegLift.set(dx * hScale, desiredDy, dz * hScale);
+            orientBoneToWorldDir(leg, foot, _pBodyLegLift);
+          }
+        }
+      }
+    };
+
+    clampPlayerLegChain(j.leftUpLeg, j.leftLeg, j.leftFoot);
+    clampPlayerLegChain(j.rightUpLeg, j.rightLeg, j.rightFoot);
+
+    // Keep left & right knees/boots separated cleanly
+    if (j.leftUpLeg && j.rightUpLeg && j.leftLeg && j.rightLeg && j.leftFoot && j.rightFoot) {
+      j.leftLeg.computeWorldMatrix(true);
+      j.rightLeg.computeWorldMatrix(true);
+      const lK = j.leftLeg.absolutePosition;
+      const rK = j.rightLeg.absolutePosition;
+      const kDx = lK.x - rK.x;
+      const kDy = lK.y - rK.y;
+      const kDz = lK.z - rK.z;
+      const kDist = Math.hypot(kDx, kDy, kDz);
+      if (kDist < 0.16 && kDist > 1e-4) {
+        const push = (0.16 - kDist) * 0.5;
+        const nx = kDx / kDist;
+        const nz = kDz / kDist;
+        _pBodySepDir.set(lK.x + nx * push, lK.y, lK.z + nz * push).subtractInPlace(j.leftUpLeg.absolutePosition);
+        orientBoneToWorldDir(j.leftUpLeg, j.leftLeg, _pBodySepDir);
+        _pBodySepDir.set(rK.x - nx * push, rK.y, rK.z - nz * push).subtractInPlace(j.rightUpLeg.absolutePosition);
+        orientBoneToWorldDir(j.rightUpLeg, j.rightLeg, _pBodySepDir);
+      }
+
+      j.leftFoot.computeWorldMatrix(true);
+      j.rightFoot.computeWorldMatrix(true);
+      const lF = j.leftFoot.absolutePosition;
+      const rF = j.rightFoot.absolutePosition;
+      const fDx = lF.x - rF.x;
+      const fDy = lF.y - rF.y;
+      const fDz = lF.z - rF.z;
+      const fDist = Math.hypot(fDx, fDy, fDz);
+      if (fDist < 0.14 && fDist > 1e-4) {
+        const push = (0.14 - fDist) * 0.5;
+        const nx = fDx / fDist;
+        const nz = fDz / fDist;
+        _pBodySepDir.set(lF.x + nx * push, lF.y, lF.z + nz * push).subtractInPlace(j.leftLeg.absolutePosition);
+        orientBoneToWorldDir(j.leftLeg, j.leftFoot, _pBodySepDir);
+        _pBodySepDir.set(rF.x - nx * push, rF.y, rF.z - nz * push).subtractInPlace(j.rightLeg.absolutePosition);
+        orientBoneToWorldDir(j.rightLeg, j.rightFoot, _pBodySepDir);
+      }
+    }
+  }
+}
+
 function rayIntersectSegmentSphere(
   origin: Vector3,
   dir: Vector3,
@@ -10551,10 +11263,19 @@ export function createSoldierSystem(
   let weaponMount: TransformNode | null = null;
   let playerWeapon: FirstPersonWeaponRig | null = null;
   let playerTablet: FirstPersonTabletRig | null = null;
+  let playerBodyInst: SoldierInstance | null = null;
+  let playerBodyHipYaw = 0;
+  let playerBodyTunnelDark = false;
+  let playerBodyDarkMats: Array<{ mat: PBRMaterial; origEnv: number }> = [];
+  let playerBodySwatMats: PBRMaterial[] = [];
+  let playerBodySwatTextures: DynamicTexture[] = [];
+  let playerBodySwatGen = 0;
   let npcSoldiers: NpcSoldier[] = [];
 
   let sprintBlend = 0;
   let crouchBlendVm = 0;
+  let proneBlendVm = 0;
+  let crawlBlendVm = 0;
   let slideBlendVm = 0;
   let aimBlend = 0;
   let aimBlendVel = 0;
@@ -14109,16 +14830,221 @@ export function createSoldierSystem(
 
   const microTex = createTacticalMicroTextures(scene);
 
+  const syncPlayerBodyTunnelDarkness = (isDark: boolean) => {
+    if (!playerBodyInst || playerBodyTunnelDark === isDark) return;
+    playerBodyTunnelDark = isDark;
+    const meshes = playerBodyInst.meshes;
+    if (isDark) {
+      if (playerBodyDarkMats.length === 0) {
+        const cloneMap = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
+        for (let i = 0; i < meshes.length; i++) {
+          const m = meshes[i];
+          if (!m.isVisible) continue;
+          const orig = m.material;
+          if (!(orig instanceof PBRMaterial)) continue;
+          let entry = cloneMap.get(orig);
+          if (!entry) {
+            const cloned = orig.clone(`pBodyDarkMat_${vfxSeq++}`);
+            cloned.maxSimultaneousLights = 10;
+            if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
+              cloned.albedoTexture.dispose();
+            }
+            cloned.albedoTexture = orig.albedoTexture;
+            if (cloned.bumpTexture && cloned.bumpTexture !== orig.bumpTexture) cloned.bumpTexture.dispose();
+            cloned.bumpTexture = orig.bumpTexture;
+            if (cloned.metallicTexture && cloned.metallicTexture !== orig.metallicTexture) {
+              cloned.metallicTexture.dispose();
+            }
+            cloned.metallicTexture = orig.metallicTexture;
+            if (cloned.ambientTexture && cloned.ambientTexture !== orig.ambientTexture) {
+              cloned.ambientTexture.dispose();
+            }
+            cloned.ambientTexture = orig.ambientTexture;
+            if (cloned.emissiveTexture && cloned.emissiveTexture !== orig.emissiveTexture) {
+              cloned.emissiveTexture.dispose();
+            }
+            cloned.emissiveTexture = orig.emissiveTexture;
+            if (cloned.opacityTexture && cloned.opacityTexture !== orig.opacityTexture) {
+              cloned.opacityTexture.dispose();
+            }
+            cloned.opacityTexture = orig.opacityTexture;
+            entry = { mat: cloned, origEnv: orig.environmentIntensity };
+            cloneMap.set(orig, entry);
+          }
+          m.material = entry.mat;
+        }
+        playerBodyDarkMats = Array.from(cloneMap.values());
+      }
+      world.setOutdoorLightsExcluded(meshes, true);
+      for (let i = 0; i < playerBodyDarkMats.length; i++) {
+        playerBodyDarkMats[i].mat.environmentIntensity = 0;
+        playerBodyDarkMats[i].mat.fogEnabled = false;
+      }
+    } else {
+      world.setOutdoorLightsExcluded(meshes, false);
+      for (let i = 0; i < playerBodyDarkMats.length; i++) {
+        playerBodyDarkMats[i].mat.environmentIntensity = playerBodyDarkMats[i].origEnv;
+        playerBodyDarkMats[i].mat.fogEnabled = true;
+      }
+    }
+  };
+
+  const disposePlayerBody = () => {
+    playerBodySwatGen++;
+    if (playerBodyInst) {
+      world.setOutdoorLightsExcluded(playerBodyInst.meshes, false);
+      playerBodyInst.dispose();
+      playerBodyInst = null;
+    }
+    for (let i = 0; i < playerBodyDarkMats.length; i++) {
+      playerBodyDarkMats[i].mat.dispose();
+    }
+    playerBodyDarkMats = [];
+    for (let i = 0; i < playerBodySwatMats.length; i++) {
+      playerBodySwatMats[i].dispose();
+    }
+    playerBodySwatMats = [];
+    for (let i = 0; i < playerBodySwatTextures.length; i++) {
+      playerBodySwatTextures[i].dispose();
+    }
+    playerBodySwatTextures = [];
+    playerBodyTunnelDark = false;
+  };
+
+  const applyPlayerBodySwatSkin = (inst: SoldierInstance) => {
+    const myGen = ++playerBodySwatGen;
+    const decodeSource = async (tex: Texture): Promise<HTMLCanvasElement | null> => {
+      const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
+      const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
+      if (buf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+        try {
+          const bytes =
+            buf instanceof Uint8Array
+              ? new Uint8Array(buf)
+              : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+          const canvas = document.createElement('canvas');
+          canvas.width = 512;
+          canvas.height = 512;
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (ctx) {
+            ctx.drawImage(bmp, 0, 0, 512, 512);
+          }
+          bmp.close();
+          return ctx ? canvas : null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    };
+
+    const pendingRefines: Array<{
+      origTex: Texture;
+      dynTex: DynamicTexture;
+      role: 'jacket' | 'pants';
+      invertY: boolean;
+    }> = [];
+
+    for (let i = 0; i < inst.meshes.length; i++) {
+      const m = inst.meshes[i];
+      if (!m.isVisible) continue;
+      const role: 'jacket' | 'pants' | null = /Object_8/i.test(m.name)
+        ? 'jacket'
+        : /Object_7/i.test(m.name)
+          ? 'pants'
+          : null;
+      if (!role) continue;
+      const origMat = m.material;
+      if (!(origMat instanceof PBRMaterial)) continue;
+
+      const origTex = origMat.albedoTexture;
+      const invertY = origTex instanceof Texture ? Boolean(origTex.invertY) : false;
+      // Paint immediate tactical black & slate-grey SWAT texture synchronously so zero olive/tan camo flashes
+      const swatTex = buildSwatCamoTextureSync(null, role, invertY, scene, 'player');
+      const clonedMat = origMat.clone(`playerSwatMat_${role}_${vfxSeq++}`);
+      clonedMat.maxSimultaneousLights = 10;
+      if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
+      clonedMat.bumpTexture = origMat.bumpTexture;
+      if (clonedMat.metallicTexture && clonedMat.metallicTexture !== origMat.metallicTexture) clonedMat.metallicTexture.dispose();
+      clonedMat.metallicTexture = origMat.metallicTexture;
+      if (clonedMat.ambientTexture && clonedMat.ambientTexture !== origMat.ambientTexture) clonedMat.ambientTexture.dispose();
+      clonedMat.ambientTexture = origMat.ambientTexture;
+      if (clonedMat.emissiveTexture && clonedMat.emissiveTexture !== origMat.emissiveTexture) clonedMat.emissiveTexture.dispose();
+      clonedMat.emissiveTexture = origMat.emissiveTexture;
+      if (clonedMat.opacityTexture && clonedMat.opacityTexture !== origMat.opacityTexture) clonedMat.opacityTexture.dispose();
+      clonedMat.opacityTexture = origMat.opacityTexture;
+      if (clonedMat.albedoTexture && clonedMat.albedoTexture !== origMat.albedoTexture) {
+        clonedMat.albedoTexture.dispose();
+      }
+      clonedMat.albedoTexture = swatTex;
+      clonedMat.albedoColor = Color3.White();
+      clonedMat.roughness = role === 'pants' ? 0.72 : 0.70;
+      clonedMat.metallic = 0.08;
+      clonedMat.environmentIntensity = 0.68;
+      clonedMat.directIntensity = 1.24;
+      if (!IS_MOBILE) {
+        clonedMat.sheen.isEnabled = true;
+        clonedMat.sheen.intensity = 0.22;
+        clonedMat.sheen.roughness = 0.66;
+        clonedMat.sheen.color = new Color3(0.30, 0.33, 0.38);
+      }
+      m.material = clonedMat;
+      playerBodySwatTextures.push(swatTex);
+      playerBodySwatMats.push(clonedMat);
+
+      if (origTex instanceof Texture) {
+        pendingRefines.push({ origTex, dynTex: swatTex, role, invertY });
+      }
+    }
+
+    if (pendingRefines.length > 0) {
+      void (async () => {
+        const decodedCache = new Map<number, HTMLCanvasElement | null>();
+        for (let i = 0; i < pendingRefines.length; i++) {
+          if (disposed || myGen !== playerBodySwatGen) return;
+          const item = pendingRefines[i];
+          let srcCanvas: HTMLCanvasElement | null = null;
+          if (decodedCache.has(item.origTex.uniqueId)) {
+            srcCanvas = decodedCache.get(item.origTex.uniqueId) ?? null;
+          } else {
+            srcCanvas = await decodeSource(item.origTex);
+            decodedCache.set(item.origTex.uniqueId, srcCanvas);
+          }
+          if (disposed || myGen !== playerBodySwatGen) return;
+          if (srcCanvas) {
+            paintSwatCamoOnDynamicTexture(item.dynTex, srcCanvas, item.role, item.invertY, scene, 'player');
+          }
+        }
+      })();
+    }
+  };
+
   const rebuildActors = () => {
     if (disposed || loadState !== 'ready') return;
 
     npcSoldiers.forEach(disposeNpcVisuals);
     npcSoldiers = [];
+    disposePlayerBody();
 
     rebuildPlayerWeapon();
     rebuildPlayerTablet();
 
     if (!enemyContainer) return;
+
+    playerBodyInst = createSoldierInstance(
+      enemyContainer,
+      'player_fpv_body',
+      null,
+      weaponContainers,
+      world,
+      scene,
+      microTex.fabricBump,
+      microTex.grimeBump
+    );
+    preparePlayerBodyForFPV(playerBodyInst, world);
+    applyPlayerBodySwatSkin(playerBodyInst);
+    playerBodyHipYaw = 0;
 
     const spawns: Array<{
       weaponId: WeaponId;
@@ -15190,7 +16116,8 @@ export function createSoldierSystem(
     playerWeapon?.playAnim('fire', false, isSniper ? 1.15 : isShotgun ? 1.35 : isAk ? 1.65 : 1.75);
 
     const adsScale = playerState.isAiming ? (isSniper ? 0.42 : isShotgun ? 0.46 : 0.30) : 1.0;
-    const crouchScale = playerState.isCrouching ? 0.82 : 1.0;
+    const crouchScale =
+      playerState.isProne && !playerState.isCrawling ? 0.58 : playerState.isCrouching ? 0.82 : 1.0;
     const heatGain = playerState.isAiming ? (isAk ? 0.065 : isShotgun ? 0.14 : 0.08) : (isAk ? 0.11 : isShotgun ? 0.20 : 0.14);
     recoilHeat = Math.min(1, recoilHeat + (isSniper ? 0.25 : heatGain));
     const heatMul = 1.0 + recoilHeat * (playerState.isAiming ? 0.16 : 0.28);
@@ -15306,7 +16233,7 @@ export function createSoldierSystem(
     const moveSpread =
       Math.min(0.028, playerState.speedMs * (playerState.isAiming ? (isSniper ? 0.0007 : 0.0011) : 0.0040)) *
       (laserActiveNow ? 0.25 : 1.0);
-    const crouchMul = playerState.isCrouching ? 0.75 : 1.0;
+    const crouchMul = playerState.isProne ? 0.56 : playerState.isCrouching ? 0.75 : 1.0;
     const totalSpread = (baseSpread + heatSpread + moveSpread) * crouchMul;
 
     let sniperScopeOrigin: Vector3 | null = null;
@@ -15386,7 +16313,8 @@ export function createSoldierSystem(
         // Hearing gunfire draws attention toward sound & reveals hostility through fog once turned toward shooter
         npc.alertTimer = Math.max(npc.alertTimer, 10.5);
         npc.lastThreatX = playerState.x;
-        npc.lastThreatY = playerState.y + (playerState.isCrouching ? 0.90 : 1.46);
+        npc.lastThreatY =
+          playerState.y + (playerState.isProne ? 0.34 : playerState.isCrouching ? 0.90 : 1.46);
         npc.lastThreatZ = playerState.z;
         npc.sightExposure = Math.max(npc.sightExposure, earDist < 18 ? 0.68 : 0.48);
         if (npc.knowsPlayerPos) {
@@ -15772,7 +16700,8 @@ export function createSoldierSystem(
     const fwdZ = Math.cos(shooter.yaw);
     const muzzlePos = new Vector3(shooter.x + fwdX * 0.45, shooter.y + eyeH - 0.12, shooter.z + fwdZ * 0.45);
 
-    const pHeadY = playerState.y + (playerState.isCrouching ? 0.90 : 1.50);
+    const pHeadY =
+      playerState.y + (playerState.isProne ? 0.34 : playerState.isCrouching ? 0.90 : 1.50);
     const mToHeadX = playerState.x - muzzlePos.x;
     const mToHeadY = pHeadY - muzzlePos.y;
     const mToHeadZ = playerState.z - muzzlePos.z;
@@ -15917,25 +16846,39 @@ export function createSoldierSystem(
       if (!playerState.isDead) {
         const rightX = Math.cos(playerState.yaw);
         const rightZ = -Math.sin(playerState.yaw);
-        const leanLat = playerState.leanValue * 0.42;
+        const pFwdX = Math.sin(playerState.yaw);
+        const pFwdZ = Math.cos(playerState.yaw);
+        const p = playerState.isProne;
         const c = playerState.isCrouching;
-        const zones: Array<{ zone: PlayerHitZone; y: number; lat: number; r: number }> = [
-          { zone: 'head', y: c ? 0.96 : 1.56, lat: leanLat * 0.85, r: 0.21 },
-          { zone: 'chest', y: c ? 0.72 : 1.24, lat: leanLat * 0.45, r: 0.28 },
-          { zone: 'abdomen', y: c ? 0.50 : 0.94, lat: leanLat * 0.18, r: 0.26 },
-          { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 + 0.28, r: 0.17 },
-          { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 - 0.28, r: 0.17 },
-          { zone: 'leg', y: c ? 0.28 : 0.48, lat: 0.15, r: 0.21 },
-          { zone: 'leg', y: c ? 0.28 : 0.48, lat: -0.15, r: 0.21 },
-        ];
+        const leanLat = playerState.leanValue * (p ? 0.86 : 0.42);
+        const fwdPeek = p ? Math.abs(playerState.leanValue) * 0.20 : 0;
+        const zones: Array<{ zone: PlayerHitZone; y: number; lat: number; fwd: number; r: number }> = p
+          ? [
+              { zone: 'head', y: 0.34, lat: leanLat, fwd: fwdPeek, r: 0.20 },
+              { zone: 'arm', y: 0.22, lat: leanLat * 0.82 + 0.24, fwd: fwdPeek + 0.14, r: 0.16 },
+              { zone: 'arm', y: 0.22, lat: leanLat * 0.82 - 0.24, fwd: fwdPeek + 0.14, r: 0.16 },
+              { zone: 'chest', y: 0.26, lat: leanLat * 0.35, fwd: -0.32, r: 0.26 },
+              { zone: 'abdomen', y: 0.22, lat: leanLat * 0.12, fwd: -0.72, r: 0.24 },
+              { zone: 'leg', y: 0.18, lat: 0.14, fwd: -1.12, r: 0.19 },
+              { zone: 'leg', y: 0.18, lat: -0.14, fwd: -1.12, r: 0.19 },
+            ]
+          : [
+              { zone: 'head', y: c ? 0.96 : 1.56, lat: leanLat * 0.85, fwd: 0, r: 0.21 },
+              { zone: 'chest', y: c ? 0.72 : 1.24, lat: leanLat * 0.45, fwd: 0, r: 0.28 },
+              { zone: 'abdomen', y: c ? 0.50 : 0.94, lat: leanLat * 0.18, fwd: 0, r: 0.26 },
+              { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 + 0.28, fwd: 0, r: 0.17 },
+              { zone: 'arm', y: c ? 0.72 : 1.20, lat: leanLat * 0.45 - 0.28, fwd: 0, r: 0.17 },
+              { zone: 'leg', y: c ? 0.28 : 0.48, lat: 0.15, fwd: 0, r: 0.21 },
+              { zone: 'leg', y: c ? 0.28 : 0.48, lat: -0.15, fwd: 0, r: 0.21 },
+            ];
 
         let bestZoneT: number | null = null;
         for (let zi = 0; zi < zones.length; zi++) {
           const zSpec = zones[zi];
           const zCenter = new Vector3(
-            playerState.x + rightX * zSpec.lat,
+            playerState.x + rightX * zSpec.lat + pFwdX * zSpec.fwd,
             playerState.y + zSpec.y,
-            playerState.z + rightZ * zSpec.lat
+            playerState.z + rightZ * zSpec.lat + pFwdZ * zSpec.fwd
           );
           const tHit = rayIntersectSegmentSphere(segOrigin, curDir, zCenter, zSpec.r, closestDist);
           if (tHit !== null && tHit > 0.4 && (bestZoneT === null || tHit < bestZoneT)) {
@@ -15950,9 +16893,9 @@ export function createSoldierSystem(
           hitNpc = null;
         } else if (!nearMissTriggered) {
           const headCenter = new Vector3(
-            playerState.x + rightX * (leanLat * 0.85),
-            playerState.y + (c ? 0.92 : 1.52),
-            playerState.z + rightZ * (leanLat * 0.85)
+            playerState.x + rightX * (p ? leanLat : leanLat * 0.85) + pFwdX * fwdPeek,
+            playerState.y + (p ? 0.34 : c ? 0.92 : 1.52),
+            playerState.z + rightZ * (p ? leanLat : leanLat * 0.85) + pFwdZ * fwdPeek
           );
           const toHead = headCenter.subtract(segOrigin);
           const proj = Vector3.Dot(toHead, curDir);
@@ -16042,7 +16985,11 @@ export function createSoldierSystem(
       if (nearMissCpaPos && !nearMissTriggered) {
         nearMissTriggered = true;
         const c = playerState.isCrouching;
-        const headCenter = new Vector3(playerState.x, playerState.y + (c ? 0.92 : 1.52), playerState.z);
+        const headCenter = new Vector3(
+          playerState.x,
+          playerState.y + (playerState.isProne ? 0.34 : c ? 0.92 : 1.52),
+          playerState.z
+        );
         const toHeadDir = headCenter.subtract(nearMissCpaPos);
         const toHeadLen = toHeadDir.length();
         const cpaOccluded =
@@ -17058,14 +18005,22 @@ export function createSoldierSystem(
       }
 
       const isSprinting =
-        playerState.speedMs > 4.6 && !playerState.isCrouching && !playerState.isSliding;
+        playerState.speedMs > 4.6 &&
+        !playerState.isCrouching &&
+        !playerState.isProne &&
+        !playerState.isSliding;
       sprintBlend += ((isSprinting ? 1 : 0) - sprintBlend) * (1 - Math.exp(-8.5 * clampedDt));
       crouchBlendVm +=
         ((playerState.isCrouching ? 1 : 0) - crouchBlendVm) * (1 - Math.exp(-10.5 * clampedDt));
+      proneBlendVm +=
+        ((playerState.isProne ? 1 : 0) - proneBlendVm) * (1 - Math.exp(-9.5 * clampedDt));
+      crawlBlendVm +=
+        ((playerState.isCrawling ? 1 : 0) - crawlBlendVm) * (1 - Math.exp(-11.0 * clampedDt));
       slideBlendVm +=
         ((playerState.isSliding ? 1 : 0) - slideBlendVm) * (1 - Math.exp(-11.5 * clampedDt));
       const wantAim =
         playerState.isAiming &&
+        !playerState.isCrawling &&
         !isSprinting &&
         reloadTimer < 0 &&
         !magCheckActive &&
@@ -17287,7 +18242,13 @@ export function createSoldierSystem(
             aimClamped,
             playerState.flashlightOn && !playerState.isDead && !weaponInspectActive && !slidePullActive && !slideGrabReleasing,
             playerState.leanValue * nonReloadWeight,
-            playerState.exertion
+            playerState.exertion,
+            proneBlendVm,
+            crawlBlendVm,
+            playerState.stridePhase,
+            playerState.y,
+            playerState.crawlDirFwd,
+            playerState.crawlDirStrafe
           );
           if (playerWeapon.weaponId === 'glock' && playerWeapon.consumeGlockSlideSlam?.()) {
             const slamAds = 1 - aimClamped * 0.65;
@@ -18302,20 +19263,20 @@ export function createSoldierSystem(
           const fightRoll =
             (Math.sin(elapsedSec * 19.0 + 0.4) * 0.016 + Math.cos(elapsedSec * 31.0) * 0.008) * fightScale;
 
-          // Proportional tactical weapon cant synchronized with camera + shoulder peek (~32 deg relative to camera, ~51 deg world cant)
+          // Proportional tactical weapon cant synchronized with camera + shoulder peek
           const lean = playerState.leanValue * nonReloadWeight;
           const absLean = Math.abs(lean);
-          const cantRoll = -lean * (0.56 - 0.14 * aimClamped);
-          const hipCantX = -lean * 0.056;
-          const hipCantY = absLean * 0.026;
-          const hipCantZ = -absLean * 0.020;
-          const hipCantYaw = lean * 0.068;
-          const hipCantPitch = absLean * 0.024;
+          const cantRoll = -lean * ((0.56 + 0.24 * proneBlendVm) - 0.14 * aimClamped);
+          const hipCantX = -lean * (0.056 + 0.018 * proneBlendVm);
+          const hipCantY = absLean * (0.026 * (1 - 0.55 * proneBlendVm)) + absLean * (0.036 * proneBlendVm);
+          const hipCantZ = -absLean * (0.020 + 0.012 * proneBlendVm);
+          const hipCantYaw = lean * (0.068 + 0.022 * proneBlendVm);
+          const hipCantPitch = absLean * 0.022;
 
           const sightH = isSniper ? 0.1713 : isShotgun ? 0.141 : isAk ? 0.1625 : 0.1561;
           const adsX = sightH * Math.sin(cantRoll);
           const adsY = -sightH * Math.cos(cantRoll);
-          const adsZ = isSniper ? 0.052 : isShotgun ? 0.175 : isAk ? 0.20 : 0.16;
+          const adsZ = isSniper ? 0.052 : isShotgun ? 0.135 : isAk ? 0.20 : 0.16;
 
           const swapMotion = playerWeapon.getSwapMotion() * nonReloadWeight;
           const swapPosX = isAk ? -0.022 * swapMotion : 0.012 * swapMotion;
@@ -18347,9 +19308,22 @@ export function createSoldierSystem(
           const sprintSwingYaw = strideC * (isAk ? 0.056 : 0.044) * sprintSwing;
           const sprintSwingRoll = strideC * (isAk ? 0.072 : 0.054) * sprintSwing;
 
+          // Elbow-supported ground crawl cradle (weapon tilted diagonally across chest/forearms, clear of arms & mud)
+          const crawlW = crawlBlendVm * nonReloadWeight * (1 - aimClamped);
+          const crawlS = Math.sin(playerState.stridePhase);
+          const crawlC = Math.cos(playerState.stridePhase);
+          const crawlDouble = Math.sin(playerState.stridePhase * 2 - 0.42);
+          const backCradleBias = Math.max(0, -playerState.crawlDirFwd);
+          const crawlPosX = (0.052 + crawlC * 0.022 + playerState.crawlDirStrafe * 0.022) * crawlW;
+          const crawlPosY = (0.042 + crawlDouble * 0.011) * crawlW;
+          const crawlPosZ = (-0.034 + crawlS * 0.014 - 0.012 * backCradleBias) * crawlW;
+          const crawlPitch = (-0.052 + crawlDouble * 0.032) * crawlW;
+          const crawlYaw = (-0.82 + crawlS * 0.075 + playerState.crawlDirStrafe * 0.09) * crawlW;
+          const crawlRoll = (1.24 + crawlC * 0.095 + playerState.crawlDirStrafe * 0.11) * crawlW;
+
           if (isAk) {
             const hipX =
-              0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX;
+              0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX + crawlPosX;
             const hipY =
               -0.205 +
               bobY +
@@ -18357,9 +19331,11 @@ export function createSoldierSystem(
               sprintBlend * reloadSprintDamp * 0.045 +
               sprintSwingY -
               crouchBlendVm * 0.012 +
-              hipCantY;
+              proneBlendVm * 0.048 +
+              hipCantY +
+              crawlPosY;
             const hipZ =
-              0.205 - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ;
+              (isShotgun ? 0.162 : 0.205) - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + proneBlendVm * 0.022 + hipCantZ + crawlPosZ;
 
             weaponMount.position.set(
               hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
@@ -18371,9 +19347,10 @@ export function createSoldierSystem(
               sprintBlend * reloadSprintDamp * 0.20 +
               sprintSwingPitch +
               slideBlendVm * reloadSprintDamp * 0.14 +
-              hipCantPitch;
-            const hipRy = -sprintBlend * reloadSprintDamp * 0.38 + sprintSwingYaw + hipCantYaw;
-            const hipRz = sprintBlend * reloadSprintDamp * 0.18 + sprintSwingRoll;
+              hipCantPitch +
+              crawlPitch;
+            const hipRy = -sprintBlend * reloadSprintDamp * 0.38 + sprintSwingYaw + hipCantYaw + crawlYaw;
+            const hipRz = sprintBlend * reloadSprintDamp * 0.18 + sprintSwingRoll + crawlRoll;
 
             weaponMount.rotation.set(
               hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
@@ -18383,7 +19360,7 @@ export function createSoldierSystem(
           } else {
             const glockIdleWeight = 1 - glockPhotoPresentEase;
             const hipX =
-              0.046 + (bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85) * glockIdleWeight;
+              0.046 + (bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85 + crawlPosX * 0.55) * glockIdleWeight;
             const hipY =
               -0.170 +
               (bobY +
@@ -18391,10 +19368,12 @@ export function createSoldierSystem(
                 sprintBlend * reloadSprintDamp * 0.045 +
                 sprintSwingY -
                 crouchBlendVm * 0.010 +
-                hipCantY * 0.9) *
+                proneBlendVm * 0.038 +
+                hipCantY * 0.9 +
+                crawlPosY * 0.85) *
                 glockIdleWeight;
             const hipZ =
-              0.178 + (-sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + hipCantZ) * glockIdleWeight;
+              0.178 + (-sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + proneBlendVm * 0.016 + hipCantZ + crawlPosZ * 0.65) * glockIdleWeight;
 
             weaponMount.position.set(
               hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
@@ -18406,16 +19385,37 @@ export function createSoldierSystem(
               (sprintBlend * reloadSprintDamp * 0.24 +
                 sprintSwingPitch +
                 slideBlendVm * reloadSprintDamp * 0.14 +
-                hipCantPitch) *
+                hipCantPitch +
+                crawlPitch * 0.75) *
               glockIdleWeight;
-            const hipRy = (-sprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw) * glockIdleWeight;
-            const hipRz = (sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll) * glockIdleWeight;
+            const hipRy = (-sprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw + crawlYaw * 0.72) * glockIdleWeight;
+            const hipRz = (sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll + crawlRoll * 0.82) * glockIdleWeight;
 
             weaponMount.rotation.set(
               hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
               hipRy * (1 - aimClamped) + aimArcYaw + handYaw + swayYaw * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.45) + vmClimbYaw * (1 - aimClamped * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
               hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
+          }
+
+          // World-space weapon floor brace when prone so looking down or crawling onto mounds never clips weapon/hands into ground
+          if (proneBlendVm > 0.05) {
+            camera.computeWorldMatrix();
+            const camMat = camera.getWorldMatrix();
+            Vector3.TransformCoordinatesToRef(weaponMount.position, camMat, _pFlashPos);
+            const floorAtWeapon = Math.min(
+              playerState.y + 0.22,
+              getNpcFloorY(world, _pFlashPos.x, _pFlashPos.z, playerState.y, 0.12)
+            );
+            const minWeaponWorldY = Math.max(playerState.y, floorAtWeapon) + (0.21 + 0.035 * crawlBlendVm);
+            if (_pFlashPos.y < minWeaponWorldY) {
+              const liftY = (minWeaponWorldY - _pFlashPos.y) * Math.min(1, proneBlendVm);
+              // World +Y axis expressed in camera local coordinates equals column 1 of camMat^T -> m[1], m[5], m[9]
+              const m = camMat.m;
+              weaponMount.position.x += m[1] * liftY;
+              weaponMount.position.y += m[5] * liftY;
+              weaponMount.position.z += m[9] * liftY;
+            }
           }
 
           let targetLaserGlare = 0;
@@ -18940,6 +19940,7 @@ export function createSoldierSystem(
           const cooldownClear = playerWeapon.weaponId === 'glock' ? true : playerFireCooldown <= 0;
           if (
             canTriggerShot &&
+            !playerState.isCrawling &&
             reloadTimer < 0 &&
             !magCheckActive &&
             !slidePullActive &&
@@ -19207,7 +20208,10 @@ export function createSoldierSystem(
       // 2. Sync First-Person Tactical Tablet Rig + Dual Arms + Fingertip IK
       if (playerTablet) {
         const tabletVisible = tabletRaiseBlend > 0.008 && !playerState.isDead;
-        camera.minZ = tabletVisible || cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' ? 0.015 : 0.05;
+        camera.minZ =
+          tabletVisible || cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' || proneBlendVm > 0.05
+            ? 0.015
+            : 0.05;
         playerTablet.setVisible(tabletVisible);
         if (tabletVisible) {
           const playerTunnelDark = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y);
@@ -19223,8 +20227,39 @@ export function createSoldierSystem(
           latestTabletProjection = null;
         }
       } else {
-        camera.minZ = cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' ? 0.015 : 0.05;
+        camera.minZ =
+          cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' || proneBlendVm > 0.05
+            ? 0.015
+            : 0.05;
         latestTabletProjection = null;
+      }
+
+      // 2b. Sync Full-Body Tactical Player Rig (hips, spine, legs, knees, boots & terrain conformity)
+      if (playerBodyInst) {
+        const showPlayerBody = !playerState.isDead || playerState.deathElapsed < 0.18;
+        for (let mIdx = 0; mIdx < playerBodyInst.meshes.length; mIdx++) {
+          const pm = playerBodyInst.meshes[mIdx];
+          if (/Object_7|Object_8/i.test(pm.name)) {
+            pm.isVisible = showPlayerBody;
+          }
+        }
+        if (showPlayerBody) {
+          let yawDiff = playerState.yaw - playerBodyHipYaw;
+          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+          if (!playerState.isProne && Math.abs(yawDiff) > 1.25) {
+            playerBodyHipYaw = playerState.yaw;
+          } else {
+            const hipRate = playerState.isCrawling ? 6.8 : playerState.isProne ? 2.2 : 11.5;
+            playerBodyHipYaw += yawDiff * (1 - Math.exp(-hipRate * clampedDt));
+            if (playerState.isProne && Math.abs(yawDiff) > 0.48) {
+              playerBodyHipYaw = playerState.yaw - Math.sign(yawDiff) * 0.48;
+            }
+          }
+          const inDarkTun = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y) > 0.45;
+          syncPlayerBodyTunnelDarkness(inDarkTun);
+          posePlayerFullBody(playerBodyInst, playerState, playerBodyHipYaw, world, elapsedSec);
+        }
       }
 
       // 3. Update Allied & Enemy NPC AI, Bleeding Wounds, Ground Blood Pools & Dual-Hand IK
@@ -19591,9 +20626,22 @@ export function createSoldierSystem(
                   ? 24
                   : 26
               : 0;
-            const crouchMul = playerState.isCrouching ? 0.78 : 1.0;
+            const crouchMul = playerState.isProne ? 0.56 : playerState.isCrouching ? 0.78 : 1.0;
             maxVisDist = Math.max(fogBaseDist * crouchMul, flashDist);
           }
+
+          const pRightX = Math.cos(playerState.yaw);
+          const pRightZ = -Math.sin(playerState.yaw);
+          const pFwdX = Math.sin(playerState.yaw);
+          const pFwdZ = Math.cos(playerState.yaw);
+          const pPeekLat = playerState.leanValue * (playerState.isProne ? 0.80 : 0.42);
+          const pPeekFwd = playerState.isProne ? Math.abs(playerState.leanValue) * 0.17 : 0;
+          const pTargetX = playerState.x + pRightX * pPeekLat + pFwdX * pPeekFwd;
+          const pTargetZ = playerState.z + pRightZ * pPeekLat + pFwdZ * pPeekFwd;
+          const pSightY =
+            playerState.y + (playerState.isProne ? 0.38 : playerState.isCrouching ? 0.78 : 1.32);
+          const pAimY =
+            playerState.y + (playerState.isProne ? 0.38 : playerState.isCrouching ? 0.90 : 1.46);
 
           if (npc.losCheckTimer <= 0) {
             const stepDt = 0.14;
@@ -19612,11 +20660,7 @@ export function createSoldierSystem(
 
             let spottedThisTick = false;
             if (!playerState.isDead) {
-              _aiTgt.set(
-                playerState.x,
-                playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
-                playerState.z
-              );
+              _aiTgt.set(pTargetX, pSightY, pTargetZ);
               const d = Vector3.Distance(npcEye, _aiTgt);
               const toDx = _aiTgt.x - npc.x;
               const toDz = _aiTgt.z - npc.z;
@@ -19629,7 +20673,10 @@ export function createSoldierSystem(
               const minFovDot =
                 npc.alertTimer > 0 || wasTrackingPlayer ? 0.14 : 0.42;
               const loudRearBump =
-                d < 1.65 && !playerState.isCrouching && playerState.speedMs > 2.2;
+                d < 1.65 &&
+                !playerState.isCrouching &&
+                !playerState.isProne &&
+                playerState.speedMs > 2.2;
 
               if ((facingDot >= minFovDot || loudRearBump) && d < maxVisDist && hasLineOfSight(_aiTgt)) {
                 spottedThisTick = true;
@@ -19643,7 +20690,8 @@ export function createSoldierSystem(
                         : 0.54;
                 if (facingDot < 0.60 && !loudRearBump) exposureRate *= 0.62;
                 else if (facingDot > 0.85) exposureRate *= 1.15;
-                if (playerState.isCrouching) exposureRate *= 0.65;
+                if (playerState.isProne) exposureRate *= 0.42;
+                else if (playerState.isCrouching) exposureRate *= 0.65;
                 if (isInDarkArea) exposureRate *= playerState.flashlightOn ? 1.65 : 0.72;
                 if (playerShotRecent) exposureRate *= 2.75;
                 if (npc.knowsPlayerPos || wasTrackingPlayer) exposureRate *= 2.25;
@@ -19655,9 +20703,9 @@ export function createSoldierSystem(
                   _aiBestThreat.copyFrom(_aiTgt);
                   threatPos = _aiBestThreat;
                   npc.cachedThreatNpcIdx = -1;
-                  npc.lastThreatX = playerState.x;
-                  npc.lastThreatY = playerState.y + (playerState.isCrouching ? 0.90 : 1.46);
-                  npc.lastThreatZ = playerState.z;
+                  npc.lastThreatX = pTargetX;
+                  npc.lastThreatY = pAimY;
+                  npc.lastThreatZ = pTargetZ;
                   npc.knowsPlayerPos = true;
                   npc.suspicionLookTimer = 0;
                   npc.suppressTimer = 4.6 + Math.random() * 2.8;
@@ -19668,9 +20716,9 @@ export function createSoldierSystem(
                   }
                 } else if (npc.sightExposure >= 0.40) {
                   // Unsure silhouette in the mist -> peer/turn toward movement before identifying friend or foe
-                  npc.lastThreatX = playerState.x;
-                  npc.lastThreatY = playerState.y + (playerState.isCrouching ? 0.90 : 1.46);
-                  npc.lastThreatZ = playerState.z;
+                  npc.lastThreatX = pTargetX;
+                  npc.lastThreatY = pAimY;
+                  npc.lastThreatZ = pTargetZ;
                   npc.suspicionLookTimer = Math.max(npc.suspicionLookTimer, 0.85);
                 }
               }
@@ -19679,11 +20727,7 @@ export function createSoldierSystem(
               npc.sightExposure = Math.max(0, npc.sightExposure - stepDt * 0.45);
             }
           } else if (npc.cachedThreatNpcIdx === -1 && !playerState.isDead) {
-            _aiBestThreat.set(
-              playerState.x,
-              playerState.y + (playerState.isCrouching ? 0.78 : 1.32),
-              playerState.z
-            );
+            _aiBestThreat.set(pTargetX, pSightY, pTargetZ);
             if (Vector3.Distance(npcEye, _aiBestThreat) < maxVisDist + 2.5) {
               threatPos = _aiBestThreat;
             } else {
@@ -19711,7 +20755,10 @@ export function createSoldierSystem(
               npc.coverTimer = npc.reloadDuration + 0.35;
             }
             const rdx = playerState.x - npc.x;
-            const rdy = playerState.y + (playerState.isCrouching ? 0.90 : 1.50) - (npc.y + 1.15);
+            const rdy =
+              playerState.y +
+              (playerState.isProne ? 0.34 : playerState.isCrouching ? 0.90 : 1.50) -
+              (npc.y + 1.15);
             const rdz = playerState.z - npc.z;
             const rDist = Math.hypot(rdx, rdy, rdz);
             if (!playerState.isDead && rDist <= 22) {
@@ -20022,7 +21069,10 @@ export function createSoldierSystem(
           ) {
             const isLeftStep = curStrideSin < 0;
             const sdx = playerState.x - npc.x;
-            const sdy = playerState.y + (playerState.isCrouching ? 0.9 : 1.5) - (npc.y + 0.16);
+            const sdy =
+              playerState.y +
+              (playerState.isProne ? 0.34 : playerState.isCrouching ? 0.9 : 1.5) -
+              (npc.y + 0.16);
             const sdz = playerState.z - npc.z;
             const stepDistM = Math.hypot(sdx, sdy, sdz);
             if (!playerState.isDead && stepDistM <= 28) {
@@ -21060,6 +22110,7 @@ export function createSoldierSystem(
       playerWeapon = null;
       weaponMount?.dispose();
       weaponMount = null;
+      disposePlayerBody();
       npcSoldiers.forEach(disposeNpcVisuals);
       npcSoldiers = [];
       ragdollPhysics?.disposeAllRagdolls();
@@ -21089,37 +22140,32 @@ export interface LobbyRiggedSoldierHandle {
   dispose: () => void;
 }
 
-function buildSwatCamoTextureSync(
+function paintSwatCamoOnDynamicTexture(
+  dynTex: DynamicTexture,
   srcCanvas: HTMLCanvasElement | null,
   role: 'jacket' | 'pants' | 'gloves',
   invertY: boolean,
-  scene: Scene
-): DynamicTexture {
-  const w = srcCanvas?.width ?? 512;
-  const h = srcCanvas?.height ?? 512;
-  const dynTex = new DynamicTexture(
-    `lobbySwatTex_${role}`,
-    { width: w, height: h },
-    scene,
-    true,
-    Texture.TRILINEAR_SAMPLINGMODE,
-    undefined,
-    invertY
-  );
+  scene: Scene,
+  variant: 'lobby' | 'player' = 'lobby'
+): void {
+  const texSize = dynTex.getSize();
+  const w = texSize.width || 512;
+  const h = texSize.height || 512;
   const ctx = dynTex.getContext() as unknown as CanvasRenderingContext2D;
 
   if (srcCanvas) {
     const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
-    if (!srcCtx) return dynTex;
+    if (!srcCtx) return;
     const img = srcCtx.getImageData(0, 0, w, h);
     const d = img.data;
 
-    // Remap enemy olive/brown camo pixels into SWAT MultiCam-Black / Slate-Charcoal
+    // Remap enemy olive/brown camo pixels into SWAT MultiCam-Black / Slate-Charcoal & Tactical Grey
     // while keeping 100% of original seams, zippers, pockets, folds, and gear contrast.
-    const gain = role === 'gloves' ? 0.33 : role === 'pants' ? 0.42 : 0.46;
-    const coolR = role === 'gloves' ? 0.88 : 0.84;
-    const coolG = role === 'gloves' ? 0.92 : 0.91;
-    const coolB = role === 'gloves' ? 0.99 : 1.08;
+    const isPlayer = variant === 'player';
+    const gain = role === 'gloves' ? 0.33 : role === 'pants' ? (isPlayer ? 0.44 : 0.42) : (isPlayer ? 0.48 : 0.46);
+    const coolR = role === 'gloves' ? 0.88 : isPlayer ? 0.93 : 0.84;
+    const coolG = role === 'gloves' ? 0.92 : isPlayer ? 0.95 : 0.91;
+    const coolB = role === 'gloves' ? 0.99 : isPlayer ? 0.99 : 1.08;
 
     for (let y = 0; y < h; y++) {
       const ny = y / h;
@@ -21130,15 +22176,18 @@ function buildSwatCamoTextureSync(
         const b = d[idx + 2] / 255;
 
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        // Extract original camo patch variance & enhance subtle SWAT MultiCam-Black tones
+        // Extract original camo patch variance & enhance subtle SWAT MultiCam-Black & grey tones
         const patchSignal = Math.max(-0.22, Math.min(0.22, (g - r) * 0.85 + (r - b) * 0.45));
         const macroSwirl =
           Math.sin(x * 0.031 + Math.cos(ny * 14.0) * 1.8) *
           Math.cos(y * 0.027 - Math.sin((x / w) * 12.0) * 1.6);
-        const swatCamoMod = role === 'gloves' ? 0 : patchSignal * 0.18 + macroSwirl * 0.024;
+        const swatCamoMod =
+          role === 'gloves'
+            ? 0
+            : patchSignal * (isPlayer ? 0.22 : 0.18) + macroSwirl * (isPlayer ? 0.030 : 0.024);
 
         const baseVal = Math.pow(Math.max(0.02, lum), 1.12) * gain + swatCamoMod;
-        const clamped = Math.max(0.028, Math.min(0.56, baseVal));
+        const clamped = Math.max(0.028, Math.min(isPlayer ? 0.54 : 0.56, baseVal));
 
         d[idx] = Math.min(255, Math.max(0, Math.round(clamped * coolR * 255)));
         d[idx + 1] = Math.min(255, Math.max(0, Math.round(clamped * coolG * 255)));
@@ -21147,16 +22196,19 @@ function buildSwatCamoTextureSync(
     }
     ctx.putImageData(img, 0, 0);
   } else {
-    // Procedural SWAT MultiCam-Black fallback
-    ctx.fillStyle = role === 'gloves' ? '#17191d' : '#1d2128';
+    // Procedural SWAT MultiCam-Black & Charcoal-Grey base
+    ctx.fillStyle = role === 'gloves' ? '#17191d' : variant === 'player' ? '#1e2024' : '#1d2128';
     ctx.fillRect(0, 0, w, h);
-    const patches = ['#101216', '#282d37', '#161b24', '#303642'];
+    const patches =
+      variant === 'player'
+        ? ['#111215', '#32363e', '#181a1e', '#454a54']
+        : ['#101216', '#282d37', '#161b24', '#303642'];
     for (let i = 0; i < 48; i++) {
       ctx.fillStyle = patches[i % patches.length];
       ctx.beginPath();
       ctx.ellipse(
-        ((i * 97) % w),
-        ((i * 131) % h),
+        (i * 97) % w,
+        (i * 131) % h,
         22 + (i % 5) * 14,
         14 + (i % 4) * 11,
         (i * 0.7) % Math.PI,
@@ -21169,6 +22221,27 @@ function buildSwatCamoTextureSync(
 
   dynTex.update(invertY);
   applyMaxAnisotropy(dynTex, scene);
+}
+
+function buildSwatCamoTextureSync(
+  srcCanvas: HTMLCanvasElement | null,
+  role: 'jacket' | 'pants' | 'gloves',
+  invertY: boolean,
+  scene: Scene,
+  variant: 'lobby' | 'player' = 'lobby'
+): DynamicTexture {
+  const w = srcCanvas?.width ?? 512;
+  const h = srcCanvas?.height ?? 512;
+  const dynTex = new DynamicTexture(
+    `${variant}SwatTex_${role}_${Math.random().toString(36).slice(2, 7)}`,
+    { width: w, height: h },
+    scene,
+    true,
+    Texture.TRILINEAR_SAMPLINGMODE,
+    undefined,
+    invertY
+  );
+  paintSwatCamoOnDynamicTexture(dynTex, srcCanvas, role, invertY, scene, variant);
   return dynTex;
 }
 

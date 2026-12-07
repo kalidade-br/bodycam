@@ -87,6 +87,8 @@ const INITIAL_TELEMETRY: TelemetryState = {
   headingDeg: 0,
   distanceTraveled: 0,
   isCrouching: false,
+  isProne: false,
+  isCrawling: false,
   ammo: 30,
   maxAmmo: 30,
   magAmmo: 29,
@@ -592,6 +594,7 @@ export default function App() {
             flashlightOn={telemetry.flashlightOn}
             tacticalDevice={optics.tacticalDevice}
             isCrouching={telemetry.isCrouching}
+            isProne={telemetry.isProne}
             isSprinting={telemetry.stance === 'SPRINT'}
             selectedWeapon={optics.selectedWeapon}
             screenMode={screenMode}

@@ -1463,6 +1463,93 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.6, 0.13);
   }
 
+  public playProneToggle(goingProne: boolean): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+
+    // Tactical rig cloth + mud/gear thud when dropping elbows & chest to the floor
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(goingProne ? 460 : 640, now);
+    filter.frequency.exponentialRampToValueAtTime(goingProne ? 260 : 410, now + 0.22);
+    filter.Q.setValueAtTime(1.15, now);
+
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(goingProne ? 0.095 : 0.072, now + 0.03);
+    nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.24);
+    noise.connect(filter);
+    filter.connect(nGain);
+    this.routeIntimate(nGain);
+    noise.start(now, Math.random() * 0.8, 0.26);
+
+    if (goingProne) {
+      const thud = this.ctx.createOscillator();
+      const tGain = this.ctx.createGain();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(78, now + 0.035);
+      thud.frequency.exponentialRampToValueAtTime(28, now + 0.17);
+      tGain.gain.setValueAtTime(0.001, now);
+      tGain.gain.setValueAtTime(0.001, now + 0.035);
+      tGain.gain.linearRampToValueAtTime(0.145, now + 0.055);
+      tGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.19);
+      thud.connect(tGain);
+      this.routeToAcousticBus(tGain, 0.94, 0.16);
+      thud.start(now);
+      thud.stop(now + 0.2);
+    }
+  }
+
+  public playProneCrawl(
+    intensity = 0.7,
+    isLeft = true,
+    surface: FootstepSurface = 'mud'
+  ): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0.25, Math.min(1.1, intensity));
+
+    // Forearm & knee drag across wet mud or wooden duckboard
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    const baseHz = surface === 'wood' ? (isLeft ? 540 : 610) : (isLeft ? 430 : 490);
+    bp.frequency.setValueAtTime(baseHz + Math.random() * 55, now);
+    bp.frequency.exponentialRampToValueAtTime(baseHz * 0.68, now + 0.19);
+    bp.Q.setValueAtTime(surface === 'wood' ? 1.35 : 0.95, now);
+
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.0008, now);
+    nGain.gain.linearRampToValueAtTime(0.072 * clamped, now + 0.025);
+    nGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.21);
+
+    noise.connect(bp);
+    bp.connect(nGain);
+    this.routeToAcousticBus(nGain, 0.92, 0.14);
+    noise.start(now, Math.random() * 1.1, 0.23);
+
+    // Subtle elbow / plate-carrier thump
+    const thump = this.ctx.createOscillator();
+    const oGain = this.ctx.createGain();
+    thump.type = surface === 'wood' ? 'triangle' : 'sine';
+    thump.frequency.setValueAtTime(surface === 'wood' ? (isLeft ? 102 : 112) : (isLeft ? 64 : 70), now);
+    thump.frequency.exponentialRampToValueAtTime(28, now + 0.085);
+    oGain.gain.setValueAtTime(0.0008, now);
+    oGain.gain.linearRampToValueAtTime((surface === 'wood' ? 0.075 : 0.088) * clamped, now + 0.012);
+    oGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.095);
+    thump.connect(oGain);
+    this.routeToAcousticBus(oGain, 0.94, 0.12);
+    thump.start(now);
+    thump.stop(now + 0.1);
+  }
+
   public playSlide(): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;

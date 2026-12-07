@@ -1,4 +1,5 @@
 import {
+  ArrowDownToLine,
   ArrowUp,
   Check,
   ChevronLeft,
@@ -45,6 +46,7 @@ const HUD_LABELS: Record<HudElementId, string> = {
   touchFlashlight: 'Botão Lanterna',
   touchReload: 'Botão Recarregar',
   touchCrouch: 'Botão Agachar',
+  touchProne: 'Botão Deitar (PRONE)',
   touchJump: 'Botão Pular',
 };
 
@@ -254,6 +256,19 @@ export function HudCustomizerOverlay({
             <ChevronLeft className="absolute left-1.5 w-4 h-4 text-zinc-400" />
             <ChevronRight className="absolute right-1.5 w-4 h-4 text-zinc-400" />
             <span className="text-[8px] font-mono font-semibold text-zinc-200">LEAN</span>
+          </div>
+
+          {/* PRONE */}
+          <div
+            onPointerDown={(e) => handleDragStart('touchProne', e)}
+            onPointerMove={(e) => handleDragMove('touchProne', e)}
+            onPointerUp={handleDragEnd}
+            onPointerCancel={handleDragEnd}
+            style={elementStyle(hudLayout.touchProne)}
+            className={`fixed bottom-5 sm:bottom-8 right-[198px] sm:right-[210px] z-30 min-w-[48px] min-h-[50px] px-2 rounded-xl border border-white/20 bg-black/75 text-zinc-100 flex flex-col items-center justify-center gap-0.5 cursor-grab active:cursor-grabbing will-change-transform ${highlightClass('touchProne')}`}
+          >
+            <ArrowDownToLine className="w-4 h-4" />
+            <span className="text-[9px] font-mono">PRONE</span>
           </div>
 
           {/* RELOAD */}

@@ -20,8 +20,10 @@ import type { ColliderBox, TrenchWorld } from './trenchWorld';
 const PLAYER_RADIUS = 0.38;
 const STAND_HEIGHT = 1.80;
 const CROUCH_HEIGHT = 1.05;
+const PRONE_HEIGHT = 0.50;
 const STAND_CAM_OFFSET = 1.52; // Collarbone/visor chest-cam height clear of torso mesh
 const CROUCH_CAM_OFFSET = 0.95;
+const PRONE_CAM_OFFSET = 0.42;
 const SLIDE_CAM_OFFSET = 0.74;
 const GRAVITY = -21.5;
 const JUMP_IMPULSE = 7.8;
@@ -79,6 +81,11 @@ export interface PlayerBodyState {
   speedMs: number;
   stridePhase: number;
   isCrouching: boolean;
+  isProne: boolean;
+  isCrawling: boolean;
+  proneBlend: number;
+  crawlDirFwd: number;
+  crawlDirStrafe: number;
   isSliding: boolean;
   isAirborne: boolean;
   leanValue: number;
@@ -138,6 +145,7 @@ export interface PlayerControllerHandle {
   setFlashlightTransform: (worldPos: Vector3, worldDir: Vector3) => void;
   triggerJump: () => void;
   triggerCrouchOrSlide: () => void;
+  triggerProne: () => void;
   setVirtualInput: (input: Partial<VirtualInputState>) => void;
   setVirtualFire: (firing: boolean) => void;
   toggleAim: () => boolean;
@@ -198,6 +206,12 @@ export function createPlayerController(
   let coyoteTimer = 0;
   let crouchToggled = false;
   let effectiveCrouching = false;
+  let proneToggled = false;
+  let effectiveProne = false;
+  let effectiveCrawling = false;
+  let proneBlend = 0;
+  let crawlDirFwd = 0;
+  let crawlDirStrafe = 0;
   let currentHeight = STAND_HEIGHT;
   let camMountY = STAND_CAM_OFFSET;
   let camMountVel = 0;
@@ -392,6 +406,26 @@ export function createPlayerController(
 
   const doJump = () => {
     if (isDead) return;
+    if (proneToggled) {
+      const { ceilingY } = getFloorAndCeiling(pos.x, pos.z, pos.y);
+      const headroom = ceilingY - pos.y;
+      if (headroom >= STAND_HEIGHT + 0.04) {
+        proneToggled = false;
+        crouchToggled = false;
+        landingDipVel += 0.38;
+        harnessDipVel -= 0.26;
+        stepJoltPitchVel -= 0.28;
+        audio.playProneToggle(false);
+      } else if (headroom >= CROUCH_HEIGHT + 0.04) {
+        proneToggled = false;
+        crouchToggled = true;
+        landingDipVel += 0.26;
+        harnessDipVel -= 0.18;
+        stepJoltPitchVel -= 0.18;
+        audio.playProneToggle(false);
+      }
+      return;
+    }
     if (grounded || coyoteTimer > 0) {
       vel.y = JUMP_IMPULSE;
       grounded = false;
@@ -405,8 +439,55 @@ export function createPlayerController(
     }
   };
 
+  const doProneToggle = () => {
+    if (isDead) return;
+    if (proneToggled) {
+      const { ceilingY } = getFloorAndCeiling(pos.x, pos.z, pos.y);
+      const headroom = ceilingY - pos.y;
+      if (headroom >= STAND_HEIGHT + 0.04) {
+        proneToggled = false;
+        crouchToggled = false;
+        landingDipVel += 0.38;
+        harnessDipVel -= 0.26;
+        stepJoltPitchVel -= 0.28;
+        audio.playProneToggle(false);
+      } else if (headroom >= CROUCH_HEIGHT + 0.04) {
+        proneToggled = false;
+        crouchToggled = true;
+        landingDipVel += 0.26;
+        harnessDipVel -= 0.18;
+        stepJoltPitchVel -= 0.18;
+        audio.playProneToggle(false);
+      }
+      return;
+    }
+    if (!grounded && slideTimer <= 0) return;
+    proneToggled = true;
+    crouchToggled = false;
+    slideTimer = 0;
+    gamepadSprintToggled = false;
+    landingDipVel -= 0.72;
+    harnessDipVel -= 0.48;
+    stepJoltPitchVel += 0.42;
+    stepJoltRollVel += (Math.random() < 0.5 ? 1 : -1) * 0.22;
+    recoilVelPitch -= 0.18;
+    audio.playProneToggle(true);
+  };
+
   const doCrouchOrSlide = (sprintHeld: boolean) => {
     if (isDead) return;
+    if (proneToggled) {
+      const { ceilingY } = getFloorAndCeiling(pos.x, pos.z, pos.y);
+      if (ceilingY - pos.y >= CROUCH_HEIGHT + 0.04) {
+        proneToggled = false;
+        crouchToggled = true;
+        landingDipVel += 0.26;
+        harnessDipVel -= 0.18;
+        stepJoltPitchVel -= 0.18;
+        audio.playCrouchToggle(true);
+      }
+      return;
+    }
     const horizSpeed = Math.hypot(vel.x, vel.z);
     if (!crouchToggled && grounded && sprintHeld && horizSpeed > 4.6 && slideTimer <= 0) {
       slideTimer = 0.56;
@@ -481,7 +562,7 @@ export function createPlayerController(
 
     const kb = controlSettings.keyBindings;
     if (code === kb.fire) {
-      if (!isSlidePullBusyNow()) {
+      if (!isSlidePullBusyNow() && !effectiveCrawling) {
         fireTapBufferTimer = 0.075;
       }
     } else if (code === kb.pressCheck) {
@@ -500,6 +581,8 @@ export function createPlayerController(
       slidePullHandlers?.setInspect?.(false);
     } else if (code === kb.crouch || (kb.crouch === 'KeyC' && (code === 'ControlLeft' || code === 'ControlRight'))) {
       doCrouchOrSlide(isActionHeld('sprint'));
+    } else if (code === kb.prone) {
+      doProneToggle();
     } else if (code === kb.reload) {
       beginReloadHoldInput();
     } else if (code === kb.flashlight) {
@@ -579,7 +662,7 @@ export function createPlayerController(
           cancelReloadHoldInput();
         }
       } else if (mouseCode === kb.fire) {
-        if (!isSlidePullBusyNow()) {
+        if (!isSlidePullBusyNow() && !effectiveCrawling) {
           fireTapBufferTimer = 0.075;
         }
       } else if (mouseCode === kb.pressCheck) {
@@ -598,6 +681,8 @@ export function createPlayerController(
         slidePullHandlers?.setInspect?.(false);
       } else if (mouseCode === kb.crouch) {
         doCrouchOrSlide(isActionHeld('sprint'));
+      } else if (mouseCode === kb.prone) {
+        doProneToggle();
       } else if (mouseCode === kb.reload) {
         beginReloadHoldInput();
       } else if (mouseCode === kb.flashlight) {
@@ -998,20 +1083,34 @@ export function createPlayerController(
         !touchControlsActive &&
         Boolean(combatStats.isInspectingWeapon) &&
         currentWeapon === 'glock';
-      return !isDead && pointerLocked && !isSlidePullBusyNow() && !blockGlockInspectFire && isFireInputHeld();
+      return (
+        !isDead &&
+        pointerLocked &&
+        !effectiveCrawling &&
+        !isSlidePullBusyNow() &&
+        !blockGlockInspectFire &&
+        isFireInputHeld()
+      );
     },
     hasBufferedShotTap() {
       const blockGlockInspectFire =
         !touchControlsActive &&
         Boolean(combatStats.isInspectingWeapon) &&
         currentWeapon === 'glock';
-      return !isDead && pointerLocked && !isSlidePullBusyNow() && !blockGlockInspectFire && fireTapBufferTimer > 0;
+      return (
+        !isDead &&
+        pointerLocked &&
+        !effectiveCrawling &&
+        !isSlidePullBusyNow() &&
+        !blockGlockInspectFire &&
+        fireTapBufferTimer > 0
+      );
     },
     consumeBufferedShotTap() {
       fireTapBufferTimer = 0;
     },
     isAiming() {
-      return !isDead && pointerLocked && !isSlidePullBusyNow() && isAimInputHeld();
+      return !isDead && pointerLocked && !effectiveCrawling && !isSlidePullBusyNow() && isAimInputHeld();
     },
     isDeadState() {
       return isDead;
@@ -1173,12 +1272,13 @@ export function createPlayerController(
 
       // Real muzzle climb lifts aim upward (negative pitch in Babylon UniversalCamera)
       // and tracks accumulated offset so operator stance actively recovers back toward original aim
-      const rawClimbPitch = -pitchKick * climbFraction;
+      const proneBraceScale = effectiveProne && !effectiveCrawling ? 0.68 : 1.0;
+      const rawClimbPitch = -pitchKick * climbFraction * proneBraceScale;
       const maxClimbPitch = aimingNow ? -0.055 : -0.14;
       const nextClimbPitch = Math.max(maxClimbPitch, recoilClimbPitch + rawClimbPitch);
       const appliedClimbPitch = nextClimbPitch - recoilClimbPitch;
 
-      const rawClimbYaw = yawKick * (aimingNow ? 0.14 : 0.24);
+      const rawClimbYaw = yawKick * (aimingNow ? 0.14 : 0.24) * proneBraceScale;
       const maxClimbYaw = aimingNow ? 0.024 : 0.065;
       const nextClimbYaw = Math.max(-maxClimbYaw, Math.min(maxClimbYaw, recoilClimbYaw + rawClimbYaw));
       const appliedClimbYaw = nextClimbYaw - recoilClimbYaw;
@@ -1194,7 +1294,7 @@ export function createPlayerController(
       const isHeavyJolt = Math.random() < heavyChance || (burstShotCount >= 6 && burstShotCount % 6 === 0);
 
       // Crisp underdamped spring kick + rotational bodycam shock
-      const shockScale = aimingNow ? 0.44 : 0.78;
+      const shockScale = (aimingNow ? 0.44 : 0.78) * proneBraceScale;
       recoilPitch -= pitchKick * 0.85 * shockScale;
       recoilYaw += yawKick * 0.85 * shockScale;
       recoilRoll += rollKick * 0.85 * shockScale;
@@ -1254,13 +1354,17 @@ export function createPlayerController(
       adjustPulseStage = 1;
     },
     setVirtualFire(firing: boolean) {
-      if (firing && !virtualFireHeld) {
+      if (firing && !virtualFireHeld && !effectiveCrawling) {
         fireTapBufferTimer = 0.075;
       }
       virtualFireHeld = firing;
     },
     toggleAim() {
       if (isDead) return false;
+      if (effectiveCrawling) {
+        virtualAimToggled = false;
+        return false;
+      }
       virtualAimToggled = !virtualAimToggled;
       if (virtualAimToggled) {
         slidePullHandlers?.setInspect?.(false);
@@ -1321,6 +1425,9 @@ export function createPlayerController(
     triggerCrouchOrSlide() {
       doCrouchOrSlide(isActionHeld('sprint') || virtualInput.sprint || gamepadSprintHeld || gamepadSprintToggled);
     },
+    triggerProne() {
+      doProneToggle();
+    },
     setVirtualInput(partial: Partial<VirtualInputState>) {
       if (partial.moveX !== undefined) virtualInput.moveX = partial.moveX;
       if (partial.moveY !== undefined) virtualInput.moveY = partial.moveY;
@@ -1343,6 +1450,14 @@ export function createPlayerController(
       vel.set(0, 0, 0);
       grounded = true;
       crouchToggled = false;
+      effectiveCrouching = false;
+      proneToggled = false;
+      effectiveProne = false;
+      effectiveCrawling = false;
+      proneBlend = 0;
+      crawlDirFwd = 0;
+      crawlDirStrafe = 0;
+      currentHeight = STAND_HEIGHT;
       slideTimer = 0;
       targetYaw = SAFE_SPAWN_YAW;
       targetPitch = 0.02;
@@ -1545,7 +1660,7 @@ export function createPlayerController(
           if (!isDead) {
             gamepadAimHeld = checkAction('aim');
             gamepadFireHeld = checkAction('fire');
-            if (justPressed('fire', gamepadFireHeld)) {
+            if (justPressed('fire', gamepadFireHeld) && !effectiveCrawling) {
               fireTapBufferTimer = 0.075;
             }
             gamepadLeanLeftHeld = checkAction('leanLeft');
@@ -1562,6 +1677,9 @@ export function createPlayerController(
             }
             if (justPressed('crouch', checkAction('crouch'))) {
               doCrouchOrSlide(gamepadSprintHeld || gamepadSprintToggled || isActionHeld('sprint'));
+            }
+            if (justPressed('prone', checkAction('prone'))) {
+              doProneToggle();
             }
             const gpReloadHeld = checkAction('reload');
             if (gpReloadHeld && !wasGamepadReloadHeld) {
@@ -1630,13 +1748,16 @@ export function createPlayerController(
 
       // 1. Determine stance & desired speed
       const { ceilingY } = getFloorAndCeiling(pos.x, pos.z, pos.y);
-      const forcedCrouch = ceilingY - pos.y < STAND_HEIGHT + 0.04;
-      const isCrouching = crouchToggled || forcedCrouch || isDead;
+      const forcedProne = ceilingY - pos.y < CROUCH_HEIGHT + 0.04;
+      const forcedCrouch = !forcedProne && ceilingY - pos.y < STAND_HEIGHT + 0.04;
+      const isProne = (proneToggled || forcedProne) && !isDead && slideTimer <= 0;
+      const isCrouching = !isProne && (crouchToggled || forcedCrouch || isDead);
+      effectiveProne = isProne;
       effectiveCrouching = isCrouching;
+      proneBlend += ((isProne ? 1 : 0) - proneBlend) * (1 - Math.exp(-9.5 * clampedDt));
+
       const busyReloadOrCheck =
         combatStats.isReloading || Boolean(combatStats.isMagCheckBusy) || isSlidePullBusyNow();
-      const aimingNow =
-        !isDead && pointerLocked && isAimInputHeld() && !busyReloadOrCheck;
 
       const kbFwdCode = controlSettings.keyBindings.moveForward;
       const kbBackCode = controlSettings.keyBindings.moveBackward;
@@ -1666,7 +1787,18 @@ export function createPlayerController(
           : Math.abs(gpStrafe) > 0.05
             ? gpStrafe
             : virtualInput.moveX;
-      const analogMagnitude = Math.min(1, Math.hypot(forwardInput, strafeInput));
+      const effectiveStrafeInput = strafeInput;
+      const analogMagnitude = Math.min(1, Math.hypot(forwardInput, effectiveStrafeInput));
+
+      const isCrawlingNow = isProne && grounded && (analogMagnitude > 0.08 || prevHorizSpeed > 0.18);
+      effectiveCrawling = isCrawlingNow;
+      if (isCrawlingNow) {
+        fireTapBufferTimer = 0;
+        virtualAimToggled = false;
+      }
+
+      const aimingNow =
+        !isDead && pointerLocked && !isCrawlingNow && isAimInputHeld() && !busyReloadOrCheck;
 
       const wantsWalkSlow =
         isActionHeld('slowWalk') ||
@@ -1675,6 +1807,7 @@ export function createPlayerController(
       const wantsSprint =
         !isDead &&
         !aimingNow &&
+        !isProne &&
         (isActionHeld('sprint') || virtualInput.sprint || gamepadSprintHeld || gamepadSprintToggled) &&
         forwardInput > 0.25 &&
         !isCrouching &&
@@ -1692,8 +1825,8 @@ export function createPlayerController(
       const rightX = cosY;
       const rightZ = -sinY;
 
-      let wishX = fwdX * forwardInput + rightX * strafeInput;
-      let wishZ = fwdZ * forwardInput + rightZ * strafeInput;
+      let wishX = fwdX * forwardInput + rightX * effectiveStrafeInput;
+      let wishZ = fwdZ * forwardInput + rightZ * effectiveStrafeInput;
       const wishLen = Math.hypot(wishX, wishZ);
       if (wishLen > 0.001) {
         wishX /= wishLen;
@@ -1707,6 +1840,13 @@ export function createPlayerController(
         maxSpeed = 8.4 * (0.45 + 0.55 * (slideTimer / 0.56));
         wishX = slideDir.x;
         wishZ = slideDir.z;
+      } else if (isProne) {
+        const absFwd = Math.abs(forwardInput);
+        const absStr = Math.abs(effectiveStrafeInput);
+        const dirWeight = Math.max(0.001, absFwd + absStr);
+        const baseFwdSpeed = forwardInput < 0 ? 0.94 : 1.24;
+        const blendedCrawlCap = (baseFwdSpeed * absFwd + 0.68 * absStr) / dirWeight;
+        maxSpeed = blendedCrawlCap * analogMagnitude;
       } else if (isCrouching) {
         maxSpeed = 2.35 * analogMagnitude;
       } else if (wantsWalkSlow) {
@@ -1768,7 +1908,11 @@ export function createPlayerController(
         coyoteTimer = 0.11;
       }
 
-      const targetH = isCrouching || slideTimer > 0 ? CROUCH_HEIGHT : STAND_HEIGHT;
+      const targetH = isProne
+        ? PRONE_HEIGHT
+        : isCrouching || slideTimer > 0
+          ? CROUCH_HEIGHT
+          : STAND_HEIGHT;
       currentHeight += (targetH - currentHeight) * (1 - Math.exp(-11.5 * clampedDt));
 
       const prevX = pos.x;
@@ -1816,6 +1960,12 @@ export function createPlayerController(
 
       pos.y = nextY;
 
+      const actualMoveX = pos.x - prevX;
+      const actualMoveZ = pos.z - prevZ;
+      const actualHorizDist = Math.hypot(actualMoveX, actualMoveZ);
+      const dispFwd = actualMoveX * sinSmooth + actualMoveZ * cosSmooth;
+      const dispStrafe = actualMoveX * cosSmooth - actualMoveZ * sinSmooth;
+
       const horizSpeed = Math.hypot(vel.x, vel.z);
       latestFwdSpeed = vel.x * sinSmooth + vel.z * cosSmooth;
       latestStrafeSpeed = vel.x * cosSmooth - vel.z * sinSmooth;
@@ -1825,13 +1975,27 @@ export function createPlayerController(
         harnessDipVel -= 0.14;
       }
       prevHorizSpeed = horizSpeed;
-      distanceTraveled += Math.hypot(pos.x - prevX, pos.z - prevZ);
+      distanceTraveled += actualHorizDist;
+
+      const dirAlpha = 1 - Math.exp(-10.5 * clampedDt);
+      const targetCrawlDirFwd = isProne
+        ? Math.max(-1, Math.min(1, latestFwdSpeed / (latestFwdSpeed < 0 ? 0.94 : 1.24)))
+        : 0;
+      const targetCrawlDirStrafe = isProne
+        ? Math.max(-1, Math.min(1, latestStrafeSpeed / 0.68))
+        : 0;
+      crawlDirFwd += (targetCrawlDirFwd - crawlDirFwd) * dirAlpha;
+      crawlDirStrafe += (targetCrawlDirStrafe - crawlDirStrafe) * dirAlpha;
+      if (Math.abs(crawlDirFwd) < 0.005) crawlDirFwd = 0;
+      if (Math.abs(crawlDirStrafe) < 0.005) crawlDirStrafe = 0;
 
       let stance: MovementStance = 'IDLE';
       if (!grounded) {
         stance = 'AIRBORNE';
       } else if (slideTimer > 0) {
         stance = 'SLIDE';
+      } else if (isProne) {
+        stance = horizSpeed > 0.14 || analogMagnitude > 0.08 ? 'CRAWL' : 'PRONE';
       } else if (isCrouching) {
         stance = 'CROUCH';
       } else if (horizSpeed > 5.1) {
@@ -1839,6 +2003,7 @@ export function createPlayerController(
       } else if (horizSpeed > 0.35) {
         stance = wantsWalkSlow ? 'TACTICAL' : 'WALK';
       }
+      effectiveCrawling = isProne && grounded && (horizSpeed > 0.14 || analogMagnitude > 0.08);
 
       const blockLean =
         isDead ||
@@ -1853,11 +2018,13 @@ export function createPlayerController(
           ? kbLean
           : gpLean !== 0
             ? gpLean
-            : Math.max(-1, Math.min(1, virtualInput.lean));
+            : Math.abs(virtualInput.lean) > 0.02
+              ? Math.max(-1, Math.min(1, virtualInput.lean))
+              : 0;
 
-      // Smooth organic second-order spring so leaning accelerates & settles fluidly instead of snapping stiffly
-      const leanStiffness = 78;
-      const leanDamping = 15.6;
+      // Smooth organic second-order spring so leaning / prone corner-peek accelerates & settles fluidly
+      const leanStiffness = isProne ? 68 : 78;
+      const leanDamping = isProne ? 14.8 : 15.6;
       const leanDenom = 1 + subDt * leanDamping + subDt * subDt * leanStiffness;
       for (let s = 0; s < springSteps; s++) {
         leanVel = (leanVel + subDt * leanStiffness * (leanInput - leanValue)) / leanDenom;
@@ -1868,8 +2035,9 @@ export function createPlayerController(
         leanVel = 0;
       }
 
-      const desiredLeanOffset = leanValue * 0.56;
-      const desiredForwardPeek = Math.abs(leanValue) * 0.075;
+      // While prone, Q/E peeks laterally around L-shaped trench corners with a controlled shoulder roll
+      const desiredLeanOffset = leanValue * (0.56 + 0.24 * proneBlend);
+      const desiredForwardPeek = Math.abs(leanValue) * (0.075 + 0.095 * proneBlend);
       let safeLeanOffset = desiredLeanOffset;
       let safeForwardPeek = desiredForwardPeek;
       if (Math.abs(desiredLeanOffset) > 0.005 || desiredForwardPeek > 0.005) {
@@ -1877,13 +2045,15 @@ export function createPlayerController(
         const leanRightZ = -Math.sin(smoothYaw);
         const leanFwdX = Math.sin(smoothYaw);
         const leanFwdZ = Math.cos(smoothYaw);
+        const minHeadCheckY = isProne ? pos.y + 0.18 : pos.y + 0.35;
+        const maxHeadCheckY = pos.y + Math.max(currentHeight, isProne ? 0.54 : currentHeight);
         const collidesAt = (latDist: number, fwdDist: number) => {
           const testX = pos.x + leanRightX * latDist + leanFwdX * fwdDist;
           const testZ = pos.z + leanRightZ * latDist + leanFwdZ * fwdDist;
           world.queryCollidersInAABB(testX - 0.24, testX + 0.24, testZ - 0.24, testZ + 0.24, _pcLeanCollQuery);
           for (let i = 0; i < _pcLeanCollQuery.length; i++) {
             const box = _pcLeanCollQuery[i];
-            if (pos.y + 0.35 >= box.maxY || pos.y + currentHeight <= box.minY) continue;
+            if (minHeadCheckY >= box.maxY || maxHeadCheckY <= box.minY) continue;
             if (overlapsXZ(testX, testZ, 0.24, box)) return true;
           }
           return false;
@@ -1932,15 +2102,20 @@ export function createPlayerController(
         }
       }
 
+      const crawlCycleActivity =
+        isProne && grounded ? Math.min(1, gaitBlend * Math.min(1, actualHorizDist / Math.max(0.0005, clampedDt * 0.42))) : 0;
+      const proneMountY = PRONE_CAM_OFFSET - 0.052 * crawlCycleActivity;
       const baseMountTargetY =
         slideTimer > 0
           ? SLIDE_CAM_OFFSET
-          : isCrouching
-            ? CROUCH_CAM_OFFSET
-            : STAND_CAM_OFFSET;
+          : isProne
+            ? proneMountY
+            : isCrouching
+              ? CROUCH_CAM_OFFSET
+              : STAND_CAM_OFFSET;
       const targetMountY = isDead ? deadMountTarget : baseMountTargetY;
-      const mountK = isDead ? 102 : 118;
-      const mountDamp = isDead ? 14.5 : 17.6;
+      const mountK = isDead ? 102 : isProne ? 92 : 118;
+      const mountDamp = isDead ? 14.5 : isProne ? 16.0 : 17.6;
       const mountDenom = 1 + subDt * mountDamp + subDt * subDt * mountK;
 
       // Body momentum lean from acceleration, braking & lateral weight transfer
@@ -1964,7 +2139,7 @@ export function createPlayerController(
       }
 
       const targetGait = !isDead && grounded && slideTimer <= 0
-        ? Math.min(1, Math.max(0, (horizSpeed - 0.14) / 0.85))
+        ? Math.min(1, Math.max(0, (horizSpeed - (isProne ? 0.07 : 0.14)) / (isProne ? 0.38 : 0.85)))
         : 0;
       gaitBlend += (targetGait - gaitBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
@@ -1975,36 +2150,69 @@ export function createPlayerController(
       let walkBobPitch = 0;
       let walkBobYaw = 0;
       if (gaitBlend > 0.005) {
-        const cadence = 2.15 + horizSpeed * 1.15;
-        stridePhase += cadence * clampedDt;
+        if (isProne) {
+          // Displacement-locked crawl phase (zero limb sliding when blocked against walls or stationary)
+          const absDispFwd = Math.abs(dispFwd);
+          const absDispStrafe = Math.abs(dispStrafe);
+          const strafeShare = absDispStrafe / Math.max(1e-5, absDispFwd + absDispStrafe);
+          const cycleMeters = 0.96 - 0.28 * strafeShare;
+          const phaseSign = dispFwd < -0.0004 && absDispFwd >= absDispStrafe * 0.65 ? -1 : 1;
+          stridePhase += phaseSign * (actualHorizDist / cycleMeters) * Math.PI * 2;
+        } else {
+          const cadence = 2.15 + horizSpeed * 1.15;
+          stridePhase += cadence * clampedDt;
+        }
         const s = Math.sin(stridePhase);
         const c = Math.cos(stridePhase);
-        // Rounded anatomical foot-strike & asymmetric left/right stride
+        // Rounded anatomical foot-strike or elbow-crawl pull & asymmetric left/right stride
         const heelWave = Math.pow(Math.abs(s), 1.38);
         const pushWave = Math.sin(stridePhase * 2 - 0.48);
         const asym = 1 + 0.065 * Math.sin(stridePhase * 0.5);
         const mudRollNoise = Math.sin(stridePhase * 1.5 + 0.8) * 0.14 + Math.cos(elapsedSec * 2.7) * 0.08;
-        const ampScale = Math.min(1.32, 0.30 + horizSpeed / 3.95) * (isCrouching ? 0.58 : 1.0) * aimDamp * gaitBlend;
+        const moveRatio = isProne ? Math.min(1.0, actualHorizDist / Math.max(0.0005, clampedDt * 0.72)) : 1.0;
+        const ampScale = isProne
+          ? Math.min(1.12, (0.32 + horizSpeed / 1.15) * (0.25 + 0.75 * moveRatio)) * gaitBlend
+          : Math.min(1.32, 0.30 + horizSpeed / 3.95) * (isCrouching ? 0.58 : 1.0) * aimDamp * gaitBlend;
 
-        walkBobY = (-heelWave * 0.044 + pushWave * 0.006) * ampScale * asym;
-        walkBobX = (c * 0.027 + Math.sin(stridePhase * 2) * 0.003) * ampScale;
-        walkBobRoll = (c * 0.024 + mudRollNoise * 0.012) * ampScale;
-        walkBobPitch = (pushWave * 0.0115 + heelWave * 0.005) * ampScale;
-        walkBobYaw = (s * 0.011 + Math.sin(stridePhase * 0.5) * 0.003) * ampScale;
+        if (isProne) {
+          const crawlStrafeRatio = Math.min(1, Math.abs(latestStrafeSpeed) / Math.max(0.15, horizSpeed));
+          // Chest dips during pull-through, rocks toward the bracing elbow & twists slightly with each thrust
+          walkBobY = (-heelWave * 0.015 + pushWave * 0.009) * ampScale * asym;
+          walkBobX = (c * 0.026 + s * 0.009 * crawlStrafeRatio) * ampScale;
+          walkBobRoll = (c * 0.038 + mudRollNoise * 0.009) * ampScale;
+          walkBobPitch = (pushWave * 0.015 + heelWave * 0.008) * ampScale;
+          walkBobYaw = s * 0.018 * ampScale;
+        } else {
+          walkBobY = (-heelWave * 0.044 + pushWave * 0.006) * ampScale * asym;
+          walkBobX = (c * 0.027 + Math.sin(stridePhase * 2) * 0.003) * ampScale;
+          walkBobRoll = (c * 0.024 + mudRollNoise * 0.012) * ampScale;
+          walkBobPitch = (pushWave * 0.0115 + heelWave * 0.005) * ampScale;
+          walkBobYaw = (s * 0.011 + Math.sin(stridePhase * 0.5) * 0.003) * ampScale;
+        }
 
-        if (horizSpeed > 0.45 && ((prevSinPhase < 0 && s >= 0) || (prevSinPhase > 0 && s <= 0))) {
+        const stepThreshold = isProne ? 0.16 : 0.45;
+        const didActuallyAdvance = !isProne || actualHorizDist > 0.0008;
+        if (didActuallyAdvance && horizSpeed > stepThreshold && ((prevSinPhase < 0 && s >= 0) || (prevSinPhase > 0 && s <= 0))) {
           const isLeft = s >= 0;
           const stepSide = isLeft ? 1 : -1;
-          const stepIntensity = Math.min(1.42, 0.35 + horizSpeed / 4.9) * (isCrouching ? 0.55 : 1.0) * aimDamp;
-          stepJoltPitchVel += 0.24 * stepIntensity;
-          stepJoltRollVel += stepSide * (0.25 + (isLeft ? 0.03 : 0)) * stepIntensity;
-          landingDipVel -= 0.14 * stepIntensity;
-          harnessDipVel -= 0.18 * stepIntensity;
-
           const surface = world.isOnDuckboard(pos.x, pos.z) && pos.y < -0.95 ? 'wood' : 'mud';
-          const stepAudioIntensity =
-            (0.36 + (horizSpeed / 6.75) * 0.72) * (isCrouching ? 0.68 : 1.0);
-          audio.playFootstep(stepAudioIntensity, isLeft, surface, horizSpeed);
+          if (isProne) {
+            const crawlInt = 0.52 + Math.min(1, horizSpeed / 1.18) * 0.48;
+            stepJoltPitchVel += 0.15 * crawlInt;
+            stepJoltRollVel += stepSide * 0.20 * crawlInt;
+            harnessDipVel -= 0.09 * crawlInt;
+            audio.playProneCrawl(crawlInt, isLeft, surface);
+          } else {
+            const stepIntensity = Math.min(1.42, 0.35 + horizSpeed / 4.9) * (isCrouching ? 0.55 : 1.0) * aimDamp;
+            stepJoltPitchVel += 0.24 * stepIntensity;
+            stepJoltRollVel += stepSide * (0.25 + (isLeft ? 0.03 : 0)) * stepIntensity;
+            landingDipVel -= 0.14 * stepIntensity;
+            harnessDipVel -= 0.18 * stepIntensity;
+
+            const stepAudioIntensity =
+              (0.36 + (horizSpeed / 6.75) * 0.72) * (isCrouching ? 0.68 : 1.0);
+            audio.playFootstep(stepAudioIntensity, isLeft, surface, horizSpeed);
+          }
         }
         prevSinPhase = s;
       }
@@ -2275,8 +2483,8 @@ export function createPlayerController(
       const targetTurnDip = Math.min(0.028, Math.abs(yawRate) * 0.0065);
       smoothTurnPitchDip += (targetTurnDip - smoothTurnPitchDip) * (1 - Math.exp(-12 * clampedDt));
 
-      const leanRoll = -leanValue * 0.34;
-      const leanDrop = -Math.abs(leanValue) * 0.072;
+      const leanRoll = -leanValue * (0.32 + 0.34 * proneBlend);
+      const leanDrop = -Math.abs(leanValue) * (0.072 * (1 - 0.80 * proneBlend));
       const strafeCamRoll = -latestStrafeSpeed * 0.0085 * (busyReloadOrCheck ? 0.25 : 1);
       const slideRoll = slideTimer > 0 ? 0.14 * (slideTimer / 0.56) : 0;
       const sprintPitchTilt = stance === 'SPRINT' ? 0.024 : 0;
@@ -2308,7 +2516,8 @@ export function createPlayerController(
         pos.z -
         Math.sin(smoothYaw) * (smoothLeanOffset + bobX + camSkewX) +
         Math.cos(smoothYaw) * smoothLeanForwardPeek;
-      const camY = pos.y + camMountY + leanDrop + bobY + totalHarnessDip + camSkewY;
+      const rawCamY = pos.y + camMountY + leanDrop + bobY + totalHarnessDip + camSkewY;
+      const camY = !isDead ? Math.max(pos.y + (isProne || proneBlend > 0.15 ? 0.31 : 0.24), rawCamY) : rawCamY;
 
       camera.position.set(camX, camY, camZ);
       camera.rotation.set(
@@ -2345,7 +2554,10 @@ export function createPlayerController(
           shotJitterRoll
       );
       camera.computeWorldMatrix();
-      const targetMinZ = combatStats.isInspectingWeapon || isSlidePullBusyNow() ? 0.02 : 0.05;
+      const targetMinZ =
+        combatStats.isInspectingWeapon || isSlidePullBusyNow() || isProne || proneBlend > 0.05
+          ? 0.015
+          : 0.05;
       if (camera.minZ !== targetMinZ) {
         camera.minZ = targetMinZ;
       }
@@ -2453,6 +2665,8 @@ export function createPlayerController(
           headingDeg,
           distanceTraveled,
           isCrouching,
+          isProne,
+          isCrawling: effectiveCrawling,
           ammo: combatStats.ammo,
           maxAmmo: combatStats.maxAmmo,
           magAmmo: combatStats.magAmmo,
@@ -2493,10 +2707,15 @@ export function createPlayerController(
         speedMs: Math.hypot(vel.x, vel.z),
         stridePhase,
         isCrouching: effectiveCrouching,
+        isProne: effectiveProne,
+        isCrawling: effectiveCrawling,
+        proneBlend,
+        crawlDirFwd,
+        crawlDirStrafe,
         isSliding: slideTimer > 0,
         isAirborne: !grounded,
         leanValue,
-        isAiming: !isDead && pointerLocked && isAimInputHeld(),
+        isAiming: !isDead && pointerLocked && !effectiveCrawling && isAimInputHeld(),
         flashlightOn,
         isDead,
         suppression,
