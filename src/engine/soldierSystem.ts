@@ -58,6 +58,7 @@ import {
   type TacticalDeviceMode,
   type WeaponId,
 } from '../types/bodycam';
+import type { RemotePlayerSnapshot } from '../types/multiplayer';
 import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './playerController';
 import {
   calibrateHumanoidRig,
@@ -424,6 +425,7 @@ interface FirstPersonWeaponRig {
 
 interface BloodStainSlot {
   mat: PBRMaterial;
+  origMat?: PBRMaterial;
   dynTex: DynamicTexture;
   ctx: CanvasRenderingContext2D;
   width: number;
@@ -640,6 +642,32 @@ interface NpcSoldier {
   moveVelX: number;
   moveVelY: number;
   moveVelZ: number;
+  isRemotePlayer?: boolean;
+  remoteId?: string;
+  remoteCallsign?: string;
+  remoteTargetX?: number;
+  remoteTargetY?: number;
+  remoteTargetZ?: number;
+  remoteTargetYaw?: number;
+  remoteTargetAimPitch?: number;
+  remoteSpeedMs?: number;
+  remoteFwdSpeed?: number;
+  remoteStrafeSpeed?: number;
+  remoteLeanValue?: number;
+  remoteProneBlend?: number;
+  remoteIsProne?: boolean;
+  remoteIsCrawling?: boolean;
+  remoteIsSliding?: boolean;
+  remoteIsAirborne?: boolean;
+  remoteIsAiming?: boolean;
+  remoteFlashlightOn?: boolean;
+  remoteTacticalDevice?: TacticalDeviceMode;
+  remoteIsReloading?: boolean;
+  remoteWasReloading?: boolean;
+  swatMats?: PBRMaterial[];
+  swatTextures?: DynamicTexture[];
+  remoteLaserBeam?: Mesh;
+  remoteLaserMat?: StandardMaterial;
 }
 
 interface InstancedMeshPool {
@@ -710,6 +738,30 @@ export interface CombatCallbacks {
   onPlayerFlashlightPose?: (pos: Vector3, dir: Vector3) => void;
   onCameraHandAdjust?: () => void;
   onAssetProgress?: (snapshot: SoldierAssetProgressSnapshot) => void;
+  multiplayerMode?: boolean;
+  onLocalFire?: (
+    weaponId: WeaponId,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
+  ) => void;
+  onRemotePlayerHit?: (hit: {
+    targetId: string;
+    weaponId: WeaponId;
+    hitZone: PlayerHitZone;
+    damage: number;
+    ox: number;
+    oy: number;
+    oz: number;
+    hx: number;
+    hy: number;
+    hz: number;
+    headshot: boolean;
+    isHelmet: boolean;
+  }) => void;
 }
 
 export interface SoldierSystemHandle {
@@ -737,6 +789,47 @@ export interface SoldierSystemHandle {
   toggleWeaponInspect: () => boolean;
   setWeaponInspect: (active: boolean) => void;
   resetCombat: () => void;
+  resetLocalCombatLoadout: () => void;
+  syncRemotePlayers: (players: RemotePlayerSnapshot[], localPlayerId: string | null) => void;
+  triggerRemoteFire: (
+    playerId: string,
+    weaponId: WeaponId,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
+  ) => void;
+  triggerRemoteDamaged: (
+    targetId: string,
+    hp: number,
+    hitZone: PlayerHitZone,
+    hx: number,
+    hy: number,
+    hz: number,
+    attackerX: number,
+    attackerZ: number,
+    isHelmet: boolean
+  ) => void;
+  triggerRemoteKilled: (
+    victimId: string,
+    killerX: number,
+    killerZ: number,
+    hitZone: PlayerHitZone,
+    hx: number,
+    hy: number,
+    hz: number,
+    headshot: boolean
+  ) => void;
+  triggerRemoteRespawn: (
+    playerId: string,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    weaponId: WeaponId
+  ) => void;
   getDynamicObstacles: () => DynamicObstacle[];
   getCombatTelemetry: () => CombatStatsSnapshot;
   update: (
@@ -992,6 +1085,7 @@ const _npcAimDir = new Vector3();
 const _npcWRight = new Vector3();
 const _npcWUp = new Vector3();
 const _npcWFwd = new Vector3();
+const _npcRotMat = new Matrix();
 const _npcToCam = new Vector3();
 const _pFlashPos = new Vector3();
 const _pFlashDir = new Vector3();
@@ -8089,7 +8183,7 @@ function createSoldierInstance(
   }
 
   let leftFlashlight: SoldierInstance['leftFlashlight'];
-  if (isRigged && heldWeaponId === 'glock') {
+  if (isRigged) {
     const builtLeftFlash = buildTacticalFlashlightMesh(`${tag}_leftFlash`, scene, 0.01);
     builtLeftFlash.meshes.forEach((m) => {
       m.isVisible = false;
@@ -8204,6 +8298,8 @@ interface PoseHitImpulse {
   limbOffR?: number;
   agonyIntensity?: number;
   deathStartCrouchBlend?: number;
+  fwdSpeed?: number;
+  strafeSpeed?: number;
 }
 
 function resetHandAndFingersRelaxed(ik: HandIKNodes | undefined, curl = 0.30): void {
@@ -8456,7 +8552,23 @@ function animateSoldierPose(
 
   const moveFactor = Math.min(1.35, speedMs / 3.8) * (1 - db);
   const walkStrideScale = 1 - cb * 0.34;
-  const swing = Math.sin(stridePhase) * 0.62 * moveFactor * walkStrideScale;
+  const fwdSpd = impulse?.fwdSpeed ?? speedMs;
+  const strafeSpd = impulse?.strafeSpeed ?? 0;
+  const absVelTotal = Math.max(0.01, Math.abs(fwdSpd) + Math.abs(strafeSpd));
+  const fwdWeight = Math.min(1, Math.abs(fwdSpd) / absVelTotal);
+  const strafeSigned = Math.max(-1, Math.min(1, strafeSpd / Math.max(0.8, absVelTotal)));
+  const fwdSigned = fwdSpd < -0.25 ? -1 : 1;
+  const strafeRatio = Math.abs(strafeSigned);
+  const swing =
+    Math.sin(stridePhase) * 0.62 * moveFactor * walkStrideScale * (0.28 + 0.72 * fwdWeight) * fwdSigned;
+  const strafeLegOutL =
+    status === 'active'
+      ? 0.05 + Math.max(-0.12, Math.sin(stridePhase) * 0.34 * moveFactor * walkStrideScale * strafeRatio)
+      : 0;
+  const strafeLegOutR =
+    status === 'active'
+      ? 0.05 + Math.max(-0.12, -Math.sin(stridePhase) * 0.34 * moveFactor * walkStrideScale * strafeRatio)
+      : 0;
   const kneeSwingL = Math.max(0, -Math.cos(stridePhase)) * 0.85 * moveFactor * walkStrideScale;
   const kneeSwingR = Math.max(0, Math.cos(stridePhase)) * 0.85 * moveFactor * walkStrideScale;
 
@@ -8549,7 +8661,7 @@ function animateSoldierPose(
   const spineFwd = Math.max(-0.42, Math.min(1.26, rawSpineFwd));
 
   const rawSpineSide =
-    (leanValue * 0.26 + flinchAmount * 0.16 * deathDir) * (1 - db) +
+    (leanValue * 0.26 + strafeSigned * 0.10 * moveFactor + flinchAmount * 0.16 * deathDir) * (1 - db) +
     (status === 'crawling' ? Math.sin(crawlPhase) * 0.16 * db : 0) +
     deadSpineSide +
     torsoImpR;
@@ -8921,7 +9033,9 @@ function animateSoldierPose(
         ? wasFromCrawling
           ? crawlOutL + (deadThighOutL - crawlOutL) * contSmooth
           : deadThighOutL * legCollapseCurve
-        : 0.15 * db;
+        : status === 'downed'
+          ? 0.15 * db
+          : strafeLegOutL * (1 - db);
   const thighOutR =
     status === 'crawling'
       ? crawlOutR
@@ -8929,7 +9043,9 @@ function animateSoldierPose(
         ? wasFromCrawling
           ? crawlOutR + (deadThighOutR - crawlOutR) * contSmooth
           : deadThighOutR * legCollapseCurve
-        : 0.15 * db;
+        : status === 'downed'
+          ? 0.15 * db
+          : strafeLegOutR * (1 - db);
   const thighTwistL =
     status === 'crawling'
       ? crawlTwistL
@@ -13028,8 +13144,9 @@ export function createSoldierSystem(
 
     const origTex = origMat.albedoTexture;
     const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
-    const width = cachedSrc?.width ?? 512;
-    const height = cachedSrc?.height ?? 512;
+    const origDynSize = origTex instanceof DynamicTexture ? origTex.getSize() : null;
+    const width = cachedSrc?.width ?? (origDynSize?.width || 512);
+    const height = cachedSrc?.height ?? (origDynSize?.height || 512);
     const invertY = origTex ? Boolean((origTex as Texture).invertY) : false;
 
     const dynTex = new DynamicTexture(
@@ -13044,12 +13161,20 @@ export function createSoldierSystem(
     const ctx = dynTex.getContext() as unknown as CanvasRenderingContext2D;
     if (cachedSrc) {
       ctx.drawImage(cachedSrc, 0, 0, width, height);
+    } else if (origTex instanceof DynamicTexture) {
+      const dynCanvas = (origTex.getContext() as unknown as { canvas?: HTMLCanvasElement })?.canvas;
+      if (dynCanvas) {
+        ctx.drawImage(dynCanvas, 0, 0, width, height);
+      } else {
+        ctx.fillStyle = '#1d2128';
+        ctx.fillRect(0, 0, width, height);
+      }
     } else {
       const c = origMat.albedoColor;
       ctx.fillStyle = `rgb(${Math.round(c.r * 255)}, ${Math.round(c.g * 255)}, ${Math.round(c.b * 255)})`;
       ctx.fillRect(0, 0, width, height);
     }
-    dynTex.update(false);
+    dynTex.update(invertY);
     applyMaxAnisotropy(dynTex, scene);
 
     const clonedMat = origMat.clone(`bloodDyeMat_${vfxSeq++}`);
@@ -13089,6 +13214,7 @@ export function createSoldierSystem(
 
     const slot: BloodStainSlot = {
       mat: clonedMat,
+      origMat,
       dynTex,
       ctx,
       width,
@@ -14412,6 +14538,8 @@ export function createSoldierSystem(
     npc.tunnelClonedMats = [];
     npc.flashlight.dispose();
     npc.flashlightLens.dispose();
+    npc.remoteLaserBeam?.dispose();
+    npc.remoteLaserMat?.dispose();
     npc.wounds.forEach((w) => w.anchor.dispose());
     npc.wounds = [];
     npc.goreStumps.forEach((m) => m.dispose());
@@ -14421,6 +14549,14 @@ export function createSoldierSystem(
     npc.headGoreMeshes.forEach((m) => m.dispose());
     npc.headGoreMeshes = [];
     npc.instance.dispose();
+    if (npc.swatMats) {
+      npc.swatMats.forEach((m) => m.dispose());
+      npc.swatMats = [];
+    }
+    if (npc.swatTextures) {
+      npc.swatTextures.forEach((t) => t.dispose());
+      npc.swatTextures = [];
+    }
   };
 
   const resetSlidePullState = () => {
@@ -14911,8 +15047,15 @@ export function createSoldierSystem(
     playerBodyTunnelDark = false;
   };
 
-  const applyPlayerBodySwatSkin = (inst: SoldierInstance) => {
-    const myGen = ++playerBodySwatGen;
+  let latestRemoteSnapshots: RemotePlayerSnapshot[] = [];
+  let latestLocalPlayerId: string | null = null;
+
+  const applySwatSkinToSoldier = (
+    inst: SoldierInstance,
+    outMats: PBRMaterial[],
+    outTextures: DynamicTexture[],
+    isStillValid?: () => boolean
+  ) => {
     const decodeSource = async (tex: Texture): Promise<HTMLCanvasElement | null> => {
       const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
       const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
@@ -14960,9 +15103,10 @@ export function createSoldierSystem(
 
       const origTex = origMat.albedoTexture;
       const invertY = origTex instanceof Texture ? Boolean(origTex.invertY) : false;
-      // Paint immediate tactical black & slate-grey SWAT texture synchronously so zero olive/tan camo flashes
-      const swatTex = buildSwatCamoTextureSync(null, role, invertY, scene, 'player');
-      const clonedMat = origMat.clone(`playerSwatMat_${role}_${vfxSeq++}`);
+      const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
+      // Paint tactical SWAT MultiCam-Black immediately (using cached decoded fabric folds when available)
+      const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, 'player');
+      const clonedMat = origMat.clone(`swatMat_${role}_${vfxSeq++}`);
       clonedMat.maxSimultaneousLights = 10;
       if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
       clonedMat.bumpTexture = origMat.bumpTexture;
@@ -14990,10 +15134,10 @@ export function createSoldierSystem(
         clonedMat.sheen.color = new Color3(0.30, 0.33, 0.38);
       }
       m.material = clonedMat;
-      playerBodySwatTextures.push(swatTex);
-      playerBodySwatMats.push(clonedMat);
+      outTextures.push(swatTex);
+      outMats.push(clonedMat);
 
-      if (origTex instanceof Texture) {
+      if (!cachedSrc && origTex instanceof Texture) {
         pendingRefines.push({ origTex, dynTex: swatTex, role, invertY });
       }
     }
@@ -15002,21 +15146,401 @@ export function createSoldierSystem(
       void (async () => {
         const decodedCache = new Map<number, HTMLCanvasElement | null>();
         for (let i = 0; i < pendingRefines.length; i++) {
-          if (disposed || myGen !== playerBodySwatGen) return;
+          if (disposed || (isStillValid && !isStillValid())) return;
           const item = pendingRefines[i];
           let srcCanvas: HTMLCanvasElement | null = null;
-          if (decodedCache.has(item.origTex.uniqueId)) {
+          if (sourceTexCanvasCache.has(item.origTex.uniqueId)) {
+            srcCanvas = sourceTexCanvasCache.get(item.origTex.uniqueId) ?? null;
+          } else if (decodedCache.has(item.origTex.uniqueId)) {
             srcCanvas = decodedCache.get(item.origTex.uniqueId) ?? null;
           } else {
             srcCanvas = await decodeSource(item.origTex);
             decodedCache.set(item.origTex.uniqueId, srcCanvas);
+            if (srcCanvas) {
+              sourceTexCanvasCache.set(item.origTex.uniqueId, srcCanvas);
+            }
           }
-          if (disposed || myGen !== playerBodySwatGen) return;
+          if (disposed || (isStillValid && !isStillValid())) return;
           if (srcCanvas) {
             paintSwatCamoOnDynamicTexture(item.dynTex, srcCanvas, item.role, item.invertY, scene, 'player');
           }
         }
       })();
+    }
+  };
+
+  const resetNpcBloodStains = (npc: NpcSoldier) => {
+    npc.instance.bloodStainMaterials.forEach((slot, mesh) => {
+      if (mesh === npc.instance.balaclavaMesh && npc.instance.balaclavaTex) {
+        const bTex = npc.instance.balaclavaTex;
+        const sz = bTex.getSize();
+        const texSize = sz.width || 256;
+        const ctx = bTex.getContext() as unknown as CanvasRenderingContext2D;
+        ctx.fillStyle = '#17181b';
+        ctx.fillRect(0, 0, texSize, texSize);
+        const stepX = texSize === 512 ? 4 : 3;
+        const stepY = texSize === 512 ? 5 : 4;
+        for (let x = 0; x < texSize; x += stepX) {
+          ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
+          ctx.fillRect(x, 0, 1.5, texSize);
+        }
+        for (let y = 0; y < texSize; y += stepY) {
+          ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
+          ctx.fillRect(0, y, texSize, 1.5);
+        }
+        bTex.update(false);
+        return;
+      }
+      if (slot.origMat) {
+        mesh.material = slot.origMat;
+      }
+      if (slot.dynTex !== npc.instance.balaclavaTex) {
+        slot.dynTex.dispose();
+      }
+      if (slot.mat !== npc.instance.balaclavaMat) {
+        slot.mat.dispose();
+      }
+    });
+    npc.instance.bloodStainMaterials.clear();
+  };
+
+  const applyPlayerBodySwatSkin = (inst: SoldierInstance) => {
+    const myGen = ++playerBodySwatGen;
+    applySwatSkinToSoldier(inst, playerBodySwatMats, playerBodySwatTextures, () => myGen === playerBodySwatGen);
+  };
+
+  const swapRemoteNpcWeapon = (npc: NpcSoldier, nextWeaponId: WeaponId) => {
+    if (npc.weaponId === nextWeaponId && npc.instance.heldWeapon) return;
+    if (npc.instance.heldWeapon) {
+      world.setOutdoorLightsExcluded(npc.instance.heldWeapon.meshes, false);
+      npc.instance.heldWeapon.dispose();
+      npc.instance.heldWeapon = undefined;
+    }
+    npc.weaponId = nextWeaponId;
+    npc.maxAmmo = getWeaponMaxMag(nextWeaponId);
+    const wContainer = weaponContainers.get(nextWeaponId);
+    if (npc.instance.isRigged && wContainer) {
+      npc.instance.heldWeapon = createNormalizedWeapon(
+        nextWeaponId,
+        wContainer,
+        `remote_${npc.remoteId ?? 'swat'}_${nextWeaponId}_${vfxSeq++}`,
+        world,
+        scene,
+        true
+      );
+      if (npc.tunnelDarkActive && npc.instance.heldWeapon) {
+        world.setOutdoorLightsExcluded(npc.instance.heldWeapon.meshes, true);
+      }
+    }
+  };
+
+  const spawnRemoteSwatPlayer = (rp: RemotePlayerSnapshot): NpcSoldier | null => {
+    if (!enemyContainer) return null;
+    const sy = world.getGroundHeight(rp.x, rp.z);
+    const inst = createSoldierInstance(
+      enemyContainer,
+      `remote_${rp.id}_${vfxSeq++}`,
+      rp.weaponId,
+      weaponContainers,
+      world,
+      scene,
+      microTex.fabricBump,
+      microTex.grimeBump
+    );
+    const swatMats: PBRMaterial[] = [];
+    const swatTextures: DynamicTexture[] = [];
+    applySwatSkinToSoldier(inst, swatMats, swatTextures, () => !disposed && npcSoldiers.includes(npc));
+
+    if (rp.isCrouching) {
+      inst.crouchBlend = 1.0;
+    }
+    inst.root.position.set(rp.x, rp.y || sy, rp.z);
+
+    const npcFlashlight = new SpotLight(
+      `remoteFlash_${rp.id}_${vfxSeq++}`,
+      new Vector3(rp.x, (rp.y || sy) + 1.25, rp.z),
+      new Vector3(0, 0, -1),
+      1.08,
+      3.9,
+      scene
+    );
+    npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
+    npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
+    npcFlashlight.range = 78;
+    npcFlashlight.intensity = 0;
+
+    const flashlightLens = MeshBuilder.CreatePlane(
+      `remoteFlashLens_${rp.id}_${vfxSeq++}`,
+      { size: 0.14 },
+      scene
+    );
+    flashlightLens.material = npcFlashLensMat;
+    flashlightLens.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    flashlightLens.isPickable = false;
+    flashlightLens.isVisible = false;
+
+    const remoteLaserMat = new StandardMaterial(`remoteLaserMat_${rp.id}_${vfxSeq++}`, scene);
+    remoteLaserMat.emissiveColor = new Color3(1.0, 0.08, 0.06);
+    remoteLaserMat.disableLighting = true;
+    remoteLaserMat.alpha = 0.42;
+    const remoteLaserBeam = MeshBuilder.CreateCylinder(
+      `remoteLaser_${rp.id}_${vfxSeq++}`,
+      { diameter: 0.0045, height: 1, tessellation: 6 },
+      scene
+    );
+    remoteLaserBeam.rotation.x = Math.PI * 0.5;
+    remoteLaserBeam.material = remoteLaserMat;
+    remoteLaserBeam.isPickable = false;
+    remoteLaserBeam.isVisible = false;
+
+    const npc: NpcSoldier = {
+      team: 'enemy',
+      weaponId: rp.weaponId,
+      instance: inst,
+      waypoints: [[rp.x, rp.z]],
+      waypointIdx: 0,
+      x: rp.x,
+      y: rp.y || sy,
+      z: rp.z,
+      yaw: rp.yaw,
+      aimPitch: rp.pitch,
+      stridePhase: rp.stridePhase,
+      prevStrideSin: Math.sin(rp.stridePhase),
+      crawlPhase: rp.stridePhase,
+      pauseTimer: 0,
+      crouching: rp.isCrouching,
+      phaseOffset: (npcSoldiers.length + 1) * 1.37,
+      hp: rp.hp,
+      partHp: { head: 80, torso: 135, leftArm: 52, rightArm: 52, leftLeg: 56, rightLeg: 56 },
+      severedParts: { head: false, torsoRuptured: false, leftArm: 'none', rightArm: 'none', leftLeg: 'none', rightLeg: 'none' },
+      status: !rp.alive ? 'dead' : 'active',
+      deathDir: 1,
+      deathStyle: 'supine_sprawl',
+      deadSeed: 0.42,
+      deathEndYaw: 0,
+      deathStartPitch: 0,
+      deathStartYaw: 0,
+      deathStartRoll: 0,
+      deathStartHipDropM: 0,
+      wallNormalX: 0,
+      wallNormalZ: 0,
+      wallTargetX: rp.x,
+      wallTargetZ: rp.z,
+      fallVelX: 0,
+      fallVelZ: 0,
+      vy: 0,
+      grounded: !rp.isAirborne,
+      slopeVx: 0,
+      slopeVz: 0,
+      flinchTimer: 0,
+      recoilKick: 0,
+      fireCooldown: 0,
+      burstRemaining: 0,
+      ammo: getWeaponMaxMag(rp.weaponId),
+      maxAmmo: getWeaponMaxMag(rp.weaponId),
+      reloadTimer: 0,
+      reloadDuration: 2.5,
+      coverTimer: 0,
+      alertTimer: 0,
+      suppressTimer: 0,
+      lastThreatX: rp.x,
+      lastThreatY: (rp.y || sy) + 1.35,
+      lastThreatZ: rp.z,
+      knowsPlayerPos: false,
+      wounds: [],
+      goreStumps: [],
+      bloodPool: null,
+      crawlBloodAccum: 0,
+      headGoreMeshes: [],
+      injuredSide: 'left',
+      fatalZone: null,
+      pendingHeadGore: false,
+      deathProgress: !rp.alive ? 1 : 0,
+      fallPitchDir: 1,
+      hitHeadVelP: 0,
+      hitHeadVelR: 0,
+      hitHeadOffP: 0,
+      hitHeadOffR: 0,
+      hitTorsoVelP: 0,
+      hitTorsoVelR: 0,
+      hitTorsoOffP: 0,
+      hitTorsoOffR: 0,
+      hitLimbVelL: 0,
+      hitLimbVelR: 0,
+      hitLimbOffL: 0,
+      hitLimbOffR: 0,
+      hitSlideVx: 0,
+      hitSlideVz: 0,
+      weaponDropState: null,
+      hasHelmet: true,
+      helmetDropState: null,
+      settledDead: !rp.alive,
+      losCheckTimer: 0,
+      cachedThreatNpcIdx: -2,
+      blurVisTimer: 0,
+      cachedBlurVisible: true,
+      flashlight: npcFlashlight,
+      flashlightLens,
+      forcedCrouch: false,
+      bleedRate: 0,
+      agonyType: 'chest',
+      agonyGroanTimer: 2,
+      diedFromAgony: false,
+      tunnelDarkActive: false,
+      tunnelClonedMats: [],
+      deathStartCrouchBlend: 0,
+      sightExposure: 0,
+      suspicionLookTimer: 0,
+      ragdoll: null,
+      preDeathBuf: createPreDeathSnapshotBuffer(),
+      latestPreDeathState: null,
+      moveVelX: 0,
+      moveVelY: 0,
+      moveVelZ: 0,
+      isRemotePlayer: true,
+      remoteId: rp.id,
+      remoteCallsign: rp.callsign,
+      remoteTargetX: rp.x,
+      remoteTargetY: rp.y || sy,
+      remoteTargetZ: rp.z,
+      remoteTargetYaw: rp.yaw,
+      remoteTargetAimPitch: rp.pitch,
+      remoteSpeedMs: rp.speedMs,
+      remoteFwdSpeed: rp.fwdSpeed,
+      remoteStrafeSpeed: rp.strafeSpeed,
+      remoteLeanValue: rp.leanValue,
+      remoteProneBlend: rp.proneBlend,
+      remoteIsProne: rp.isProne,
+      remoteIsCrawling: rp.isCrawling,
+      remoteIsSliding: rp.isSliding,
+      remoteIsAirborne: rp.isAirborne,
+      remoteIsAiming: rp.isAiming,
+      remoteFlashlightOn: rp.flashlightOn,
+      remoteTacticalDevice: rp.tacticalDevice,
+      remoteIsReloading: rp.isReloading,
+      remoteWasReloading: rp.isReloading,
+      swatMats,
+      swatTextures,
+      remoteLaserBeam,
+      remoteLaserMat,
+    };
+
+    for (let mIdx = 0; mIdx < inst.meshes.length; mIdx++) {
+      npcMeshLookup.set(inst.meshes[mIdx], npc);
+    }
+    if (inst.balaclavaMesh) {
+      npcMeshLookup.set(inst.balaclavaMesh, npc);
+    }
+    npcSoldiers.push(npc);
+    return npc;
+  };
+
+  const applyRemoteSyncList = (players: RemotePlayerSnapshot[], localPlayerId: string | null) => {
+    latestRemoteSnapshots = players;
+    latestLocalPlayerId = localPlayerId;
+    if (disposed || loadState !== 'ready' || !enemyContainer) return;
+
+    const wantedIds = new Set<string>();
+    for (let i = 0; i < players.length; i++) {
+      if (players[i].id !== localPlayerId) {
+        wantedIds.add(players[i].id);
+      }
+    }
+
+    for (let i = npcSoldiers.length - 1; i >= 0; i--) {
+      const n = npcSoldiers[i];
+      if (n.isRemotePlayer && (!n.remoteId || !wantedIds.has(n.remoteId))) {
+        disposeNpcVisuals(n);
+        npcSoldiers.splice(i, 1);
+      }
+    }
+
+    for (let i = 0; i < players.length; i++) {
+      const rp = players[i];
+      if (rp.id === localPlayerId) continue;
+      let npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === rp.id);
+      if (!npc) {
+        npc = spawnRemoteSwatPlayer(rp) ?? undefined;
+        continue;
+      }
+      npc.remoteCallsign = rp.callsign;
+      npc.remoteTargetX = rp.x;
+      npc.remoteTargetY = rp.y;
+      npc.remoteTargetZ = rp.z;
+      npc.remoteTargetYaw = rp.yaw;
+      npc.remoteTargetAimPitch = rp.pitch;
+      npc.remoteSpeedMs = rp.speedMs;
+      npc.remoteFwdSpeed = rp.fwdSpeed;
+      npc.remoteStrafeSpeed = rp.strafeSpeed;
+      npc.remoteLeanValue = rp.leanValue;
+      npc.remoteProneBlend = rp.proneBlend;
+      npc.remoteIsProne = rp.isProne;
+      npc.remoteIsCrawling = rp.isCrawling;
+      npc.remoteIsSliding = rp.isSliding;
+      npc.remoteIsAirborne = rp.isAirborne;
+      npc.remoteIsAiming = rp.isAiming;
+      npc.remoteFlashlightOn = rp.flashlightOn;
+      npc.remoteTacticalDevice = rp.tacticalDevice;
+      npc.crouching = rp.isCrouching;
+      npc.hp = rp.hp;
+
+      if (rp.weaponId !== npc.weaponId) {
+        swapRemoteNpcWeapon(npc, rp.weaponId);
+      }
+
+      if (!npc.remoteWasReloading && rp.isReloading && npc.status === 'active') {
+        npc.reloadDuration =
+          rp.weaponId === 'ak' ? 2.85 : rp.weaponId === 'sniper' ? 3.2 : rp.weaponId === 'shotgun' ? 2.2 : 2.05;
+        npc.reloadTimer = npc.reloadDuration;
+        if (lastActiveCamera) {
+          const distM = Math.hypot(npc.x - lastActiveCamera.position.x, npc.z - lastActiveCamera.position.z);
+          if (distM <= 24) {
+            audio.playNpcReload(rp.weaponId === 'glock' ? 'glock' : 'ak', { x: npc.x, y: npc.y + 1.15, z: npc.z }, distM, false);
+          }
+        }
+      }
+      npc.remoteWasReloading = rp.isReloading;
+      npc.remoteIsReloading = rp.isReloading;
+
+      if (rp.alive && npc.status === 'dead') {
+        // Remote player respawned cleanly
+        const sy = rp.y || world.getGroundHeight(rp.x, rp.z);
+        npc.ragdoll?.dispose();
+        npc.ragdoll = null;
+        npc.wounds.forEach((w) => w.anchor.dispose());
+        npc.wounds = [];
+        npc.goreStumps.forEach((m) => m.dispose());
+        npc.goreStumps = [];
+        npc.bloodPool?.mesh.dispose();
+        npc.bloodPool = null;
+        npc.headGoreMeshes.forEach((m) => m.dispose());
+        npc.headGoreMeshes = [];
+        npc.weaponDropState = null;
+        if (npc.instance.helmetRoot && npc.instance.headAttach) {
+          npc.instance.helmetRoot.parent = npc.instance.headAttach;
+          npc.instance.helmetRoot.position.set(0, 0, 0);
+          npc.instance.helmetRoot.rotationQuaternion = null;
+          npc.instance.helmetRoot.scaling.setAll(1);
+          if (npc.instance.helmetMesh) {
+            npc.instance.helmetMesh.position.set(0, 0, 0);
+          }
+        }
+        npc.hasHelmet = true;
+        npc.helmetDropState = null;
+        npc.settledDead = false;
+        npc.status = 'active';
+        npc.hp = 100;
+        npc.deathProgress = 0;
+        npc.instance.downBlend = 0;
+        resetNpcBloodStains(npc);
+        npc.x = rp.x;
+        npc.y = sy;
+        npc.z = rp.z;
+        npc.yaw = rp.yaw;
+      } else if (!rp.alive && npc.status === 'active') {
+        npc.status = 'dead';
+        enterDeadState(npc, 'active', 'torso', Math.sin(rp.yaw), Math.cos(rp.yaw), 0);
+      }
     }
   };
 
@@ -15045,6 +15569,13 @@ export function createSoldierSystem(
     preparePlayerBodyForFPV(playerBodyInst, world);
     applyPlayerBodySwatSkin(playerBodyInst);
     playerBodyHipYaw = 0;
+
+    if (callbacks?.multiplayerMode) {
+      if (latestRemoteSnapshots.length > 0) {
+        applyRemoteSyncList(latestRemoteSnapshots, latestLocalPlayerId);
+      }
+      return;
+    }
 
     const spawns: Array<{
       weaponId: WeaponId;
@@ -16328,6 +16859,10 @@ export function createSoldierSystem(
     const MAX_PEN_STEPS = 4;
     const pelletCount = isShotgun ? 8 : 1;
 
+    if (callbacks?.multiplayerMode) {
+      callbacks.onLocalFire?.(selectedWeapon, rayOrigin.x, rayOrigin.y, rayOrigin.z, fwd.x, fwd.y, fwd.z);
+    }
+
     for (let pelletIdx = 0; pelletIdx < pelletCount; pelletIdx++) {
       let sx = (Math.random() - 0.5) * 2 * totalSpread;
       let sy = (Math.random() - 0.5) * 2 * totalSpread;
@@ -16582,7 +17117,28 @@ export function createSoldierSystem(
           audio.playHelmetRicochet(totalTraveled, impactPoint);
           audio.playBulletImpact(true, true, totalTraveled, impactPoint);
           if (wasAlive) audio.playHeadshot(impactPoint);
-          applyHelmetHitToNpc(hitNpc, impactPoint, curDir, Math.round((isSniper ? 145 : isAk ? 54 : isShotgun ? 34 : 46) * dmgMul), playerState.x, playerState.z);
+          if (hitNpc.isRemotePlayer && hitNpc.remoteId) {
+            spawnHelmetSparks(impactPoint, curDir);
+            spawnImpactBurst(impactPoint, true, 1.4);
+            if (wasAlive) {
+              callbacks?.onRemotePlayerHit?.({
+                targetId: hitNpc.remoteId,
+                weaponId: selectedWeapon,
+                hitZone: 'head',
+                damage: Math.round((isSniper ? 145 : isAk ? 54 : isShotgun ? 34 : 46) * dmgMul),
+                ox: segOrigin.x,
+                oy: segOrigin.y,
+                oz: segOrigin.z,
+                hx: impactPoint.x,
+                hy: impactPoint.y,
+                hz: impactPoint.z,
+                headshot: true,
+                isHelmet: true,
+              });
+            }
+          } else {
+            applyHelmetHitToNpc(hitNpc, impactPoint, curDir, Math.round((isSniper ? 145 : isAk ? 54 : isShotgun ? 34 : 46) * dmgMul), playerState.x, playerState.z);
+          }
           const penCost = isSniper ? 0.14 : 0.22;
           if (penPower > penCost + 0.03) {
             penPower -= penCost;
@@ -16596,17 +17152,39 @@ export function createSoldierSystem(
           hitNpcSet.add(hitNpc);
           audio.playBulletImpact(true, hitZone === 'head', totalTraveled, impactPoint);
           if (wasAlive && hitZone === 'head') audio.playHeadshot(impactPoint);
-          applyBulletDamageToNpc(
-            hitNpc,
-            hitZone,
-            Math.max(6, Math.round(damage * dmgMul)),
-            impactPoint,
-            playerState.x,
-            playerState.z,
-            true,
-            hitOrganZone,
-            curDir
-          );
+          const finalDmg = Math.max(6, Math.round(damage * dmgMul));
+          if (hitNpc.isRemotePlayer && hitNpc.remoteId) {
+            spawnImpactBurst(impactPoint, true, hitZone === 'head' ? 1.8 : 1.0);
+            hitNpc.flinchTimer = 0.24;
+            if (wasAlive) {
+              callbacks?.onRemotePlayerHit?.({
+                targetId: hitNpc.remoteId,
+                weaponId: selectedWeapon,
+                hitZone: hitZone as PlayerHitZone,
+                damage: finalDmg,
+                ox: segOrigin.x,
+                oy: segOrigin.y,
+                oz: segOrigin.z,
+                hx: impactPoint.x,
+                hy: impactPoint.y,
+                hz: impactPoint.z,
+                headshot: hitZone === 'head',
+                isHelmet: false,
+              });
+            }
+          } else {
+            applyBulletDamageToNpc(
+              hitNpc,
+              hitZone,
+              finalDmg,
+              impactPoint,
+              playerState.x,
+              playerState.z,
+              true,
+              hitOrganZone,
+              curDir
+            );
+          }
           const bodyCost = hitZone === 'torso' ? 0.21 : hitZone === 'head' ? 0.16 : 0.11;
           if (penPower > bodyCost + 0.03) {
             penPower -= bodyCost;
@@ -17357,6 +17935,213 @@ export function createSoldierSystem(
       if (loadState === 'ready') {
         rebuildActors();
       }
+    },
+    resetLocalCombatLoadout() {
+      weaponInspectActive = false;
+      weaponInspectBlend = 0;
+      resetSlidePullState();
+      magAmmoByWeapon.ak = 29;
+      magAmmoByWeapon.glock = 16;
+      magAmmoByWeapon.sniper = 4;
+      magAmmoByWeapon.shotgun = 6;
+      chamberByWeapon.ak = true;
+      chamberByWeapon.glock = true;
+      chamberByWeapon.sniper = true;
+      chamberByWeapon.shotgun = true;
+      sniperSpentCaseInChamber = false;
+      shotgunSpentHullInChamber = false;
+      reloadTimer = -1;
+      reloadIsMagCheck = false;
+      reloadChamberEjected = false;
+      pendingChamberEject = null;
+      magCheckHeld = false;
+      magCheckActive = false;
+      magCheckT = 0;
+      magCheckAbortReverse = false;
+      akReloadUsesSample = false;
+      sniperReloadUsesSample = false;
+      audio.stopAkReload();
+      audio.stopSniperReload();
+      audio.stopSniperBoltSlice();
+      audio.stopGlockReload();
+      sniperBoltTimer = -1;
+      shotgunPumpTimer = -1;
+      sniperScopeBlend = 0;
+      playerFireCooldown = 0;
+      recoilHeat = 0;
+      aimBlend = 0;
+      aimBlendVel = 0;
+      playerDeathBloodSpawned = false;
+    },
+    syncRemotePlayers(players: RemotePlayerSnapshot[], localPlayerId: string | null) {
+      applyRemoteSyncList(players, localPlayerId);
+    },
+    triggerRemoteFire(
+      playerId: string,
+      weaponId: WeaponId,
+      ox: number,
+      oy: number,
+      oz: number,
+      dx: number,
+      dy: number,
+      dz: number
+    ) {
+      const shooter = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === playerId);
+      const origin = new Vector3(ox, oy, oz);
+      const dir = new Vector3(dx, dy, dz);
+      if (dir.lengthSquared() < 1e-6) dir.set(0, 0, 1);
+      else dir.normalize();
+
+      if (shooter) {
+        shooter.recoilKick = 1.0;
+      }
+      const listenerPos = lastActiveCamera ? lastActiveCamera.position : origin;
+      const distToListener = Vector3.Distance(listenerPos, origin);
+      let occluded = false;
+      if (distToListener > 1.2) {
+        const toCam = listenerPos.subtract(origin).normalize();
+        occluded = world.raycast(origin, toCam, distToListener - 0.35) !== null;
+      }
+      audio.playGunshot(weaponId, distToListener, origin, occluded);
+      spawnMuzzleFlash(origin, weaponId === 'sniper' ? 24 : weaponId === 'shotgun' ? 22 : 16, dir);
+
+      if (shooter && distToListener < 24 && weaponId !== 'sniper' && weaponId !== 'shotgun') {
+        const fwdX = Math.sin(shooter.yaw);
+        const fwdZ = Math.cos(shooter.yaw);
+        const rightX = fwdZ;
+        const rightZ = -fwdX;
+        const ejectPos = new Vector3(
+          shooter.x + fwdX * 0.24 + rightX * 0.14,
+          shooter.y + 1.26,
+          shooter.z + fwdZ * 0.24 + rightZ * 0.14
+        );
+        spawnPhysicalCasing(
+          ejectPos,
+          new Vector3(rightX, 0, rightZ),
+          Vector3.Up(),
+          new Vector3(fwdX, 0, fwdZ),
+          weaponId === 'ak'
+        );
+      }
+
+      const worldHit: DebrisHit = { dist: 0, normal: new Vector3(0, 1, 0), surface: 'mud' };
+      const hasHit = world.raycastSurface(origin, dir, 140, worldHit);
+      const endDist = hasHit ? worldHit.dist : 85;
+      const endPoint = origin.add(dir.scale(endDist));
+      spawnTracer(origin, endPoint);
+      if (hasHit) {
+        spawnPermanentWorldDamage(endPoint, worldHit.normal, worldHit.surface, dir, worldHit.treeId, 0.9, worldHit.hitRadius, false);
+        audio.playMaterialImpact(worldHit.surface, distToListener, endPoint);
+      }
+    },
+    triggerRemoteDamaged(
+      targetId: string,
+      hp: number,
+      hitZone: PlayerHitZone,
+      hx: number,
+      hy: number,
+      hz: number,
+      attackerX: number,
+      attackerZ: number,
+      isHelmet: boolean
+    ) {
+      const npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === targetId);
+      if (!npc) return;
+      npc.hp = hp;
+      const impactPoint = new Vector3(hx, hy, hz);
+      const zone: HitZone = hitZone as HitZone;
+      attachWoundHole(npc, zone, impactPoint);
+      paintBloodStainOnNpc(npc, zone, impactPoint, zone === 'head' ? 1.45 : 1.15, false);
+      spawnImpactBurst(impactPoint, true, zone === 'head' ? 1.5 : 1.0);
+      npc.flinchTimer = 0.28;
+      if (isHelmet && npc.hasHelmet) {
+        const bDir = new Vector3(hx - attackerX, 0.2, hz - attackerZ).normalize();
+        paintBulletHoleOnHelmet(npc, impactPoint);
+        detachHelmetFromNpc(npc, bDir, 1.0);
+        spawnHelmetSparks(impactPoint, bDir);
+        if (lastActiveCamera) {
+          audio.playHelmetRicochet(Vector3.Distance(lastActiveCamera.position, impactPoint), impactPoint);
+        }
+      }
+    },
+    triggerRemoteKilled(
+      victimId: string,
+      killerX: number,
+      killerZ: number,
+      hitZone: PlayerHitZone,
+      hx: number,
+      hy: number,
+      hz: number,
+      headshot: boolean
+    ) {
+      const npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === victimId);
+      if (!npc || npc.status === 'dead') return;
+      const impactPoint = new Vector3(hx, hy, hz);
+      const bdx = impactPoint.x - killerX;
+      const bdz = impactPoint.z - killerZ;
+      const bLen = Math.max(0.05, Math.hypot(bdx, bdz));
+      const bDirX = bdx / bLen;
+      const bDirZ = bdz / bLen;
+      const bLocalFwd = bDirX * Math.sin(npc.yaw) + bDirZ * Math.cos(npc.yaw);
+      const shotDir = new Vector3(bDirX, 0, bDirZ);
+      const zone: HitZone = hitZone as HitZone;
+      if (headshot && npc.hasHelmet) {
+        detachHelmetFromNpc(npc, new Vector3(bDirX, 0.18, bDirZ).normalize(), 0.72);
+      }
+      npc.hp = 0;
+      npc.fatalZone = zone;
+      enterDeadState(npc, npc.status, zone, bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, headshot ? 110 : 50, 'chest');
+      if (headshot && !npc.severedParts.head) {
+        npc.pendingHeadGore = true;
+      }
+      audio.playLanding(6.0, { x: npc.x, y: npc.y, z: npc.z });
+    },
+    triggerRemoteRespawn(
+      playerId: string,
+      x: number,
+      y: number,
+      z: number,
+      yaw: number,
+      weaponId: WeaponId
+    ) {
+      const npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === playerId);
+      if (!npc) return;
+      npc.ragdoll?.dispose();
+      npc.ragdoll = null;
+      npc.wounds.forEach((w) => w.anchor.dispose());
+      npc.wounds = [];
+      npc.goreStumps.forEach((m) => m.dispose());
+      npc.goreStumps = [];
+      npc.bloodPool?.mesh.dispose();
+      npc.bloodPool = null;
+      npc.headGoreMeshes.forEach((m) => m.dispose());
+      npc.headGoreMeshes = [];
+      npc.weaponDropState = null;
+      if (npc.instance.helmetRoot && npc.instance.headAttach) {
+        npc.instance.helmetRoot.parent = npc.instance.headAttach;
+        npc.instance.helmetRoot.position.set(0, 0, 0);
+        npc.instance.helmetRoot.rotationQuaternion = null;
+        npc.instance.helmetRoot.scaling.setAll(1);
+        if (npc.instance.helmetMesh) npc.instance.helmetMesh.position.set(0, 0, 0);
+      }
+      npc.hasHelmet = true;
+      npc.helmetDropState = null;
+      npc.settledDead = false;
+      npc.status = 'active';
+      npc.hp = 100;
+      npc.deathProgress = 0;
+      npc.instance.downBlend = 0;
+      resetNpcBloodStains(npc);
+      const sy = y || world.getGroundHeight(x, z);
+      npc.x = x;
+      npc.y = sy;
+      npc.z = z;
+      npc.yaw = yaw;
+      npc.remoteTargetX = x;
+      npc.remoteTargetY = sy;
+      npc.remoteTargetZ = z;
+      npc.remoteTargetYaw = yaw;
+      swapRemoteNpcWeapon(npc, weaponId);
     },
     getDynamicObstacles(): DynamicObstacle[] {
       let count = 0;
@@ -20599,6 +21384,38 @@ export function createSoldierSystem(
               audio.playLanding(2.4, { x: npc.x, y: npc.y, z: npc.z });
             }
           }
+        } else if (npc.isRemotePlayer) {
+          const tx = npc.remoteTargetX ?? npc.x;
+          const ty = npc.remoteTargetY ?? npc.y;
+          const tz = npc.remoteTargetZ ?? npc.z;
+          const tYaw = npc.remoteTargetYaw ?? npc.yaw;
+          const tPitch = npc.remoteTargetAimPitch ?? npc.aimPitch;
+          const snapDist = Math.hypot(tx - npc.x, tz - npc.z);
+          if (snapDist > 4.5) {
+            npc.x = tx;
+            npc.y = ty;
+            npc.z = tz;
+            npc.yaw = tYaw;
+            npc.aimPitch = tPitch;
+          } else {
+            const posAlpha = 1 - Math.exp(-26 * clampedDt);
+            npc.x += (tx - npc.x) * posAlpha;
+            npc.y += (ty - npc.y) * posAlpha;
+            npc.z += (tz - npc.z) * posAlpha;
+            let yDiff = tYaw - npc.yaw;
+            while (yDiff > Math.PI) yDiff -= Math.PI * 2;
+            while (yDiff < -Math.PI) yDiff += Math.PI * 2;
+            npc.yaw += yDiff * posAlpha;
+            npc.aimPitch += (tPitch - npc.aimPitch) * posAlpha;
+          }
+          npcSpeed = npc.remoteSpeedMs ?? Math.hypot(npc.x - prevNpcX, npc.z - prevNpcZ) / Math.max(0.001, clampedDt);
+          npc.grounded = !npc.remoteIsAirborne;
+          const isProneState = Boolean(npc.remoteIsProne || (npc.remoteProneBlend ?? 0) > 0.25);
+          if (npcSpeed > 0.18) {
+            const rate = isProneState ? 4.4 : npcSpeed > 4.5 ? 2.8 : 2.55;
+            npc.stridePhase += Math.max(0.6, npcSpeed) * rate * clampedDt;
+            npc.crawlPhase = npc.stridePhase;
+          }
         } else {
           // Active combat & patrol AI (Staggered LOS raycasts + scratch vectors for zero-GC mobile performance)
           let threatPos: Vector3 | null = null;
@@ -21044,8 +21861,8 @@ export function createSoldierSystem(
           }
         }
 
-        // Apply Newtonian vertical gravity + inclined-plane mud friction ONLY for non-Havok NPCs
-        if (!npc.settledDead && !npc.ragdoll) {
+        // Apply Newtonian vertical gravity + inclined-plane mud friction ONLY for non-Havok, non-remote-active NPCs
+        if (!npc.settledDead && !npc.ragdoll && !(npc.isRemotePlayer && npc.status === 'active')) {
           applyNpcGravityAndSlopePhysics(npc, world, clampedDt, audio);
         }
 
@@ -21099,56 +21916,100 @@ export function createSoldierSystem(
         }
 
         if (!npc.settledDead && !npc.ragdoll) {
-          npc.instance.root.position.set(npc.x, npc.y, npc.z);
-          if (!npc.instance.root.rotationQuaternion) {
-            npc.instance.root.rotationQuaternion = new Quaternion();
-          }
-          Quaternion.FromEulerAnglesToRef(0, npc.yaw, 0, npc.instance.root.rotationQuaternion);
-
           const flinchStrength = npc.flinchTimer > 0 ? npc.flinchTimer / 0.34 : 0;
-          animateSoldierPose(
-            npc.instance,
-            clampedDt,
-            npcSpeed,
-            npc.stridePhase,
-            npc.crawlPhase,
-            npc.crouching,
-            false,
-            false,
-            0,
-            elapsedSec,
-            headScan,
-            npc.aimPitch,
-            flinchStrength,
-            npc.recoilKick,
-            npc.status,
-            npc.deathDir,
-            npc.phaseOffset,
-            npc.injuredSide,
-            {
-              deathProgress: npc.deathProgress,
-              fallPitchDir: npc.fallPitchDir,
-              deathStyle: npc.deathStyle,
-              deadSeed: npc.deadSeed,
-              deathEndYaw: npc.deathEndYaw,
-              deathStartPitch: npc.deathStartPitch,
-              deathStartYaw: npc.deathStartYaw,
-              deathStartRoll: npc.deathStartRoll,
-              deathStartHipDropM: npc.deathStartHipDropM,
-              severedParts: npc.severedParts,
-              headOffP: npc.hitHeadOffP,
-              headOffR: npc.hitHeadOffR,
-              torsoOffP: npc.hitTorsoOffP,
-              torsoOffR: npc.hitTorsoOffR,
-              limbOffL: npc.hitLimbOffL,
-              limbOffR: npc.hitLimbOffR,
-              agonyIntensity: Math.max(0.24, Math.min(1, npc.hp / 22)),
-              deathStartCrouchBlend: npc.deathStartCrouchBlend,
+          const remoteProneB = npc.isRemotePlayer ? (npc.remoteProneBlend ?? 0) : 0;
+          if (npc.isRemotePlayer && npc.status === 'active' && remoteProneB > 0.04) {
+            const remoteBodyProxy: PlayerBodyState = {
+              x: npc.x,
+              y: npc.y,
+              z: npc.z,
+              yaw: npc.yaw,
+              pitch: npc.aimPitch,
+              leanValue: npc.remoteLeanValue ?? 0,
+              freeAimYaw: 0,
+              freeAimPitch: 0,
+              exertion: Math.min(1, npcSpeed / 5.5),
+              suppression: 0,
+              bleedIntensity: 0,
+              isDead: false,
+              deathElapsed: 0,
+              yawRate: 0,
+              pitchRate: 0,
+              fwdSpeed: npc.remoteFwdSpeed ?? npcSpeed,
+              strafeSpeed: npc.remoteStrafeSpeed ?? 0,
+              accelFwd: 0,
+              accelStrafe: 0,
+              velY: 0,
+              landingImpulse: 0,
+              speedMs: npcSpeed,
+              stridePhase: npc.stridePhase,
+              flashlightOn: Boolean(npc.remoteFlashlightOn),
+              isCrouching: npc.crouching,
+              isProne: Boolean(npc.remoteIsProne),
+              isCrawling: Boolean(npc.remoteIsCrawling),
+              proneBlend: remoteProneB,
+              crawlDirFwd: (npc.remoteFwdSpeed ?? 0) >= 0 ? 1 : -1,
+              crawlDirStrafe: Math.max(-1, Math.min(1, (npc.remoteStrafeSpeed ?? 0) / 1.2)),
+              isSliding: Boolean(npc.remoteIsSliding),
+              isAirborne: Boolean(npc.remoteIsAirborne),
+              isAiming: Boolean(npc.remoteIsAiming),
+            };
+            posePlayerFullBody(npc.instance, remoteBodyProxy, npc.yaw, world, elapsedSec);
+          } else {
+            npc.instance.root.position.set(npc.x, npc.y, npc.z);
+            if (!npc.instance.root.rotationQuaternion) {
+              npc.instance.root.rotationQuaternion = new Quaternion();
             }
-          );
+            Quaternion.FromEulerAnglesToRef(0, npc.yaw, 0, npc.instance.root.rotationQuaternion);
+
+            animateSoldierPose(
+              npc.instance,
+              clampedDt,
+              npcSpeed,
+              npc.stridePhase,
+              npc.crawlPhase,
+              npc.crouching,
+              Boolean(npc.isRemotePlayer && npc.remoteIsSliding),
+              Boolean(npc.isRemotePlayer && npc.remoteIsAirborne),
+              npc.isRemotePlayer ? (npc.remoteLeanValue ?? 0) : 0,
+              elapsedSec,
+              headScan,
+              npc.aimPitch,
+              flinchStrength,
+              npc.recoilKick,
+              npc.status,
+              npc.deathDir,
+              npc.phaseOffset,
+              npc.injuredSide,
+              {
+                deathProgress: npc.deathProgress,
+                fallPitchDir: npc.fallPitchDir,
+                deathStyle: npc.deathStyle,
+                deadSeed: npc.deadSeed,
+                deathEndYaw: npc.deathEndYaw,
+                deathStartPitch: npc.deathStartPitch,
+                deathStartYaw: npc.deathStartYaw,
+                deathStartRoll: npc.deathStartRoll,
+                deathStartHipDropM: npc.deathStartHipDropM,
+                severedParts: npc.severedParts,
+                headOffP: npc.hitHeadOffP,
+                headOffR: npc.hitHeadOffR,
+                torsoOffP: npc.hitTorsoOffP,
+                torsoOffR: npc.hitTorsoOffR,
+                limbOffL: npc.hitLimbOffL,
+                limbOffR: npc.hitLimbOffR,
+                agonyIntensity: Math.max(0.24, Math.min(1, npc.hp / 22)),
+                deathStartCrouchBlend: npc.deathStartCrouchBlend,
+                fwdSpeed: npc.isRemotePlayer ? npc.remoteFwdSpeed : undefined,
+                strafeSpeed: npc.isRemotePlayer ? npc.remoteStrafeSpeed : undefined,
+              }
+            );
+          }
 
           // Enforce floor & wall collision across live skeleton bones when fallback kinematics run
-          conformNpcToTerrainAndWalls(npc, world);
+          if (!(npc.isRemotePlayer && npc.status === 'active')) {
+            conformNpcToTerrainAndWalls(npc, world);
+          }
           if (npc.status === 'dead' || npc.status === 'downed' || npc.status === 'crawling') {
             conformDeadLegsToGround(npc, world);
             solveDeadRagdollArms(npc, world, elapsedSec);
@@ -21303,13 +22164,20 @@ export function createSoldierSystem(
             }
           } else if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
             npc.instance.root.computeWorldMatrix(true);
+            npc.instance.joints.rightIK.arm.computeWorldMatrix(true);
+            npc.instance.joints.leftIK.arm.computeWorldMatrix(true);
+            const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
+            const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
+
             const sinY = Math.sin(npc.yaw);
             const cosY = Math.cos(npc.yaw);
             const crouchH = npc.instance.crouchBlend * 0.38;
             const recoilZ = npc.recoilKick * 0.045;
             const gaitBob = npcSpeed > 0.2 ? Math.abs(Math.sin(npc.stridePhase)) * 0.025 : 0;
 
-            const isAk = held.weaponId === 'ak';
+            const isAk = held.weaponId !== 'glock';
+            const remoteProneB = npc.isRemotePlayer ? Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0)) : 0;
+            const isAdsRemote = Boolean(npc.isRemotePlayer && npc.remoteIsAiming && remoteProneB < 0.3);
             const reloadFrac =
               npc.reloadTimer > 0
                 ? Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)))
@@ -21324,16 +22192,33 @@ export function createSoldierSystem(
                 ? Math.sin(((reloadFrac - 0.78) / 0.12) * Math.PI) * 0.032
                 : 0;
 
-            const sideOff = (isAk ? 0.085 : 0.075) - reloadEnv * 0.025;
-            const fwdOff = (isAk ? 0.17 : 0.34) - recoilZ - reloadEnv * 0.06 - boltJolt * 0.6;
+            const sideOff =
+              (isAk ? (isAdsRemote ? 0.062 : 0.082) : 0.072) -
+              reloadEnv * 0.025 +
+              (npc.isRemotePlayer ? (npc.remoteLeanValue ?? 0) * 0.18 : 0);
+            const fwdOff =
+              (isAk ? 0.22 : 0.34) -
+              recoilZ -
+              reloadEnv * 0.06 -
+              boltJolt * 0.6 +
+              remoteProneB * 0.14;
+            const uprightGunY =
+              npc.y +
+              (isAk ? (isAdsRemote ? 1.29 : 1.24) : 1.28) -
+              crouchH -
+              gaitBob +
+              reloadEnv * 0.035 +
+              magSeatJolt;
+            const proneGunY = (rArmAbs.y + lArmAbs.y) * 0.5 - 0.10 + reloadEnv * 0.03 + magSeatJolt;
+            const gunY = uprightGunY + (proneGunY - uprightGunY) * remoteProneB;
             held.root.position.set(
               npc.x + cosY * sideOff + sinY * fwdOff,
-              npc.y + (isAk ? 1.24 : 1.28) - crouchH - gaitBob + reloadEnv * 0.035 + magSeatJolt,
+              gunY,
               npc.z - sinY * sideOff + cosY * fwdOff
             );
 
             const patrolSweep =
-              nightModeActive && npc.cachedThreatNpcIdx === -2 && npc.alertTimer <= 0
+              nightModeActive && npc.cachedThreatNpcIdx === -2 && npc.alertTimer <= 0 && !npc.isRemotePlayer
                 ? headScan * 0.55
                 : 0;
             _npcAimDir
@@ -21345,7 +22230,12 @@ export function createSoldierSystem(
               .normalize();
 
             if (!held.root.rotationQuaternion) held.root.rotationQuaternion = new Quaternion();
-            Quaternion.FromLookDirectionLHToRef(_npcAimDir, Vector3.Up(), held.root.rotationQuaternion);
+            Vector3.CrossToRef(_UNIT_UP, _npcAimDir, _npcWRight);
+            if (_npcWRight.lengthSquared() < 1e-6) _npcWRight.set(1, 0, 0);
+            else _npcWRight.normalize();
+            Vector3.CrossToRef(_npcAimDir, _npcWRight, _npcWUp).normalize();
+            Matrix.FromXYZAxesToRef(_npcWRight, _npcWUp, _npcAimDir, _npcRotMat);
+            Quaternion.FromRotationMatrixToRef(_npcRotMat, held.root.rotationQuaternion);
             if (reloadEnv > 0.001) {
               Quaternion.RotationAxisToRef(Vector3.Forward(), reloadEnv * 0.52, _npcReloadRollQ);
               held.root.rotationQuaternion.multiplyInPlace(_npcReloadRollQ);
@@ -21358,8 +22248,38 @@ export function createSoldierSystem(
             Vector3.TransformNormalToRef(Vector3.Forward(), wMat, _npcWFwd).normalize();
 
             const tunnelFlashOn = inDarkTunnel && (npc.cachedThreatNpcIdx !== -2 || npc.alertTimer > 0);
-            const enemyFlashAllowed = (nightModeActive && !inDarkTunnel) || tunnelFlashOn;
+            const remoteLightOn =
+              npc.isRemotePlayer &&
+              Boolean(npc.remoteFlashlightOn) &&
+              (npc.remoteTacticalDevice ?? 'flashlight') === 'flashlight';
+            const remoteLaserOn =
+              npc.isRemotePlayer &&
+              Boolean(npc.remoteFlashlightOn) &&
+              npc.remoteTacticalDevice === 'laser' &&
+              npc.status === 'active';
+            const enemyFlashAllowed = npc.isRemotePlayer
+              ? remoteLightOn
+              : (nightModeActive && !inDarkTunnel) || tunnelFlashOn;
             const glockLeftFlashActive = !isAk && enemyFlashAllowed && npc.status === 'active';
+
+            if (npc.remoteLaserBeam) {
+              if (remoteLaserOn) {
+                const railZ = isAk ? 0.44 : 0.17;
+                const lStart = held.root.position.add(_npcWFwd.scale(railZ));
+                const hitDist = world.raycast(lStart, _npcWFwd, 36) ?? 36;
+                const mid = lStart.add(_npcWFwd.scale(hitDist * 0.5));
+                npc.remoteLaserBeam.position.copyFrom(mid);
+                npc.remoteLaserBeam.scaling.set(1, 1, hitDist);
+                if (!npc.remoteLaserBeam.rotationQuaternion) {
+                  npc.remoteLaserBeam.rotationQuaternion = new Quaternion();
+                }
+                Matrix.FromXYZAxesToRef(_npcWRight, _npcWUp, _npcWFwd, _npcRotMat);
+                Quaternion.FromRotationMatrixToRef(_npcRotMat, npc.remoteLaserBeam.rotationQuaternion);
+                npc.remoteLaserBeam.isVisible = true;
+              } else {
+                npc.remoteLaserBeam.isVisible = false;
+              }
+            }
             if (enemyFlashAllowed && npc.status !== 'dead') {
               let lx: number;
               let ly: number;
@@ -21425,7 +22345,8 @@ export function createSoldierSystem(
                   held.root.position.z + _npcWRight.z * -0.14 + _npcWUp.z * -0.02 + _npcWFwd.z * 0.16
                 );
                 if (!lf.root.rotationQuaternion) lf.root.rotationQuaternion = new Quaternion();
-                Quaternion.FromLookDirectionLHToRef(_npcWFwd, _npcWUp, lf.root.rotationQuaternion);
+                Matrix.FromXYZAxesToRef(_npcWRight, _npcWUp, _npcWFwd, _npcRotMat);
+                Quaternion.FromRotationMatrixToRef(_npcRotMat, lf.root.rotationQuaternion);
                 lf.lensMat.emissiveColor.set(0.55, 0.65, 0.80);
                 for (let m = 0; m < lf.meshes.length; m++) lf.meshes[m].isVisible = true;
               } else {
@@ -21433,26 +22354,25 @@ export function createSoldierSystem(
               }
             }
 
-            const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
-            const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
             _npcRPole.set(
-              rArmAbs.x + cosY * 0.34,
-              rArmAbs.y - 0.22,
-              rArmAbs.z - sinY * 0.34 - 0.04
+              rArmAbs.x + cosY * 0.34 - sinY * 0.06,
+              rArmAbs.y - 0.24,
+              rArmAbs.z - sinY * 0.34 - cosY * 0.06
             );
             _npcLPole.set(
-              lArmAbs.x - cosY * 0.32,
+              lArmAbs.x - cosY * 0.32 - sinY * 0.05,
               lArmAbs.y - 0.24,
-              lArmAbs.z + sinY * 0.32 - 0.02
+              lArmAbs.z + sinY * 0.32 - cosY * 0.05
             );
 
             if (isAk) {
               _npcLocalA.set(0.018, -0.016, -0.02);
+              const handguardZ = held.weaponId === 'sniper' ? 0.23 : 0.21;
               if (npc.reloadTimer > 0) {
                 const rf = Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)));
                 if (rf < 0.24) {
                   const t = rf / 0.24;
-                  _npcLocalB.set(-0.012 * (1 - t), 0.02 - 0.12 * t, 0.20 - 0.12 * t);
+                  _npcLocalB.set(-0.012 * (1 - t), 0.02 - 0.12 * t, handguardZ - 0.12 * t);
                 } else if (rf < 0.48) {
                   const t = (rf - 0.24) / 0.24;
                   const s = Math.sin(t * Math.PI);
@@ -21466,10 +22386,10 @@ export function createSoldierSystem(
                   _npcLocalB.set(0.035, 0.035, 0.10 - 0.075 * rack);
                 } else {
                   const t = (rf - 0.88) / 0.12;
-                  _npcLocalB.set(0.035 * (1 - t) - 0.012 * t, 0.035 * (1 - t) + 0.02 * t, 0.10 + 0.10 * t);
+                  _npcLocalB.set(0.035 * (1 - t) - 0.012 * t, 0.035 * (1 - t) + 0.02 * t, 0.10 + (handguardZ - 0.10) * t);
                 }
               } else {
-                _npcLocalB.set(-0.012, 0.020, 0.20);
+                _npcLocalB.set(-0.012, 0.020, handguardZ);
               }
               Vector3.TransformCoordinatesToRef(_npcLocalA, wMat, _npcRPalm);
               Vector3.TransformCoordinatesToRef(_npcLocalB, wMat, _npcLPalm);

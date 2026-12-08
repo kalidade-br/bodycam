@@ -47,6 +47,7 @@ import {
   type TabletScreenProjection,
   type TelemetryState,
 } from '../types/bodycam';
+import type { GameMode } from '../types/multiplayer';
 
 const TABLET_LOGICAL_WIDTH = 720;
 const TABLET_LOGICAL_HEIGHT = 480;
@@ -167,6 +168,7 @@ interface PauseOpticsOverlayProps {
   telemetry: TelemetryState;
   soldierLoadState: 'loading' | 'ready' | 'error';
   screenMode: ScreenDisplayMode;
+  gameMode?: GameMode;
   registerProjectionHandler: (handler: ((proj: TabletScreenProjection | null) => void) | null) => void;
   onPointerTablet: (u: number, v: number, active: boolean) => void;
   onTapTablet: (u: number, v: number, isAction?: boolean) => void;
@@ -273,6 +275,7 @@ export function PauseOpticsOverlay({
   telemetry,
   soldierLoadState,
   screenMode,
+  gameMode = 'normal',
   registerProjectionHandler,
   onPointerTablet,
   onTapTablet,
@@ -855,7 +858,7 @@ export function PauseOpticsOverlay({
                 </button>
 
                 <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-zinc-300 tabular-nums whitespace-nowrap">
-                  {headingStr}° · {telemetry.enemiesRemaining} HOSTIS
+                  {headingStr}° · {gameMode === 'multiplayer' ? 'DEATHMATCH' : `${telemetry.enemiesRemaining} HOSTIS`}
                 </span>
               </div>
             </div>
@@ -891,15 +894,17 @@ export function PauseOpticsOverlay({
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={onResetPosition}
-                title="Reiniciar Missão"
-                className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium text-zinc-200 bg-white/6 hover:bg-white/12 border border-white/10 rounded transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <RotateCcw className="w-3 h-3" />
-                Reset
-              </button>
+              {gameMode !== 'multiplayer' && (
+                <button
+                  type="button"
+                  onClick={onResetPosition}
+                  title="Reiniciar Missão"
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium text-zinc-200 bg-white/6 hover:bg-white/12 border border-white/10 rounded transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset
+                </button>
+              )}
 
               <button
                 type="button"

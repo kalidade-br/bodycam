@@ -1,5 +1,6 @@
 import {
   ArrowDownToLine,
+  ArrowLeftRight,
   ArrowUp,
   ChevronLeft,
   ChevronRight,
@@ -13,8 +14,9 @@ import {
   Minimize,
   MoveHorizontal,
   RotateCw,
-  SlidersHorizontal,
+  Tablet,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { PlayerControllerHandle } from '../engine/playerController';
@@ -38,11 +40,14 @@ interface MobileControlsProps {
   isSprinting: boolean;
   selectedWeapon: WeaponId;
   screenMode: ScreenDisplayMode;
+  isMultiplayer?: boolean;
+  playerCount?: number;
   hudLayout?: HudLayoutConfig;
   onToggleWeapon: () => void;
   onToggleTacticalDevice: () => void;
   onOpenMenu: () => void;
   onToggleFullscreen: () => void;
+  onToggleScoreboard?: () => void;
 }
 
 const DEFAULT_LAYOUT = createDefaultHudLayout();
@@ -102,11 +107,14 @@ export const MobileControls = memo(function MobileControls({
   isSprinting,
   selectedWeapon,
   screenMode,
+  isMultiplayer = false,
+  playerCount = 0,
   hudLayout = DEFAULT_LAYOUT,
   onToggleWeapon,
   onToggleTacticalDevice,
   onOpenMenu,
   onToggleFullscreen,
+  onToggleScoreboard,
 }: MobileControlsProps) {
   const stickRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
@@ -479,7 +487,7 @@ export const MobileControls = memo(function MobileControls({
   };
 
   return (
-    <div className="fixed inset-0 z-15 pointer-events-none select-none">
+    <div className="fixed inset-0 z-30 pointer-events-none select-none">
       {/* Fullscreen Touch Look Layer */}
       <div
         onPointerDown={handleLookPointerDown}
@@ -491,10 +499,10 @@ export const MobileControls = memo(function MobileControls({
         aria-label="Touch camera look area"
       />
 
-      {/* Top-Center Optics, Fullscreen & Quick Weapon Switch Buttons */}
+      {/* Top-Center Tablet, Fullscreen, Scoreboard & Weapon Switch Buttons */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-auto fixed top-3 left-1/2 z-20 flex items-center gap-2 touch-none will-change-transform"
+        className="pointer-events-auto fixed top-2.5 left-1/2 z-30 flex items-center gap-1.5 sm:gap-2 touch-none will-change-transform"
         style={{
           transform: `translate3d(calc(-50% + ${hudLayout.touchTopBar.offsetX}px), ${hudLayout.touchTopBar.offsetY}px, 0) scale(${hudLayout.touchTopBar.scale})`,
           transformOrigin: 'top center',
@@ -503,12 +511,16 @@ export const MobileControls = memo(function MobileControls({
       >
         <button
           type="button"
-          onClick={onOpenMenu}
-          aria-label="Abrir Menu e Sensibilidade"
-          className="min-w-[44px] min-h-[44px] px-3 flex items-center gap-2 rounded-lg bg-black/72 border border-white/15 text-xs font-mono text-zinc-100 active:scale-95 transition-transform cursor-pointer"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onOpenMenu();
+          }}
+          aria-label="Abrir Tablet Tático e Menu"
+          className="min-w-[44px] min-h-[42px] px-2.5 sm:px-3 flex items-center gap-1.5 rounded-lg bg-black/78 border border-white/20 text-[11px] font-mono font-semibold text-zinc-100 active:scale-95 transition-transform cursor-pointer"
         >
-          <SlidersHorizontal className="w-4 h-4 text-amber-400" />
-          <span className="hidden xs:inline">MENU</span>
+          <Tablet className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>TABLET</span>
         </button>
 
         <button
@@ -516,10 +528,10 @@ export const MobileControls = memo(function MobileControls({
           onClick={onToggleFullscreen}
           aria-label={screenMode === 'fullscreen' ? 'Sair da Tela Cheia' : 'Abrir Tela Cheia'}
           title={screenMode === 'fullscreen' ? 'Deixar Normal' : 'Abrir Tela Cheia'}
-          className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center rounded-lg border active:scale-95 transition-transform cursor-pointer ${
+          className={`min-w-[42px] min-h-[42px] px-2 flex items-center justify-center rounded-lg border active:scale-95 transition-transform cursor-pointer ${
             screenMode === 'fullscreen'
               ? 'bg-amber-400/25 border-amber-400/60 text-amber-300'
-              : 'bg-black/72 border-white/15 text-zinc-100'
+              : 'bg-black/78 border-white/20 text-zinc-100'
           }`}
         >
           {screenMode === 'fullscreen' ? (
@@ -531,35 +543,59 @@ export const MobileControls = memo(function MobileControls({
 
         <button
           type="button"
-          onClick={onToggleWeapon}
-          aria-label="Switch Held Weapon"
-          className="min-w-[44px] min-h-[44px] px-3 flex items-center justify-center rounded-lg bg-black/72 border border-white/15 text-xs font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onToggleWeapon();
+          }}
+          aria-label="Trocar Arma"
+          className="min-w-[44px] min-h-[42px] px-2.5 sm:px-3 flex items-center gap-1.5 rounded-lg bg-black/78 border border-amber-400/45 text-[11px] font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
         >
-          {selectedWeapon === 'ak'
-            ? 'AK-74'
-            : selectedWeapon === 'sniper'
-              ? 'SNIPER'
-              : selectedWeapon === 'shotgun'
-                ? '12 GA'
-                : 'GLOCK'}
+          <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          <span>
+            {selectedWeapon === 'ak'
+              ? 'AK-74'
+              : selectedWeapon === 'sniper'
+                ? 'SNIPER'
+                : selectedWeapon === 'shotgun'
+                  ? '12 GA'
+                  : 'GLOCK'}
+          </span>
         </button>
 
         <button
           type="button"
           onPointerDown={(e) => {
             e.stopPropagation();
+            e.preventDefault();
             controllerRef.current?.toggleWeaponInspect();
           }}
           aria-label="Mostrar Arma na Tela"
-          className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center gap-1.5 rounded-lg border text-xs font-mono font-semibold active:scale-95 transition-transform cursor-pointer ${
+          className={`min-w-[42px] min-h-[42px] px-2.5 flex items-center gap-1.5 rounded-lg border text-[11px] font-mono font-semibold active:scale-95 transition-transform cursor-pointer ${
             isInspectingWeapon
               ? 'bg-amber-400/28 border-amber-400 text-amber-200'
-              : 'bg-black/72 border-white/15 text-zinc-100'
+              : 'bg-black/78 border-white/20 text-zinc-100'
           }`}
         >
-          <Eye className="w-4 h-4 text-amber-300" />
+          <Eye className="w-4 h-4 text-amber-300 shrink-0" />
           <span>ARMA</span>
         </button>
+
+        {isMultiplayer && onToggleScoreboard && (
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              onToggleScoreboard();
+            }}
+            aria-label="Abrir Placar da Partida"
+            className="min-w-[42px] min-h-[42px] px-2.5 flex items-center gap-1 rounded-lg bg-black/78 border border-white/20 text-[11px] font-mono font-semibold text-zinc-100 active:scale-95 transition-transform cursor-pointer"
+          >
+            <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="tabular-nums">{playerCount}</span>
+          </button>
+        )}
       </div>
 
       {/* Left Thumb: Analog Movement Pad (+ optional Auto-Lean) */}

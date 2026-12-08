@@ -1,10 +1,12 @@
 import { RotateCcw } from 'lucide-react';
 import type { OpticsConfig, TelemetryState } from '../types/bodycam';
+import type { GameMode } from '../types/multiplayer';
 
 interface BodycamHudProps {
   telemetry: TelemetryState;
   optics: OpticsConfig;
   isLocked: boolean;
+  gameMode?: GameMode;
   onRedeploy?: () => void;
   reticleRef?: React.RefObject<HTMLDivElement | null>;
   magCheckRef?: React.RefObject<HTMLDivElement | null>;
@@ -14,6 +16,7 @@ export function BodycamHud({
   telemetry,
   optics,
   isLocked,
+  gameMode = 'normal',
   onRedeploy,
   reticleRef,
   magCheckRef,
@@ -66,8 +69,8 @@ export function BodycamHud({
         </div>
       )}
 
-      {/* Signal Disconnected Overlay (shown only after full collapse, blur & slow blink blackout) */}
-      {telemetry.deathDisconnected && (
+      {/* Signal Disconnected Overlay (shown only in Normal solo mode after blackout) */}
+      {telemetry.deathDisconnected && gameMode !== 'multiplayer' && (
         <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black p-6">
           <div className="max-w-sm w-full bg-zinc-950/90 border border-red-500/35 rounded-xl p-6 text-center shadow-2xl">
             <div className="text-xs font-semibold tracking-[0.22em] text-red-500">

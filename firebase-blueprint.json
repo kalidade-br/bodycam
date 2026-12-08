@@ -1,0 +1,132 @@
+{
+  "entities": {
+    "PrivateAccount": {
+      "title": "PrivateAccount",
+      "description": "Private Google-authenticated operator account metadata isolated from public reads.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Google account display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Verified account email address."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Avatar photo URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "PublicPlayerProfile": {
+      "title": "PublicPlayerProfile",
+      "description": "Public tactical operator combat profile visible in match rosters, profile cards, and rankings without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the operator."
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Operator combat callsign shown in match."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional public avatar URL."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Marks profile visible for public leaderboard and roster lookups."
+        },
+        "kills": {
+          "type": "integer",
+          "description": "Total career eliminations."
+        },
+        "deaths": {
+          "type": "integer",
+          "description": "Total career deaths."
+        },
+        "headshots": {
+          "type": "integer",
+          "description": "Total career headshots."
+        },
+        "wins": {
+          "type": "integer",
+          "description": "Total 1st place Deathmatch victories."
+        },
+        "podiums": {
+          "type": "integer",
+          "description": "Total top-3 Deathmatch podium finishes."
+        },
+        "matchesPlayed": {
+          "type": "integer",
+          "description": "Total completed multiplayer matches."
+        },
+        "lastWeapon": {
+          "type": "string",
+          "enum": ["ak", "glock", "sniper", "shotgun"],
+          "maxLength": 24,
+          "description": "Last equipped primary weapon."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "callsign",
+        "isPublic",
+        "kills",
+        "deaths",
+        "headshots",
+        "wins",
+        "podiums",
+        "matchesPlayed",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateAccount" },
+      "description": "Owner-only private account records storing email and account metadata."
+    },
+    "/playerProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicPlayerProfile" },
+      "description": "Public non-PII operator combat profiles and Deathmatch career stats."
+    }
+  }
+}

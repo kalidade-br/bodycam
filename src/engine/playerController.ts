@@ -151,6 +151,8 @@ export interface PlayerControllerHandle {
   toggleAim: () => boolean;
   addLookDelta: (dx: number, dy: number) => void;
   resetPosition: () => void;
+  teleportTo: (x: number, z: number, yaw?: number) => void;
+  setAuthoritativeHp: (hp: number) => void;
   setPointerLocked: (locked: boolean) => void;
   dispose: () => void;
 }
@@ -160,7 +162,8 @@ export function createPlayerController(
   world: TrenchWorld,
   audio: ProceduralAudio,
   initialOptics: OpticsConfig,
-  initialControls?: ControlSettings
+  initialControls?: ControlSettings,
+  isMultiplayer = false
 ): PlayerControllerHandle {
   const spawnY = world.getGroundHeight(SAFE_SPAWN_X, SAFE_SPAWN_Z);
   const camera = new UniversalCamera(
@@ -1445,8 +1448,11 @@ export function createPlayerController(
       applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
     resetPosition() {
-      const y0 = world.getGroundHeight(SAFE_SPAWN_X, SAFE_SPAWN_Z);
-      pos.set(SAFE_SPAWN_X, y0, SAFE_SPAWN_Z);
+      this.teleportTo(SAFE_SPAWN_X, SAFE_SPAWN_Z, SAFE_SPAWN_YAW);
+    },
+    teleportTo(spawnX: number, spawnZ: number, spawnYaw = SAFE_SPAWN_YAW) {
+      const y0 = world.getGroundHeight(spawnX, spawnZ);
+      pos.set(spawnX, y0, spawnZ);
       vel.set(0, 0, 0);
       grounded = true;
       crouchToggled = false;
@@ -1459,13 +1465,13 @@ export function createPlayerController(
       crawlDirStrafe = 0;
       currentHeight = STAND_HEIGHT;
       slideTimer = 0;
-      targetYaw = SAFE_SPAWN_YAW;
+      targetYaw = spawnYaw;
       targetPitch = 0.02;
-      smoothYaw = SAFE_SPAWN_YAW;
+      smoothYaw = spawnYaw;
       smoothYawVel = 0;
       smoothPitch = 0.02;
       smoothPitchVel = 0;
-      prevSmoothYaw = SAFE_SPAWN_YAW;
+      prevSmoothYaw = spawnYaw;
       prevSmoothPitch = 0.02;
       latestYawRate = 0;
       latestPitchRate = 0;
@@ -1561,6 +1567,16 @@ export function createPlayerController(
       gamepadSprintHeld = false;
       gamepadSprintToggled = false;
     },
+    setAuthoritativeHp(hp: number) {
+      playerHp = Math.max(0, Math.min(100, hp));
+      if (playerHp <= 0 && !isDead) {
+        isDead = true;
+        deathElapsed = 0;
+        deathImpactPlayed = false;
+        deathHeartbeatStage = 0;
+        deathStartCamY = camMountY;
+      }
+    },
     update(dt: number, elapsedSec: number, optics: OpticsConfig) {
       const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
       const springSteps = clampedDt > 0.02 ? 4 : 2;
@@ -1577,7 +1593,7 @@ export function createPlayerController(
 
       if (!isDead && playerBleedTimer > 0) {
         playerBleedTimer = Math.max(0, playerBleedTimer - clampedDt);
-        if (playerHp > 12) {
+        if (!isMultiplayer && playerHp > 12) {
           const bleedDrain = (0.45 + playerBleedSeverity * 0.90) * clampedDt;
           playerHp = Math.max(12, playerHp - bleedDrain);
         }
@@ -1587,7 +1603,7 @@ export function createPlayerController(
         }
       }
 
-      if (!isDead && playerBleedTimer <= 0 && timeSinceHit > 5.0 && playerHp < 100) {
+      if (!isMultiplayer && !isDead && playerBleedTimer <= 0 && timeSinceHit > 5.0 && playerHp < 100) {
         playerHp = Math.min(100, playerHp + 2.2 * clampedDt);
       }
 

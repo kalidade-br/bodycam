@@ -17,14 +17,71 @@ import type {
   BootLoadProgress,
   ControlSettings,
   OpticsConfig,
+  PlayerHitZone,
   ResolutionPreset,
   TabletScreenProjection,
   TelemetryState,
+  WeaponId,
 } from '../types/bodycam';
+import type { MultiplayerClient } from '../net/multiplayerClient';
+import type { GameMode, RemotePlayerSnapshot } from '../types/multiplayer';
 
 export interface TabletInteractionBridge {
   setPointer: (u: number, v: number, active: boolean) => void;
   triggerTap: (u: number, v: number, isAction?: boolean) => void;
+}
+
+export interface MultiplayerViewportBridge {
+  syncRemotePlayers: (players: RemotePlayerSnapshot[], localPlayerId: string | null) => void;
+  triggerRemoteFire: (
+    playerId: string,
+    weaponId: WeaponId,
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number
+  ) => void;
+  triggerRemoteDamaged: (
+    targetId: string,
+    hp: number,
+    hitZone: PlayerHitZone,
+    hx: number,
+    hy: number,
+    hz: number,
+    attackerX: number,
+    attackerZ: number,
+    isHelmet: boolean
+  ) => void;
+  triggerRemoteKilled: (
+    victimId: string,
+    killerX: number,
+    killerZ: number,
+    hitZone: PlayerHitZone,
+    hx: number,
+    hy: number,
+    hz: number,
+    headshot: boolean
+  ) => void;
+  triggerRemoteRespawn: (
+    playerId: string,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    weaponId: WeaponId
+  ) => void;
+  applyLocalIncomingHit: (
+    damage: number,
+    fromX: number,
+    fromZ: number,
+    hitZone: PlayerHitZone,
+    weaponId: WeaponId,
+    serverHp: number
+  ) => void;
+  respawnLocalPlayer: (x: number, z: number, yaw: number, hp: number) => void;
+  resetLocalMatchLoadout: (x: number, z: number, yaw: number) => void;
 }
 
 interface BodycamViewportProps {
@@ -32,6 +89,9 @@ interface BodycamViewportProps {
   controls: ControlSettings;
   isLocked: boolean;
   isMenuOpen: boolean;
+  gameMode?: GameMode;
+  multiplayerClientRef?: React.RefObject<MultiplayerClient | null>;
+  multiplayerBridgeRef?: React.RefObject<MultiplayerViewportBridge | null>;
   onLockChange: (locked: boolean) => void;
   onTelemetry: (telemetry: TelemetryState) => void;
   onSoldierLoadState: (state: 'loading' | 'ready' | 'error') => void;
@@ -79,6 +139,9 @@ export function BodycamViewport({
   controls,
   isLocked,
   isMenuOpen,
+  gameMode = 'normal',
+  multiplayerClientRef,
+  multiplayerBridgeRef,
   onLockChange,
   onTelemetry,
   onSoldierLoadState,
@@ -98,6 +161,7 @@ export function BodycamViewport({
   const controlsRef = useRef<ControlSettings>(controls);
   const isLockedRef = useRef<boolean>(isLocked);
   const isMenuOpenRef = useRef<boolean>(isMenuOpen);
+  const gameModeRef = useRef<GameMode>(gameMode);
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
   const onSoldierLoadStateRef = useRef(onSoldierLoadState);
@@ -110,6 +174,7 @@ export function BodycamViewport({
   controlsRef.current = controls;
   isLockedRef.current = isLocked;
   isMenuOpenRef.current = isMenuOpen;
+  gameModeRef.current = gameMode;
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
   onSoldierLoadStateRef.current = onSoldierLoadState;
@@ -166,12 +231,14 @@ export function BodycamViewport({
     const audio = new ProceduralAudio();
     audio.setEnabled(opticsRef.current.audioEnabled);
 
+    const isMp = gameModeRef.current === 'multiplayer';
     const controller = createPlayerController(
       scene,
       world,
       audio,
       opticsRef.current,
-      controlsRef.current
+      controlsRef.current,
+      isMp
     );
     controller.setPointerLocked(isLockedRef.current);
 
@@ -337,6 +404,13 @@ export function BodycamViewport({
       opticsRef.current.selectedWeapon,
       (state) => onSoldierLoadStateRef.current(state),
       {
+        multiplayerMode: isMp,
+        onLocalFire: (weaponId, ox, oy, oz, dx, dy, dz) => {
+          multiplayerClientRef?.current?.sendFire(weaponId, ox, oy, oz, dx, dy, dz);
+        },
+        onRemotePlayerHit: (hit) => {
+          multiplayerClientRef?.current?.sendHit(hit);
+        },
         onPlayerHit: (damage, fromX, fromZ, hitZone, weaponId) =>
           controller.applyIncomingHit(damage, fromX, fromZ, hitZone, weaponId),
         onPlayerSuppression: (amount) => controller.applySuppression(amount),
@@ -412,6 +486,48 @@ export function BodycamViewport({
       };
     }
 
+    if (multiplayerBridgeRef) {
+      multiplayerBridgeRef.current = {
+        syncRemotePlayers: (players, localPlayerId) =>
+          soldiers.syncRemotePlayers(players, localPlayerId),
+        triggerRemoteFire: (playerId, weaponId, ox, oy, oz, dx, dy, dz) =>
+          soldiers.triggerRemoteFire(playerId, weaponId, ox, oy, oz, dx, dy, dz),
+        triggerRemoteDamaged: (targetId, hp, hitZone, hx, hy, hz, attackerX, attackerZ, isHelmet) =>
+          soldiers.triggerRemoteDamaged(
+            targetId,
+            hp,
+            hitZone,
+            hx,
+            hy,
+            hz,
+            attackerX,
+            attackerZ,
+            isHelmet
+          ),
+        triggerRemoteKilled: (victimId, killerX, killerZ, hitZone, hx, hy, hz, headshot) =>
+          soldiers.triggerRemoteKilled(victimId, killerX, killerZ, hitZone, hx, hy, hz, headshot),
+        triggerRemoteRespawn: (playerId, x, y, z, yaw, weaponId) =>
+          soldiers.triggerRemoteRespawn(playerId, x, y, z, yaw, weaponId),
+        applyLocalIncomingHit: (damage, fromX, fromZ, hitZone, weaponId, serverHp) => {
+          const safeDmg = Math.max(1, damage);
+          controller.setAuthoritativeHp(Math.max(safeDmg, serverHp + safeDmg));
+          controller.applyIncomingHit(safeDmg, fromX, fromZ, hitZone, weaponId);
+          controller.setAuthoritativeHp(serverHp);
+        },
+        respawnLocalPlayer: (x, z, yaw, hp) => {
+          controller.teleportTo(x, z, yaw);
+          controller.setAuthoritativeHp(hp);
+          soldiers.resetLocalCombatLoadout();
+        },
+        resetLocalMatchLoadout: (x, z, yaw) => {
+          world.resetDestructibles();
+          controller.teleportTo(x, z, yaw);
+          controller.setAuthoritativeHp(100);
+          soldiers.resetLocalCombatLoadout();
+        },
+      };
+    }
+
     engineRef.current = engine;
     worldRef.current = world;
     audioRef.current = audio;
@@ -422,6 +538,8 @@ export function BodycamViewport({
     let lastTimeMs = performance.now();
     let elapsedSec = 0;
     let telemetryTimer = 0;
+    let mpPoseSendTimer = 0;
+    let lastMpPoseKey = '';
 
     const onPointerLockChange = () => {
       const lockedToCanvas = document.pointerLockElement === canvas;
@@ -513,6 +631,43 @@ export function BodycamViewport({
         () => controller.consumeBufferedShotTap(),
         currentOptics.lensDistortion
       );
+
+      if (isMp && multiplayerClientRef?.current && !bodyState.isDead) {
+        mpPoseSendTimer += dt;
+        const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${bodyState.isCrouching ? 1 : 0}|${bodyState.isProne ? 1 : 0}|${bodyState.isSliding ? 1 : 0}|${bodyState.flashlightOn ? 1 : 0}|${telemetry.isReloading ? 1 : 0}|${bodyState.isAiming ? 1 : 0}`;
+        if (mpPoseSendTimer >= 0.032 || discreteKey !== lastMpPoseKey) {
+          mpPoseSendTimer = 0;
+          lastMpPoseKey = discreteKey;
+          multiplayerClientRef.current.sendPoseState({
+            x: bodyState.x,
+            y: bodyState.y,
+            z: bodyState.z,
+            yaw: bodyState.yaw,
+            pitch: bodyState.pitch,
+            freeAimYaw: bodyState.freeAimYaw,
+            freeAimPitch: bodyState.freeAimPitch,
+            fwdSpeed: bodyState.fwdSpeed,
+            strafeSpeed: bodyState.strafeSpeed,
+            speedMs: bodyState.speedMs,
+            stridePhase: bodyState.stridePhase,
+            crawlDirFwd: bodyState.crawlDirFwd,
+            crawlDirStrafe: bodyState.crawlDirStrafe,
+            isCrouching: bodyState.isCrouching,
+            isProne: bodyState.isProne,
+            isCrawling: bodyState.isCrawling,
+            proneBlend: bodyState.proneBlend,
+            isSliding: bodyState.isSliding,
+            isAirborne: bodyState.isAirborne,
+            leanValue: bodyState.leanValue,
+            isAiming: bodyState.isAiming,
+            flashlightOn: bodyState.flashlightOn,
+            weaponId: currentOptics.selectedWeapon,
+            tacticalDevice: currentOptics.tacticalDevice,
+            isReloading: telemetry.isReloading,
+            isInspecting: Boolean(telemetry.isInspectingWeapon),
+          });
+        }
+      }
 
       const menuBlurAmount = soldiers.getMenuBlurAmount();
       const tabletProj = soldiers.getTabletProjection();
@@ -620,6 +775,9 @@ export function BodycamViewport({
       if (tabletBridgeRef) {
         tabletBridgeRef.current = null;
       }
+      if (multiplayerBridgeRef) {
+        multiplayerBridgeRef.current = null;
+      }
       onTabletProjectionFrameRef.current?.(null);
       resizeObserver?.disconnect();
       canvas.removeEventListener('webglcontextlost', onWebglContextLost);
@@ -645,7 +803,15 @@ export function BodycamViewport({
       soldiersRef.current = null;
       postProcessRef.current = null;
     };
-  }, [canvasRef, controllerRef, reticleRef, magCheckRef, tabletBridgeRef]);
+  }, [
+    canvasRef,
+    controllerRef,
+    reticleRef,
+    magCheckRef,
+    tabletBridgeRef,
+    multiplayerClientRef,
+    multiplayerBridgeRef,
+  ]);
 
   useEffect(() => {
     controllerRef.current?.setPointerLocked(isLocked);

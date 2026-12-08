@@ -1,16 +1,33 @@
+import type { User } from 'firebase/auth';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BodycamHud } from './components/BodycamHud';
 import {
   BodycamViewport,
+  type MultiplayerViewportBridge,
   type TabletInteractionBridge,
 } from './components/BodycamViewport';
 import { HudCustomizerOverlay } from './components/HudCustomizerOverlay';
 import { LoadingScreen } from './components/LoadingScreen';
 import { MobileControls } from './components/MobileControls';
+import {
+  MultiplayerOverlays,
+  type MultiplayerDeathBannerState,
+} from './components/MultiplayerOverlays';
 import { PauseOpticsOverlay } from './components/PauseOpticsOverlay';
 import { SafeLobbyScreen } from './components/SafeLobbyScreen';
 import type { LobbyLoadProgress } from './engine/lobbyScene';
 import type { PlayerControllerHandle } from './engine/playerController';
+import { MultiplayerClient } from './net/multiplayerClient';
+import {
+  ensureUserProfile,
+  recordMatchStatsToProfile,
+  sanitizeCallsign,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeAuth,
+  updateCallsignInProfile,
+  type PlayerCareerProfile,
+} from './services/profileService';
 import {
   getTargetGamepads,
   isPadsBindingActive,
@@ -27,6 +44,12 @@ import {
   type TabletScreenProjection,
   type TelemetryState,
 } from './types/bodycam';
+import type {
+  GameMode,
+  KillFeedEvent,
+  MatchEndSummary,
+  ScoreboardEntry,
+} from './types/multiplayer';
 
 interface FullscreenDoc extends Document {
   webkitFullscreenElement?: Element | null;
@@ -130,8 +153,37 @@ const INITIAL_LOBBY_PROGRESS: LobbyLoadProgress = {
   stageLabel: 'Preparando lobby seguro 3D...',
 };
 
+const GAME_MODE_STORAGE_KEY = 'bodycam_game_mode_v1';
+const CALLSIGN_STORAGE_KEY = 'bodycam_callsign_v1';
+
+function loadInitialGameMode(): GameMode {
+  try {
+    const raw = window.localStorage.getItem(GAME_MODE_STORAGE_KEY);
+    return raw === 'multiplayer' ? 'multiplayer' : 'normal';
+  } catch {
+    return 'normal';
+  }
+}
+
+function loadInitialCallsign(): string {
+  try {
+    const raw = window.localStorage.getItem(CALLSIGN_STORAGE_KEY);
+    if (raw && raw.trim().length > 0) return sanitizeCallsign(raw);
+  } catch {
+    // Ignore storage error
+  }
+  return `SWAT-${Math.floor(100 + Math.random() * 899)}`;
+}
+
 export default function App() {
   const [gamePhase, setGamePhase] = useState<'lobby' | 'combat'>('lobby');
+  const [gameMode, setGameMode] = useState<GameMode>(() => loadInitialGameMode());
+  const [callsign, setCallsign] = useState<string>(() => loadInitialCallsign());
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [careerProfile, setCareerProfile] = useState<PlayerCareerProfile | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [optics, setOptics] = useState<OpticsConfig>(() => loadOpticsConfig());
   const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
   const [hasStartedLoading, setHasStartedLoading] = useState<boolean>(() => checkIsLandscape());
@@ -146,15 +198,42 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<TelemetryState>(INITIAL_TELEMETRY);
   const [resetSignal, setResetSignal] = useState(0);
   const [retryLoadSignal, setRetryLoadSignal] = useState(0);
+
+  // Multiplayer runtime state
+  const [mpConnectionStatus, setMpConnectionStatus] = useState<
+    'connecting' | 'connected' | 'disconnected'
+  >('disconnected');
+  const [mpPingMs, setMpPingMs] = useState(0);
+  const [mpRoomId, setMpRoomId] = useState('arena-1');
+  const [mpLocalPlayerId, setMpLocalPlayerId] = useState<string | null>(null);
+  const [mpRemainingSec, setMpRemainingSec] = useState(300);
+  const [mpKillLimit, setMpKillLimit] = useState(20);
+  const [mpScoreboard, setMpScoreboard] = useState<ScoreboardEntry[]>([]);
+  const [mpKillFeed, setMpKillFeed] = useState<KillFeedEvent[]>([]);
+  const [mpShowScoreboard, setMpShowScoreboard] = useState(false);
+  const [mpDeathBanner, setMpDeathBanner] = useState<MultiplayerDeathBannerState | null>(null);
+  const [mpMatchSummary, setMpMatchSummary] = useState<MatchEndSummary | null>(null);
+
   const mainRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<PlayerControllerHandle | null>(null);
   const reticleRef = useRef<HTMLDivElement | null>(null);
   const magCheckRef = useRef<HTMLDivElement | null>(null);
   const tabletBridgeRef = useRef<TabletInteractionBridge | null>(null);
+  const multiplayerBridgeRef = useRef<MultiplayerViewportBridge | null>(null);
+  const multiplayerClientRef = useRef<MultiplayerClient | null>(null);
   const tabletProjectionHandlerRef = useRef<((proj: TabletScreenProjection | null) => void) | null>(null);
   const lastTabletProjectionRef = useRef<TabletScreenProjection | null>(null);
   const autoEnterCombatRef = useRef(false);
+  const opticsRef = useRef<OpticsConfig>(optics);
+  const callsignRef = useRef<string>(callsign);
+  const firebaseUserRef = useRef<User | null>(firebaseUser);
+  const mpScoreboardRef = useRef<ScoreboardEntry[]>(mpScoreboard);
+
+  opticsRef.current = optics;
+  callsignRef.current = callsign;
+  firebaseUserRef.current = firebaseUser;
+  mpScoreboardRef.current = mpScoreboard;
 
   // Start loading only once the viewport reaches landscape orientation
   useEffect(() => {
@@ -257,6 +336,108 @@ export default function App() {
     saveControlSettings(next);
   }, []);
 
+  // Optional Firebase Auth subscription (never blocks guest multiplayer)
+  useEffect(() => {
+    return subscribeAuth((user) => {
+      setFirebaseUser(user);
+      if (!user) {
+        setCareerProfile(null);
+        return;
+      }
+      void ensureUserProfile(user, callsignRef.current)
+        .then((prof) => {
+          if (prof) {
+            setCareerProfile(prof);
+            setCallsign(prof.callsign);
+            try {
+              window.localStorage.setItem(CALLSIGN_STORAGE_KEY, prof.callsign);
+            } catch {
+              // Ignore storage error
+            }
+          }
+        })
+        .catch(() => {
+          // Non-fatal profile sync error
+        });
+    });
+  }, []);
+
+  const handleChangeGameMode = useCallback((mode: GameMode) => {
+    setGameMode(mode);
+    try {
+      window.localStorage.setItem(GAME_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const handleChangeCallsign = useCallback((next: string) => {
+    setCallsign(next.slice(0, 20));
+  }, []);
+
+  const handleCommitCallsign = useCallback(
+    (next: string) => {
+      const clean = sanitizeCallsign(next, 'SWAT-OP');
+      setCallsign(clean);
+      try {
+        window.localStorage.setItem(CALLSIGN_STORAGE_KEY, clean);
+      } catch {
+        // Ignore storage error
+      }
+      if (firebaseUser?.uid) {
+        void updateCallsignInProfile(firebaseUser.uid, clean)
+          .then(() => {
+            setCareerProfile((prev) => (prev ? { ...prev, callsign: clean } : prev));
+          })
+          .catch(() => {
+            // Ignore profile update failure
+          });
+      }
+      multiplayerClientRef.current?.updateProfile(
+        clean,
+        firebaseUser?.uid ?? null,
+        firebaseUser?.photoURL ?? null
+      );
+    },
+    [firebaseUser]
+  );
+
+  const handleSignInGoogle = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const { profile } = await signInWithGoogle(callsignRef.current);
+      if (profile) {
+        setCareerProfile(profile);
+        setCallsign(profile.callsign);
+        try {
+          window.localStorage.setItem(CALLSIGN_STORAGE_KEY, profile.callsign);
+        } catch {
+          // Ignore storage error
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao entrar com Google.';
+      setAuthError(msg);
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handleSignOutGoogle = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signOutGoogle();
+      setCareerProfile(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao sair da conta.';
+      setAuthError(msg);
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
   useEffect(() => {
     saveOpticsConfig(optics);
   }, [optics]);
@@ -273,7 +454,33 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.code === 'Tab' &&
+        gamePhase === 'combat' &&
+        gameMode === 'multiplayer' &&
+        bootProgress.ready &&
+        !mpMatchSummary &&
+        !isCustomizingHud
+      ) {
+        e.preventDefault();
+        setMpShowScoreboard((prev) => {
+          const next = !prev;
+          if (next) {
+            if (document.pointerLockElement) {
+              document.exitPointerLock();
+            }
+            setIsLocked(false);
+          }
+          return next;
+        });
+        return;
+      }
+
       if (e.code === 'Escape') {
+        if (mpShowScoreboard) {
+          setMpShowScoreboard(false);
+          return;
+        }
         if (isCustomizingHud) {
           setIsCustomizingHud(false);
           return;
@@ -283,7 +490,7 @@ export default function App() {
           return;
         }
       }
-      if (isLocked && !isCustomizingHud) {
+      if (isLocked && !isCustomizingHud && !mpShowScoreboard) {
         if (e.code === controls.keyBindings.weaponPrimary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
         } else if (e.code === controls.keyBindings.weaponSecondary) {
@@ -310,6 +517,11 @@ export default function App() {
       document.removeEventListener('pointerlockerror', onPointerLockError);
     };
   }, [
+    gamePhase,
+    gameMode,
+    bootProgress.ready,
+    mpMatchSummary,
+    mpShowScoreboard,
     isLocked,
     isCustomizingHud,
     controls.keyBindings.weaponPrimary,
@@ -395,10 +607,202 @@ export default function App() {
     handleEnterView,
   ]);
 
+  // Low-latency WebSocket client lifecycle when in Multiplayer Deathmatch combat
+  useEffect(() => {
+    if (gamePhase !== 'combat' || gameMode !== 'multiplayer' || !bootProgress.ready) {
+      if (multiplayerClientRef.current) {
+        multiplayerClientRef.current.disconnect();
+        multiplayerClientRef.current = null;
+      }
+      return;
+    }
+
+    const client = new MultiplayerClient(
+      {
+        t: 'join',
+        roomId: 'arena-1',
+        callsign: sanitizeCallsign(callsignRef.current, 'SWAT-OP'),
+        uid: firebaseUserRef.current?.uid ?? null,
+        photoURL: firebaseUserRef.current?.photoURL ?? null,
+        weaponId: opticsRef.current.selectedWeapon,
+        tacticalDevice: opticsRef.current.tacticalDevice,
+      },
+      {
+        onConnectionChange: (status) => {
+          setMpConnectionStatus(status);
+        },
+        onPingUpdate: (ping) => {
+          setMpPingMs(ping);
+        },
+        onWelcome: (msg) => {
+          setMpRoomId(msg.roomId);
+          setMpLocalPlayerId(msg.playerId);
+          setMpRemainingSec(msg.match.remainingSec);
+          setMpKillLimit(msg.killLimit);
+          setMpScoreboard(msg.scoreboard);
+          setMpMatchSummary(msg.match.endedSummary);
+          setMpDeathBanner(null);
+          multiplayerBridgeRef.current?.respawnLocalPlayer(
+            msg.spawn.x,
+            msg.spawn.z,
+            msg.spawn.yaw,
+            100
+          );
+          multiplayerBridgeRef.current?.syncRemotePlayers(msg.players, msg.playerId);
+        },
+        onSnapshot: (msg) => {
+          setMpRemainingSec((prev) => (prev === msg.remainingSec ? prev : msg.remainingSec));
+          multiplayerBridgeRef.current?.syncRemotePlayers(msg.players, client.localPlayerId);
+        },
+        onRoster: (scoreboard, remainingSec) => {
+          setMpScoreboard(scoreboard);
+          setMpRemainingSec(remainingSec);
+        },
+        onRemoteFire: (msg) => {
+          multiplayerBridgeRef.current?.triggerRemoteFire(
+            msg.shooterId,
+            msg.weaponId,
+            msg.ox,
+            msg.oy,
+            msg.oz,
+            msg.dx,
+            msg.dy,
+            msg.dz
+          );
+        },
+        onDamaged: (msg) => {
+          if (msg.targetId === client.localPlayerId) {
+            multiplayerBridgeRef.current?.applyLocalIncomingHit(
+              msg.damage,
+              msg.ox,
+              msg.oz,
+              msg.hitZone,
+              msg.weaponId,
+              msg.hp
+            );
+          } else {
+            multiplayerBridgeRef.current?.triggerRemoteDamaged(
+              msg.targetId,
+              msg.hp,
+              msg.hitZone,
+              msg.hx,
+              msg.hy,
+              msg.hz,
+              msg.ox,
+              msg.oz,
+              msg.isHelmet
+            );
+          }
+        },
+        onKilled: (msg) => {
+          setMpKillFeed((prev) => [msg.kill, ...prev].slice(0, 8));
+          setMpScoreboard(msg.scoreboard);
+          if (msg.kill.victimId === client.localPlayerId) {
+            setMpDeathBanner({
+              killerCallsign: msg.kill.killerCallsign,
+              weaponId: msg.kill.weaponId,
+              headshot: msg.kill.headshot,
+              respawnAtMs: Date.now() + 3800,
+            });
+          } else {
+            multiplayerBridgeRef.current?.triggerRemoteKilled(
+              msg.kill.victimId,
+              msg.killerX,
+              msg.killerZ,
+              msg.hitZone,
+              msg.hx,
+              msg.hy,
+              msg.hz,
+              msg.kill.headshot
+            );
+          }
+        },
+        onRespawn: (playerId, spawn, hp) => {
+          if (playerId === client.localPlayerId) {
+            setMpDeathBanner(null);
+            multiplayerBridgeRef.current?.respawnLocalPlayer(spawn.x, spawn.z, spawn.yaw, hp);
+          } else {
+            const entry = mpScoreboardRef.current.find((s) => s.id === playerId);
+            multiplayerBridgeRef.current?.triggerRemoteRespawn(
+              playerId,
+              spawn.x,
+              spawn.y,
+              spawn.z,
+              spawn.yaw,
+              entry?.weaponId ?? 'ak'
+            );
+          }
+        },
+        onMatchEnded: (summary, scoreboard) => {
+          if (document.pointerLockElement) {
+            document.exitPointerLock();
+          }
+          setIsLocked(false);
+          setMpShowScoreboard(false);
+          setMpDeathBanner(null);
+          setMpScoreboard(scoreboard);
+          setMpMatchSummary(summary);
+
+          const uid = firebaseUserRef.current?.uid;
+          if (uid && client.localPlayerId) {
+            const mine = scoreboard.find((s) => s.id === client.localPlayerId);
+            if (mine) {
+              void recordMatchStatsToProfile({
+                uid,
+                callsign: mine.callsign,
+                kills: mine.kills,
+                deaths: mine.deaths,
+                headshots: mine.headshots,
+                rank: mine.rank,
+                lastWeapon: opticsRef.current.selectedWeapon,
+              })
+                .then((updated) => {
+                  if (updated) setCareerProfile(updated);
+                })
+                .catch(() => {
+                  // Non-fatal cloud stats error
+                });
+            }
+          }
+        },
+        onMatchStarted: (msg) => {
+          setMpMatchSummary(null);
+          setMpDeathBanner(null);
+          setMpKillFeed([]);
+          setMpRemainingSec(msg.remainingSec);
+          setMpKillLimit(msg.killLimit);
+          setMpScoreboard(msg.scoreboard);
+          multiplayerBridgeRef.current?.resetLocalMatchLoadout(
+            msg.spawn.x,
+            msg.spawn.z,
+            msg.spawn.yaw
+          );
+          handleEnterView();
+        },
+      }
+    );
+
+    multiplayerClientRef.current = client;
+    client.connect();
+
+    return () => {
+      client.disconnect();
+      if (multiplayerClientRef.current === client) {
+        multiplayerClientRef.current = null;
+      }
+    };
+  }, [gamePhase, gameMode, bootProgress.ready, handleEnterView]);
+
   const handleEnterCombatFromLobby = useCallback(() => {
     autoEnterCombatRef.current = true;
     setIsCustomizingHud(false);
     setIsLocked(false);
+    setMpShowScoreboard(false);
+    setMpDeathBanner(null);
+    setMpMatchSummary(null);
+    setMpKillFeed([]);
+    setMpScoreboard([]);
+    setMpLocalPlayerId(null);
     setTelemetry(INITIAL_TELEMETRY);
     setBootProgress(INITIAL_BOOT_PROGRESS);
     setShowLoadingScreen(true);
@@ -410,9 +814,16 @@ export default function App() {
     if (document.pointerLockElement) {
       document.exitPointerLock();
     }
+    if (multiplayerClientRef.current) {
+      multiplayerClientRef.current.disconnect();
+      multiplayerClientRef.current = null;
+    }
     autoEnterCombatRef.current = false;
     setIsLocked(false);
     setIsCustomizingHud(false);
+    setMpShowScoreboard(false);
+    setMpDeathBanner(null);
+    setMpMatchSummary(null);
     setLobbyProgress(INITIAL_LOBBY_PROGRESS);
     setShowLoadingScreen(true);
     setLoadingFadingOut(false);
@@ -478,7 +889,9 @@ export default function App() {
     bootProgress.ready &&
     !isLocked &&
     !telemetry.isDead &&
-    !isCustomizingHud;
+    !isCustomizingHud &&
+    !mpShowScoreboard &&
+    !mpMatchSummary;
 
   const loadingOverlayProgress: BootLoadProgress =
     gamePhase === 'lobby'
@@ -507,7 +920,18 @@ export default function App() {
             optics={optics}
             controls={controls}
             screenMode={screenMode}
+            gameMode={gameMode}
+            callsign={callsign}
+            careerProfile={careerProfile}
+            isGoogleSignedIn={Boolean(firebaseUser)}
+            authBusy={authBusy}
+            authError={authError}
             isHiddenByEditor={isCustomizingHud}
+            onChangeGameMode={handleChangeGameMode}
+            onChangeCallsign={handleChangeCallsign}
+            onCommitCallsign={handleCommitCallsign}
+            onSignInGoogle={() => void handleSignInGoogle()}
+            onSignOutGoogle={() => void handleSignOutGoogle()}
             onChangeOptics={setOptics}
             onChangeControls={handleChangeControls}
             onChangeScreenMode={handleChangeScreenMode}
@@ -525,6 +949,9 @@ export default function App() {
             controls={controls}
             isLocked={isLocked}
             isMenuOpen={isTabletMenuOpen}
+            gameMode={gameMode}
+            multiplayerClientRef={multiplayerClientRef}
+            multiplayerBridgeRef={multiplayerBridgeRef}
             onLockChange={setIsLocked}
             onTelemetry={setTelemetry}
             onSoldierLoadState={setSoldierLoadState}
@@ -551,9 +978,51 @@ export default function App() {
               telemetry={telemetry}
               optics={optics}
               isLocked={isLocked}
+              gameMode={gameMode}
               onRedeploy={handleRedeploy}
               reticleRef={reticleRef}
               magCheckRef={magCheckRef}
+            />
+          )}
+
+        {gamePhase === 'combat' &&
+          gameMode === 'multiplayer' &&
+          hasStartedLoading &&
+          bootProgress.ready &&
+          !isCustomizingHud && (
+            <MultiplayerOverlays
+              connected={mpConnectionStatus === 'connected'}
+              connectionStatus={mpConnectionStatus}
+              pingMs={mpPingMs}
+              roomId={mpRoomId}
+              localPlayerId={mpLocalPlayerId}
+              remainingSec={mpRemainingSec}
+              killLimit={mpKillLimit}
+              scoreboard={mpScoreboard}
+              killFeed={mpKillFeed}
+              showScoreboard={mpShowScoreboard}
+              deathBanner={mpDeathBanner}
+              deathDisconnected={telemetry.deathDisconnected}
+              matchSummary={mpMatchSummary}
+              isSignedIn={Boolean(firebaseUser)}
+              touchControls={optics.touchControls}
+              onToggleScoreboard={() => {
+                setMpShowScoreboard((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    if (document.pointerLockElement) document.exitPointerLock();
+                    setIsLocked(false);
+                  } else {
+                    handleEnterView();
+                  }
+                  return next;
+                });
+              }}
+              onCloseScoreboard={() => {
+                setMpShowScoreboard(false);
+                handleEnterView();
+              }}
+              onReturnToLobby={handleReturnToLobby}
             />
           )}
 
@@ -564,6 +1033,7 @@ export default function App() {
             telemetry={telemetry}
             soldierLoadState={soldierLoadState}
             screenMode={screenMode}
+            gameMode={gameMode}
             registerProjectionHandler={registerTabletProjectionHandler}
             onPointerTablet={handlePointerTablet}
             onTapTablet={handleTapTablet}
@@ -598,11 +1068,18 @@ export default function App() {
             isSprinting={telemetry.stance === 'SPRINT'}
             selectedWeapon={optics.selectedWeapon}
             screenMode={screenMode}
+            isMultiplayer={gameMode === 'multiplayer'}
+            playerCount={mpScoreboard.length}
             hudLayout={controls.hudLayout}
             onToggleWeapon={handleToggleWeapon}
             onToggleTacticalDevice={handleToggleTacticalDevice}
             onOpenMenu={handleOpenMenu}
             onToggleFullscreen={handleToggleFullscreen}
+            onToggleScoreboard={() => {
+              if (document.pointerLockElement) document.exitPointerLock();
+              setIsLocked(false);
+              setMpShowScoreboard(true);
+            }}
           />
         )}
 
