@@ -3452,13 +3452,42 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     m.maxSimultaneousLights = 10;
   });
 
-  // Freeze static prop & terrain materials once shaders are compiled
-  scene.executeWhenReady(() => {
-    if (worldDisposed) return;
-    staticWorldMats.forEach((m) => m.freeze());
-    moonMat.freeze();
-    moonHaloMat.freeze();
-  });
+  let freezeGen = 0;
+  let freezeObs: ReturnType<typeof scene.onAfterRenderObservable.add> | null = null;
+  const scheduleFreezeWorldMaterials = () => {
+    freezeGen += 1;
+    const myGen = freezeGen;
+    if (freezeObs) {
+      scene.onAfterRenderObservable.remove(freezeObs);
+      freezeObs = null;
+    }
+    scene.executeWhenReady(() => {
+      if (worldDisposed || myGen !== freezeGen) return;
+      let frames = 0;
+      freezeObs = scene.onAfterRenderObservable.add(() => {
+        if (worldDisposed || myGen !== freezeGen) {
+          if (freezeObs) {
+            scene.onAfterRenderObservable.remove(freezeObs);
+            freezeObs = null;
+          }
+          return;
+        }
+        frames++;
+        if (frames >= 3) {
+          if (freezeObs) {
+            scene.onAfterRenderObservable.remove(freezeObs);
+            freezeObs = null;
+          }
+          staticWorldMats.forEach((m) => m.freeze());
+          moonMat.freeze();
+          moonHaloMat.freeze();
+        }
+      });
+    });
+  };
+
+  // Freeze static prop & terrain materials once shaders are compiled and rendered cleanly
+  scheduleFreezeWorldMaterials();
 
   scene.fogMode = Scene.FOGMODE_EXP2;
 
@@ -3607,8 +3636,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       corrugatedTextures.bump.level = 1.05 * bumpScale;
       concreteTextures.bump.level = 0.72 * bumpScale;
       staticWorldMats.forEach((m) => {
+        m.unfreeze();
         m.bumpTexture = isPerf ? null : (savedBumpTextures.get(m) ?? null);
-        m.maxSimultaneousLights = isPerf ? 3 : 10;
+        m.maxSimultaneousLights = isPerf ? 6 : 10;
+        m.markAsDirty(Constants.MATERIAL_TextureDirtyFlag | Constants.MATERIAL_LightDirtyFlag);
       });
       if (isPerf) {
         puddleMat.roughness = 0.22;
@@ -3617,20 +3648,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         puddleMat.roughness = 0.03;
         puddleMat.metallic = 0.72;
       }
-      staticWorldMats.forEach((m) => m.freeze());
 
       if (grassMergedMesh) {
         grassMergedMesh.isVisible = !isPerf;
       }
+      scene.environmentTexture = envCubeTex;
       if (isPerf) {
         ashParticles.stop();
         ashParticles.reset();
-        scene.environmentTexture = null;
         scene.environmentIntensity = 0;
         bunkerLight.setEnabled(currentLightingPreset === 'night');
       } else {
         ashParticles.start();
-        scene.environmentTexture = envCubeTex;
         bunkerLight.setEnabled(true);
         currentEnvBoost =
           graphicsQuality === 'ultra' ? 1.12 : graphicsQuality === 'dlss5' ? 1.18 : 1.0;
@@ -3642,6 +3671,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
           scene.environmentIntensity = 0.018;
         }
       }
+      scheduleFreezeWorldMaterials();
     }
 
     if (appliedShadowQuality !== shadowQuality) {

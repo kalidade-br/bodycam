@@ -601,8 +601,9 @@ export function BodycamViewport({
 
       const currentOptics = opticsRef.current;
 
+      const combatTelemetry = soldiers.getCombatTelemetry();
       controller.setDynamicObstacles(soldiers.getDynamicObstacles());
-      controller.setCombatStats(soldiers.getCombatTelemetry());
+      controller.setCombatStats(combatTelemetry);
 
       const {
         telemetry,
@@ -634,7 +635,7 @@ export function BodycamViewport({
 
       if (isMp && multiplayerClientRef?.current && !bodyState.isDead) {
         mpPoseSendTimer += dt;
-        const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${bodyState.isCrouching ? 1 : 0}|${bodyState.isProne ? 1 : 0}|${bodyState.isSliding ? 1 : 0}|${bodyState.flashlightOn ? 1 : 0}|${telemetry.isReloading ? 1 : 0}|${bodyState.isAiming ? 1 : 0}`;
+        const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${bodyState.isCrouching ? 1 : 0}|${bodyState.isProne ? 1 : 0}|${bodyState.isSliding ? 1 : 0}|${bodyState.flashlightOn ? 1 : 0}|${combatTelemetry.isReloading ? 1 : 0}|${combatTelemetry.isInspectingWeapon ? 1 : 0}|${combatTelemetry.isMagCheckBusy ? 1 : 0}|${combatTelemetry.isSlidePullBusy ? 1 : 0}|${bodyState.isAiming ? 1 : 0}`;
         if (mpPoseSendTimer >= 0.032 || discreteKey !== lastMpPoseKey) {
           mpPoseSendTimer = 0;
           lastMpPoseKey = discreteKey;
@@ -663,8 +664,16 @@ export function BodycamViewport({
             flashlightOn: bodyState.flashlightOn,
             weaponId: currentOptics.selectedWeapon,
             tacticalDevice: currentOptics.tacticalDevice,
-            isReloading: telemetry.isReloading,
-            isInspecting: Boolean(telemetry.isInspectingWeapon),
+            isReloading: combatTelemetry.isReloading,
+            isInspecting: Boolean(combatTelemetry.isInspectingWeapon),
+            isMagChecking: Boolean(combatTelemetry.isMagCheckBusy),
+            isSlidePulling: Boolean(combatTelemetry.isSlidePullBusy),
+            reloadFrac: combatTelemetry.isReloading
+              ? combatTelemetry.reloadFrac ?? 0
+              : combatTelemetry.isMagCheckBusy
+                ? combatTelemetry.magCheckFrac ?? 0
+                : 0,
+            slidePullFrac: combatTelemetry.slidePullFrac ?? 0,
           });
         }
       }

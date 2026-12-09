@@ -18,7 +18,7 @@ export interface MultiplayerClientHandlers {
   onRemoteFire?: (msg: Extract<ServerToClientMessage, { t: 'fire' }>) => void;
   onDamaged?: (msg: Extract<ServerToClientMessage, { t: 'damaged' }>) => void;
   onKilled?: (msg: Extract<ServerToClientMessage, { t: 'killed' }>) => void;
-  onRespawn?: (playerId: string, spawn: SpawnPoint, hp: number) => void;
+  onRespawn?: (playerId: string, spawn: SpawnPoint, hp: number, weaponId?: WeaponId) => void;
   onMatchEnded?: (summary: MatchEndSummary, scoreboard: ScoreboardEntry[]) => void;
   onMatchStarted?: (msg: Extract<ServerToClientMessage, { t: 'match_started' }>) => void;
   onPingUpdate?: (pingMs: number) => void;
@@ -107,7 +107,7 @@ export class MultiplayerClient {
           this.handlers.onKilled?.(msg);
           break;
         case 'respawn':
-          this.handlers.onRespawn?.(msg.playerId, msg.spawn, msg.hp);
+          this.handlers.onRespawn?.(msg.playerId, msg.spawn, msg.hp, msg.weaponId);
           break;
         case 'match_ended':
           this.handlers.onMatchEnded?.(msg.summary, msg.scoreboard);

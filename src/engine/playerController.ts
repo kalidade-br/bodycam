@@ -49,6 +49,9 @@ export interface CombatStatsSnapshot {
   isMagCheckBusy?: boolean;
   isSlidePullBusy?: boolean;
   isInspectingWeapon?: boolean;
+  reloadFrac?: number;
+  magCheckFrac?: number;
+  slidePullFrac?: number;
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
@@ -271,6 +274,9 @@ export function createPlayerController(
     isMagCheckBusy: false,
     isSlidePullBusy: false,
     isInspectingWeapon: false,
+    reloadFrac: 0,
+    magCheckFrac: 0,
+    slidePullFrac: 0,
     friendlyFireTimer: 0,
     enemiesRemaining: 12,
     alliesRemaining: 0,

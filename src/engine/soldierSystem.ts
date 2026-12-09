@@ -324,11 +324,21 @@ interface RiggedJoints {
   rightIK?: HandIKNodes;
 }
 
+interface WeaponAnimState {
+  magDrop01?: number;
+  magHidden?: boolean;
+  slidePull01?: number;
+  boltLift01?: number;
+  boltPull01?: number;
+  akBoltPull01?: number;
+}
+
 interface WeaponAttachment {
   root: TransformNode;
   alignNode: TransformNode;
   weaponId: WeaponId;
   meshes: AbstractMesh[];
+  setAnimState?: (state?: WeaponAnimState | null) => void;
   dispose: () => void;
 }
 
@@ -664,6 +674,17 @@ interface NpcSoldier {
   remoteTacticalDevice?: TacticalDeviceMode;
   remoteIsReloading?: boolean;
   remoteWasReloading?: boolean;
+  remoteIsInspecting?: boolean;
+  remoteIsMagChecking?: boolean;
+  remoteWasMagChecking?: boolean;
+  remoteIsSlidePulling?: boolean;
+  remoteReloadFrac?: number;
+  remoteSlidePullFrac?: number;
+  remoteInspectBlend?: number;
+  remoteMagCheckBlend?: number;
+  remoteSlidePullBlend?: number;
+  remoteSniperBoltTimer?: number;
+  remoteShotgunPumpTimer?: number;
   swatMats?: PBRMaterial[];
   swatTextures?: DynamicTexture[];
   remoteLaserBeam?: Mesh;
@@ -1928,7 +1949,7 @@ function createNormalizedWeapon(
   world: TrenchWorld,
   scene: Scene,
   castShadow: boolean,
-  alwaysActive = false
+  alwaysActive = true
 ): WeaponAttachment {
   const inst = container.instantiateModelsToScene((name) => `wpn_${tag}_${name}`, false);
   inst.animationGroups.forEach((ag) => {
@@ -1950,6 +1971,14 @@ function createNormalizedWeapon(
   });
 
   const visibleGunMeshes: AbstractMesh[] = [];
+  const magMeshes: AbstractMesh[] = [];
+  const bulletMeshes: AbstractMesh[] = [];
+  let magNode: TransformNode | null = null;
+  let boltNode: TransformNode | null = null;
+  let boltRearNode: TransformNode | null = null;
+  let slideNode: TransformNode | null = null;
+  let slideCatchNode: TransformNode | null = null;
+
   const collect = (node: TransformNode | AbstractMesh) => {
     if (node instanceof AbstractMesh) {
       if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
@@ -1962,7 +1991,27 @@ function createNormalizedWeapon(
           if (alwaysActive) node.alwaysSelectAsActiveMesh = true;
           if (castShadow) world.addShadowCaster(node);
           visibleGunMeshes.push(node);
+          if (/(_mag_|_clip_|mag_ak|clip_Mat|mag_sniper)/i.test(node.name)) {
+            magMeshes.push(node);
+          }
+          if (/(bullet|shell)/i.test(node.name)) {
+            bulletMeshes.push(node);
+          }
         }
+      }
+    } else if (node instanceof TransformNode) {
+      if ((weaponId === 'ak' || weaponId === 'sniper') && node.name.endsWith('_mag')) {
+        magNode = node;
+      } else if (weaponId === 'glock' && node.name.endsWith('_clip')) {
+        magNode = node;
+      } else if (node.name.endsWith('_bolt')) {
+        boltNode = node;
+      } else if (weaponId === 'sniper' && node.name.endsWith('_boltrear')) {
+        boltRearNode = node;
+      } else if (weaponId === 'glock' && node.name.endsWith('_slide')) {
+        slideNode = node;
+      } else if (weaponId === 'glock' && node.name.endsWith('_slidecatch')) {
+        slideCatchNode = node;
       }
     }
     node.getChildren().forEach((c) => {
@@ -1972,6 +2021,18 @@ function createNormalizedWeapon(
   inst.rootNodes.forEach((rn) => {
     if (rn instanceof TransformNode || rn instanceof AbstractMesh) collect(rn);
   });
+
+  if (magNode) {
+    const collectMagMeshes = (node: TransformNode | AbstractMesh) => {
+      if (node instanceof AbstractMesh && !isArmOverlayMesh(node) && !magMeshes.includes(node)) {
+        magMeshes.push(node);
+      }
+      node.getChildren().forEach((c) => {
+        if (c instanceof TransformNode || c instanceof AbstractMesh) collectMagMeshes(c);
+      });
+    };
+    collectMagMeshes(magNode);
+  }
 
   root.computeWorldMatrix(true);
   let minV = new Vector3(Infinity, Infinity, Infinity);
@@ -2002,12 +2063,107 @@ function createNormalizedWeapon(
   alignNode.position.set(-cx, -gripY, -gripZ);
 
   root.computeWorldMatrix(true);
+  visibleGunMeshes.forEach((m) => {
+    m.computeWorldMatrix(true);
+    m.refreshBoundingInfo({ applySkeleton: false, applyMorph: false });
+  });
+
+  const magRestPos = (magNode as TransformNode | null)?.position.clone() ?? null;
+  const boltRestPos = (boltNode as TransformNode | null)?.position.clone() ?? null;
+  const boltRestRot = (boltNode as TransformNode | null)?.rotation.clone() ?? null;
+  const boltRestQuat = (boltNode as TransformNode | null)?.rotationQuaternion?.clone() ?? null;
+  const boltRearRestPos = (boltRearNode as TransformNode | null)?.position.clone() ?? null;
+  const slideRestPos = (slideNode as TransformNode | null)?.position.clone() ?? null;
+  const slideCatchRestPos = (slideCatchNode as TransformNode | null)?.position.clone() ?? null;
 
   return {
     root,
     alignNode,
     weaponId,
     meshes: visibleGunMeshes,
+    setAnimState(state?: WeaponAnimState | null) {
+      const magHidden = Boolean(state?.magHidden);
+      const magDrop = Math.max(0, Math.min(1.5, state?.magDrop01 ?? 0));
+      const slidePull = Math.max(0, Math.min(1, state?.slidePull01 ?? 0));
+      const boltLift = Math.max(0, Math.min(1, state?.boltLift01 ?? 0));
+      const boltPull = Math.max(0, Math.min(1, state?.boltPull01 ?? 0));
+      const akBoltPull = Math.max(0, Math.min(1, state?.akBoltPull01 ?? 0));
+
+      for (let i = 0; i < magMeshes.length; i++) {
+        magMeshes[i].isVisible = !magHidden;
+      }
+      for (let i = 0; i < bulletMeshes.length; i++) {
+        bulletMeshes[i].isVisible = !magHidden;
+      }
+
+      if (magNode && magRestPos) {
+        if (weaponId === 'glock') {
+          magNode.position.set(
+            magRestPos.x,
+            magRestPos.y - magDrop * 12.5,
+            magRestPos.z - magDrop * 4.5
+          );
+        } else if (weaponId === 'ak') {
+          magNode.position.set(
+            magRestPos.x,
+            magRestPos.y - magDrop * 16.5,
+            magRestPos.z + magDrop * 2.2
+          );
+        } else {
+          magNode.position.set(magRestPos.x, magRestPos.y - magDrop * 15.0, magRestPos.z);
+        }
+        magNode.markAsDirty();
+      }
+
+      if (weaponId === 'glock' && slideNode && slideRestPos) {
+        slideNode.position.set(
+          slideRestPos.x,
+          slideRestPos.y,
+          slideRestPos.z + (2.046 - slideRestPos.z) * slidePull
+        );
+        slideNode.markAsDirty();
+      }
+      if (weaponId === 'glock' && slideCatchNode && slideCatchRestPos) {
+        slideCatchNode.position.set(
+          slideCatchRestPos.x,
+          slideCatchRestPos.y + (5.525 - slideCatchRestPos.y) * slidePull,
+          slideCatchRestPos.z
+        );
+        slideCatchNode.markAsDirty();
+      }
+
+      if (weaponId === 'ak' && boltNode && boltRestPos) {
+        boltNode.position.set(
+          boltRestPos.x,
+          boltRestPos.y,
+          boltRestPos.z - akBoltPull * 8.6
+        );
+        boltNode.markAsDirty();
+      }
+
+      if (weaponId === 'sniper' && boltNode) {
+        if (boltLift > 0.001 || boltPull > 0.001) {
+          boltNode.rotationQuaternion = null;
+          boltNode.rotation.set(0, 0, -boltLift * 1.08);
+        } else if (boltRestQuat) {
+          if (!boltNode.rotationQuaternion) boltNode.rotationQuaternion = boltRestQuat.clone();
+          else boltNode.rotationQuaternion.copyFrom(boltRestQuat);
+        } else if (boltRestRot) {
+          boltNode.rotationQuaternion = null;
+          boltNode.rotation.copyFrom(boltRestRot);
+        }
+        if (boltRestPos) boltNode.position.copyFrom(boltRestPos);
+        boltNode.markAsDirty();
+      }
+      if (weaponId === 'sniper' && boltRearNode && boltRearRestPos) {
+        boltRearNode.position.set(
+          boltRearRestPos.x,
+          boltRearRestPos.y,
+          boltRearRestPos.z - boltPull * 6.8
+        );
+        boltRearNode.markAsDirty();
+      }
+    },
     dispose() {
       visibleGunMeshes.forEach((m) => world.removeShadowCaster(m));
       inst.dispose();
@@ -15218,18 +15374,72 @@ export function createSoldierSystem(
     }
     npc.weaponId = nextWeaponId;
     npc.maxAmmo = getWeaponMaxMag(nextWeaponId);
+    npc.remoteSniperBoltTimer = -1;
+    npc.remoteShotgunPumpTimer = -1;
     const wContainer = weaponContainers.get(nextWeaponId);
     if (npc.instance.isRigged && wContainer) {
-      npc.instance.heldWeapon = createNormalizedWeapon(
+      const held = createNormalizedWeapon(
         nextWeaponId,
         wContainer,
         `remote_${npc.remoteId ?? 'swat'}_${nextWeaponId}_${vfxSeq++}`,
         world,
         scene,
+        true,
         true
       );
-      if (npc.tunnelDarkActive && npc.instance.heldWeapon) {
-        world.setOutdoorLightsExcluded(npc.instance.heldWeapon.meshes, true);
+      npc.instance.heldWeapon = held;
+      held.root.position.set(npc.x, npc.y + 1.38, npc.z);
+      held.root.computeWorldMatrix(true);
+      const shouldShow = npc.status !== 'dead' || npc.weaponDropState !== null;
+      for (let mIdx = 0; mIdx < held.meshes.length; mIdx++) {
+        const m = held.meshes[mIdx];
+        m.setEnabled(true);
+        m.isVisible = shouldShow;
+        m.alwaysSelectAsActiveMesh = true;
+        m.computeWorldMatrix(true);
+        m.refreshBoundingInfo({ applySkeleton: false, applyMorph: false });
+      }
+      if (npc.tunnelDarkActive) {
+        const cloneMap = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
+        for (let mIdx = 0; mIdx < held.meshes.length; mIdx++) {
+          const m = held.meshes[mIdx];
+          const orig = m.material;
+          if (!(orig instanceof PBRMaterial)) continue;
+          let entry = cloneMap.get(orig);
+          if (!entry) {
+            const cloned = orig.clone(`npcDarkWpnMat_${vfxSeq++}`);
+            cloned.maxSimultaneousLights = 10;
+            if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
+              cloned.albedoTexture.dispose();
+            }
+            cloned.albedoTexture = orig.albedoTexture;
+            if (cloned.bumpTexture && cloned.bumpTexture !== orig.bumpTexture) cloned.bumpTexture.dispose();
+            cloned.bumpTexture = orig.bumpTexture;
+            if (cloned.metallicTexture && cloned.metallicTexture !== orig.metallicTexture) {
+              cloned.metallicTexture.dispose();
+            }
+            cloned.metallicTexture = orig.metallicTexture;
+            if (cloned.ambientTexture && cloned.ambientTexture !== orig.ambientTexture) {
+              cloned.ambientTexture.dispose();
+            }
+            cloned.ambientTexture = orig.ambientTexture;
+            if (cloned.emissiveTexture && cloned.emissiveTexture !== orig.emissiveTexture) {
+              cloned.emissiveTexture.dispose();
+            }
+            cloned.emissiveTexture = orig.emissiveTexture;
+            if (cloned.opacityTexture && cloned.opacityTexture !== orig.opacityTexture) {
+              cloned.opacityTexture.dispose();
+            }
+            cloned.opacityTexture = orig.opacityTexture;
+            entry = { mat: cloned, origEnv: orig.environmentIntensity };
+            cloneMap.set(orig, entry);
+            npc.tunnelClonedMats.push(entry);
+          }
+          entry.mat.environmentIntensity = 0;
+          entry.mat.fogEnabled = false;
+          m.material = entry.mat;
+        }
+        world.setOutdoorLightsExcluded(held.meshes, true);
       }
     }
   };
@@ -15419,6 +15629,17 @@ export function createSoldierSystem(
       remoteTacticalDevice: rp.tacticalDevice,
       remoteIsReloading: rp.isReloading,
       remoteWasReloading: rp.isReloading,
+      remoteIsInspecting: rp.isInspecting,
+      remoteIsMagChecking: Boolean(rp.isMagChecking),
+      remoteWasMagChecking: Boolean(rp.isMagChecking),
+      remoteIsSlidePulling: Boolean(rp.isSlidePulling),
+      remoteReloadFrac: rp.reloadFrac ?? 0,
+      remoteSlidePullFrac: rp.slidePullFrac ?? 0,
+      remoteInspectBlend: rp.isInspecting ? 1 : 0,
+      remoteMagCheckBlend: rp.isMagChecking ? 1 : 0,
+      remoteSlidePullBlend: rp.isSlidePulling ? 1 : 0,
+      remoteSniperBoltTimer: -1,
+      remoteShotgunPumpTimer: -1,
       swatMats,
       swatTextures,
       remoteLaserBeam,
@@ -15484,21 +15705,36 @@ export function createSoldierSystem(
       npc.crouching = rp.isCrouching;
       npc.hp = rp.hp;
 
-      if (rp.weaponId !== npc.weaponId) {
+      if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon) {
         swapRemoteNpcWeapon(npc, rp.weaponId);
       }
 
+      npc.remoteIsInspecting = Boolean(rp.isInspecting);
+      npc.remoteIsMagChecking = Boolean(rp.isMagChecking);
+      npc.remoteIsSlidePulling = Boolean(rp.isSlidePulling);
+      npc.remoteReloadFrac = Math.max(0, Math.min(1, rp.reloadFrac ?? 0));
+      npc.remoteSlidePullFrac = Math.max(0, Math.min(1, rp.slidePullFrac ?? 0));
+
       if (!npc.remoteWasReloading && rp.isReloading && npc.status === 'active') {
         npc.reloadDuration =
-          rp.weaponId === 'ak' ? 2.85 : rp.weaponId === 'sniper' ? 3.2 : rp.weaponId === 'shotgun' ? 2.2 : 2.05;
-        npc.reloadTimer = npc.reloadDuration;
+          rp.weaponId === 'ak' ? 3.5 : rp.weaponId === 'sniper' ? 4.46 : rp.weaponId === 'shotgun' ? 3.2 : 3.2;
+        npc.reloadTimer = npc.reloadDuration * (1 - (npc.remoteReloadFrac ?? 0));
         if (lastActiveCamera) {
           const distM = Math.hypot(npc.x - lastActiveCamera.position.x, npc.z - lastActiveCamera.position.z);
           if (distM <= 24) {
-            audio.playNpcReload(rp.weaponId === 'glock' ? 'glock' : 'ak', { x: npc.x, y: npc.y + 1.15, z: npc.z }, distM, false);
+            audio.playNpcReload(rp.weaponId === 'glock' ? 'glock' : 'ak', { x: npc.x, y: npc.y + 1.32, z: npc.z }, distM, false);
           }
         }
+      } else if (npc.remoteWasReloading && !rp.isReloading) {
+        npc.reloadTimer = 0;
       }
+      if (!npc.remoteWasMagChecking && rp.isMagChecking && npc.status === 'active' && lastActiveCamera) {
+        const distM = Math.hypot(npc.x - lastActiveCamera.position.x, npc.z - lastActiveCamera.position.z);
+        if (distM <= 18) {
+          audio.playNpcReload(rp.weaponId === 'glock' ? 'glock' : 'ak', { x: npc.x, y: npc.y + 1.32, z: npc.z }, distM, false);
+        }
+      }
+      npc.remoteWasMagChecking = Boolean(rp.isMagChecking);
       npc.remoteWasReloading = rp.isReloading;
       npc.remoteIsReloading = rp.isReloading;
 
@@ -15532,6 +15768,18 @@ export function createSoldierSystem(
         npc.hp = 100;
         npc.deathProgress = 0;
         npc.instance.downBlend = 0;
+        npc.reloadTimer = 0;
+        npc.remoteSniperBoltTimer = -1;
+        npc.remoteShotgunPumpTimer = -1;
+        if (npc.instance.heldWeapon) {
+          npc.instance.heldWeapon.setAnimState?.(null);
+          for (let mIdx = 0; mIdx < npc.instance.heldWeapon.meshes.length; mIdx++) {
+            const m = npc.instance.heldWeapon.meshes[mIdx];
+            m.setEnabled(true);
+            m.isVisible = true;
+            m.alwaysSelectAsActiveMesh = true;
+          }
+        }
         resetNpcBloodStains(npc);
         npc.x = rp.x;
         npc.y = sy;
@@ -17699,8 +17947,8 @@ export function createSoldierSystem(
       const nextPerf = quality === 'performance';
       if (nextPerf === performanceMode) return;
       performanceMode = nextPerf;
-      const smallMatLights = performanceMode ? 3 : 4;
-      const midMatLights = performanceMode ? 3 : 6;
+      const smallMatLights = performanceMode ? 5 : 4;
+      const midMatLights = performanceMode ? 6 : 6;
       const setMatLights = (mat: PBRMaterial, lights: number) => {
         const wasFrozen = mat.isFrozen;
         if (wasFrozen) mat.unfreeze();
@@ -17993,7 +18241,15 @@ export function createSoldierSystem(
       else dir.normalize();
 
       if (shooter) {
+        if (shooter.status === 'active' && (shooter.weaponId !== weaponId || !shooter.instance.heldWeapon)) {
+          swapRemoteNpcWeapon(shooter, weaponId);
+        }
         shooter.recoilKick = 1.0;
+        if (weaponId === 'sniper') {
+          shooter.remoteSniperBoltTimer = 0;
+        } else if (weaponId === 'shotgun') {
+          shooter.remoteShotgunPumpTimer = 0;
+        }
       }
       const listenerPos = lastActiveCamera ? lastActiveCamera.position : origin;
       const distToListener = Vector3.Distance(listenerPos, origin);
@@ -18012,7 +18268,7 @@ export function createSoldierSystem(
         const rightZ = -fwdX;
         const ejectPos = new Vector3(
           shooter.x + fwdX * 0.24 + rightX * 0.14,
-          shooter.y + 1.26,
+          shooter.y + 1.39,
           shooter.z + fwdZ * 0.24 + rightZ * 0.14
         );
         spawnPhysicalCasing(
@@ -18177,6 +18433,9 @@ export function createSoldierSystem(
         isMagCheckBusy: magCheckActive,
         isSlidePullBusy: slidePullActive || slideGrabReleasing,
         isInspectingWeapon: weaponInspectActive,
+        reloadFrac: reloadTimer >= 0 ? Math.max(0, Math.min(1, reloadTimer / Math.max(0.1, reloadDuration))) : 0,
+        magCheckFrac: magCheckActive ? Math.max(0, Math.min(1, magCheckT)) : 0,
+        slidePullFrac: slidePullCurrent,
         friendlyFireTimer: 0,
         enemiesRemaining,
         alliesRemaining: 0,
@@ -21058,12 +21317,43 @@ export function createSoldierSystem(
         npc.suppressTimer = Math.max(0, npc.suppressTimer - clampedDt);
         if (npc.status !== 'active') {
           npc.reloadTimer = 0;
-        } else if (npc.reloadTimer > 0) {
-          npc.reloadTimer = Math.max(0, npc.reloadTimer - clampedDt);
-          if (npc.reloadTimer <= 0) {
-            npc.ammo = npc.maxAmmo;
-            npc.burstRemaining = 0;
-            npc.fireCooldown = Math.min(npc.fireCooldown, 0.25);
+          npc.remoteSniperBoltTimer = -1;
+          npc.remoteShotgunPumpTimer = -1;
+          npc.remoteInspectBlend = 0;
+          npc.remoteMagCheckBlend = 0;
+          npc.remoteSlidePullBlend = 0;
+        } else {
+          if (npc.reloadTimer > 0) {
+            npc.reloadTimer = Math.max(0, npc.reloadTimer - clampedDt);
+            if (npc.reloadTimer <= 0) {
+              npc.ammo = npc.maxAmmo;
+              npc.burstRemaining = 0;
+              npc.fireCooldown = Math.min(npc.fireCooldown, 0.25);
+            }
+          }
+          if (npc.isRemotePlayer) {
+            const targetInspect =
+              npc.remoteIsInspecting && !npc.remoteIsReloading && !npc.remoteIsMagChecking ? 1 : 0;
+            const bInspect = npc.remoteInspectBlend ?? 0;
+            npc.remoteInspectBlend = bInspect + (targetInspect - bInspect) * (1 - Math.exp(-12 * clampedDt));
+
+            const targetMc = npc.remoteIsMagChecking && !npc.remoteIsReloading ? 1 : 0;
+            const bMc = npc.remoteMagCheckBlend ?? 0;
+            npc.remoteMagCheckBlend = bMc + (targetMc - bMc) * (1 - Math.exp(-14 * clampedDt));
+
+            const targetSp =
+              npc.remoteIsSlidePulling && !npc.remoteIsReloading && !npc.remoteIsMagChecking ? 1 : 0;
+            const bSp = npc.remoteSlidePullBlend ?? 0;
+            npc.remoteSlidePullBlend = bSp + (targetSp - bSp) * (1 - Math.exp(-16 * clampedDt));
+
+            if (npc.remoteSniperBoltTimer !== undefined && npc.remoteSniperBoltTimer >= 0) {
+              npc.remoteSniperBoltTimer += clampedDt;
+              if (npc.remoteSniperBoltTimer >= 1.12) npc.remoteSniperBoltTimer = -1;
+            }
+            if (npc.remoteShotgunPumpTimer !== undefined && npc.remoteShotgunPumpTimer >= 0) {
+              npc.remoteShotgunPumpTimer += clampedDt;
+              if (npc.remoteShotgunPumpTimer >= 0.62) npc.remoteShotgunPumpTimer = -1;
+            }
           }
         }
         npc.suspicionLookTimer = Math.max(0, npc.suspicionLookTimer - clampedDt);
@@ -22171,45 +22461,97 @@ export function createSoldierSystem(
 
             const sinY = Math.sin(npc.yaw);
             const cosY = Math.cos(npc.yaw);
-            const crouchH = npc.instance.crouchBlend * 0.38;
+            const crouchH = npc.instance.crouchBlend * 0.35;
             const recoilZ = npc.recoilKick * 0.045;
             const gaitBob = npcSpeed > 0.2 ? Math.abs(Math.sin(npc.stridePhase)) * 0.025 : 0;
 
-            const isAk = held.weaponId !== 'glock';
+            const isRifle = held.weaponId !== 'glock';
+            const isAkOnly = held.weaponId === 'ak';
+            const isSniperOnly = held.weaponId === 'sniper';
+            const isShotgunOnly = held.weaponId === 'shotgun';
+            const isGlockOnly = held.weaponId === 'glock';
+
             const remoteProneB = npc.isRemotePlayer ? Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0)) : 0;
             const isAdsRemote = Boolean(npc.isRemotePlayer && npc.remoteIsAiming && remoteProneB < 0.3);
-            const reloadFrac =
+
+            const isReloadActive =
+              npc.reloadTimer > 0 || Boolean(npc.isRemotePlayer && npc.remoteIsReloading);
+            const localReloadFrac =
               npc.reloadTimer > 0
                 ? Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)))
                 : 0;
-            const reloadEnv = npc.reloadTimer > 0 ? Math.sin(reloadFrac * Math.PI) : 0;
+            const reloadFrac =
+              npc.isRemotePlayer && npc.remoteIsReloading && (npc.remoteReloadFrac ?? 0) > 0.001
+                ? Math.max(0, Math.min(1, npc.remoteReloadFrac ?? 0))
+                : isReloadActive
+                  ? localReloadFrac
+                  : 0;
+            const reloadEnv = isReloadActive ? Math.sin(reloadFrac * Math.PI) : 0;
+
+            const mcBlend =
+              !isReloadActive && npc.isRemotePlayer ? Math.max(0, Math.min(1, npc.remoteMagCheckBlend ?? 0)) : 0;
+            const mcFrac = mcBlend > 0.001 ? Math.max(0, Math.min(1, npc.remoteReloadFrac ?? 0.5)) : 0;
+            const inspBlend =
+              !isReloadActive && mcBlend < 0.05 && npc.isRemotePlayer
+                ? Math.max(0, Math.min(1, npc.remoteInspectBlend ?? 0))
+                : 0;
+            const spBlend =
+              !isReloadActive && mcBlend < 0.05 && isGlockOnly && npc.isRemotePlayer
+                ? Math.max(0, Math.min(1, npc.remoteSlidePullBlend ?? 0))
+                : 0;
+            const spPull = spBlend > 0.001 ? Math.max(0, Math.min(1, npc.remoteSlidePullFrac ?? 0)) : 0;
+
+            const sniperBoltT =
+              !isReloadActive && isSniperOnly && npc.isRemotePlayer && (npc.remoteSniperBoltTimer ?? -1) >= 0
+                ? Math.max(0, Math.min(1, (npc.remoteSniperBoltTimer ?? 0) / 1.12))
+                : -1;
+            const shotgunPumpT =
+              !isReloadActive && isShotgunOnly && npc.isRemotePlayer && (npc.remoteShotgunPumpTimer ?? -1) >= 0
+                ? Math.max(0, Math.min(1, (npc.remoteShotgunPumpTimer ?? 0) / 0.62))
+                : -1;
+
             const magSeatJolt =
-              npc.reloadTimer > 0 && reloadFrac > 0.54 && reloadFrac < 0.66
-                ? Math.sin(((reloadFrac - 0.54) / 0.12) * Math.PI) * 0.025
+              isReloadActive && !isShotgunOnly && reloadFrac > 0.52 && reloadFrac < 0.64
+                ? Math.sin(((reloadFrac - 0.52) / 0.12) * Math.PI) * 0.025
                 : 0;
             const boltJolt =
-              npc.reloadTimer > 0 && reloadFrac > 0.78 && reloadFrac < 0.90
-                ? Math.sin(((reloadFrac - 0.78) / 0.12) * Math.PI) * 0.032
+              isReloadActive && !isShotgunOnly && reloadFrac > 0.80 && reloadFrac < 0.92
+                ? Math.sin(((reloadFrac - 0.80) / 0.12) * Math.PI) * 0.030
                 : 0;
 
+            const smooth01Npc = (a: number, b: number, v: number) => {
+              const u = Math.max(0, Math.min(1, (v - a) / Math.max(1e-4, b - a)));
+              return u * u * (3 - 2 * u);
+            };
+            const pulse01Npc = (a: number, b: number, v: number) => {
+              if (v <= a || v >= b) return 0;
+              return Math.sin(((v - a) / Math.max(1e-4, b - a)) * Math.PI);
+            };
+
             const sideOff =
-              (isAk ? (isAdsRemote ? 0.062 : 0.082) : 0.072) -
-              reloadEnv * 0.025 +
+              (isRifle ? (isAdsRemote ? 0.058 : 0.076) : 0.068) -
+              reloadEnv * 0.028 -
+              inspBlend * 0.045 -
+              spBlend * 0.02 +
               (npc.isRemotePlayer ? (npc.remoteLeanValue ?? 0) * 0.18 : 0);
             const fwdOff =
-              (isAk ? 0.22 : 0.34) -
+              (isRifle ? 0.22 : 0.32) -
               recoilZ -
-              reloadEnv * 0.06 -
-              boltJolt * 0.6 +
+              reloadEnv * 0.055 -
+              boltJolt * 0.6 -
+              inspBlend * 0.05 +
               remoteProneB * 0.14;
             const uprightGunY =
               npc.y +
-              (isAk ? (isAdsRemote ? 1.29 : 1.24) : 1.28) -
+              (isRifle ? (isAdsRemote ? 1.43 : 1.38) : isAdsRemote ? 1.44 : 1.39) -
               crouchH -
               gaitBob +
-              reloadEnv * 0.035 +
-              magSeatJolt;
-            const proneGunY = (rArmAbs.y + lArmAbs.y) * 0.5 - 0.10 + reloadEnv * 0.03 + magSeatJolt;
+              reloadEnv * 0.04 +
+              magSeatJolt +
+              mcBlend * 0.035 +
+              inspBlend * 0.05 +
+              spBlend * 0.03;
+            const proneGunY = (rArmAbs.y + lArmAbs.y) * 0.5 - 0.02 + reloadEnv * 0.03 + magSeatJolt;
             const gunY = uprightGunY + (proneGunY - uprightGunY) * remoteProneB;
             held.root.position.set(
               npc.x + cosY * sideOff + sinY * fwdOff,
@@ -22217,15 +22559,71 @@ export function createSoldierSystem(
               npc.z - sinY * sideOff + cosY * fwdOff
             );
 
+            // Calculate weapon cant/yaw/pitch for reloads, mag checks, inspection & Glock slide pulls
+            let cantYaw = 0;
+            let cantPitch = 0;
+            let cantRoll = 0;
+
+            if (isReloadActive) {
+              if (isShotgunOnly) {
+                const shotgunCantW = smooth01Npc(0.03, 0.14, reloadFrac) * (1 - smooth01Npc(0.84, 0.98, reloadFrac));
+                cantYaw = -0.34 * shotgunCantW;
+                cantPitch = -0.36 * shotgunCantW;
+                cantRoll = -0.92 * shotgunCantW;
+              } else if (isSniperOnly) {
+                const magSwapCant = smooth01Npc(0.04, 0.18, reloadFrac) * (1 - smooth01Npc(0.58, 0.70, reloadFrac));
+                const boltPhaseCant = smooth01Npc(0.70, 0.78, reloadFrac) * (1 - smooth01Npc(0.92, 1.0, reloadFrac));
+                cantYaw = -0.22 * magSwapCant - 0.14 * boltPhaseCant;
+                cantPitch = -0.22 * magSwapCant - 0.06 * boltPhaseCant;
+                cantRoll = 0.56 * magSwapCant - 0.34 * boltPhaseCant;
+              } else if (isGlockOnly) {
+                const magSwapCant = smooth01Npc(0.04, 0.16, reloadFrac) * (1 - smooth01Npc(0.80, 0.88, reloadFrac));
+                const rackCant = smooth01Npc(0.84, 0.90, reloadFrac) * (1 - smooth01Npc(0.95, 1.0, reloadFrac));
+                cantYaw = -0.20 * magSwapCant - 0.35 * rackCant;
+                cantPitch = -0.26 * magSwapCant - 0.12 * rackCant;
+                cantRoll = 0.54 * magSwapCant + 0.72 * rackCant;
+              } else {
+                // AK-74 reload cant
+                cantYaw = -0.24 * reloadEnv;
+                cantPitch = -0.24 * reloadEnv;
+                cantRoll = 0.58 * reloadEnv;
+              }
+            } else if (mcBlend > 0.001) {
+              const wMc = mcBlend * smooth01Npc(0.08, 0.45, mcFrac);
+              cantYaw = 0.18 * wMc;
+              cantPitch = -0.14 * wMc;
+              cantRoll = (isGlockOnly ? -0.34 : -0.56) * wMc;
+            } else if (spBlend > 0.001) {
+              cantYaw = -0.62 * spBlend;
+              cantPitch = -0.24 * spBlend;
+              cantRoll = 1.08 * spBlend;
+            } else if (inspBlend > 0.001) {
+              const inspSway = Math.sin(elapsedSec * 1.45 + npc.phaseOffset) * 0.12;
+              if (isGlockOnly) {
+                cantYaw = (-0.64 + inspSway) * inspBlend;
+                cantPitch = (-0.28 + Math.cos(elapsedSec * 1.1) * 0.08) * inspBlend;
+                cantRoll = (1.12 + Math.sin(elapsedSec * 1.2) * 0.10) * inspBlend;
+              } else {
+                cantYaw = (-0.52 + inspSway) * inspBlend;
+                cantPitch = (-0.16 + Math.cos(elapsedSec * 1.1) * 0.06) * inspBlend;
+                cantRoll = (0.72 + Math.sin(elapsedSec * 1.2) * 0.08) * inspBlend;
+              }
+            } else if (sniperBoltT >= 0) {
+              const boltCant = smooth01Npc(0.08, 0.24, sniperBoltT) * (1 - smooth01Npc(0.84, 1.0, sniperBoltT));
+              cantYaw = -0.12 * boltCant;
+              cantPitch = -0.05 * boltCant;
+              cantRoll = -0.24 * boltCant;
+            }
+
             const patrolSweep =
               nightModeActive && npc.cachedThreatNpcIdx === -2 && npc.alertTimer <= 0 && !npc.isRemotePlayer
                 ? headScan * 0.55
                 : 0;
             _npcAimDir
               .set(
-                Math.sin(npc.yaw + patrolSweep - (isAk ? 0.06 : 0.02) - reloadEnv * 0.16),
-                -npc.aimPitch - 0.04 + npc.recoilKick * 0.09 + reloadEnv * 0.24,
-                Math.cos(npc.yaw + patrolSweep - (isAk ? 0.06 : 0.02) - reloadEnv * 0.16)
+                Math.sin(npc.yaw + patrolSweep - (isRifle ? 0.05 : 0.02) + cantYaw),
+                -npc.aimPitch - 0.015 + npc.recoilKick * 0.09 - cantPitch,
+                Math.cos(npc.yaw + patrolSweep - (isRifle ? 0.05 : 0.02) + cantYaw)
               )
               .normalize();
 
@@ -22236,11 +22634,54 @@ export function createSoldierSystem(
             Vector3.CrossToRef(_npcAimDir, _npcWRight, _npcWUp).normalize();
             Matrix.FromXYZAxesToRef(_npcWRight, _npcWUp, _npcAimDir, _npcRotMat);
             Quaternion.FromRotationMatrixToRef(_npcRotMat, held.root.rotationQuaternion);
-            if (reloadEnv > 0.001) {
-              Quaternion.RotationAxisToRef(Vector3.Forward(), reloadEnv * 0.52, _npcReloadRollQ);
+            if (Math.abs(cantRoll) > 0.001) {
+              Quaternion.RotationAxisToRef(Vector3.Forward(), cantRoll, _npcReloadRollQ);
               held.root.rotationQuaternion.multiplyInPlace(_npcReloadRollQ);
             }
             held.root.computeWorldMatrix(true);
+
+            // Drive actual 3D weapon sub-parts (mags, Glock slide, AK bolt, Sniper bolt)
+            if (held.setAnimState) {
+              let animMagDrop01 = 0;
+              let animMagHidden = false;
+              let animSlidePull01 = 0;
+              let animBoltLift01 = 0;
+              let animBoltPull01 = 0;
+              let animAkBoltPull01 = 0;
+
+              if (isReloadActive) {
+                if (isAkOnly) {
+                  animMagDrop01 = reloadFrac < 0.14 ? smooth01Npc(0.06, 0.135, reloadFrac) : 1 - smooth01Npc(0.45, 0.55, reloadFrac);
+                  animMagHidden = reloadFrac >= 0.135 && reloadFrac < 0.281;
+                  animAkBoltPull01 = pulse01Npc(0.83, 0.92, reloadFrac);
+                } else if (isSniperOnly) {
+                  animMagDrop01 = reloadFrac < 0.12 ? smooth01Npc(0.02, 0.112, reloadFrac) : 1 - smooth01Npc(0.42, 0.58, reloadFrac);
+                  animMagHidden = reloadFrac >= 0.112 && reloadFrac < 0.365;
+                  animBoltLift01 = smooth01Npc(0.72, 0.76, reloadFrac) * (1 - smooth01Npc(0.88, 0.92, reloadFrac));
+                  animBoltPull01 = smooth01Npc(0.78, 0.83, reloadFrac) * (1 - smooth01Npc(0.85, 0.89, reloadFrac));
+                } else if (isGlockOnly) {
+                  animMagDrop01 = reloadFrac < 0.18 ? smooth01Npc(0.07, 0.17, reloadFrac) : 1 - smooth01Npc(0.70, 0.81, reloadFrac);
+                  animMagHidden = reloadFrac >= 0.17 && reloadFrac < 0.28;
+                  animSlidePull01 = smooth01Npc(0.88, 0.915, reloadFrac) * (1 - smooth01Npc(0.935, 0.96, reloadFrac));
+                }
+              } else if (mcBlend > 0.01) {
+                animMagDrop01 = 0.72 * smooth01Npc(0.14, 0.55, mcFrac);
+              } else if (spBlend > 0.01) {
+                animSlidePull01 = spPull;
+              } else if (sniperBoltT >= 0) {
+                animBoltLift01 = smooth01Npc(0.12, 0.25, sniperBoltT) * (1 - smooth01Npc(0.72, 0.85, sniperBoltT));
+                animBoltPull01 = smooth01Npc(0.26, 0.48, sniperBoltT) * (1 - smooth01Npc(0.54, 0.71, sniperBoltT));
+              }
+
+              held.setAnimState({
+                magDrop01: animMagDrop01,
+                magHidden: animMagHidden,
+                slidePull01: animSlidePull01,
+                boltLift01: animBoltLift01,
+                boltPull01: animBoltPull01,
+                akBoltPull01: animAkBoltPull01,
+              });
+            }
 
             const wMat = held.root.getWorldMatrix();
             Vector3.TransformNormalToRef(Vector3.Right(), wMat, _npcWRight).normalize();
@@ -22260,11 +22701,11 @@ export function createSoldierSystem(
             const enemyFlashAllowed = npc.isRemotePlayer
               ? remoteLightOn
               : (nightModeActive && !inDarkTunnel) || tunnelFlashOn;
-            const glockLeftFlashActive = !isAk && enemyFlashAllowed && npc.status === 'active';
+            const glockLeftFlashActive = !isRifle && enemyFlashAllowed && npc.status === 'active';
 
             if (npc.remoteLaserBeam) {
               if (remoteLaserOn) {
-                const railZ = isAk ? 0.44 : 0.17;
+                const railZ = isRifle ? 0.44 : 0.17;
                 const lStart = held.root.position.add(_npcWFwd.scale(railZ));
                 const hitDist = world.raycast(lStart, _npcWFwd, 36) ?? 36;
                 const mid = lStart.add(_npcWFwd.scale(hitDist * 0.5));
@@ -22289,8 +22730,8 @@ export function createSoldierSystem(
                 ly = held.root.position.y + _npcWRight.y * -0.14 + _npcWUp.y * -0.02 + _npcWFwd.y * 0.24;
                 lz = held.root.position.z + _npcWRight.z * -0.14 + _npcWUp.z * -0.02 + _npcWFwd.z * 0.24;
               } else {
-                const railZ = isAk ? 0.46 : 0.17;
-                const railY = isAk ? -0.022 : -0.018;
+                const railZ = isRifle ? 0.46 : 0.17;
+                const railY = isRifle ? -0.022 : -0.018;
                 lx = held.root.position.x + _npcWFwd.x * railZ + _npcWUp.x * railY + _npcWRight.x * 0.012;
                 ly = held.root.position.y + _npcWFwd.y * railZ + _npcWUp.y * railY + _npcWRight.y * 0.012;
                 lz = held.root.position.z + _npcWFwd.z * railZ + _npcWUp.z * railY + _npcWRight.z * 0.012;
@@ -22356,41 +22797,139 @@ export function createSoldierSystem(
 
             _npcRPole.set(
               rArmAbs.x + cosY * 0.34 - sinY * 0.06,
-              rArmAbs.y - 0.24,
+              rArmAbs.y - 0.20,
               rArmAbs.z - sinY * 0.34 - cosY * 0.06
             );
             _npcLPole.set(
               lArmAbs.x - cosY * 0.32 - sinY * 0.05,
-              lArmAbs.y - 0.24,
+              lArmAbs.y - 0.20,
               lArmAbs.z + sinY * 0.32 - cosY * 0.05
             );
 
-            if (isAk) {
+            if (isRifle) {
               _npcLocalA.set(0.018, -0.016, -0.02);
-              const handguardZ = held.weaponId === 'sniper' ? 0.23 : 0.21;
-              if (npc.reloadTimer > 0) {
-                const rf = Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)));
-                if (rf < 0.24) {
-                  const t = rf / 0.24;
-                  _npcLocalB.set(-0.012 * (1 - t), 0.02 - 0.12 * t, handguardZ - 0.12 * t);
-                } else if (rf < 0.48) {
-                  const t = (rf - 0.24) / 0.24;
-                  const s = Math.sin(t * Math.PI);
-                  _npcLocalB.set(-0.04 * s, -0.10 - 0.22 * s, 0.08 - 0.10 * s);
-                } else if (rf < 0.68) {
-                  const t = (rf - 0.48) / 0.20;
-                  _npcLocalB.set(-0.01, -0.26 + 0.18 * t, 0.06 + 0.03 * t);
-                } else if (rf < 0.88) {
-                  const t = (rf - 0.68) / 0.20;
-                  const rack = Math.sin(t * Math.PI);
-                  _npcLocalB.set(0.035, 0.035, 0.10 - 0.075 * rack);
+              const handguardZ = isSniperOnly ? 0.23 : isShotgunOnly ? 0.22 : 0.21;
+              _npcLocalB.set(-0.012, 0.020, handguardZ);
+
+              if (isReloadActive) {
+                if (isShotgunOnly) {
+                  // Shotgun shell-by-shell pouch feed + loading port insertion + final pump
+                  if (reloadFrac < 0.80) {
+                    const u = (reloadFrac * 3) % 1;
+                    if (u < 0.32) {
+                      const k = smooth01Npc(0.0, 0.32, u);
+                      _npcLocalB.set(
+                        -0.012 - 0.075 * k,
+                        0.020 - 0.26 * k,
+                        handguardZ - 0.29 * k
+                      );
+                    } else if (u < 0.72) {
+                      const k = smooth01Npc(0.32, 0.72, u);
+                      _npcLocalB.set(
+                        -0.087 + 0.082 * k,
+                        -0.24 + 0.195 * k,
+                        -0.07 + 0.145 * k
+                      );
+                    } else {
+                      const k = smooth01Npc(0.72, 1.0, u);
+                      _npcLocalB.set(-0.005 - 0.007 * k, -0.045 - 0.18 * k, 0.075 - 0.12 * k);
+                    }
+                  } else {
+                    const pumpP = pulse01Npc(0.81, 0.95, reloadFrac);
+                    _npcLocalB.set(-0.012, 0.015, handguardZ - 0.085 * pumpP);
+                  }
+                } else if (isSniperOnly) {
+                  // Sniper: left hand swaps .308 mag (0..0.66), right hand operates bolt (0.70..0.97)
+                  if (reloadFrac < 0.22) {
+                    const k = smooth01Npc(0.0, 0.22, reloadFrac);
+                    _npcLocalB.set(-0.012 - 0.02 * k, 0.020 - 0.15 * k, handguardZ - 0.15 * k);
+                  } else if (reloadFrac < 0.44) {
+                    const k = (reloadFrac - 0.22) / 0.22;
+                    const s = Math.sin(k * Math.PI);
+                    _npcLocalB.set(-0.035 * s - 0.02, -0.13 - 0.20 * s, 0.08 - 0.11 * s);
+                  } else if (reloadFrac < 0.64) {
+                    const k = smooth01Npc(0.44, 0.64, reloadFrac);
+                    _npcLocalB.set(-0.02 + 0.008 * k, -0.26 + 0.20 * k, 0.06 + 0.04 * k);
+                  } else if (reloadFrac < 0.72) {
+                    const k = smooth01Npc(0.64, 0.72, reloadFrac);
+                    _npcLocalB.set(-0.012, -0.06 + 0.08 * k, 0.10 + (handguardZ - 0.10) * k);
+                  }
+                  if (reloadFrac >= 0.70 && reloadFrac <= 0.97) {
+                    const boltGrab =
+                      reloadFrac < 0.74
+                        ? smooth01Npc(0.70, 0.74, reloadFrac)
+                        : reloadFrac > 0.91
+                          ? 1 - smooth01Npc(0.91, 0.97, reloadFrac)
+                          : 1;
+                    const bLift = smooth01Npc(0.72, 0.76, reloadFrac) * (1 - smooth01Npc(0.88, 0.92, reloadFrac));
+                    const bPull = smooth01Npc(0.78, 0.83, reloadFrac) * (1 - smooth01Npc(0.85, 0.89, reloadFrac));
+                    _npcLocalA.set(
+                      0.018 + 0.036 * boltGrab,
+                      -0.016 + (0.060 + bLift * 0.028) * boltGrab,
+                      -0.02 + (0.055 - bPull * 0.075) * boltGrab
+                    );
+                  }
                 } else {
-                  const t = (rf - 0.88) / 0.12;
-                  _npcLocalB.set(0.035 * (1 - t) - 0.012 * t, 0.035 * (1 - t) + 0.02 * t, 0.10 + (handguardZ - 0.10) * t);
+                  // AK-74 reload: drop mag, chest pouch reach, insert/tap, rack charging handle
+                  if (reloadFrac < 0.24) {
+                    const k = smooth01Npc(0.0, 0.24, reloadFrac);
+                    _npcLocalB.set(-0.012 * (1 - k), 0.020 - 0.14 * k, handguardZ - 0.13 * k);
+                  } else if (reloadFrac < 0.46) {
+                    const k = (reloadFrac - 0.24) / 0.22;
+                    const s = Math.sin(k * Math.PI);
+                    _npcLocalB.set(-0.045 * s, -0.12 - 0.22 * s, 0.08 - 0.11 * s);
+                  } else if (reloadFrac < 0.65) {
+                    const k = smooth01Npc(0.46, 0.65, reloadFrac);
+                    _npcLocalB.set(-0.01, -0.26 + 0.19 * k, 0.06 + 0.04 * k);
+                  } else if (reloadFrac < 0.92) {
+                    const rack = pulse01Npc(0.80, 0.92, reloadFrac);
+                    const reachW = smooth01Npc(0.65, 0.78, reloadFrac);
+                    _npcLocalB.set(
+                      -0.01 + 0.052 * reachW,
+                      -0.07 + 0.115 * reachW,
+                      0.10 - 0.082 * rack
+                    );
+                  } else {
+                    const k = smooth01Npc(0.92, 1.0, reloadFrac);
+                    _npcLocalB.set(
+                      0.042 * (1 - k) - 0.012 * k,
+                      0.045 * (1 - k) + 0.020 * k,
+                      0.10 + (handguardZ - 0.10) * k
+                    );
+                  }
                 }
-              } else {
-                _npcLocalB.set(-0.012, 0.020, handguardZ);
+              } else if (mcBlend > 0.01) {
+                const grab = mcBlend * smooth01Npc(0.08, 0.35, mcFrac);
+                _npcLocalB.set(
+                  -0.012,
+                  0.020 - 0.145 * grab,
+                  handguardZ + (0.06 - handguardZ) * grab
+                );
+              } else if (inspBlend > 0.01) {
+                _npcLocalB.set(
+                  -0.012 - 0.035 * inspBlend,
+                  0.020 - 0.105 * inspBlend,
+                  handguardZ - 0.11 * inspBlend
+                );
+              } else if (sniperBoltT >= 0) {
+                const boltGrab =
+                  sniperBoltT < 0.15
+                    ? smooth01Npc(0.0, 0.15, sniperBoltT)
+                    : sniperBoltT > 0.85
+                      ? 1 - smooth01Npc(0.85, 1.0, sniperBoltT)
+                      : 1;
+                const bLift = smooth01Npc(0.12, 0.25, sniperBoltT) * (1 - smooth01Npc(0.72, 0.85, sniperBoltT));
+                const bPull = smooth01Npc(0.26, 0.48, sniperBoltT) * (1 - smooth01Npc(0.54, 0.71, sniperBoltT));
+                _npcLocalA.set(
+                  0.018 + 0.036 * boltGrab,
+                  -0.016 + (0.060 + bLift * 0.028) * boltGrab,
+                  -0.02 + (0.055 - bPull * 0.075) * boltGrab
+                );
+              } else if (shotgunPumpT >= 0) {
+                const pumpPull = pulse01Npc(0.12, 0.88, shotgunPumpT);
+                _npcLocalB.set(-0.012, 0.020, handguardZ - 0.085 * pumpPull);
               }
+
               Vector3.TransformCoordinatesToRef(_npcLocalA, wMat, _npcRPalm);
               Vector3.TransformCoordinatesToRef(_npcLocalB, wMat, _npcLPalm);
 
@@ -22438,23 +22977,38 @@ export function createSoldierSystem(
               );
             } else {
               _npcLocalA.set(0.020, -0.010, -0.012);
-              if (npc.reloadTimer > 0) {
-                const rf = Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)));
-                if (rf < 0.28) {
-                  const t = rf / 0.28;
-                  const s = Math.sin(t * Math.PI);
-                  _npcLocalB.set(-0.04 * s, -0.04 - 0.24 * s, -0.02 - 0.06 * s);
-                } else if (rf < 0.62) {
-                  const t = (rf - 0.28) / 0.34;
-                  _npcLocalB.set(-0.02 * (1 - t), -0.26 + 0.22 * t, -0.06 + 0.04 * t);
-                } else if (rf < 0.86) {
-                  const t = (rf - 0.62) / 0.24;
-                  const rack = Math.sin(t * Math.PI);
-                  _npcLocalB.set(-0.015, 0.028, 0.06 - 0.065 * rack);
+              if (isReloadActive) {
+                if (reloadFrac < 0.28) {
+                  const s = pulse01Npc(0.0, 0.28, reloadFrac);
+                  _npcLocalB.set(-0.045 * s, -0.04 - 0.25 * s, -0.02 - 0.06 * s);
+                } else if (reloadFrac < 0.56) {
+                  const t = smooth01Npc(0.28, 0.56, reloadFrac);
+                  _npcLocalB.set(-0.03 * (1 - t), -0.26 + 0.14 * t, -0.06 + 0.03 * t);
+                } else if (reloadFrac < 0.84) {
+                  const t = smooth01Npc(0.56, 0.84, reloadFrac);
+                  _npcLocalB.set(-0.015 * t, -0.12 + 0.105 * t, -0.03 + 0.02 * t);
+                } else if (reloadFrac < 0.96) {
+                  const rack = pulse01Npc(0.86, 0.955, reloadFrac);
+                  _npcLocalB.set(-0.012, 0.034, 0.055 - 0.068 * rack);
                 } else {
-                  const t = (rf - 0.86) / 0.14;
-                  _npcLocalB.set(-0.015 - 0.011 * t, 0.028 * (1 - t) - 0.014 * t, 0.06 * (1 - t) + 0.004 * t);
+                  const t = smooth01Npc(0.96, 1.0, reloadFrac);
+                  _npcLocalB.set(-0.012 - 0.014 * t, 0.034 * (1 - t) - 0.014 * t, 0.055 * (1 - t) + 0.004 * t);
                 }
+              } else if (mcBlend > 0.01) {
+                const grab = mcBlend * smooth01Npc(0.10, 0.45, mcFrac);
+                _npcLocalB.set(-0.026, -0.014 - 0.145 * grab, 0.004 - 0.04 * grab);
+              } else if (spBlend > 0.01) {
+                _npcLocalB.set(
+                  -0.026 + 0.016 * spBlend,
+                  -0.014 + 0.050 * spBlend,
+                  0.004 + (0.048 - spPull * 0.068) * spBlend
+                );
+              } else if (inspBlend > 0.01) {
+                _npcLocalB.set(
+                  -0.026 - 0.055 * inspBlend,
+                  -0.014 - 0.095 * inspBlend,
+                  0.004 - 0.03 * inspBlend
+                );
               } else if (glockLeftFlashActive) {
                 _npcLocalB.set(-0.14, -0.02, 0.14);
               } else {
@@ -22484,7 +23038,7 @@ export function createSoldierSystem(
                 0.55,
                 0.58
               );
-              if (glockLeftFlashActive) {
+              if (glockLeftFlashActive && !isReloadActive && spBlend < 0.1) {
                 _npcDirA.set(
                   _npcWRight.x * 0.94 + _npcWUp.x * 0.25 + _npcWFwd.x * 0.22,
                   _npcWRight.y * 0.94 + _npcWUp.y * 0.25 + _npcWFwd.y * 0.22,

@@ -158,6 +158,10 @@ function createInitialPose(
     tacticalDevice,
     isReloading: false,
     isInspecting: false,
+    isMagChecking: false,
+    isSlidePulling: false,
+    reloadFrac: 0,
+    slidePullFrac: 0,
   };
 }
 
@@ -383,11 +387,19 @@ function scheduleRespawn(room: DeathmatchRoom, victim: PlayerSession): void {
     victim.pose.isSliding = false;
     victim.pose.leanValue = 0;
 
+    victim.pose.isReloading = false;
+    victim.pose.isInspecting = false;
+    victim.pose.isMagChecking = false;
+    victim.pose.isSlidePulling = false;
+    victim.pose.reloadFrac = 0;
+    victim.pose.slidePullFrac = 0;
+
     broadcastRoom(room, {
       t: 'respawn',
       playerId: victim.id,
       spawn: sp,
       hp: 100,
+      weaponId: victim.pose.weaponId,
     });
     room.dirty = true;
   }, RESPAWN_DELAY_MS);
@@ -596,6 +608,10 @@ async function startServer() {
         p.tacticalDevice = sanitizeTactical(s.tacticalDevice);
         p.isReloading = Boolean(s.isReloading);
         p.isInspecting = Boolean(s.isInspecting);
+        p.isMagChecking = Boolean(s.isMagChecking);
+        p.isSlidePulling = Boolean(s.isSlidePulling);
+        p.reloadFrac = clampNum(s.reloadFrac, 0, 1, 0);
+        p.slidePullFrac = clampNum(s.slidePullFrac, 0, 1, 0);
         if (typeof (s as unknown as { pingMs?: number }).pingMs === 'number') {
           currentSession.pingMs = clampNum(
             (s as unknown as { pingMs?: number }).pingMs,

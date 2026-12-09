@@ -30,6 +30,10 @@ export interface ClientPoseState {
   tacticalDevice: TacticalDeviceMode;
   isReloading: boolean;
   isInspecting: boolean;
+  isMagChecking?: boolean;
+  isSlidePulling?: boolean;
+  reloadFrac?: number;
+  slidePullFrac?: number;
 }
 
 export interface RemotePlayerSnapshot extends ClientPoseState {
@@ -237,6 +241,7 @@ export type ServerToClientMessage =
       playerId: string;
       spawn: SpawnPoint;
       hp: number;
+      weaponId?: WeaponId;
     }
   | {
       t: 'match_ended';

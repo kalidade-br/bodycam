@@ -717,7 +717,7 @@ export default function App() {
             );
           }
         },
-        onRespawn: (playerId, spawn, hp) => {
+        onRespawn: (playerId, spawn, hp, weaponId) => {
           if (playerId === client.localPlayerId) {
             setMpDeathBanner(null);
             multiplayerBridgeRef.current?.respawnLocalPlayer(spawn.x, spawn.z, spawn.yaw, hp);
@@ -729,7 +729,7 @@ export default function App() {
               spawn.y,
               spawn.z,
               spawn.yaw,
-              entry?.weaponId ?? 'ak'
+              weaponId ?? entry?.weaponId ?? 'ak'
             );
           }
         },
