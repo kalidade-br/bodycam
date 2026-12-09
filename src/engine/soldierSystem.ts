@@ -427,6 +427,8 @@ interface FirstPersonWeaponRig {
   getScopeWorld?: (outPos: Vector3, outFwd: Vector3) => boolean;
   setHidden: (hidden: boolean) => void;
   setTunnelDarkness: (darkness: number, flashlightOn: boolean, world: TrenchWorld) => void;
+  setThirdPersonShoulders?: (lWorld: Vector3, rWorld: Vector3) => void;
+  getAllMeshes?: () => AbstractMesh[];
   getMuzzleWorld: (outPos: Vector3, outFwd: Vector3) => void;
   getFlashlightWorld: (outPos: Vector3, outFwd: Vector3) => boolean;
   getLaserWorld: (outPos: Vector3, outFwd: Vector3) => boolean;
@@ -468,6 +470,10 @@ interface SoldierInstance {
   helmetTex?: DynamicTexture;
   balaclavaMat?: PBRMaterial;
   balaclavaTex?: DynamicTexture;
+  object8Mesh?: Mesh;
+  object8FullIndices?: number[];
+  object8NoArmsIndices?: number[];
+  glovesMesh?: AbstractMesh;
   uniqueGeoMeshes: Set<AbstractMesh>;
   bloodStainMaterials: Map<AbstractMesh, BloodStainSlot>;
   ragdollCalibration?: HumanoidRigCalibration;
@@ -689,6 +695,11 @@ interface NpcSoldier {
   swatTextures?: DynamicTexture[];
   remoteLaserBeam?: Mesh;
   remoteLaserMat?: StandardMaterial;
+  remoteEyeMount?: TransformNode;
+  remoteWeaponMount?: TransformNode;
+  remoteFpRig?: FirstPersonWeaponRig;
+  remoteAimBlend?: number;
+  remoteSprintBlend?: number;
 }
 
 interface InstancedMeshPool {
@@ -1142,6 +1153,19 @@ const _npcRPalm = new Vector3();
 const _npcLPalm = new Vector3();
 const _npcDirA = new Vector3();
 const _npcDirB = new Vector3();
+const _npcFlashPos = new Vector3();
+const _npcFlashDir = new Vector3();
+const _npcLaserPos = new Vector3();
+const _npcLaserDir = new Vector3();
+const _npcLShWorld = new Vector3();
+const _npcRShWorld = new Vector3();
+const _npcShMidWorld = new Vector3();
+const _npcWpFloorTmp = new Vector3();
+
+const REMOTE_STAND_CAM_OFFSET = 1.52;
+const REMOTE_CROUCH_CAM_OFFSET = 0.95;
+const REMOTE_PRONE_CAM_OFFSET = 0.42;
+const REMOTE_SLIDE_CAM_OFFSET = 0.74;
 
 const _projVA = new Vector3();
 const _projVB = new Vector3();
@@ -2415,16 +2439,20 @@ function createFirstPersonWeaponRig(
   scene: Scene,
   armsContainer?: AssetContainer,
   initialGraphicsQuality: GraphicsQuality = 'medium',
-  scopeNpcMeshLookup?: WeakMap<AbstractMesh, { x: number; y: number; z: number }>
+  scopeNpcMeshLookup?: WeakMap<AbstractMesh, { x: number; y: number; z: number }>,
+  options?: { isThirdPerson?: boolean; shadowCasterWorld?: TrenchWorld }
 ): FirstPersonWeaponRig {
+  const isThirdPerson = Boolean(options?.isThirdPerson);
+  const shadowCasterWorld = isThirdPerson ? options?.shadowCasterWorld : undefined;
+  const instPrefix = isThirdPerson ? 'tp' : 'fp';
   const isSniper = weaponId === 'sniper';
   const isShotgun = weaponId === 'shotgun';
   const usesAkArms = isSniper || isShotgun;
   const isRifle = weaponId === 'ak' || usesAkArms;
   const instSource = usesAkArms && armsContainer ? armsContainer : container;
-  const inst = instSource.instantiateModelsToScene((name) => `fp_${weaponId}_${name}`, false);
+  const inst = instSource.instantiateModelsToScene((name) => `${instPrefix}_${weaponId}_${name}`, false);
   const sniperInst = isSniper
-    ? container.instantiateModelsToScene((name) => `fp_sniper_gun_${name}`, false)
+    ? container.instantiateModelsToScene((name) => `${instPrefix}_sniper_gun_${name}`, false)
     : null;
   if (sniperInst) {
     sniperInst.animationGroups.forEach((ag) => {
@@ -2433,7 +2461,7 @@ function createFirstPersonWeaponRig(
     });
   }
   const shotgunInst = isShotgun
-    ? container.instantiateModelsToScene((name) => `fp_shotgun_gun_${name}`, false)
+    ? container.instantiateModelsToScene((name) => `${instPrefix}_shotgun_gun_${name}`, false)
     : null;
   if (shotgunInst) {
     shotgunInst.animationGroups.forEach((ag) => {
@@ -2865,6 +2893,36 @@ function createFirstPersonWeaponRig(
   const fpMeshSet = new Set<AbstractMesh>();
 
   if (isSniper && weaponRigNodes.scopeNode) {
+    if (isThirdPerson) {
+      sniperFrontMat = new StandardMaterial('tpSniperFrontMat', scene);
+      sniperFrontMat.diffuseColor = new Color3(0.03, 0.08, 0.10);
+      sniperFrontMat.emissiveColor = new Color3(0.015, 0.04, 0.055);
+      sniperFrontMat.specularColor = new Color3(0.18, 0.32, 0.36);
+      sniperFrontMat.alpha = 0.72;
+      sniperFrontMat.backFaceCulling = false;
+
+      sniperScopeGlass = MeshBuilder.CreateDisc(
+        'tpSniperScopeGlass',
+        { radius: 1.32, tessellation: 24 },
+        scene
+      );
+      sniperScopeGlass.material = sniperFrontMat;
+      sniperScopeGlass.isPickable = false;
+      sniperScopeGlass.alwaysSelectAsActiveMesh = true;
+      sniperScopeGlass.parent = weaponRigNodes.scopeNode;
+      sniperScopeGlass.position.set(0, -0.012, -11.66);
+
+      sniperScopeFrontGlass = MeshBuilder.CreateDisc(
+        'tpSniperScopeFrontGlass',
+        { radius: 2.02, tessellation: 24 },
+        scene
+      );
+      sniperScopeFrontGlass.material = sniperFrontMat;
+      sniperScopeFrontGlass.isPickable = false;
+      sniperScopeFrontGlass.alwaysSelectAsActiveMesh = true;
+      sniperScopeFrontGlass.parent = weaponRigNodes.scopeNode;
+      sniperScopeFrontGlass.position.set(0, -0.02, 12.6);
+    } else {
     Effect.ShadersStore['sniperScopeLensVertexShader'] = `
       precision highp float;
       attribute vec3 position;
@@ -3108,6 +3166,7 @@ function createFirstPersonWeaponRig(
     }
     scopeChain.push(root);
     scopeChain.reverse();
+    }
   }
 
   const sniperBoltRestZ = weaponRigNodes.boltNode?.position.z ?? 1.572;
@@ -3148,23 +3207,25 @@ function createFirstPersonWeaponRig(
       ? weaponRigNodes.magMesh.material
       : null;
 
-  // Extend rear open sleeve cuffs backward into shoulder socket so ultra-wide 108deg FOV + weapon cant never exposes hollow arm ends
-  for (let i = 0; i < fpMeshes.length; i++) {
-    const m = fpMeshes[i];
-    if (!(m instanceof Mesh) || !m.skeleton) continue;
-    m.makeGeometryUnique();
-    const posData = m.getVerticesData(VertexBuffer.PositionKind);
-    if (posData && posData.length > 0) {
-      for (let v = 0; v < posData.length; v += 3) {
-        const pz = posData[v + 2];
-        if (pz < -24.0) {
-          posData[v + 2] = pz - ((-24.0 - pz) / 7.4) * 18.0;
+  // Extend rear open sleeve cuffs backward into shoulder socket for 1P FOV; skip in 3P so sleeves don't poke behind torso
+  if (!isThirdPerson) {
+    for (let i = 0; i < fpMeshes.length; i++) {
+      const m = fpMeshes[i];
+      if (!(m instanceof Mesh) || !m.skeleton) continue;
+      m.makeGeometryUnique();
+      const posData = m.getVerticesData(VertexBuffer.PositionKind);
+      if (posData && posData.length > 0) {
+        for (let v = 0; v < posData.length; v += 3) {
+          const pz = posData[v + 2];
+          if (pz < -24.0) {
+            posData[v + 2] = pz - ((-24.0 - pz) / 7.4) * 18.0;
+          }
         }
+        m.updateVerticesData(VertexBuffer.PositionKind, posData);
+        const bi = m.getBoundingInfo();
+        const pad = new Vector3(24, 24, 24);
+        m.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
       }
-      m.updateVerticesData(VertexBuffer.PositionKind, posData);
-      const bi = m.getBoundingInfo();
-      const pad = new Vector3(24, 24, 24);
-      m.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
     }
   }
 
@@ -3196,7 +3257,7 @@ function createFirstPersonWeaponRig(
   // - AK / Sniper / Shotgun: rail/clamp-mounted on the front-left of the barrel/tube, emitting from the barrel tip forward
   // - Glock: rail-mounted underneath the front frame/barrel (underbarrel Picatinny rail), emitting forward
   const flashUnitScale = isRifle ? 1.0 : 0.76;
-  const flashMesh = buildTacticalFlashlightMesh(`fp_${weaponId}`, scene, flashUnitScale);
+  const flashMesh = buildTacticalFlashlightMesh(`${instPrefix}_${weaponId}`, scene, flashUnitScale);
   let railClamp: Mesh | null = null;
   const flashAnchor = new TransformNode(`fpFlashAnchor_${weaponId}`, scene);
   const laserAnchor = new TransformNode(`fpLaserAnchor_${weaponId}`, scene);
@@ -4707,12 +4768,35 @@ function createFirstPersonWeaponRig(
     wrist.markAsDirty();
   };
 
+  let hasThirdPersonShoulders = false;
+  const tpLShoulderW = new Vector3();
+  const tpRShoulderW = new Vector3();
+  const tpLShCam = new Vector3();
+  const tpRShCam = new Vector3();
+  const tpLPoleCam = new Vector3();
+  const tpRPoleCam = new Vector3();
+
   const pinShouldersAndSolveIK = () => {
     const camNode = root.parent?.parent;
     if (!camNode || !(camNode instanceof TransformNode || camNode instanceof Camera)) return;
-    camNode.computeWorldMatrix(false);
+    camNode.computeWorldMatrix(isThirdPerson);
     const camWM = camNode.getWorldMatrix();
     root.computeWorldMatrix(true);
+    if (isThirdPerson && hasThirdPersonShoulders) {
+      camWM.invertToRef(_fpInvMat);
+      Vector3.TransformCoordinatesToRef(tpLShoulderW, _fpInvMat, tpLShCam);
+      Vector3.TransformCoordinatesToRef(tpRShoulderW, _fpInvMat, tpRShCam);
+      tpLPoleCam.set(
+        tpLShCam.x - 0.24 - 0.06 * currentProneBlend,
+        tpLShCam.y - 0.34 * (1 - 0.55 * currentProneBlend),
+        tpLShCam.z - 0.06 + 0.14 * currentProneBlend
+      );
+      tpRPoleCam.set(
+        tpRShCam.x + 0.25 + 0.06 * currentProneBlend,
+        tpRShCam.y - 0.32 * (1 - 0.55 * currentProneBlend) + 0.06 * sniperBoltHandWeight,
+        tpRShCam.z - 0.08 + 0.12 * currentProneBlend - 0.06 * sniperBoltPullAmt * sniperBoltHandWeight
+      );
+    }
     if (canPinLeftArm && lArmNode && lElbowNode && lWristNode && lArmRestPos) {
       let shCam = isShotgun ? lShoulderShotgunCam : lShoulderCam;
       let poleCam = isShotgun ? lPoleShotgunCam : lPoleCam;
@@ -4814,6 +4898,12 @@ function createFirstPersonWeaponRig(
         maxReach = Math.max(maxReach, 0.975);
         animElbBlend = animElbBlend * (1 - magInspectWeight * 0.72);
       }
+      if (isThirdPerson && hasThirdPersonShoulders) {
+        shCam = tpLShCam;
+        poleCam = tpLPoleCam;
+        maxReach = Math.max(maxReach, 0.992);
+        animElbBlend *= 0.35;
+      }
       solvePinnedArmChain(
         lArmNode,
         lElbowNode,
@@ -4876,8 +4966,14 @@ function createFirstPersonWeaponRig(
         rShCam = _fpLeanRSh;
         rPlCam = _fpLeanRPole;
       }
-      const rMaxReach = isSniper && sniperBoltHandWeight > 0.001 ? 0.985 : 0.975;
-      const rAnimElbowBlend = 0.22 * (1 - sniperBoltHandWeight);
+      let rMaxReach = isSniper && sniperBoltHandWeight > 0.001 ? 0.985 : 0.975;
+      let rAnimElbowBlend = 0.22 * (1 - sniperBoltHandWeight);
+      if (isThirdPerson && hasThirdPersonShoulders) {
+        rShCam = tpRShCam;
+        rPlCam = tpRPoleCam;
+        rMaxReach = 0.992;
+        rAnimElbowBlend *= 0.35;
+      }
       solvePinnedArmChain(
         rArmNode,
         rElbowNode,
@@ -4985,11 +5081,13 @@ function createFirstPersonWeaponRig(
   };
 
   const beforeAnimObserver = scene.onBeforeAnimationsObservable.add(() => {
+    if (fpRigHidden) return;
     if (!(currentClip === 'reload' && customReloadControlled)) {
       restoreShoulderRestPos();
     }
   });
   const afterAnimObserver = scene.onAfterAnimationsObservable.add(() => {
+    if (fpRigHidden) return;
     if (canUntwistAkElbow) untwistLeftElbow();
     else if (canPoseGlockLeftHand && !(currentClip === 'reload' && customReloadControlled)) {
       applyGlockLeftHandFlashlight();
@@ -5465,6 +5563,12 @@ function createFirstPersonWeaponRig(
     fpMeshSet.add(fpAllMeshes[i]);
   }
 
+  if (shadowCasterWorld) {
+    for (let i = 0; i < fpAllMeshes.length; i++) {
+      shadowCasterWorld.addShadowCaster(fpAllMeshes[i]);
+    }
+  }
+
   const syncScopeRttAttached = (attach: boolean) => {
     if (!sniperScopeRTT) return;
     if (attach && !scopeRttAttached) {
@@ -5497,6 +5601,15 @@ function createFirstPersonWeaponRig(
       cloned.emissiveTexture = orig.emissiveTexture;
       if (cloned.opacityTexture && cloned.opacityTexture !== orig.opacityTexture) cloned.opacityTexture.dispose();
       cloned.opacityTexture = orig.opacityTexture;
+      if (isThirdPerson && isArmOverlayMesh(fpMeshes[i])) {
+        const isGloveOrSkin = /glove|skin|hand|palm/i.test(orig.name);
+        if (isGloveOrSkin) {
+          cloned.albedoColor = new Color3(0.76, 0.78, 0.80);
+        } else {
+          cloned.albedoColor = new Color3(0.32, 0.34, 0.38);
+          cloned.roughness = Math.max(cloned.roughness ?? 0.7, 0.74);
+        }
+      }
       entry = { mat: cloned, origEnv: orig.environmentIntensity };
       fpMatCache.set(orig, entry);
     }
@@ -6540,6 +6653,14 @@ function createFirstPersonWeaponRig(
         e.mat.fogEnabled = !shouldExclude;
       }
     },
+    setThirdPersonShoulders(lWorld: Vector3, rWorld: Vector3) {
+      hasThirdPersonShoulders = true;
+      tpLShoulderW.copyFrom(lWorld);
+      tpRShoulderW.copyFrom(rWorld);
+    },
+    getAllMeshes(): AbstractMesh[] {
+      return fpAllMeshes;
+    },
     getMuzzleWorld(outPos: Vector3, outFwd: Vector3) {
       for (let i = 0; i < muzzleChain.length; i++) {
         muzzleChain[i].computeWorldMatrix(true);
@@ -6575,6 +6696,11 @@ function createFirstPersonWeaponRig(
       }
       if (afterAnimObserver) {
         scene.onAfterAnimationsObservable.remove(afterAnimObserver);
+      }
+      if (shadowCasterWorld) {
+        for (let i = 0; i < fpAllMeshes.length; i++) {
+          shadowCasterWorld.removeShadowCaster(fpAllMeshes[i]);
+        }
       }
       if (fpOutdoorExcluded && fpExclusionWorld) {
         fpExclusionWorld.setOutdoorLightsExcluded(fpAllMeshes, false);
@@ -7945,6 +8071,58 @@ function createSoldierInstance(
   const activeMeshes = allMeshes.filter((m) => m.name !== '__root__' && !m.name.endsWith('__root__'));
   const hasExistingSkeleton = activeMeshes.some((m) => m.skeleton !== null) || inst.skeletons.length > 0;
 
+  const object8Mesh = activeMeshes.find(
+    (m): m is Mesh => m instanceof Mesh && /Object_8/i.test(m.name)
+  );
+  const glovesMesh = activeMeshes.find((m) => /Object_11/i.test(m.name));
+  let object8FullIndices: number[] | undefined;
+  let object8NoArmsIndices: number[] | undefined;
+  if (object8Mesh && object8Mesh.skeleton) {
+    const skel = object8Mesh.skeleton;
+    const rawInd = object8Mesh.getIndices();
+    const bi = object8Mesh.getVerticesData(VertexBuffer.MatricesIndicesKind);
+    const bw = object8Mesh.getVerticesData(VertexBuffer.MatricesWeightsKind);
+    if (rawInd && rawInd.length > 0 && bi && bw) {
+      const armBones = new Set<number>();
+      const shBones = new Set<number>();
+      for (let b = 0; b < skel.bones.length; b++) {
+        const bName = skel.bones[b].name;
+        if (/LeftArm|LeftForeArm|LeftHand|RightArm|RightForeArm|RightHand/i.test(bName)) {
+          armBones.add(b);
+        } else if (/LeftShoulder|RightShoulder/i.test(bName)) {
+          shBones.add(b);
+        }
+      }
+      if (armBones.size > 0) {
+        const nVerts = bi.length / 4;
+        const vertArm = new Uint8Array(nVerts);
+        for (let vi = 0; vi < nVerts; vi++) {
+          let armW = 0;
+          let shW = 0;
+          for (let slot = 0; slot < 4; slot++) {
+            const bIdx = Math.max(0, Math.min(skel.bones.length - 1, bi[vi * 4 + slot]));
+            const w = bw[vi * 4 + slot];
+            if (armBones.has(bIdx)) armW += w;
+            else if (shBones.has(bIdx)) shW += w;
+          }
+          if (armW > 0.22 || shW > 0.44) vertArm[vi] = 1;
+        }
+        const kept: number[] = [];
+        for (let t = 0; t < rawInd.length; t += 3) {
+          const ia = rawInd[t];
+          const ib = rawInd[t + 1];
+          const ic = rawInd[t + 2];
+          if (vertArm[ia] || vertArm[ib] || vertArm[ic]) continue;
+          kept.push(ia, ib, ic);
+        }
+        if (kept.length > 0 && kept.length < rawInd.length) {
+          object8FullIndices = Array.from(rawInd);
+          object8NoArmsIndices = kept;
+        }
+      }
+    }
+  }
+
   const shadowMeshes: AbstractMesh[] = [];
   activeMeshes.forEach((m) => {
     if (/Object_6|Object_12/i.test(m.name)) {
@@ -8408,6 +8586,10 @@ function createSoldierInstance(
       : undefined,
     heldWeapon,
     leftFlashlight,
+    object8Mesh,
+    object8FullIndices,
+    object8NoArmsIndices,
+    glovesMesh,
     dispose() {
       leftFlashlight?.dispose();
       heldWeapon?.dispose();
@@ -8435,6 +8617,26 @@ function createSoldierInstance(
   };
 }
 
+function setSoldierNativeArmsVisible(inst: SoldierInstance, showNative: boolean): void {
+  if (inst.glovesMesh) {
+    if (inst.glovesMesh.isVisible !== showNative) {
+      inst.glovesMesh.isVisible = showNative;
+      inst.glovesMesh.setEnabled(showNative);
+    }
+  }
+  const obj8 = inst.object8Mesh;
+  if (obj8 && inst.object8FullIndices && inst.object8NoArmsIndices) {
+    const target = showNative ? inst.object8FullIndices : inst.object8NoArmsIndices;
+    if (obj8.getTotalIndices() !== target.length) {
+      if (!inst.uniqueGeoMeshes.has(obj8)) {
+        obj8.makeGeometryUnique();
+        inst.uniqueGeoMeshes.add(obj8);
+      }
+      obj8.setIndices(target);
+    }
+  }
+}
+
 interface PoseHitImpulse {
   deathProgress?: number;
   fallPitchDir?: number;
@@ -8456,6 +8658,7 @@ interface PoseHitImpulse {
   deathStartCrouchBlend?: number;
   fwdSpeed?: number;
   strafeSpeed?: number;
+  aimBlend?: number;
 }
 
 function resetHandAndFingersRelaxed(ik: HandIKNodes | undefined, curl = 0.30): void {
@@ -8771,6 +8974,10 @@ function animateSoldierPose(
       );
     }
   }
+  if (j.hips && j.hipsRestRot) {
+    if (!j.hips.rotationQuaternion) j.hips.rotationQuaternion = new Quaternion();
+    j.hips.rotationQuaternion.copyFrom(j.hipsRestRot);
+  }
 
   const breathe =
     status === 'dead' ? 0 : Math.sin(elapsedSec * 1.65) * 0.022 * (1 - db) + heavyPant;
@@ -8940,6 +9147,7 @@ function animateSoldierPose(
   }
 
   if (j.head && j.headRest) {
+    const aimWeld = Math.max(0, Math.min(1, impulse?.aimBlend ?? 0)) * (1 - db);
     const rawHeadTwist =
       status === 'downed'
         ? Math.sin(elapsedSec * 2.3 + phaseOffset) * 0.34 * agonyStrength
@@ -8949,7 +9157,7 @@ function animateSoldierPose(
             ? deathStyle === 'wall_slump'
               ? deathDir * (0.36 + deadSeed * 0.16) * dp
               : deathDir * (0.48 + deadSeed * 0.24) * headGravity + headFlopBounce * deathDir * 0.45
-            : 0;
+            : 0.06 * aimWeld;
     const rawHeadPitch =
       status === 'dead'
         ? deathStyle === 'wall_slump'
@@ -8963,7 +9171,7 @@ function animateSoldierPose(
           ? -0.20 * db
           : status === 'downed'
             ? ((fallSign < 0 ? 0.20 : -0.16) + agonyWave * 0.08) * agonyStrength * db
-            : 0;
+            : 0.05 * aimWeld;
     const rawHeadRoll =
       status === 'dead'
         ? deathStyle === 'wall_slump'
@@ -8971,7 +9179,7 @@ function animateSoldierPose(
           : deathDir * (0.34 + deadSeed * 0.18) * headGravity + headFlopBounce * deathDir * 0.45
         : status === 'downed'
           ? (deathDir * 0.22 + agonyWave * 0.10 * agonyStrength) * db
-          : 0;
+          : -0.12 * aimWeld;
     applyJointRotation(
       j.head,
       j.headRest,
@@ -9332,22 +9540,46 @@ function animateSoldierPose(
           { cal: j.rightArmIn, angle: sideSplay * dropCurve }
         );
       }
-    } else if (!j.leftIK || !j.rightIK) {
-      // Active 1.glb recoil kick & flinch (aimPitch already drives parent Spine cleanly without separating hands from rifle)
-      const armAim = (recoilKick * 0.12 - flinchAmount * 0.18) * (1 - db);
-      if (!lArmSevered) {
-        applyJointRotation(
-          j.leftArm,
-          j.leftArmRest,
-          { cal: j.leftArmFwd, angle: armAim }
-        );
-      }
-      if (!rArmSevered) {
-        applyJointRotation(
-          j.rightArm,
-          j.rightArmRest,
-          { cal: j.rightArmFwd, angle: armAim }
-        );
+    } else if (status === 'active') {
+      if (!j.leftIK || !j.rightIK) {
+        // Active 1.glb recoil kick & flinch (aimPitch already drives parent Spine cleanly without separating hands from rifle)
+        const armAim = (recoilKick * 0.12 - flinchAmount * 0.18) * (1 - db);
+        if (!lArmSevered) {
+          applyJointRotation(
+            j.leftArm,
+            j.leftArmRest,
+            { cal: j.leftArmFwd, angle: armAim }
+          );
+        }
+        if (!rArmSevered) {
+          applyJointRotation(
+            j.rightArm,
+            j.rightArmRest,
+            { cal: j.rightArmFwd, angle: armAim }
+          );
+        }
+      } else {
+        // Ensure stale ragdoll upper-arm/forearm rotations are cleanly cleared on active rigged soldiers
+        if (!lArmSevered) {
+          applyJointRotation(j.leftArm, j.leftArmRest, {
+            cal: j.leftArmDown,
+            angle: j.leftRestDrop * 0.45,
+          });
+          if (j.leftForeArm && j.leftForeArmRest) {
+            if (!j.leftForeArm.rotationQuaternion) j.leftForeArm.rotationQuaternion = new Quaternion();
+            j.leftForeArm.rotationQuaternion.copyFrom(j.leftForeArmRest);
+          }
+        }
+        if (!rArmSevered) {
+          applyJointRotation(j.rightArm, j.rightArmRest, {
+            cal: j.rightArmDown,
+            angle: j.rightRestDrop * 0.45,
+          });
+          if (j.rightForeArm && j.rightForeArmRest) {
+            if (!j.rightForeArm.rotationQuaternion) j.rightForeArm.rotationQuaternion = new Quaternion();
+            j.rightForeArm.rotationQuaternion.copyFrom(j.rightForeArmRest);
+          }
+        }
       }
     }
   }
@@ -11148,6 +11380,39 @@ function posePlayerFullBody(
       { cal: j.rightClavicleDrop, angle: 0.06 * pb },
       { cal: j.rightClavicleFwd, angle: clavFwdR }
     );
+  }
+  if (j.neck && j.neckRest) {
+    applyJointRotation(j.neck, j.neckRest, { cal: j.neckPitch, angle: -0.18 * pb });
+  }
+  if (j.head && j.headRest) {
+    const aimWeldP = playerState.isAiming ? 1 : 0;
+    applyJointRotation(
+      j.head,
+      j.headRest,
+      { cal: j.headYaw, angle: 0.05 * aimWeldP },
+      { cal: j.headPitch, angle: -0.16 * pb + 0.04 * aimWeldP },
+      { cal: j.headRoll, angle: -0.11 * aimWeldP }
+    );
+  }
+  if (j.leftArm && j.leftArmRest) {
+    applyJointRotation(j.leftArm, j.leftArmRest, {
+      cal: j.leftArmDown,
+      angle: j.leftRestDrop * 0.45,
+    });
+    if (j.leftForeArm && j.leftForeArmRest) {
+      if (!j.leftForeArm.rotationQuaternion) j.leftForeArm.rotationQuaternion = new Quaternion();
+      j.leftForeArm.rotationQuaternion.copyFrom(j.leftForeArmRest);
+    }
+  }
+  if (j.rightArm && j.rightArmRest) {
+    applyJointRotation(j.rightArm, j.rightArmRest, {
+      cal: j.rightArmDown,
+      angle: j.rightRestDrop * 0.45,
+    });
+    if (j.rightForeArm && j.rightForeArmRest) {
+      if (!j.rightForeArm.rotationQuaternion) j.rightForeArm.rotationQuaternion = new Quaternion();
+      j.rightForeArm.rotationQuaternion.copyFrom(j.rightForeArmRest);
+    }
   }
 
   // 4. Upright legs vs AAA Alternating Leopard-Crawl Legs (contralateral hip flexion, abduction, knee bend, ankle push)
@@ -14689,6 +14954,12 @@ export function createSoldierSystem(
   const disposeNpcVisuals = (npc: NpcSoldier) => {
     npc.ragdoll?.dispose();
     npc.ragdoll = null;
+    npc.remoteFpRig?.dispose();
+    npc.remoteFpRig = undefined;
+    npc.remoteWeaponMount?.dispose();
+    npc.remoteWeaponMount = undefined;
+    npc.remoteEyeMount?.dispose();
+    npc.remoteEyeMount = undefined;
     world.setOutdoorLightsExcluded(collectNpcAllMeshes(npc), false);
     npc.tunnelClonedMats.forEach((entry) => entry.mat.dispose());
     npc.tunnelClonedMats = [];
@@ -15365,7 +15636,48 @@ export function createSoldierSystem(
     applySwatSkinToSoldier(inst, playerBodySwatMats, playerBodySwatTextures, () => myGen === playerBodySwatGen);
   };
 
+  const ensureRemoteFpRig = (npc: NpcSoldier, weaponId: WeaponId, startIdle = false) => {
+    if (npc.remoteFpRig && npc.remoteFpRig.weaponId === weaponId) {
+      npc.remoteFpRig.setDeviceMode(npc.remoteTacticalDevice ?? 'flashlight', false);
+      return;
+    }
+    npc.remoteFpRig?.dispose();
+    npc.remoteFpRig = undefined;
+    if (!npc.remoteEyeMount) {
+      npc.remoteEyeMount = new TransformNode(`remoteEye_${npc.remoteId ?? 'swat'}_${vfxSeq++}`, scene);
+      npc.remoteEyeMount.rotationQuaternion = null;
+    }
+    if (!npc.remoteWeaponMount) {
+      npc.remoteWeaponMount = new TransformNode(`remoteWpMount_${npc.remoteId ?? 'swat'}_${vfxSeq++}`, scene);
+      npc.remoteWeaponMount.rotationQuaternion = null;
+      npc.remoteWeaponMount.parent = npc.remoteEyeMount;
+    }
+    const wc = weaponContainers.get(weaponId);
+    const akArms = weaponContainers.get('ak');
+    if (wc && ((weaponId !== 'sniper' && weaponId !== 'shotgun') || akArms)) {
+      const rig = createFirstPersonWeaponRig(
+        weaponId,
+        wc,
+        scene,
+        akArms,
+        currentGraphicsQuality,
+        undefined,
+        { isThirdPerson: true, shadowCasterWorld: world }
+      );
+      rig.setDeviceMode(npc.remoteTacticalDevice ?? 'flashlight', false);
+      rig.setHidden(npc.status !== 'active');
+      if (startIdle) {
+        rig.playAnim('idle', true, 1.0);
+      }
+      rig.root.parent = npc.remoteWeaponMount;
+      npc.remoteFpRig = rig;
+    }
+  };
+
   const swapRemoteNpcWeapon = (npc: NpcSoldier, nextWeaponId: WeaponId) => {
+    if (npc.isRemotePlayer) {
+      ensureRemoteFpRig(npc, nextWeaponId, false);
+    }
     if (npc.weaponId === nextWeaponId && npc.instance.heldWeapon) return;
     if (npc.instance.heldWeapon) {
       world.setOutdoorLightsExcluded(npc.instance.heldWeapon.meshes, false);
@@ -15390,7 +15702,8 @@ export function createSoldierSystem(
       npc.instance.heldWeapon = held;
       held.root.position.set(npc.x, npc.y + 1.38, npc.z);
       held.root.computeWorldMatrix(true);
-      const shouldShow = npc.status !== 'dead' || npc.weaponDropState !== null;
+      const useFpRig = Boolean(npc.isRemotePlayer && npc.status === 'active' && npc.remoteFpRig);
+      const shouldShow = !useFpRig && (npc.status !== 'dead' || npc.weaponDropState !== null);
       for (let mIdx = 0; mIdx < held.meshes.length; mIdx++) {
         const m = held.meshes[mIdx];
         m.setEnabled(true);
@@ -15440,6 +15753,205 @@ export function createSoldierSystem(
           m.material = entry.mat;
         }
         world.setOutdoorLightsExcluded(held.meshes, true);
+      }
+    }
+  };
+
+  const resetSoldierInstancePoseOnRespawn = (inst: SoldierInstance, x: number, y: number, z: number, yaw: number) => {
+    inst.crouchBlend = 0;
+    inst.slideBlend = 0;
+    inst.downBlend = 0;
+    inst.lastPivotPitch = 0;
+    inst.lastPivotYaw = 0;
+    inst.lastPivotRoll = 0;
+    inst.lastHipDropM = 0;
+
+    inst.root.position.set(x, y, z);
+    if (!inst.root.rotationQuaternion) inst.root.rotationQuaternion = new Quaternion();
+    Quaternion.FromEulerAnglesToRef(0, yaw, 0, inst.root.rotationQuaternion);
+    inst.root.scaling.setAll(1);
+
+    inst.pivot.position.copyFrom(inst.basePivotPos);
+    if (!inst.pivot.rotationQuaternion) inst.pivot.rotationQuaternion = inst.basePivotRot.clone();
+    else inst.pivot.rotationQuaternion.copyFrom(inst.basePivotRot);
+    inst.pivot.scaling.setAll(inst.baseScale);
+
+    const j = inst.joints;
+    const resetBone = (node: TransformNode | undefined, restRot: Quaternion | undefined, restPos?: Vector3) => {
+      if (!node) return;
+      node.scaling.setAll(1);
+      if (restPos) node.position.copyFrom(restPos);
+      if (restRot) {
+        if (!node.rotationQuaternion) node.rotationQuaternion = new Quaternion();
+        node.rotationQuaternion.copyFrom(restRot);
+      }
+    };
+    resetBone(j.hips, j.hipsRestRot, j.hipsRestPos);
+    resetBone(j.spineLower, j.spineLowerRest);
+    resetBone(j.spine, j.spineRest);
+    resetBone(j.spineUpper, j.spineUpperRest);
+    resetBone(j.neck, j.neckRest);
+    resetBone(j.head, j.headRest);
+    resetBone(j.leftClavicle, j.leftClavicleRest);
+    resetBone(j.rightClavicle, j.rightClavicleRest);
+    resetBone(j.leftArm, j.leftArmRest);
+    resetBone(j.rightArm, j.rightArmRest);
+    resetBone(j.leftForeArm, j.leftForeArmRest);
+    resetBone(j.rightForeArm, j.rightForeArmRest);
+    if (j.leftHand) j.leftHand.scaling.setAll(1);
+    if (j.rightHand) j.rightHand.scaling.setAll(1);
+    resetHandAndFingersRelaxed(j.leftIK, 0.30);
+    resetHandAndFingersRelaxed(j.rightIK, 0.30);
+    resetBone(j.leftUpLeg, j.leftUpLegRest);
+    resetBone(j.rightUpLeg, j.rightUpLegRest);
+    resetBone(j.leftLeg, j.leftLegRest);
+    resetBone(j.rightLeg, j.rightLegRest);
+    resetBone(j.leftFoot, j.leftFootRest);
+    resetBone(j.rightFoot, j.rightFootRest);
+    resetBone(j.leftToe, j.leftToeRest);
+    resetBone(j.rightToe, j.rightToeRest);
+
+    for (let i = 0; i < inst.meshes.length; i++) {
+      const m = inst.meshes[i];
+      if (/Object_6|Object_12/i.test(m.name)) {
+        m.isVisible = false;
+        continue;
+      }
+      m.setEnabled(true);
+      m.isVisible = true;
+    }
+    if (inst.helmetRoot && inst.headAttach) {
+      inst.helmetRoot.parent = inst.headAttach;
+      inst.helmetRoot.position.set(0, 0, 0);
+      inst.helmetRoot.rotationQuaternion = null;
+      inst.helmetRoot.scaling.setAll(1);
+    }
+    if (inst.helmetMesh) {
+      inst.helmetMesh.position.set(0, 0, 0);
+      inst.helmetMesh.setEnabled(true);
+      inst.helmetMesh.isVisible = true;
+    }
+    if (inst.balaclavaMesh) {
+      inst.balaclavaMesh.setEnabled(true);
+      inst.balaclavaMesh.isVisible = true;
+    }
+    inst.root.computeWorldMatrix(true);
+  };
+
+  const resetNpcOnRespawn = (
+    npc: NpcSoldier,
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    weaponId: WeaponId
+  ) => {
+    const sy = y || world.getGroundHeight(x, z);
+    npc.ragdoll?.dispose();
+    npc.ragdoll = null;
+    npc.wounds.forEach((w) => w.anchor.dispose());
+    npc.wounds = [];
+    npc.goreStumps.forEach((m) => m.dispose());
+    npc.goreStumps = [];
+    npc.bloodPool?.mesh.dispose();
+    npc.bloodPool = null;
+    npc.headGoreMeshes.forEach((m) => m.dispose());
+    npc.headGoreMeshes = [];
+    npc.weaponDropState = null;
+    npc.hasHelmet = true;
+    npc.helmetDropState = null;
+    npc.settledDead = false;
+    npc.status = 'active';
+    npc.hp = 100;
+    npc.partHp = { head: 80, torso: 135, leftArm: 52, rightArm: 52, leftLeg: 56, rightLeg: 56 };
+    npc.severedParts = {
+      head: false,
+      torsoRuptured: false,
+      leftArm: 'none',
+      rightArm: 'none',
+      leftLeg: 'none',
+      rightLeg: 'none',
+    };
+    npc.fatalZone = null;
+    npc.pendingHeadGore = false;
+    npc.bleedRate = 0;
+    npc.diedFromAgony = false;
+    npc.deathProgress = 0;
+    npc.deathStartPitch = 0;
+    npc.deathStartYaw = 0;
+    npc.deathStartRoll = 0;
+    npc.deathStartHipDropM = 0;
+    npc.deathStartCrouchBlend = 0;
+    npc.fallVelX = 0;
+    npc.fallVelZ = 0;
+    npc.vy = 0;
+    npc.grounded = true;
+    npc.slopeVx = 0;
+    npc.slopeVz = 0;
+    npc.moveVelX = 0;
+    npc.moveVelY = 0;
+    npc.moveVelZ = 0;
+    npc.flinchTimer = 0;
+    npc.recoilKick = 0;
+    npc.hitHeadVelP = 0;
+    npc.hitHeadVelR = 0;
+    npc.hitHeadOffP = 0;
+    npc.hitHeadOffR = 0;
+    npc.hitTorsoVelP = 0;
+    npc.hitTorsoVelR = 0;
+    npc.hitTorsoOffP = 0;
+    npc.hitTorsoOffR = 0;
+    npc.hitLimbVelL = 0;
+    npc.hitLimbVelR = 0;
+    npc.hitLimbOffL = 0;
+    npc.hitLimbOffR = 0;
+    npc.hitSlideVx = 0;
+    npc.hitSlideVz = 0;
+    npc.preDeathBuf = createPreDeathSnapshotBuffer();
+    npc.latestPreDeathState = null;
+    npc.reloadTimer = 0;
+    npc.remoteSniperBoltTimer = -1;
+    npc.remoteShotgunPumpTimer = -1;
+    npc.remoteInspectBlend = 0;
+    npc.remoteMagCheckBlend = 0;
+    npc.remoteSlidePullBlend = 0;
+    npc.remoteAimBlend = 0;
+    npc.remoteSprintBlend = 0;
+
+    resetNpcBloodStains(npc);
+    resetSoldierInstancePoseOnRespawn(npc.instance, x, sy, z, yaw);
+    npc.x = x;
+    npc.y = sy;
+    npc.z = z;
+    npc.yaw = yaw;
+    npc.aimPitch = 0;
+    npc.remoteTargetX = x;
+    npc.remoteTargetY = sy;
+    npc.remoteTargetZ = z;
+    npc.remoteTargetYaw = yaw;
+    npc.remoteTargetAimPitch = 0;
+
+    swapRemoteNpcWeapon(npc, weaponId);
+    if (npc.remoteFpRig) {
+      setSoldierNativeArmsVisible(npc.instance, false);
+      npc.remoteFpRig.setHidden(false);
+      npc.remoteFpRig.setReloadPose(null);
+      npc.remoteFpRig.setMagCheckPose(null);
+      npc.remoteFpRig.setSlidePullPose?.(null);
+      npc.remoteFpRig.setBoltCycleProgress?.(null);
+      npc.remoteFpRig.setShotgunPumpProgress?.(null);
+      npc.remoteFpRig.playAnim('idle', true, 1.0);
+    } else {
+      setSoldierNativeArmsVisible(npc.instance, true);
+    }
+    if (npc.instance.heldWeapon) {
+      npc.instance.heldWeapon.setAnimState?.(null);
+      const showLegacy = !npc.remoteFpRig;
+      for (let mIdx = 0; mIdx < npc.instance.heldWeapon.meshes.length; mIdx++) {
+        const m = npc.instance.heldWeapon.meshes[mIdx];
+        m.setEnabled(true);
+        m.isVisible = showLegacy;
+        m.alwaysSelectAsActiveMesh = true;
       }
     }
   };
@@ -15625,6 +16137,8 @@ export function createSoldierSystem(
       remoteIsSliding: rp.isSliding,
       remoteIsAirborne: rp.isAirborne,
       remoteIsAiming: rp.isAiming,
+      remoteAimBlend: rp.isAiming ? 1 : 0,
+      remoteSprintBlend: 0,
       remoteFlashlightOn: rp.flashlightOn,
       remoteTacticalDevice: rp.tacticalDevice,
       remoteIsReloading: rp.isReloading,
@@ -15645,6 +16159,16 @@ export function createSoldierSystem(
       remoteLaserBeam,
       remoteLaserMat,
     };
+
+    ensureRemoteFpRig(npc, rp.weaponId, true);
+    if (npc.status === 'active' && npc.remoteFpRig) {
+      setSoldierNativeArmsVisible(inst, false);
+      if (inst.heldWeapon) {
+        for (let mIdx = 0; mIdx < inst.heldWeapon.meshes.length; mIdx++) {
+          inst.heldWeapon.meshes[mIdx].isVisible = false;
+        }
+      }
+    }
 
     for (let mIdx = 0; mIdx < inst.meshes.length; mIdx++) {
       npcMeshLookup.set(inst.meshes[mIdx], npc);
@@ -15705,7 +16229,7 @@ export function createSoldierSystem(
       npc.crouching = rp.isCrouching;
       npc.hp = rp.hp;
 
-      if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon) {
+      if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon || !npc.remoteFpRig) {
         swapRemoteNpcWeapon(npc, rp.weaponId);
       }
 
@@ -15738,56 +16262,12 @@ export function createSoldierSystem(
       npc.remoteWasReloading = rp.isReloading;
       npc.remoteIsReloading = rp.isReloading;
 
-      if (rp.alive && npc.status === 'dead') {
-        // Remote player respawned cleanly
-        const sy = rp.y || world.getGroundHeight(rp.x, rp.z);
-        npc.ragdoll?.dispose();
-        npc.ragdoll = null;
-        npc.wounds.forEach((w) => w.anchor.dispose());
-        npc.wounds = [];
-        npc.goreStumps.forEach((m) => m.dispose());
-        npc.goreStumps = [];
-        npc.bloodPool?.mesh.dispose();
-        npc.bloodPool = null;
-        npc.headGoreMeshes.forEach((m) => m.dispose());
-        npc.headGoreMeshes = [];
-        npc.weaponDropState = null;
-        if (npc.instance.helmetRoot && npc.instance.headAttach) {
-          npc.instance.helmetRoot.parent = npc.instance.headAttach;
-          npc.instance.helmetRoot.position.set(0, 0, 0);
-          npc.instance.helmetRoot.rotationQuaternion = null;
-          npc.instance.helmetRoot.scaling.setAll(1);
-          if (npc.instance.helmetMesh) {
-            npc.instance.helmetMesh.position.set(0, 0, 0);
-          }
-        }
-        npc.hasHelmet = true;
-        npc.helmetDropState = null;
-        npc.settledDead = false;
-        npc.status = 'active';
-        npc.hp = 100;
-        npc.deathProgress = 0;
-        npc.instance.downBlend = 0;
-        npc.reloadTimer = 0;
-        npc.remoteSniperBoltTimer = -1;
-        npc.remoteShotgunPumpTimer = -1;
-        if (npc.instance.heldWeapon) {
-          npc.instance.heldWeapon.setAnimState?.(null);
-          for (let mIdx = 0; mIdx < npc.instance.heldWeapon.meshes.length; mIdx++) {
-            const m = npc.instance.heldWeapon.meshes[mIdx];
-            m.setEnabled(true);
-            m.isVisible = true;
-            m.alwaysSelectAsActiveMesh = true;
-          }
-        }
-        resetNpcBloodStains(npc);
-        npc.x = rp.x;
-        npc.y = sy;
-        npc.z = rp.z;
-        npc.yaw = rp.yaw;
-      } else if (!rp.alive && npc.status === 'active') {
-        npc.status = 'dead';
-        enterDeadState(npc, 'active', 'torso', Math.sin(rp.yaw), Math.cos(rp.yaw), 0);
+      if (rp.alive && npc.status !== 'active') {
+        resetNpcOnRespawn(npc, rp.x, rp.y, rp.z, rp.yaw, rp.weaponId);
+        npc.crouching = Boolean(rp.isCrouching);
+      } else if (!rp.alive && npc.status !== 'dead') {
+        const prevStatus = npc.status;
+        enterDeadState(npc, prevStatus, 'torso', Math.sin(rp.yaw), Math.cos(rp.yaw), 0);
       }
     }
   };
@@ -18241,10 +18721,13 @@ export function createSoldierSystem(
       else dir.normalize();
 
       if (shooter) {
-        if (shooter.status === 'active' && (shooter.weaponId !== weaponId || !shooter.instance.heldWeapon)) {
+        if (shooter.status === 'active' && (shooter.weaponId !== weaponId || !shooter.instance.heldWeapon || !shooter.remoteFpRig)) {
           swapRemoteNpcWeapon(shooter, weaponId);
         }
         shooter.recoilKick = 1.0;
+        if (shooter.status === 'active') {
+          shooter.remoteFpRig?.playAnim('fire', false, 1.0);
+        }
         if (weaponId === 'sniper') {
           shooter.remoteSniperBoltTimer = 0;
         } else if (weaponId === 'shotgun') {
@@ -18362,42 +18845,7 @@ export function createSoldierSystem(
     ) {
       const npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === playerId);
       if (!npc) return;
-      npc.ragdoll?.dispose();
-      npc.ragdoll = null;
-      npc.wounds.forEach((w) => w.anchor.dispose());
-      npc.wounds = [];
-      npc.goreStumps.forEach((m) => m.dispose());
-      npc.goreStumps = [];
-      npc.bloodPool?.mesh.dispose();
-      npc.bloodPool = null;
-      npc.headGoreMeshes.forEach((m) => m.dispose());
-      npc.headGoreMeshes = [];
-      npc.weaponDropState = null;
-      if (npc.instance.helmetRoot && npc.instance.headAttach) {
-        npc.instance.helmetRoot.parent = npc.instance.headAttach;
-        npc.instance.helmetRoot.position.set(0, 0, 0);
-        npc.instance.helmetRoot.rotationQuaternion = null;
-        npc.instance.helmetRoot.scaling.setAll(1);
-        if (npc.instance.helmetMesh) npc.instance.helmetMesh.position.set(0, 0, 0);
-      }
-      npc.hasHelmet = true;
-      npc.helmetDropState = null;
-      npc.settledDead = false;
-      npc.status = 'active';
-      npc.hp = 100;
-      npc.deathProgress = 0;
-      npc.instance.downBlend = 0;
-      resetNpcBloodStains(npc);
-      const sy = y || world.getGroundHeight(x, z);
-      npc.x = x;
-      npc.y = sy;
-      npc.z = z;
-      npc.yaw = yaw;
-      npc.remoteTargetX = x;
-      npc.remoteTargetY = sy;
-      npc.remoteTargetZ = z;
-      npc.remoteTargetYaw = yaw;
-      swapRemoteNpcWeapon(npc, weaponId);
+      resetNpcOnRespawn(npc, x, y, z, yaw, weaponId);
     },
     getDynamicObstacles(): DynamicObstacle[] {
       let count = 0;
@@ -21322,6 +21770,8 @@ export function createSoldierSystem(
           npc.remoteInspectBlend = 0;
           npc.remoteMagCheckBlend = 0;
           npc.remoteSlidePullBlend = 0;
+          npc.remoteAimBlend = 0;
+          npc.remoteSprintBlend = 0;
         } else {
           if (npc.reloadTimer > 0) {
             npc.reloadTimer = Math.max(0, npc.reloadTimer - clampedDt);
@@ -22271,7 +22721,7 @@ export function createSoldierSystem(
               npc.deathDir,
               npc.phaseOffset,
               npc.injuredSide,
-              {
+                {
                 deathProgress: npc.deathProgress,
                 fallPitchDir: npc.fallPitchDir,
                 deathStyle: npc.deathStyle,
@@ -22292,6 +22742,7 @@ export function createSoldierSystem(
                 deathStartCrouchBlend: npc.deathStartCrouchBlend,
                 fwdSpeed: npc.isRemotePlayer ? npc.remoteFwdSpeed : undefined,
                 strafeSpeed: npc.isRemotePlayer ? npc.remoteStrafeSpeed : undefined,
+                aimBlend: npc.isRemotePlayer ? (npc.remoteAimBlend ?? 0) : 0,
               }
             );
           }
@@ -22334,6 +22785,16 @@ export function createSoldierSystem(
           const shouldDropWeapon = npc.status !== 'active' || db > 0.05 || armDisabled;
 
           if (held && shouldDropWeapon) {
+            if (npc.isRemotePlayer) {
+              npc.remoteFpRig?.setHidden(true);
+              setSoldierNativeArmsVisible(npc.instance, true);
+              if (npc.remoteLaserBeam) npc.remoteLaserBeam.isVisible = false;
+              for (let mIdx = 0; mIdx < held.meshes.length; mIdx++) {
+                const m = held.meshes[mIdx];
+                m.setEnabled(true);
+                m.isVisible = true;
+              }
+            }
             npc.instance.root.computeWorldMatrix(true);
             if (!npc.weaponDropState) {
               const handPos = npc.instance.joints.rightHand
@@ -22451,6 +22912,552 @@ export function createSoldierSystem(
               for (let m = 0; m < npc.instance.leftFlashlight.meshes.length; m++) {
                 npc.instance.leftFlashlight.meshes[m].isVisible = false;
               }
+            }
+          } else if (npc.isRemotePlayer && npc.status === 'active' && npc.remoteFpRig && npc.remoteEyeMount && npc.remoteWeaponMount) {
+            // Exact 1:1 first-person arms & weapon rig mounted on torso/eye rig and anchored to deltoid sockets
+            const fpRig = npc.remoteFpRig;
+            const eyeMount = npc.remoteEyeMount;
+            const wpMount = npc.remoteWeaponMount;
+            if (held) {
+              for (let mIdx = 0; mIdx < held.meshes.length; mIdx++) {
+                held.meshes[mIdx].isVisible = false;
+              }
+            }
+            if (npc.instance.leftFlashlight) {
+              for (let m = 0; m < npc.instance.leftFlashlight.meshes.length; m++) {
+                npc.instance.leftFlashlight.meshes[m].isVisible = false;
+              }
+            }
+            setSoldierNativeArmsVisible(npc.instance, false);
+            fpRig.setHidden(false);
+
+            const rWeaponId = fpRig.weaponId;
+            const isAk = rWeaponId === 'ak' || rWeaponId === 'sniper' || rWeaponId === 'shotgun';
+            const isSniperOnly = rWeaponId === 'sniper';
+            const isShotgunOnly = rWeaponId === 'shotgun';
+            const isGlockOnly = rWeaponId === 'glock';
+
+            const pb = Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0));
+            const cb = npc.instance.crouchBlend * (1 - pb);
+            const sb = npc.instance.slideBlend * (1 - pb);
+            const isCrawling = Boolean(npc.remoteIsCrawling && pb > 0.25);
+            const crawlW = isCrawling ? Math.max(0, Math.min(1, Math.min(1, npcSpeed / 0.72) * pb)) : 0;
+
+            const isReloadActive = Boolean(npc.reloadTimer > 0 || npc.remoteIsReloading);
+            const localReloadFrac =
+              npc.reloadTimer > 0
+                ? Math.max(0, Math.min(1, 1 - npc.reloadTimer / Math.max(0.1, npc.reloadDuration)))
+                : 0;
+            const reloadFrac =
+              npc.remoteIsReloading && (npc.remoteReloadFrac ?? 0) > 0.001
+                ? Math.max(0, Math.min(1, npc.remoteReloadFrac ?? 0))
+                : isReloadActive
+                  ? localReloadFrac
+                  : 0;
+            const mcBlend = !isReloadActive ? Math.max(0, Math.min(1, npc.remoteMagCheckBlend ?? 0)) : 0;
+            const mcFrac = mcBlend > 0.001 ? Math.max(0, Math.min(1, npc.remoteReloadFrac ?? 0.5)) : 0;
+            const inspBlend =
+              !isReloadActive && mcBlend < 0.05 ? Math.max(0, Math.min(1, npc.remoteInspectBlend ?? 0)) : 0;
+            const spBlend =
+              !isReloadActive && mcBlend < 0.05 && isGlockOnly
+                ? Math.max(0, Math.min(1, npc.remoteSlidePullBlend ?? 0))
+                : 0;
+            const spPull = spBlend > 0.001 ? Math.max(0, Math.min(1, npc.remoteSlidePullFrac ?? 0)) : 0;
+
+            const sniperBoltT =
+              !isReloadActive && isSniperOnly && (npc.remoteSniperBoltTimer ?? -1) >= 0
+                ? Math.max(0, Math.min(1, (npc.remoteSniperBoltTimer ?? 0) / 1.09))
+                : -1;
+            const shotgunPumpT =
+              !isReloadActive && isShotgunOnly && (npc.remoteShotgunPumpTimer ?? -1) >= 0
+                ? Math.max(0, Math.min(1, (npc.remoteShotgunPumpTimer ?? 0) / 0.62))
+                : -1;
+
+            const isSprinting =
+              npcSpeed > 4.6 &&
+              !npc.crouching &&
+              pb < 0.1 &&
+              !npc.remoteIsSliding &&
+              !npc.remoteIsAirborne;
+            const targetSprintB = isSprinting ? 1 : 0;
+            const curSprintB = npc.remoteSprintBlend ?? 0;
+            const rSprintBlend = curSprintB + (targetSprintB - curSprintB) * (1 - Math.exp(-10 * clampedDt));
+            npc.remoteSprintBlend = rSprintBlend;
+
+            const wantAim =
+              Boolean(npc.remoteIsAiming) &&
+              !isCrawling &&
+              !isSprinting &&
+              !isReloadActive &&
+              mcBlend < 0.05 &&
+              spBlend < 0.05;
+            const targetAimB = wantAim ? 1 : 0;
+            const curAimB = npc.remoteAimBlend ?? 0;
+            const rAimBlend = curAimB + (targetAimB - curAimB) * (1 - Math.exp(-14 * clampedDt));
+            npc.remoteAimBlend = rAimBlend;
+            const aimClamped = Math.max(0, Math.min(1, rAimBlend));
+            const aimArc = Math.sin(aimClamped * Math.PI);
+
+            const smooth01Npc = (a: number, b: number, v: number) => {
+              const u = Math.max(0, Math.min(1, (v - a) / Math.max(1e-4, b - a)));
+              return u * u * (3 - 2 * u);
+            };
+            const pulse01Npc = (a: number, b: number, v: number) => {
+              if (v <= a || v >= b) return 0;
+              return Math.sin(((v - a) / Math.max(1e-4, b - a)) * Math.PI);
+            };
+
+            const reloadPoseLock = isReloadActive
+              ? Math.min(1, smooth01Npc(0.0, 0.08, reloadFrac) * (1 - smooth01Npc(0.92, 1.0, reloadFrac)))
+              : Math.max(mcBlend, spBlend);
+            const nonReloadWeight = 1 - reloadPoseLock;
+            const reloadSprintDamp = 1 - reloadPoseLock * 0.85;
+
+            const uprightH = REMOTE_STAND_CAM_OFFSET * (1 - cb) + REMOTE_CROUCH_CAM_OFFSET * cb;
+            const slideH = uprightH * (1 - sb) + REMOTE_SLIDE_CAM_OFFSET * sb;
+            const proneH = REMOTE_PRONE_CAM_OFFSET - 0.052 * crawlW;
+            const eyeH = slideH * (1 - pb) + proneH * pb;
+
+            const lean = (npc.remoteLeanValue ?? 0) * nonReloadWeight;
+            const absLean = Math.abs(lean);
+            const sinY = Math.sin(npc.yaw);
+            const cosY = Math.cos(npc.yaw);
+            const leanLat = lean * (0.18 + 0.10 * pb);
+            const leanFwd = absLean * (0.045 + 0.065 * pb);
+            const leanDrop = -absLean * (0.055 * (1 - 0.78 * pb));
+            const leanRoll = -lean * (0.32 + 0.34 * pb);
+
+            eyeMount.position.set(
+              npc.x + cosY * leanLat + sinY * leanFwd,
+              npc.y + eyeH + leanDrop,
+              npc.z - sinY * leanLat + cosY * leanFwd
+            );
+            eyeMount.rotationQuaternion = null;
+            eyeMount.rotation.set(npc.aimPitch, npc.yaw, leanRoll);
+
+            // Exact 1:1 weaponMount calculation matching local player viewmodel
+            const cantRoll = -lean * ((0.56 + 0.24 * pb) - 0.14 * aimClamped);
+            const hipCantX = -lean * (0.056 + 0.018 * pb);
+            const hipCantY = absLean * (0.026 * (1 - 0.55 * pb)) + absLean * (0.036 * pb);
+            const hipCantZ = -absLean * (0.020 + 0.012 * pb);
+            const hipCantYaw = lean * (0.068 + 0.022 * pb);
+            const hipCantPitch = absLean * 0.022;
+
+            const sightH = isSniperOnly ? 0.1713 : isShotgunOnly ? 0.141 : isAk ? 0.1625 : 0.1561;
+            const adsX = sightH * Math.sin(cantRoll);
+            const adsY = -sightH * Math.cos(cantRoll);
+            const adsZ = isSniperOnly ? 0.052 : isShotgunOnly ? 0.135 : isAk ? 0.20 : 0.16;
+
+            const swapMotion = fpRig.getSwapMotion() * nonReloadWeight;
+            const swapPosX = isAk ? -0.022 * swapMotion : 0.012 * swapMotion;
+            const swapPosY = isAk ? -0.018 * swapMotion : -0.012 * swapMotion;
+            const swapPosZ = isAk ? -0.015 * swapMotion : 0.010 * swapMotion;
+            const swapPitch = isAk ? -0.14 * swapMotion : -0.09 * swapMotion;
+            const swapYaw = isAk ? 0.16 * swapMotion : -0.10 * swapMotion;
+            const swapRoll = isAk ? -0.34 * swapMotion : 0.18 * swapMotion;
+
+            const arcScale = aimArc * nonReloadWeight;
+            const aimArcX = (isAk ? -0.015 : -0.009) * arcScale;
+            const aimArcY = (isAk ? 0.016 : 0.020) * arcScale;
+            const aimArcZ = (isAk ? -0.014 : -0.010) * arcScale;
+            const aimArcPitch = (isAk ? -0.044 : -0.028) * arcScale;
+            const aimArcYaw = (isAk ? -0.032 : -0.022) * arcScale;
+            const aimArcRoll = (isAk ? 0.095 : 0.068) * arcScale;
+
+            const strideC = Math.cos(npc.stridePhase);
+            const strideS2 = Math.sin(npc.stridePhase * 2);
+            const heelDrop = Math.max(0, -Math.sin(npc.stridePhase));
+            const moveBobAmt = Math.min(1, npcSpeed / 4.2) * (1 - aimClamped * 0.78) * (1 - pb);
+            const bobX = strideC * 0.010 * moveBobAmt;
+            const bobY = -Math.abs(Math.sin(npc.stridePhase)) * 0.012 * moveBobAmt;
+            const bobZ = strideS2 * 0.005 * moveBobAmt;
+
+            const sprintSwing = rSprintBlend * reloadSprintDamp * (1 - aimClamped);
+            const sprintSwingX = strideC * (isAk ? 0.026 : 0.020) * sprintSwing;
+            const sprintSwingY = -heelDrop * (isAk ? 0.022 : 0.018) * sprintSwing;
+            const sprintSwingZ = strideS2 * (isAk ? 0.012 : 0.009) * sprintSwing;
+            const sprintSwingPitch = (strideS2 * 0.034 + heelDrop * 0.020) * sprintSwing;
+            const sprintSwingYaw = strideC * (isAk ? 0.056 : 0.044) * sprintSwing;
+            const sprintSwingRoll = strideC * (isAk ? 0.072 : 0.054) * sprintSwing;
+
+            const crawlDirFwd = (npc.remoteFwdSpeed ?? 0) >= 0 ? 1 : -1;
+            const crawlDirStrafe = Math.max(-1, Math.min(1, (npc.remoteStrafeSpeed ?? 0) / 1.2));
+            const crawlVmW = crawlW * nonReloadWeight * (1 - aimClamped);
+            const crawlS = Math.sin(npc.stridePhase);
+            const crawlC = Math.cos(npc.stridePhase);
+            const crawlDouble = Math.sin(npc.stridePhase * 2 - 0.42);
+            const backCradleBias = Math.max(0, -crawlDirFwd);
+            const crawlPosX = (0.052 + crawlC * 0.022 + crawlDirStrafe * 0.022) * crawlVmW;
+            const crawlPosY = (0.042 + crawlDouble * 0.011) * crawlVmW;
+            const crawlPosZ = (-0.034 + crawlS * 0.014 - 0.012 * backCradleBias) * crawlVmW;
+            const crawlPitch = (-0.052 + crawlDouble * 0.032) * crawlVmW;
+            const crawlYaw = (-0.82 + crawlS * 0.075 + crawlDirStrafe * 0.09) * crawlVmW;
+            const crawlRoll = (1.24 + crawlC * 0.095 + crawlDirStrafe * 0.11) * crawlVmW;
+
+            let reloadCantPosX = 0;
+            let reloadCantPosY = 0;
+            let reloadCantPosZ = 0;
+            let reloadCantPitch = 0;
+            let reloadCantYaw = 0;
+            let reloadCantRoll = 0;
+            let glockPhotoPresentEase = 0;
+
+            if (isReloadActive) {
+              fpRig.playAnim('reload', false, 1.0);
+              if (isShotgunOnly) {
+                const cantW = smooth01Npc(0.03, 0.14, reloadFrac) * (1 - smooth01Npc(0.84, 0.98, reloadFrac));
+                const inShellPhase = reloadFrac < 0.78;
+                const cyc = inShellPhase ? (reloadFrac / 0.78) * 3 % 1 : 0;
+                const chestR = inShellPhase ? pulse01Npc(0.05, 0.42, cyc) : 0;
+                const portR = inShellPhase ? smooth01Npc(0.42, 0.75, cyc) * (1 - smooth01Npc(0.80, 0.96, cyc)) : 0;
+                const pumpP = !inShellPhase ? pulse01Npc(0.80, 0.95, reloadFrac) : 0;
+                fpRig.setReloadPose(reloadFrac, 0.3, false, false, false, {
+                  shellWeight: inShellPhase ? smooth01Npc(0.02, 0.18, cyc) * (1 - smooth01Npc(0.84, 0.98, cyc)) : 0,
+                  portReach: portR,
+                  chestReach: chestR,
+                  shellFlip01: inShellPhase ? smooth01Npc(0.32, 0.62, cyc) : 0,
+                  missX: 0,
+                  missY: 0,
+                  missZ: 0,
+                  showHandShell: inShellPhase && cyc > 0.14 && cyc < 0.80,
+                  pumpPull: pumpP,
+                });
+                reloadCantPosX = 0.115 * cantW;
+                reloadCantPosY = 0.025 * cantW;
+                reloadCantPosZ = 0.025 * cantW - 0.012 * pumpP;
+                reloadCantPitch = -0.56 * cantW + 0.035 * pumpP;
+                reloadCantYaw = -0.72 * cantW;
+                reloadCantRoll = -0.76 * cantW + 0.12 * pumpP;
+              } else {
+                const magDropThr = rWeaponId === 'ak' ? 0.135 : isGlockOnly ? 0.17 : 0.112;
+                const magShowThr = rWeaponId === 'ak' ? 0.281 : isGlockOnly ? 0.28 : 0.365;
+                const magHidden = reloadFrac >= magDropThr && reloadFrac < magShowThr;
+                const showBullets = reloadFrac >= magShowThr;
+                fpRig.setReloadPose(reloadFrac, 0.45, magHidden, showBullets, false);
+
+                if (rWeaponId === 'ak') {
+                  const sideCant = smooth01Npc(0.03, 0.15, reloadFrac) * (1 - smooth01Npc(0.575, 0.725, reloadFrac));
+                  const boltReadyLift = smooth01Npc(0.72, 0.835, reloadFrac) * (1 - smooth01Npc(0.91, 1.0, reloadFrac));
+                  reloadCantPosX = -0.028 * sideCant + 0.012 * boltReadyLift;
+                  reloadCantPosY = 0.034 * sideCant + 0.014 * boltReadyLift;
+                  reloadCantPosZ = 0.012 * sideCant + 0.008 * boltReadyLift;
+                  reloadCantPitch = -0.13 * sideCant - 0.04 * boltReadyLift;
+                  reloadCantYaw = 0.18 * sideCant - 0.08 * boltReadyLift;
+                  reloadCantRoll = -0.56 * sideCant - 0.14 * boltReadyLift;
+                } else if (isSniperOnly) {
+                  const sideCant = smooth01Npc(0.02, 0.12, reloadFrac) * (1 - smooth01Npc(0.60, 0.69, reloadFrac));
+                  const boltPresent = smooth01Npc(0.705, 0.745, reloadFrac) * (1 - smooth01Npc(0.915, 0.985, reloadFrac));
+                  const boltCyclePull = smooth01Npc(0.782, 0.832, reloadFrac) * (1 - smooth01Npc(0.858, 0.885, reloadFrac));
+                  reloadCantPosX = -0.024 * sideCant - 0.012 * boltPresent;
+                  reloadCantPosY = 0.030 * sideCant + 0.020 * boltPresent;
+                  reloadCantPosZ = 0.010 * sideCant + 0.008 * boltPresent - 0.014 * boltCyclePull;
+                  reloadCantPitch = -0.12 * sideCant - 0.045 * boltPresent + 0.035 * boltCyclePull;
+                  reloadCantYaw = 0.16 * sideCant - 0.075 * boltPresent;
+                  reloadCantRoll = -0.50 * sideCant + 0.18 * boltPresent;
+                } else {
+                  const inspectAside = smooth01Npc(0.28, 0.38, reloadFrac) * (1 - smooth01Npc(0.47, 0.55, reloadFrac));
+                  const sideCant = smooth01Npc(0.47, 0.56, reloadFrac) * (1 - smooth01Npc(0.84, 0.92, reloadFrac));
+                  const initialCant = smooth01Npc(0.05, 0.16, reloadFrac) * (1 - smooth01Npc(0.26, 0.36, reloadFrac));
+                  const slideRackLift = smooth01Npc(0.845, 0.895, reloadFrac) * (1 - smooth01Npc(0.955, 1.0, reloadFrac));
+                  reloadCantPosX = 0.032 * inspectAside - 0.030 * sideCant + 0.012 * slideRackLift;
+                  reloadCantPosY = 0.024 * inspectAside + 0.044 * sideCant + 0.016 * slideRackLift;
+                  reloadCantPosZ = 0.015 * inspectAside + 0.034 * sideCant + 0.008 * slideRackLift;
+                  reloadCantPitch = -0.10 * initialCant - 0.14 * inspectAside - 0.28 * sideCant - 0.08 * slideRackLift;
+                  reloadCantYaw = 0.14 * inspectAside + 0.22 * sideCant - 0.10 * slideRackLift;
+                  reloadCantRoll = -0.28 * initialCant + 0.18 * inspectAside - 0.66 * sideCant + 0.14 * slideRackLift;
+                }
+              }
+            } else if (mcBlend > 0.01) {
+              fpRig.playAnim('reload', false, 1.0);
+              fpRig.setMagCheckPose(mcFrac, true, elapsedSec);
+              const sMc = smooth01Npc(0.04, 0.36, mcFrac);
+              if (rWeaponId === 'ak') {
+                reloadCantPosX = -0.024 * sMc;
+                reloadCantPosY = 0.032 * sMc;
+                reloadCantPosZ = 0.010 * sMc;
+                reloadCantPitch = -0.12 * sMc;
+                reloadCantYaw = 0.16 * sMc;
+                reloadCantRoll = -0.52 * sMc;
+              } else if (isSniperOnly) {
+                reloadCantPosX = -0.020 * sMc;
+                reloadCantPosY = 0.026 * sMc;
+                reloadCantPosZ = 0.008 * sMc;
+                reloadCantPitch = -0.10 * sMc;
+                reloadCantYaw = 0.14 * sMc;
+                reloadCantRoll = -0.46 * sMc;
+              } else {
+                const cAside = smooth01Npc(0.18, 0.50, mcFrac);
+                const cRoll = smooth01Npc(0.05, 0.28, mcFrac);
+                reloadCantPosX = 0.028 * cAside;
+                reloadCantPosY = 0.022 * cAside;
+                reloadCantPosZ = 0.012 * cAside;
+                reloadCantPitch = -0.12 * cRoll;
+                reloadCantYaw = 0.14 * cAside;
+                reloadCantRoll = -0.22 * cRoll + 0.16 * cAside;
+              }
+            } else if (spBlend > 0.01 && isGlockOnly) {
+              fpRig.setReloadPose(null);
+              fpRig.setMagCheckPose(null);
+              fpRig.setSlidePullPose?.(spBlend, spPull, { mode: 'chamber', feedFrac: 0, hasMagAmmo: true });
+            } else {
+              fpRig.setReloadPose(null);
+              fpRig.setMagCheckPose(null);
+              fpRig.setSlidePullPose?.(null);
+              if (sniperBoltT >= 0) {
+                fpRig.setBoltCycleProgress?.(sniperBoltT);
+              } else {
+                fpRig.setBoltCycleProgress?.(null);
+              }
+              if (shotgunPumpT >= 0) {
+                fpRig.setShotgunPumpProgress?.(pulse01Npc(0.12, 0.88, shotgunPumpT));
+              } else {
+                fpRig.setShotgunPumpProgress?.(null);
+              }
+            }
+
+            const presentRaw = Math.max(inspBlend, isGlockOnly ? spBlend : 0);
+            if (presentRaw > 0.001 && !isReloadActive && mcBlend <= 0.01) {
+              const pEase = presentRaw * presentRaw * (3 - 2 * presentRaw);
+              if (isGlockOnly) {
+                glockPhotoPresentEase = pEase;
+                const pullNudge = spBlend > 0.01 ? spPull : 0;
+                reloadCantPosX += 0.0837 * pEase;
+                reloadCantPosY += (-0.0035 + 0.006 * pullNudge) * pEase;
+                reloadCantPosZ += (-0.0334 - 0.004 * pullNudge) * pEase;
+                reloadCantPitch += (-1.3604 + 0.03 * pullNudge) * pEase;
+                reloadCantYaw += -0.7346 * pEase;
+                reloadCantRoll += (1.7367 + 0.03 * pullNudge) * pEase;
+              } else {
+                reloadCantPosX += -0.028 * pEase;
+                reloadCantPosY += 0.092 * pEase;
+                reloadCantPosZ += -0.024 * pEase;
+                reloadCantPitch += -0.12 * pEase;
+                reloadCantYaw += -0.44 * pEase;
+                reloadCantRoll += 0.46 * pEase;
+              }
+            }
+
+            if (sniperBoltT >= 0 && !isReloadActive && mcBlend <= 0.01) {
+              const boltCant =
+                smooth01Npc(0.08, 0.24, sniperBoltT) *
+                (1 - smooth01Npc(0.84, 1.0, sniperBoltT)) *
+                (1 - aimClamped * 0.55);
+              const boltPullTilt =
+                smooth01Npc(0.36, 0.57, sniperBoltT) *
+                (1 - smooth01Npc(0.66, 0.77, sniperBoltT)) *
+                (1 - aimClamped * 0.45);
+              reloadCantPosX += -0.01 * boltCant;
+              reloadCantPosY += 0.015 * boltCant;
+              reloadCantPosZ += 0.006 * boltCant - 0.012 * boltPullTilt;
+              reloadCantPitch += -0.036 * boltCant + 0.032 * boltPullTilt;
+              reloadCantYaw += -0.062 * boltCant;
+              reloadCantRoll += 0.165 * boltCant;
+            }
+
+            const recoilKick = npc.recoilKick;
+            const recoilZ = recoilKick * (isAk ? 0.028 : 0.022);
+            const recoilPitch = recoilKick * (isAk ? 0.065 : 0.095);
+
+            if (isAk) {
+              const hipX = 0.045 + bobX - rSprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX + crawlPosX;
+              const hipY =
+                -0.205 +
+                bobY -
+                rSprintBlend * reloadSprintDamp * 0.045 +
+                sprintSwingY -
+                cb * 0.012 +
+                pb * 0.048 +
+                hipCantY +
+                crawlPosY;
+              const hipZ =
+                (isShotgunOnly ? 0.162 : 0.205) -
+                rSprintBlend * reloadSprintDamp * 0.03 +
+                sprintSwingZ +
+                bobZ +
+                pb * 0.022 +
+                hipCantZ +
+                crawlPosZ;
+
+              wpMount.position.set(
+                hipX + (adsX - hipX) * aimClamped + aimArcX + reloadCantPosX + swapPosX,
+                hipY + (adsY - hipY) * aimClamped + aimArcY + recoilZ * 0.10 + reloadCantPosY + swapPosY,
+                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ
+              );
+
+              const hipRx =
+                rSprintBlend * reloadSprintDamp * 0.20 +
+                sprintSwingPitch +
+                sb * reloadSprintDamp * 0.14 +
+                hipCantPitch +
+                crawlPitch;
+              const hipRy = -rSprintBlend * reloadSprintDamp * 0.38 + sprintSwingYaw + hipCantYaw + crawlYaw;
+              const hipRz = rSprintBlend * reloadSprintDamp * 0.18 + sprintSwingRoll + crawlRoll;
+
+              wpMount.rotation.set(
+                hipRx * (1 - aimClamped) + aimArcPitch - recoilPitch + reloadCantPitch + swapPitch,
+                hipRy * (1 - aimClamped) + aimArcYaw + reloadCantYaw + swapYaw,
+                hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + reloadCantRoll + swapRoll
+              );
+            } else {
+              const glockIdleWeight = 1 - glockPhotoPresentEase;
+              const hipX =
+                0.046 + (bobX - rSprintBlend * reloadSprintDamp * 0.025 + sprintSwingX + hipCantX * 0.85 + crawlPosX * 0.55) * glockIdleWeight;
+              const hipY =
+                -0.170 +
+                (bobY -
+                  rSprintBlend * reloadSprintDamp * 0.045 +
+                  sprintSwingY -
+                  cb * 0.010 +
+                  pb * 0.038 +
+                  hipCantY * 0.9 +
+                  crawlPosY * 0.85) *
+                  glockIdleWeight;
+              const hipZ =
+                0.178 + (-rSprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + pb * 0.016 + hipCantZ + crawlPosZ * 0.65) * glockIdleWeight;
+
+              wpMount.position.set(
+                hipX + (adsX - hipX) * aimClamped + aimArcX + reloadCantPosX + swapPosX,
+                hipY + (adsY - hipY) * aimClamped + aimArcY + recoilZ * 0.12 + reloadCantPosY + swapPosY,
+                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ
+              );
+
+              const hipRx =
+                (rSprintBlend * reloadSprintDamp * 0.24 +
+                  sprintSwingPitch +
+                  sb * reloadSprintDamp * 0.14 +
+                  hipCantPitch +
+                  crawlPitch * 0.75) *
+                glockIdleWeight;
+              const hipRy = (-rSprintBlend * reloadSprintDamp * 0.28 + sprintSwingYaw + hipCantYaw + crawlYaw * 0.72) * glockIdleWeight;
+              const hipRz = (rSprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll + crawlRoll * 0.82) * glockIdleWeight;
+
+              wpMount.rotation.set(
+                hipRx * (1 - aimClamped) + aimArcPitch - recoilPitch + reloadCantPitch + swapPitch,
+                hipRy * (1 - aimClamped) + aimArcYaw + reloadCantYaw + swapYaw,
+                hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + reloadCantRoll + swapRoll
+              );
+            }
+
+            if (pb > 0.05) {
+              eyeMount.computeWorldMatrix(true);
+              const eyeMat = eyeMount.getWorldMatrix();
+              Vector3.TransformCoordinatesToRef(wpMount.position, eyeMat, _npcWpFloorTmp);
+              const floorAtWeapon = Math.min(
+                npc.y + 0.22,
+                getNpcFloorY(world, _npcWpFloorTmp.x, _npcWpFloorTmp.z, npc.y, 0.12)
+              );
+              const minWeaponWorldY = Math.max(npc.y, floorAtWeapon) + (0.21 + 0.035 * crawlW);
+              if (_npcWpFloorTmp.y < minWeaponWorldY) {
+                const liftY = (minWeaponWorldY - _npcWpFloorTmp.y) * Math.min(1, pb);
+                const m = eyeMat.m;
+                wpMount.position.x += m[1] * liftY;
+                wpMount.position.y += m[5] * liftY;
+                wpMount.position.z += m[9] * liftY;
+              }
+            }
+
+            const remoteLightOn =
+              Boolean(npc.remoteFlashlightOn) && (npc.remoteTacticalDevice ?? 'flashlight') === 'flashlight';
+            const remoteLaserOn = Boolean(npc.remoteFlashlightOn) && npc.remoteTacticalDevice === 'laser';
+
+            fpRig.setDeviceMode(npc.remoteTacticalDevice ?? 'flashlight', false);
+            fpRig.setTunnelDarkness(inDarkTunnel ? 1 : 0, remoteLightOn, world);
+            fpRig.updateAnim(
+              clampedDt,
+              aimClamped,
+              remoteLightOn && inspBlend < 0.25 && spBlend < 0.25,
+              lean,
+              Math.min(1, npcSpeed / 5.5),
+              pb,
+              crawlW > 0.2 ? 1 : 0,
+              npc.stridePhase,
+              npc.y,
+              crawlDirFwd,
+              crawlDirStrafe
+            );
+
+            // Pin 1P shoulders directly to torso shoulder deltoid sockets with slight inward tuck
+            npc.instance.root.computeWorldMatrix(true);
+            const rj = npc.instance.joints;
+            if (rj.leftArm && rj.rightArm) {
+              rj.leftArm.computeWorldMatrix(true);
+              rj.rightArm.computeWorldMatrix(true);
+              _npcLShWorld.copyFrom(rj.leftArm.absolutePosition);
+              _npcRShWorld.copyFrom(rj.rightArm.absolutePosition);
+              _npcShMidWorld.set(
+                (_npcLShWorld.x + _npcRShWorld.x) * 0.5,
+                (_npcLShWorld.y + _npcRShWorld.y) * 0.5 - 0.012,
+                (_npcLShWorld.z + _npcRShWorld.z) * 0.5
+              );
+              Vector3.LerpToRef(_npcLShWorld, _npcShMidWorld, 0.10, _npcLShWorld);
+              Vector3.LerpToRef(_npcRShWorld, _npcShMidWorld, 0.10, _npcRShWorld);
+              fpRig.setThirdPersonShoulders?.(_npcLShWorld, _npcRShWorld);
+            }
+
+            eyeMount.computeWorldMatrix(true);
+            wpMount.computeWorldMatrix(true);
+
+            if (npc.remoteLaserBeam) {
+              if (remoteLaserOn && fpRig.getLaserWorld(_npcLaserPos, _npcLaserDir)) {
+                const hitDist = world.raycast(_npcLaserPos, _npcLaserDir, 36) ?? 36;
+                const mid = _npcLaserPos.add(_npcLaserDir.scale(hitDist * 0.5));
+                npc.remoteLaserBeam.position.copyFrom(mid);
+                npc.remoteLaserBeam.scaling.set(1, 1, hitDist);
+                Vector3.CrossToRef(_UNIT_UP, _npcLaserDir, _npcWRight);
+                if (_npcWRight.lengthSquared() < 1e-6) _npcWRight.set(1, 0, 0);
+                else _npcWRight.normalize();
+                Vector3.CrossToRef(_npcLaserDir, _npcWRight, _npcWUp).normalize();
+                Matrix.FromXYZAxesToRef(_npcWRight, _npcWUp, _npcLaserDir, _npcRotMat);
+                if (!npc.remoteLaserBeam.rotationQuaternion) {
+                  npc.remoteLaserBeam.rotationQuaternion = new Quaternion();
+                }
+                Quaternion.FromRotationMatrixToRef(_npcRotMat, npc.remoteLaserBeam.rotationQuaternion);
+                npc.remoteLaserBeam.isVisible = true;
+              } else {
+                npc.remoteLaserBeam.isVisible = false;
+              }
+            }
+
+            if (remoteLightOn && fpRig.getFlashlightWorld(_npcFlashPos, _npcFlashDir)) {
+              npc.flashlight.position.set(
+                _npcFlashPos.x + _npcFlashDir.x * 0.05,
+                _npcFlashPos.y + _npcFlashDir.y * 0.05,
+                _npcFlashPos.z + _npcFlashDir.z * 0.05
+              );
+              npc.flashlight.direction.copyFrom(_npcFlashDir);
+              const allowNpcSpot =
+                !performanceMode || Math.hypot(npc.x - playerState.x, npc.z - playerState.z) < 16;
+              npc.flashlight.intensity = allowNpcSpot ? 118 : 0;
+
+              _npcToCam.set(
+                camera.position.x - _npcFlashPos.x,
+                camera.position.y - _npcFlashPos.y,
+                camera.position.z - _npcFlashPos.z
+              );
+              const camDistSq = _npcToCam.lengthSquared();
+              if (camDistSq > 0.09) {
+                const invCamDist = 1 / Math.sqrt(camDistSq);
+                const dotCam =
+                  (_npcFlashDir.x * _npcToCam.x +
+                    _npcFlashDir.y * _npcToCam.y +
+                    _npcFlashDir.z * _npcToCam.z) *
+                  invCamDist;
+                if (dotCam > 0.34) {
+                  const tGlare = Math.min(1, (dotCam - 0.34) / 0.60);
+                  const smoothGlare = tGlare * tGlare * (3 - 2 * tGlare);
+                  const glareScale = 0.42 + smoothGlare * 1.45;
+                  npc.flashlightLens.position.copyFrom(_npcFlashPos);
+                  npc.flashlightLens.scaling.set(glareScale, glareScale, glareScale);
+                  npc.flashlightLens.isVisible = true;
+                } else {
+                  npc.flashlightLens.isVisible = false;
+                }
+              } else {
+                npc.flashlightLens.isVisible = false;
+              }
+            } else {
+              npc.flashlight.intensity = 0;
+              npc.flashlightLens.isVisible = false;
             }
           } else if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
             npc.instance.root.computeWorldMatrix(true);
