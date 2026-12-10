@@ -202,6 +202,7 @@ export interface RevolverCartridgeMaterials {
   spentPrimerMat: PBRMaterial;
   boreMat: PBRMaterial;
   craneSteelMat: PBRMaterial;
+  ejectorSteelMat: PBRMaterial;
 }
 
 function createRevolverHardwareMaterials(
@@ -257,6 +258,17 @@ function createRevolverHardwareMaterials(
   craneSteelMat.clearCoat.roughness = 0.18;
   craneSteelMat.maxSimultaneousLights = 10;
 
+  const ejectorSteelMat = new PBRMaterial(`${tag}_revEjectorSteelMat`, scene);
+  ejectorSteelMat.albedoColor = new Color3(0.68, 0.70, 0.74);
+  ejectorSteelMat.metallic = 0.96;
+  ejectorSteelMat.roughness = 0.18;
+  ejectorSteelMat.clearCoat.isEnabled = true;
+  ejectorSteelMat.clearCoat.intensity = 0.48;
+  ejectorSteelMat.clearCoat.roughness = 0.12;
+  ejectorSteelMat.directIntensity = 1.42;
+  ejectorSteelMat.environmentIntensity = 1.28;
+  ejectorSteelMat.maxSimultaneousLights = 10;
+
   return {
     brassMat,
     copperMat,
@@ -264,6 +276,7 @@ function createRevolverHardwareMaterials(
     spentPrimerMat,
     boreMat,
     craneSteelMat,
+    ejectorSteelMat,
   };
 }
 
@@ -376,9 +389,10 @@ export interface PreparedRevolverRig {
   cranePivot: TransformNode | null;
   loadWindowAnchor: TransformNode | null;
   loadApproachAnchor: TransformNode | null;
+  ejectorTipAnchor: TransformNode | null;
   allMeshes: AbstractMesh[];
   enhancedMaterial: PBRMaterial | null;
-  setCylinderState: (open01: number, spinRad: number) => void;
+  setCylinderState: (open01: number, spinRad: number, ejectPush01?: number) => void;
   setChamberStates: (states: ReadonlyArray<RevolverChamberState>) => void;
   dispose: () => void;
 }
@@ -445,6 +459,7 @@ export function prepareRevolverHierarchy(
       cranePivot: null,
       loadWindowAnchor: null,
       loadApproachAnchor: null,
+      ejectorTipAnchor: null,
       allMeshes: [mesh, muzzleBore],
       enhancedMaterial,
       setCylinderState: () => {},
@@ -490,6 +505,8 @@ export function prepareRevolverHierarchy(
   let cylinderMesh: Mesh | null = null;
   let cranePivot: TransformNode | null = null;
   let craneArmPivot: TransformNode | null = null;
+  let ejectorRodPivot: TransformNode | null = null;
+  let ejectorTipAnchor: TransformNode | null = null;
   let loadWindowAnchor: TransformNode | null = null;
   let loadApproachAnchor: TransformNode | null = null;
   const extraMeshes: AbstractMesh[] = [muzzleBore];
@@ -591,6 +608,56 @@ export function prepareRevolverHierarchy(
     yokePin.parent = craneArmPivot;
     extraMeshes.push(yokePin);
 
+    // Protruding brushed-steel ejector rod + knurled tip collar + rear star extractor head
+    ejectorRodPivot = new TransformNode(`${tag}_revolverEjectorPivot`, scene);
+    ejectorRodPivot.parent = cranePivot;
+
+    const ejectorShaft = MeshBuilder.CreateCylinder(
+      `${tag}_revolverEjectorShaft`,
+      { height: 0.168, diameter: 0.023, tessellation: 14 },
+      scene
+    );
+    ejectorShaft.rotation.z = Math.PI * 0.5;
+    ejectorShaft.position.set(-0.354, 0, 0);
+    ejectorShaft.material = hwMats.ejectorSteelMat;
+    ejectorShaft.isPickable = false;
+    ejectorShaft.alwaysSelectAsActiveMesh = true;
+    ejectorShaft.receiveShadows = true;
+    ejectorShaft.parent = ejectorRodPivot;
+    extraMeshes.push(ejectorShaft);
+
+    const ejectorTip = MeshBuilder.CreateCylinder(
+      `${tag}_revolverEjectorTip`,
+      { height: 0.028, diameter: 0.032, tessellation: 16 },
+      scene
+    );
+    ejectorTip.rotation.z = Math.PI * 0.5;
+    ejectorTip.position.set(-0.440, 0, 0);
+    ejectorTip.material = hwMats.ejectorSteelMat;
+    ejectorTip.isPickable = false;
+    ejectorTip.alwaysSelectAsActiveMesh = true;
+    ejectorTip.receiveShadows = true;
+    ejectorTip.parent = ejectorRodPivot;
+    extraMeshes.push(ejectorTip);
+
+    const starExtractorCore = MeshBuilder.CreateCylinder(
+      `${tag}_revolverStarCore`,
+      { height: 0.009, diameter: 0.048, tessellation: 10 },
+      scene
+    );
+    starExtractorCore.rotation.z = Math.PI * 0.5;
+    starExtractorCore.position.set(0.022, 0, 0);
+    starExtractorCore.material = hwMats.ejectorSteelMat;
+    starExtractorCore.isPickable = false;
+    starExtractorCore.alwaysSelectAsActiveMesh = true;
+    starExtractorCore.receiveShadows = true;
+    starExtractorCore.parent = ejectorRodPivot;
+    extraMeshes.push(starExtractorCore);
+
+    ejectorTipAnchor = new TransformNode(`${tag}_revolverEjectorTipAnchor`, scene);
+    ejectorTipAnchor.parent = ejectorRodPivot;
+    ejectorTipAnchor.position.set(-0.448, 0, 0);
+
     // Loading-window world anchors (fixed at top-outer LEFT chamber slot angle +36 deg in cranePivot space)
     const winY = REVOLVER_CHAMBER_RADIUS * Math.cos(REVOLVER_CHAMBER_BASE_ANGLE);
     const winZ = REVOLVER_CHAMBER_RADIUS * Math.sin(REVOLVER_CHAMBER_BASE_ANGLE);
@@ -649,10 +716,11 @@ export function prepareRevolverHierarchy(
 
   const allMeshes: AbstractMesh[] = [mesh, ...extraMeshes];
 
-  const setCylinderState = (open01: number, spinRad: number) => {
+  const setCylinderState = (open01: number, spinRad: number, ejectPush01 = 0) => {
     if (!cranePivot || !cylinderMesh) return;
     const t = Math.max(0, Math.min(1, open01));
     const s = t * t * (3 - 2 * t);
+    const push = Math.max(0, Math.min(1, ejectPush01)) * s;
     // Swing cleanly ~94 deg around the bottom yoke hinge toward +Z_gltf (-X in pistol/bodycam = OPERATOR LEFT)
     const swingAngle = s * 1.64;
     const yPos = REVOLVER_CRANE_HINGE_Y + REVOLVER_CRANE_RADIUS * Math.cos(swingAngle);
@@ -670,6 +738,14 @@ export function prepareRevolverHierarchy(
       const showArm = s > 0.03;
       craneArmPivot.getChildMeshes().forEach((cm) => {
         cm.isVisible = mesh.isVisible && showArm;
+      });
+    }
+
+    if (ejectorRodPivot) {
+      ejectorRodPivot.position.set(0.062 * push, 0, 0);
+      const showEjector = s > 0.02;
+      ejectorRodPivot.getChildMeshes().forEach((cm) => {
+        cm.isVisible = mesh.isVisible && showEjector;
       });
     }
   };
@@ -704,7 +780,7 @@ export function prepareRevolverHierarchy(
     }
   };
 
-  setCylinderState(0, 0);
+  setCylinderState(0, 0, 0);
   setChamberStates(['live', 'live', 'live', 'live', 'live']);
 
   return {
@@ -713,6 +789,7 @@ export function prepareRevolverHierarchy(
     cranePivot,
     loadWindowAnchor,
     loadApproachAnchor,
+    ejectorTipAnchor,
     allMeshes,
     enhancedMaterial,
     setCylinderState,
@@ -722,6 +799,8 @@ export function prepareRevolverHierarchy(
         m.dispose();
       }
       craneArmPivot?.dispose();
+      ejectorTipAnchor?.dispose();
+      ejectorRodPivot?.dispose();
       loadWindowAnchor?.dispose();
       loadApproachAnchor?.dispose();
       cranePivot?.dispose();

@@ -348,7 +348,7 @@ interface WeaponAttachment {
   weaponId: WeaponId;
   meshes: AbstractMesh[];
   setAnimState?: (state?: WeaponAnimState | null) => void;
-  setRevolverCylinderState?: (open01: number, spinRad: number) => void;
+  setRevolverCylinderState?: (open01: number, spinRad: number, ejectPush01?: number) => void;
   dispose: () => void;
 }
 
@@ -365,7 +365,7 @@ interface FirstPersonWeaponRig {
     bulletState?: { mode: 'hidden' | 'chamber' | 'feed'; feedFrac: number; hasMagAmmo: boolean }
   ) => void;
   setShotgunPumpProgress?: (pull01: number | null) => void;
-  setRevolverCylinderState?: (open01: number, spinRad: number) => void;
+  setRevolverCylinderState?: (open01: number, spinRad: number, ejectPush01?: number) => void;
   setRevolverChamberStates?: (states: ReadonlyArray<RevolverChamberState>) => void;
   setReloadPose: (
     progress01: number | null,
@@ -389,8 +389,12 @@ interface FirstPersonWeaponRig {
       chestReach: number;
       portReach: number;
       latchAct: number;
+      ejectAct?: number;
       closeAct: number;
       showHandBullet: boolean;
+      chestSlotsLeft?: number;
+      activeChestSlot?: number;
+      chestVis?: number;
     }
   ) => void;
   setMagCheckPose: (
@@ -2234,8 +2238,8 @@ function createNormalizedWeapon(
         boltRearNode.markAsDirty();
       }
     },
-    setRevolverCylinderState(open01: number, spinRad: number) {
-      revolverRig?.setCylinderState(open01, spinRad);
+    setRevolverCylinderState(open01: number, spinRad: number, ejectPush01 = 0) {
+      revolverRig?.setCylinderState(open01, spinRad, ejectPush01);
     },
     dispose() {
       visibleGunMeshes.forEach((m) => world.removeShadowCaster(m));
@@ -2762,8 +2766,9 @@ function createFirstPersonWeaponRig(
   let revolverRig: PreparedRevolverRig | null = null;
   if (revolverMount && revolverOrient && revolverInst) {
     revolverMount.parent = pistolRootNode ?? alignNode;
-    revolverMount.scaling.setAll(25.5);
-    revolverMount.position.set(-0.1789 * 25.5, 1.55, 7.6);
+    // Compensate glock.glb __root__ negative-det reflection so revolver cylinder swings cleanly to OPERATOR LEFT (-X)
+    revolverMount.scaling.set(-25.5, 25.5, 25.5);
+    revolverMount.position.set(0.1789 * 25.5, 1.55, 7.6);
     revolverOrient.parent = revolverMount;
     revolverOrient.rotation.set(0, -Math.PI * 0.5, 0);
     revolverInst.rootNodes.forEach((rn) => {
@@ -2772,7 +2777,7 @@ function createFirstPersonWeaponRig(
     revolverRig = prepareRevolverHierarchy(revolverInst.rootNodes, scene, `${instPrefix}_revolver`, {
       receiveShadows: true,
     });
-    revolverRig?.setCylinderState(0, 0);
+    revolverRig?.setCylinderState(0, 0, 0);
     const collectRevolverMeshes = (node: TransformNode | AbstractMesh) => {
       if (node instanceof AbstractMesh) {
         if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
@@ -2816,8 +2821,9 @@ function createFirstPersonWeaponRig(
   if (isRevolver && leftArmRig.wrist) {
     revolverHandBulletNode = new TransformNode(`${instPrefix}_revHandBulletNode`, scene);
     revolverHandBulletNode.parent = leftArmRig.wrist;
-    revolverHandBulletNode.position.set(-2.35, 0.95, -13.4);
-    revolverHandBulletNode.rotation.set(0.08, -Math.PI * 0.5, 0);
+    // Positioned right inside thumb/index pinch and aligned coaxially with L_wrist->L_middle1 axis
+    revolverHandBulletNode.position.set(-2.95, 1.45, -12.6);
+    revolverHandBulletNode.rotation.set(0.175, -1.369, 0.214);
     revolverHandBulletNode.scaling.setAll(25.5);
 
     const brassMat = new PBRMaterial(`${instPrefix}_revHandBrassMat`, scene);
@@ -2859,6 +2865,85 @@ function createFirstPersonWeaponRig(
     for (let i = 0; i < revolverHandBulletMeshes.length; i++) {
       revolverHandBulletMeshes[i].isVisible = false;
       revolverMeshSet.add(revolverHandBulletMeshes[i]);
+    }
+  }
+
+  // Visible tactical chest-rig / body .38 Special cartridge loop strip for local first-person reload
+  let revChestPouchNode: TransformNode | null = null;
+  let revChestCorduraMat: PBRMaterial | null = null;
+  let revChestLoopMat: PBRMaterial | null = null;
+  const revChestBaseMeshes: AbstractMesh[] = [];
+  const revChestSlotAnchors: TransformNode[] = [];
+  const revChestSlotMeshes: AbstractMesh[][] = [];
+  const revChestAllMeshes: AbstractMesh[] = [];
+  if (isRevolver && !isThirdPerson && revolverHandBulletMats) {
+    revChestPouchNode = new TransformNode(`${instPrefix}_revChestPouch`, scene);
+    revChestCorduraMat = new PBRMaterial(`${instPrefix}_revChestCorduraMat`, scene);
+    revChestCorduraMat.albedoColor = new Color3(0.14, 0.15, 0.11);
+    revChestCorduraMat.metallic = 0.06;
+    revChestCorduraMat.roughness = 0.86;
+    revChestCorduraMat.maxSimultaneousLights = 10;
+
+    revChestLoopMat = new PBRMaterial(`${instPrefix}_revChestLoopMat`, scene);
+    revChestLoopMat.albedoColor = new Color3(0.055, 0.058, 0.055);
+    revChestLoopMat.metallic = 0.08;
+    revChestLoopMat.roughness = 0.82;
+    revChestLoopMat.maxSimultaneousLights = 10;
+
+    const backing = MeshBuilder.CreateBox(
+      `${instPrefix}_revChestBacking`,
+      { width: 0.114, height: 0.042, depth: 0.008 },
+      scene
+    );
+    backing.material = revChestCorduraMat;
+    backing.isPickable = false;
+    backing.alwaysSelectAsActiveMesh = true;
+    backing.receiveShadows = true;
+    backing.isVisible = false;
+    backing.parent = revChestPouchNode;
+    revChestBaseMeshes.push(backing);
+    revChestAllMeshes.push(backing);
+
+    for (let s = 0; s < 5; s++) {
+      const slotX = (s - 2) * 0.0195;
+      const loopBox = MeshBuilder.CreateBox(
+        `${instPrefix}_revChestLoop_${s}`,
+        { width: 0.0135, height: 0.030, depth: 0.0135 },
+        scene
+      );
+      loopBox.position.set(slotX, -0.003, 0.0075);
+      loopBox.material = revChestLoopMat;
+      loopBox.isPickable = false;
+      loopBox.alwaysSelectAsActiveMesh = true;
+      loopBox.receiveShadows = true;
+      loopBox.isVisible = false;
+      loopBox.parent = revChestPouchNode;
+      revChestBaseMeshes.push(loopBox);
+      revChestAllMeshes.push(loopBox);
+
+      const slotAnchor = new TransformNode(`${instPrefix}_revChestSlotAnchor_${s}`, scene);
+      slotAnchor.parent = revChestPouchNode;
+      slotAnchor.position.set(slotX, 0.020, 0.009);
+      revChestSlotAnchors.push(slotAnchor);
+
+      const cartMount = new TransformNode(`${instPrefix}_revChestCartMount_${s}`, scene);
+      cartMount.parent = revChestPouchNode;
+      cartMount.position.set(slotX, 0.028, 0.009);
+      // Rim UP (+Y), copper tip tucked down into elastic loop (-Y)
+      cartMount.rotation.set(0, 0, Math.PI * 0.5);
+      cartMount.scaling.setAll(25.5 * fpScale);
+
+      const pouchCart = createRevolverCartridgeAssembly(scene, `${instPrefix}_revChestCart_${s}`, {
+        brassMat: revolverHandBulletMats.brassMat,
+        copperMat: revolverHandBulletMats.copperMat,
+        primerMat: revolverHandBulletMats.primerMat,
+      });
+      pouchCart.root.parent = cartMount;
+      for (let m = 0; m < pouchCart.allMeshes.length; m++) {
+        pouchCart.allMeshes[m].isVisible = false;
+        revChestAllMeshes.push(pouchCart.allMeshes[m]);
+      }
+      revChestSlotMeshes.push(pouchCart.allMeshes);
     }
   }
 
@@ -4445,7 +4530,11 @@ function createFirstPersonWeaponRig(
   let revolverReloadChestReach = 0;
   let revolverReloadPortReach = 0;
   let revolverReloadLatchAct = 0;
+  let revolverReloadEjectAct = 0;
   let revolverReloadCloseAct = 0;
+  let revolverReloadChestVis = 0;
+  let revolverReloadChestSlotsLeft = 5;
+  let revolverReloadActiveChestSlot = 0;
 
   const _fpShWorld = new Vector3();
   const _fpPoleWorld = new Vector3();
@@ -4523,6 +4612,8 @@ function createFirstPersonWeaponRig(
   const _fpRevTargetFwdW = new Vector3();
   const _fpRevTargetUpW = new Vector3();
   const _fpRevTmp = new Vector3();
+  const _fpRevSideW = new Vector3();
+  const _fpRevChestSlotW = new Vector3();
 
   const applyLeanShoulderOffset = (
     baseCam: Vector3,
@@ -4845,74 +4936,99 @@ function createFirstPersonWeaponRig(
       revolverRig.frameMesh.computeWorldMatrix(true);
       revolverRig.loadApproachAnchor?.computeWorldMatrix(true);
       revolverRig.loadWindowAnchor?.computeWorldMatrix(true);
+      revolverRig.ejectorTipAnchor?.computeWorldMatrix(true);
       const pWM = pistolRootNode.getWorldMatrix();
-      Vector3.TransformNormalToRef(Vector3.Right(), pWM, _fpRevGunR);
-      if (_fpRevGunR.lengthSquared() > 1e-6) _fpRevGunR.normalize();
       Vector3.TransformNormalToRef(Vector3.Up(), pWM, _fpRevGunU);
       if (_fpRevGunU.lengthSquared() > 1e-6) _fpRevGunU.normalize();
       Vector3.TransformNormalToRef(Vector3.Forward(), pWM, _fpRevGunF);
       if (_fpRevGunF.lengthSquared() > 1e-6) _fpRevGunF.normalize();
+      // Derive true operator RIGHT via Cross(U, F) in LH so negative-det GLB reflection never inverts left/right
+      Vector3.CrossToRef(_fpRevGunU, _fpRevGunF, _fpRevGunR);
+      if (_fpRevGunR.lengthSquared() > 1e-6) _fpRevGunR.normalize();
 
       const handW = Math.max(0, Math.min(1, revolverReloadHandWeight));
       const chestR = Math.max(0, Math.min(1, revolverReloadChestReach));
       const portR = Math.max(0, Math.min(1, revolverReloadPortReach));
       const latchA = Math.max(0, Math.min(1, revolverReloadLatchAct));
+      const ejectA = Math.max(0, Math.min(1, revolverReloadEjectAct));
       const closeA = Math.max(0, Math.min(1, revolverReloadCloseAct));
 
-      const enterT = Math.min(1, portR / 0.55);
-      const seatT = Math.max(0, Math.min(1, (portR - 0.55) / 0.45));
+      const enterT = Math.min(1, portR / 0.52);
+      const seatT = Math.max(0, Math.min(1, (portR - 0.52) / 0.48));
       const sEnter = enterT * enterT * (3 - 2 * enterT);
       const sSeat = seatT * seatT * (3 - 2 * seatT);
 
-      // Default ready-left posture hovering beside left side of cylinder while loading
       const winPos = revolverRig.loadWindowAnchor
         ? revolverRig.loadWindowAnchor.absolutePosition
         : pistolRootNode.absolutePosition;
       const appPos = revolverRig.loadApproachAnchor
         ? revolverRig.loadApproachAnchor.absolutePosition
         : pistolRootNode.absolutePosition;
+      const ejectPos = revolverRig.ejectorTipAnchor
+        ? revolverRig.ejectorTipAnchor.absolutePosition
+        : appPos;
 
-      // Bullet-insertion hand orientation: copper bullet tip along handFwdW points forward/right into open cylinder bore
+      // Bullet-insertion hand orientation: copper nose along _fpRevGunF points straight down cylinder bore!
       _fpCamAdjHandFwdW
         .set(
-          _fpRevGunF.x * (0.86 + 0.10 * sSeat) +
-            _fpRevGunR.x * (0.44 - 0.16 * sSeat) +
-            _fpRevGunU.x * (-0.14 + 0.04 * sSeat),
-          _fpRevGunF.y * (0.86 + 0.10 * sSeat) +
-            _fpRevGunR.y * (0.44 - 0.16 * sSeat) +
-            _fpRevGunU.y * (-0.14 + 0.04 * sSeat),
-          _fpRevGunF.z * (0.86 + 0.10 * sSeat) +
-            _fpRevGunR.z * (0.44 - 0.16 * sSeat) +
-            _fpRevGunU.z * (-0.14 + 0.04 * sSeat)
+          _fpRevGunF.x * (0.86 + 0.14 * sSeat) +
+            _fpRevGunR.x * (0.42 - 0.34 * sSeat) +
+            _fpRevGunU.x * (-0.18 + 0.14 * sSeat),
+          _fpRevGunF.y * (0.86 + 0.14 * sSeat) +
+            _fpRevGunR.y * (0.42 - 0.34 * sSeat) +
+            _fpRevGunU.y * (-0.18 + 0.14 * sSeat),
+          _fpRevGunF.z * (0.86 + 0.14 * sSeat) +
+            _fpRevGunR.z * (0.42 - 0.34 * sSeat) +
+            _fpRevGunU.z * (-0.18 + 0.14 * sSeat)
         )
         .normalize();
       _fpCamAdjThumbUpW
         .set(
-          _fpRevGunU.x * 0.78 - _fpRevGunR.x * 0.54 + _fpRevGunF.x * 0.30,
-          _fpRevGunU.y * 0.78 - _fpRevGunR.y * 0.54 + _fpRevGunF.y * 0.30,
-          _fpRevGunU.z * 0.78 - _fpRevGunR.z * 0.54 + _fpRevGunF.z * 0.30
+          _fpRevGunU.x * 0.84 - _fpRevGunR.x * 0.48 + _fpRevGunF.x * 0.24,
+          _fpRevGunU.y * 0.84 - _fpRevGunR.y * 0.48 + _fpRevGunF.y * 0.24,
+          _fpRevGunU.z * 0.84 - _fpRevGunR.z * 0.48 + _fpRevGunF.z * 0.24
         )
         .normalize();
 
-      // Hover position slightly rear-left of open cylinder, transitioning to approachAnchor -> loadWindowAnchor
+      Vector3.CrossToRef(_fpCamAdjThumbUpW, _fpCamAdjHandFwdW, _fpRevSideW);
+      if (_fpRevSideW.lengthSquared() > 1e-6) _fpRevSideW.normalize();
+
+      // Exact wrist-to-pinched-cartridge offset so the copper bullet glides dead-center into loadWindowAnchor
       Vector3.LerpToRef(appPos, winPos, sSeat, _fpRevTmp);
-      const pullBack = 0.128;
+      const fwdReach = 0.128 - 0.022 * sSeat;
+      const thumbOff = 0.022;
+      const sideOff = 0.014;
       _fpRevTargetWristPos.set(
-        _fpRevTmp.x - _fpCamAdjHandFwdW.x * pullBack - _fpCamAdjThumbUpW.x * 0.012 - _fpRevGunR.x * (0.048 * (1 - sEnter)),
-        _fpRevTmp.y - _fpCamAdjHandFwdW.y * pullBack - _fpCamAdjThumbUpW.y * 0.012 - _fpRevGunU.y * (0.042 * (1 - sEnter)),
-        _fpRevTmp.z - _fpCamAdjHandFwdW.z * pullBack - _fpCamAdjThumbUpW.z * 0.012 - _fpRevGunF.z * (0.025 * (1 - sEnter))
+        _fpRevTmp.x - _fpCamAdjHandFwdW.x * fwdReach - _fpCamAdjThumbUpW.x * thumbOff - _fpRevSideW.x * sideOff - _fpRevGunR.x * (0.048 * (1 - sEnter)),
+        _fpRevTmp.y - _fpCamAdjHandFwdW.y * fwdReach - _fpCamAdjThumbUpW.y * thumbOff - _fpRevSideW.y * sideOff - _fpRevGunU.y * (0.028 * (1 - sEnter)),
+        _fpRevTmp.z - _fpCamAdjHandFwdW.z * fwdReach - _fpCamAdjThumbUpW.z * thumbOff - _fpRevSideW.z * sideOff - _fpRevGunF.z * (0.024 * (1 - sEnter))
       );
 
-      // Blend down to chest/belt ammo pouch when grabbing each fresh .38 Special cartridge
+      // Step 3: Reach cleanly down to the visible chest-rig .38 cartridge loops on the operator's body
       if (chestR > 1e-4) {
-        _fpChestWristCam.set(-0.095, -0.31, 0.115);
-        Vector3.TransformCoordinatesToRef(_fpChestWristCam, camWM, _fpChestWristWorld);
-        Vector3.LerpToRef(_fpRevTargetWristPos, _fpChestWristWorld, chestR, _fpRevTargetWristPos);
+        if (revChestPouchNode && revChestSlotAnchors.length > 0 && !isThirdPerson) {
+          revChestPouchNode.computeWorldMatrix(true);
+          const sIdx = Math.max(0, Math.min(revChestSlotAnchors.length - 1, revolverReloadActiveChestSlot));
+          revChestSlotAnchors[sIdx].computeWorldMatrix(true);
+          _fpRevChestSlotW.copyFrom(revChestSlotAnchors[sIdx].absolutePosition);
+        } else {
+          _fpChestWristCam.set(-0.165, -0.205, 0.255);
+          Vector3.TransformCoordinatesToRef(_fpChestWristCam, camWM, _fpRevChestSlotW);
+        }
 
-        _fpChestFwdCam.set(0.32, -0.82, 0.48).normalize();
-        _fpChestThCam.set(-0.72, 0.24, -0.65).normalize();
+        _fpChestFwdCam.set(0.32, -0.76, 0.56).normalize();
+        _fpChestThCam.set(-0.74, 0.30, -0.60).normalize();
         Vector3.TransformNormalToRef(_fpChestFwdCam, camWM, _fpChestFwdW);
+        if (_fpChestFwdW.lengthSquared() > 1e-6) _fpChestFwdW.normalize();
         Vector3.TransformNormalToRef(_fpChestThCam, camWM, _fpChestThW);
+        if (_fpChestThW.lengthSquared() > 1e-6) _fpChestThW.normalize();
+
+        _fpChestWristWorld.set(
+          _fpRevChestSlotW.x - _fpChestFwdW.x * 0.118 - _fpChestThW.x * 0.018,
+          _fpRevChestSlotW.y - _fpChestFwdW.y * 0.118 - _fpChestThW.y * 0.018,
+          _fpRevChestSlotW.z - _fpChestFwdW.z * 0.118 - _fpChestThW.z * 0.018
+        );
+        Vector3.LerpToRef(_fpRevTargetWristPos, _fpChestWristWorld, chestR, _fpRevTargetWristPos);
 
         Vector3.LerpToRef(_fpCamAdjHandFwdW, _fpChestFwdW, chestR, _fpCamAdjHandFwdW);
         if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
@@ -4920,27 +5036,27 @@ function createFirstPersonWeaponRig(
         if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
       }
 
-      // Latch release / ejector dump tap at outer-left frame
+      // Step 1: Left thumb/fingers press LEFT cylinder latch & push cylinder out to the LEFT (-_fpRevGunR)
       if (latchA > 1e-4) {
         _fpRevTmp.set(
-          pistolRootNode.absolutePosition.x - _fpRevGunR.x * 0.092 + _fpRevGunU.x * 0.052 + _fpRevGunF.x * 0.055,
-          pistolRootNode.absolutePosition.y - _fpRevGunR.y * 0.092 + _fpRevGunU.y * 0.052 + _fpRevGunF.y * 0.055,
-          pistolRootNode.absolutePosition.z - _fpRevGunR.z * 0.092 + _fpRevGunU.z * 0.052 + _fpRevGunF.z * 0.055
+          pistolRootNode.absolutePosition.x - _fpRevGunR.x * 0.095 + _fpRevGunU.x * 0.032 - _fpRevGunF.x * 0.048,
+          pistolRootNode.absolutePosition.y - _fpRevGunR.y * 0.095 + _fpRevGunU.y * 0.032 - _fpRevGunF.y * 0.048,
+          pistolRootNode.absolutePosition.z - _fpRevGunR.z * 0.095 + _fpRevGunU.z * 0.032 - _fpRevGunF.z * 0.048
         );
         Vector3.LerpToRef(_fpRevTargetWristPos, _fpRevTmp, latchA, _fpRevTargetWristPos);
 
         _fpRevTargetFwdW
           .set(
-            _fpRevGunF.x * 0.78 + _fpRevGunR.x * 0.56 - _fpRevGunU.x * 0.26,
-            _fpRevGunF.y * 0.78 + _fpRevGunR.y * 0.56 - _fpRevGunU.y * 0.26,
-            _fpRevGunF.z * 0.78 + _fpRevGunR.z * 0.56 - _fpRevGunU.z * 0.26
+            _fpRevGunF.x * 0.62 + _fpRevGunR.x * 0.72 + _fpRevGunU.x * 0.24,
+            _fpRevGunF.y * 0.62 + _fpRevGunR.y * 0.72 + _fpRevGunU.y * 0.24,
+            _fpRevGunF.z * 0.62 + _fpRevGunR.z * 0.72 + _fpRevGunU.z * 0.24
           )
           .normalize();
         _fpRevTargetUpW
           .set(
-            _fpRevGunU.x * 0.74 + _fpRevGunR.x * 0.42 + _fpRevGunF.x * 0.52,
-            _fpRevGunU.y * 0.74 + _fpRevGunR.y * 0.42 + _fpRevGunF.y * 0.52,
-            _fpRevGunU.z * 0.74 + _fpRevGunR.z * 0.42 + _fpRevGunF.z * 0.52
+            _fpRevGunU.x * 0.80 - _fpRevGunR.x * 0.45 + _fpRevGunF.x * 0.36,
+            _fpRevGunU.y * 0.80 - _fpRevGunR.y * 0.45 + _fpRevGunF.y * 0.36,
+            _fpRevGunU.z * 0.80 - _fpRevGunR.z * 0.45 + _fpRevGunF.z * 0.36
           )
           .normalize();
         Vector3.LerpToRef(_fpCamAdjHandFwdW, _fpRevTargetFwdW, latchA, _fpCamAdjHandFwdW);
@@ -4949,27 +5065,56 @@ function createFirstPersonWeaponRig(
         if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
       }
 
-      // Close cylinder palm push on the outer-left face of the swung cylinder
+      // Step 2: Left fingers tap front protruding steel ejector rod rearward to dump spent brass
+      if (ejectA > 1e-4) {
+        _fpRevTmp.set(
+          ejectPos.x - _fpRevGunR.x * 0.078 - _fpRevGunU.x * 0.022 - _fpRevGunF.x * 0.068,
+          ejectPos.y - _fpRevGunR.y * 0.078 - _fpRevGunU.y * 0.022 - _fpRevGunF.y * 0.068,
+          ejectPos.z - _fpRevGunR.z * 0.078 - _fpRevGunU.z * 0.022 - _fpRevGunF.z * 0.068
+        );
+        Vector3.LerpToRef(_fpRevTargetWristPos, _fpRevTmp, ejectA, _fpRevTargetWristPos);
+
+        _fpRevTargetFwdW
+          .set(
+            -_fpRevGunF.x * 0.46 + _fpRevGunR.x * 0.78 + _fpRevGunU.x * 0.38,
+            -_fpRevGunF.y * 0.46 + _fpRevGunR.y * 0.78 + _fpRevGunU.y * 0.38,
+            -_fpRevGunF.z * 0.46 + _fpRevGunR.z * 0.78 + _fpRevGunU.z * 0.38
+          )
+          .normalize();
+        _fpRevTargetUpW
+          .set(
+            -_fpRevGunF.x * 0.72 - _fpRevGunR.x * 0.38 + _fpRevGunU.x * 0.56,
+            -_fpRevGunF.y * 0.72 - _fpRevGunR.y * 0.38 + _fpRevGunU.y * 0.56,
+            -_fpRevGunF.z * 0.72 - _fpRevGunR.z * 0.38 + _fpRevGunU.z * 0.56
+          )
+          .normalize();
+        Vector3.LerpToRef(_fpCamAdjHandFwdW, _fpRevTargetFwdW, ejectA, _fpCamAdjHandFwdW);
+        if (_fpCamAdjHandFwdW.lengthSquared() > 1e-6) _fpCamAdjHandFwdW.normalize();
+        Vector3.LerpToRef(_fpCamAdjThumbUpW, _fpRevTargetUpW, ejectA, _fpCamAdjThumbUpW);
+        if (_fpCamAdjThumbUpW.lengthSquared() > 1e-6) _fpCamAdjThumbUpW.normalize();
+      }
+
+      // Step 6: Left palm presses the outer-LEFT flank of swung cylinder cleanly inward (+_fpRevGunR) to snap shut
       if (closeA > 1e-4) {
         _fpRevTmp.set(
-          winPos.x - _fpRevGunR.x * 0.058 + _fpRevGunU.x * 0.008 - _fpRevGunF.x * 0.068,
-          winPos.y - _fpRevGunR.y * 0.058 + _fpRevGunU.y * 0.008 - _fpRevGunF.y * 0.068,
-          winPos.z - _fpRevGunR.z * 0.058 + _fpRevGunU.z * 0.008 - _fpRevGunF.z * 0.068
+          winPos.x - _fpRevGunR.x * (0.098 - 0.045 * closeA) - _fpRevGunU.x * 0.012 - _fpRevGunF.x * 0.095,
+          winPos.y - _fpRevGunR.y * (0.098 - 0.045 * closeA) - _fpRevGunU.y * 0.012 - _fpRevGunF.y * 0.095,
+          winPos.z - _fpRevGunR.z * (0.098 - 0.045 * closeA) - _fpRevGunU.z * 0.012 - _fpRevGunF.z * 0.095
         );
         Vector3.LerpToRef(_fpRevTargetWristPos, _fpRevTmp, closeA, _fpRevTargetWristPos);
 
         _fpRevTargetFwdW
           .set(
-            _fpRevGunF.x * 0.72 + _fpRevGunR.x * 0.66 - _fpRevGunU.x * 0.20,
-            _fpRevGunF.y * 0.72 + _fpRevGunR.y * 0.66 - _fpRevGunU.y * 0.20,
-            _fpRevGunF.z * 0.72 + _fpRevGunR.z * 0.66 - _fpRevGunU.z * 0.20
+            _fpRevGunF.x * 0.68 + _fpRevGunR.x * 0.70 + _fpRevGunU.x * 0.18,
+            _fpRevGunF.y * 0.68 + _fpRevGunR.y * 0.70 + _fpRevGunU.y * 0.18,
+            _fpRevGunF.z * 0.68 + _fpRevGunR.z * 0.70 + _fpRevGunU.z * 0.18
           )
           .normalize();
         _fpRevTargetUpW
           .set(
-            _fpRevGunU.x * 0.84 - _fpRevGunR.x * 0.36 + _fpRevGunF.x * 0.40,
-            _fpRevGunU.y * 0.84 - _fpRevGunR.y * 0.36 + _fpRevGunF.y * 0.40,
-            _fpRevGunU.z * 0.84 - _fpRevGunR.z * 0.36 + _fpRevGunF.z * 0.40
+            _fpRevGunU.x * 0.86 - _fpRevGunR.x * 0.34 + _fpRevGunF.x * 0.36,
+            _fpRevGunU.y * 0.86 - _fpRevGunR.y * 0.34 + _fpRevGunF.y * 0.36,
+            _fpRevGunU.z * 0.86 - _fpRevGunR.z * 0.34 + _fpRevGunF.z * 0.36
           )
           .normalize();
         Vector3.LerpToRef(_fpCamAdjHandFwdW, _fpRevTargetFwdW, closeA, _fpCamAdjHandFwdW);
@@ -5377,9 +5522,11 @@ function createFirstPersonWeaponRig(
       const chestR = Math.max(0, Math.min(1, revolverReloadChestReach));
       const portR = Math.max(0, Math.min(1, revolverReloadPortReach));
       const latchA = Math.max(0, Math.min(1, revolverReloadLatchAct));
+      const ejectA = Math.max(0, Math.min(1, revolverReloadEjectAct));
       const closeA = Math.max(0, Math.min(1, revolverReloadCloseAct));
-      const pinchHold = Math.max(chestR * 0.8, Math.min(1, portR * 1.4)) * (1 - Math.max(latchA, closeA));
-      const flatPush = Math.max(latchA, closeA);
+      const flatPush = Math.max(latchA, Math.max(ejectA, closeA));
+      const pinchHold =
+        Math.max(chestR * 0.85, Math.min(1, portR * 1.45)) * (1 - flatPush);
 
       wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
       orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpCamAdjHandFwdW, _fpCamAdjThumbUpW, lThumbRefLocal);
@@ -5395,17 +5542,17 @@ function createFirstPersonWeaponRig(
         const fj = lCamFingerJoints[i];
         if (!fj.node.rotationQuaternion) continue;
         if (fj.restQ) fj.node.rotationQuaternion.copyFrom(fj.restQ);
-        // Index finger (first 3 joints) gently pinches the .38 bullet; other 3 fingers curl into palm cleanly
+        // Negative Y rotation curls fingertips inward: index (-0.42) & thumb (-0.42) pinch the .38 cartridge cleanly; other fingers tuck (-0.68)
         const isIndex = i < 3;
         const delta =
-          ((isIndex ? 0.18 : -0.26) * pinchHold + (isIndex ? 0.08 : 0.14) * flatPush) *
+          ((isIndex ? -0.42 : -0.68) * pinchHold + (isIndex ? 0.14 : 0.18) * flatPush) *
           fj.weight *
           handW;
         Quaternion.RotationAxisToRef(Vector3.Up(), delta, _fpCamAdjFingerCurlQ);
         fj.node.rotationQuaternion.multiplyInPlace(_fpCamAdjFingerCurlQ);
         fj.node.markAsDirty();
       }
-      const thumbAngle = (0.24 * pinchHold - 0.14 * flatPush) * handW;
+      const thumbAngle = (-0.42 * pinchHold + 0.14 * flatPush) * handW;
       for (let i = 0; i < lCamThumbJoints.length; i++) {
         const tj = lCamThumbJoints[i];
         if (!tj.node.rotationQuaternion) continue;
@@ -5538,6 +5685,26 @@ function createFirstPersonWeaponRig(
         tpRShCam.y - 0.22 * (1 - 0.55 * currentProneBlend) + 0.06 * sniperBoltHandWeight,
         tpRShCam.z + 0.05 + 0.10 * currentProneBlend - 0.05 * sniperBoltPullAmt * sniperBoltHandWeight
       );
+    }
+    if (revChestPouchNode && !isThirdPerson) {
+      if (revChestPouchNode.parent !== camNode) {
+        revChestPouchNode.parent = camNode;
+      }
+      const showChest = !fpRigHidden && revolverReloadChestVis > 0.01;
+      const chestEase = revolverReloadChestVis * revolverReloadChestVis * (3 - 2 * revolverReloadChestVis);
+      revChestPouchNode.position.set(-0.165, -0.228 - 0.12 * (1 - chestEase), 0.255);
+      revChestPouchNode.rotation.set(0.54, 0.28, -0.18);
+      for (let i = 0; i < revChestBaseMeshes.length; i++) {
+        revChestBaseMeshes[i].isVisible = showChest;
+      }
+      for (let s = 0; s < revChestSlotMeshes.length; s++) {
+        const slotVisible = showChest && s < revolverReloadChestSlotsLeft;
+        const meshes = revChestSlotMeshes[s];
+        for (let m = 0; m < meshes.length; m++) {
+          // Keep spentPrimerMesh (index 3) hidden on live chest rounds
+          meshes[m].isVisible = m === 3 ? false : slotVisible;
+        }
+      }
     }
     if (canPinLeftArm && lArmNode && lElbowNode && lWristNode && lArmRestPos) {
       let shCam = isShotgun ? lShoulderShotgunCam : lShoulderCam;
@@ -6266,7 +6433,11 @@ function createFirstPersonWeaponRig(
       revolverReloadChestReach = 0;
       revolverReloadPortReach = 0;
       revolverReloadLatchAct = 0;
+      revolverReloadEjectAct = 0;
       revolverReloadCloseAct = 0;
+      revolverReloadChestVis = 0;
+      revolverReloadChestSlotsLeft = 5;
+      revolverReloadActiveChestSlot = 0;
       setRevolverHandBulletVisible(false);
       if (shotgunHandShellMesh) {
         shotgunHandShellMesh.isVisible = false;
@@ -6319,7 +6490,12 @@ function createFirstPersonWeaponRig(
 
   // Clone weapon container materials once for FP rig so tunnel darkening never alters enemy weapons
   const fpMatCache = new Map<PBRMaterial, { mat: PBRMaterial; origEnv: number }>();
-  const fpAllMeshes: AbstractMesh[] = [...fpMeshes, ...flashMesh.allMeshes, ...revolverHandBulletMeshes];
+  const fpAllMeshes: AbstractMesh[] = [
+    ...fpMeshes,
+    ...flashMesh.allMeshes,
+    ...revolverHandBulletMeshes,
+    ...revChestAllMeshes,
+  ];
   if (railClamp) fpAllMeshes.push(railClamp);
   if (shotgunHandShellMesh) fpAllMeshes.push(shotgunHandShellMesh);
   if (sniperScopeGlass) fpAllMeshes.push(sniperScopeGlass);
@@ -6330,7 +6506,9 @@ function createFirstPersonWeaponRig(
 
   if (shadowCasterWorld) {
     for (let i = 0; i < fpAllMeshes.length; i++) {
-      if (isRevolver && revolverMeshSet.has(fpAllMeshes[i])) continue;
+      if (isRevolver && (revolverMeshSet.has(fpAllMeshes[i]) || revChestAllMeshes.includes(fpAllMeshes[i]))) {
+        continue;
+      }
       shadowCasterWorld.addShadowCaster(fpAllMeshes[i]);
     }
   }
@@ -6401,6 +6579,12 @@ function createFirstPersonWeaponRig(
           { mat: revolverHandBulletMats.primerMat, origEnv: revolverHandBulletMats.primerMat.environmentIntensity },
         ]
       : []),
+    ...(revChestCorduraMat
+      ? [{ mat: revChestCorduraMat, origEnv: revChestCorduraMat.environmentIntensity }]
+      : []),
+    ...(revChestLoopMat
+      ? [{ mat: revChestLoopMat, origEnv: revChestLoopMat.environmentIntensity }]
+      : []),
   ];
   let fpOutdoorExcluded = false;
   let fpExclusionWorld: TrenchWorld | null = null;
@@ -6444,8 +6628,12 @@ function createFirstPersonWeaponRig(
         chestReach: number;
         portReach: number;
         latchAct: number;
+        ejectAct?: number;
         closeAct: number;
         showHandBullet: boolean;
+        chestSlotsLeft?: number;
+        activeChestSlot?: number;
+        chestVis?: number;
       }
     ) {
       resetGlockBlowback();
@@ -6477,7 +6665,11 @@ function createFirstPersonWeaponRig(
         revolverReloadChestReach = 0;
         revolverReloadPortReach = 0;
         revolverReloadLatchAct = 0;
+        revolverReloadEjectAct = 0;
         revolverReloadCloseAct = 0;
+        revolverReloadChestVis = 0;
+        revolverReloadChestSlotsLeft = 5;
+        revolverReloadActiveChestSlot = 0;
         setRevolverHandBulletVisible(false);
         if (shotgunHandShellMesh) {
           shotgunHandShellMesh.isVisible = false;
@@ -6526,16 +6718,20 @@ function createFirstPersonWeaponRig(
         revolverReloadChestReach = revolverExtra?.chestReach ?? 0;
         revolverReloadPortReach = revolverExtra?.portReach ?? 0;
         revolverReloadLatchAct = revolverExtra?.latchAct ?? 0;
+        revolverReloadEjectAct = revolverExtra?.ejectAct ?? 0;
         revolverReloadCloseAct = revolverExtra?.closeAct ?? 0;
+        revolverReloadChestVis = revolverExtra?.chestVis ?? 0;
+        revolverReloadChestSlotsLeft = revolverExtra?.chestSlotsLeft ?? 5;
+        revolverReloadActiveChestSlot = revolverExtra?.activeChestSlot ?? 0;
         setRevolverHandBulletVisible(Boolean(revolverExtra?.showHandBullet));
         const dip =
           t < 0.08
             ? 0
-            : t < 0.24
-              ? smooth01Scalar((t - 0.08) / 0.16) * 0.42
-              : t < 0.85
-                ? 0.42
-                : 0.42 * (1 - smooth01Scalar((t - 0.85) / 0.15));
+            : t < 0.22
+              ? smooth01Scalar((t - 0.08) / 0.14) * 0.24
+              : t < 0.88
+                ? 0.24
+                : 0.24 * (1 - smooth01Scalar((t - 0.88) / 0.12));
         restoreShoulderRestPos();
         goToBlendedFrames(358, 30, dip);
         if (canUntwistAkElbow) untwistLeftElbow();
@@ -6545,7 +6741,11 @@ function createFirstPersonWeaponRig(
       revolverReloadChestReach = 0;
       revolverReloadPortReach = 0;
       revolverReloadLatchAct = 0;
+      revolverReloadEjectAct = 0;
       revolverReloadCloseAct = 0;
+      revolverReloadChestVis = 0;
+      revolverReloadChestSlotsLeft = 5;
+      revolverReloadActiveChestSlot = 0;
       setRevolverHandBulletVisible(false);
 
       const frame = isShotgun
@@ -6935,7 +7135,15 @@ function createFirstPersonWeaponRig(
       } else if (isRevolver) {
         sniperMagPalmWeight = 0;
         sniperMagSlapOffset = 0;
-        const unlatchDip = smooth01Scalar(Math.min(1, t / 0.45)) * 0.22;
+        revolverReloadHandWeight = 0;
+        revolverReloadChestReach = 0;
+        revolverReloadPortReach = 0;
+        revolverReloadLatchAct = 0;
+        revolverReloadEjectAct = 0;
+        revolverReloadCloseAct = 0;
+        revolverReloadChestVis = 0;
+        setRevolverHandBulletVisible(false);
+        const unlatchDip = smooth01Scalar(Math.min(1, t / 0.45)) * 0.20;
         goToBlendedFrames(358, 30, unlatchDip);
       } else {
         sniperMagPalmWeight = 0;
@@ -7559,8 +7767,8 @@ function createFirstPersonWeaponRig(
       outFwd.normalize();
       return true;
     },
-    setRevolverCylinderState(open01: number, spinRad: number) {
-      revolverRig?.setCylinderState(open01, spinRad);
+    setRevolverCylinderState(open01: number, spinRad: number, ejectPush01 = 0) {
+      revolverRig?.setCylinderState(open01, spinRad, ejectPush01);
     },
     setRevolverChamberStates(states: ReadonlyArray<RevolverChamberState>) {
       revolverRig?.setChamberStates(states);
@@ -7574,7 +7782,9 @@ function createFirstPersonWeaponRig(
       }
       if (shadowCasterWorld) {
         for (let i = 0; i < fpAllMeshes.length; i++) {
-          if (isRevolver && revolverMeshSet.has(fpAllMeshes[i])) continue;
+          if (isRevolver && (revolverMeshSet.has(fpAllMeshes[i]) || revChestAllMeshes.includes(fpAllMeshes[i]))) {
+            continue;
+          }
           shadowCasterWorld.removeShadowCaster(fpAllMeshes[i]);
         }
       }
@@ -7607,6 +7817,15 @@ function createFirstPersonWeaponRig(
         revolverHandBulletMats.copperMat.dispose();
         revolverHandBulletMats.primerMat.dispose();
       }
+      for (let i = 0; i < revChestAllMeshes.length; i++) {
+        revChestAllMeshes[i].dispose();
+      }
+      for (let i = 0; i < revChestSlotAnchors.length; i++) {
+        revChestSlotAnchors[i].dispose();
+      }
+      revChestPouchNode?.dispose();
+      revChestCorduraMat?.dispose();
+      revChestLoopMat?.dispose();
       flashMesh.dispose();
       muzzleAnchor.dispose();
       boltKnobAnchor?.dispose();
@@ -16106,8 +16325,9 @@ export function createSoldierSystem(
 
       revolverReloadSchedule = [];
       let cursorSpin = revolverReloadDumpSpinTarget;
-      let cursorSec = 0.44;
-      const stepDur = 0.62;
+      // 0.00..0.34: latch press + swing cylinder LEFT; 0.34..0.78: tilt skyward + ejector rod push (spent brass drops) -> settle cant & reach down to chest-rig loops
+      let cursorSec = 0.78;
+      const stepDur = 0.66;
       for (let i = 0; i < slotsToLoad.length; i++) {
         const slotIdx = slotsToLoad[i];
         const hasNext = i + 1 < slotsToLoad.length;
@@ -16129,7 +16349,7 @@ export function createSoldierSystem(
         cursorSec += stepDur;
       }
       revolverBulletPhaseEnd = cursorSec;
-      reloadDuration = revolverBulletPhaseEnd + 0.52;
+      reloadDuration = revolverBulletPhaseEnd + 0.58;
     } else {
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
@@ -21240,12 +21460,12 @@ export function createSoldierSystem(
               reloadCantRoll = -0.50 * sideCant;
             } else if (isRevolverOnly) {
               const cylCheck = smooth01Mc(0.08, 0.48, magCheckT);
-              reloadCantPosX = 0.028 * cylCheck;
-              reloadCantPosY = 0.036 * cylCheck;
-              reloadCantPosZ = 0.016 * cylCheck;
-              reloadCantPitch = -0.16 * cylCheck;
-              reloadCantYaw = 0.38 * cylCheck;
-              reloadCantRoll = -0.48 * cylCheck;
+              reloadCantPosX = 0.040 * cylCheck;
+              reloadCantPosY = 0.010 * cylCheck;
+              reloadCantPosZ = 0.032 * cylCheck;
+              reloadCantPitch = -0.46 * cylCheck;
+              reloadCantYaw = -0.78 * cylCheck;
+              reloadCantRoll = 0.20 * cylCheck;
             } else {
               const initialCant =
                 smooth01Mc(0.06, 0.26, magCheckT) * (1 - smooth01Mc(0.45, 0.72, magCheckT));
@@ -21541,7 +21761,7 @@ export function createSoldierSystem(
               reloadCantYaw = -0.72 * cantW;
               reloadCantRoll = -0.76 * cantW + 0.12 * pumpPull;
             } else if (isRevolverOnly) {
-              const bulletPhaseEnd = revolverBulletPhaseEnd > 0 ? revolverBulletPhaseEnd : reloadDuration - 0.52;
+              const bulletPhaseEnd = revolverBulletPhaseEnd > 0 ? revolverBulletPhaseEnd : reloadDuration - 0.58;
               const closeStart = bulletPhaseEnd;
               const closeEnd = reloadDuration;
 
@@ -21549,19 +21769,23 @@ export function createSoldierSystem(
               let revChestReach = 0;
               let revPortReach = 0;
               let revLatchAct = 0;
+              let revEjectAct = 0;
               let revCloseAct = 0;
               let revShowHandBullet = false;
+              let activeChestSlot = 4;
 
-              // Left hand joins early to push cylinder release & swing cylinder out to the LEFT
+              // Left hand enters immediately to press cylinder release latch and follow every visible reload step
               revHandWeight =
-                smooth01(0.0, 0.14, reloadTimer) *
-                (1 - smooth01(closeEnd - 0.18, closeEnd, reloadTimer));
+                smooth01(0.0, 0.12, reloadTimer) *
+                (1 - smooth01(closeEnd - 0.16, closeEnd, reloadTimer));
 
-              if (reloadTimer < 0.20) {
-                revLatchAct = smooth01(0.02, 0.10, reloadTimer) * (1 - smooth01(0.14, 0.22, reloadTimer));
-              } else if (reloadTimer < 0.44) {
-                revLatchAct = (1 - smooth01(0.20, 0.34, reloadTimer)) * 0.55;
-                revChestReach = smooth01(0.28, 0.44, reloadTimer);
+              if (reloadTimer < 0.34) {
+                // Step 1: Left thumb presses cylinder release latch & swings cylinder out LEFT
+                revLatchAct = smooth01(0.02, 0.12, reloadTimer) * (1 - smooth01(0.20, 0.32, reloadTimer));
+              } else if (reloadTimer < 0.78) {
+                // Step 2: Barrel tilts skyward while left fingers tap protruding steel ejector rod to dump spent brass, then reach down to chest-rig loops
+                revEjectAct = smooth01(0.32, 0.45, reloadTimer) * (1 - smooth01(0.54, 0.66, reloadTimer));
+                revChestReach = smooth01(0.58, 0.78, reloadTimer);
               } else if (reloadTimer < bulletPhaseEnd) {
                 let activeIdx = revolverReloadSchedule.length - 1;
                 for (let si = 0; si < revolverReloadSchedule.length; si++) {
@@ -21576,28 +21800,36 @@ export function createSoldierSystem(
                   const stepDur = Math.max(1e-4, step.endSec - step.startSec);
                   const u = Math.max(0, Math.min(1, (reloadTimer - step.startSec) / stepDur));
 
+                  // Step 3: Pinch cartridge directly out of visible chest-rig .38 loop
                   if (u >= 0.14 && !step.pickSoundPlayed) {
                     step.pickSoundPlayed = true;
                     audio.playRevolverReloadStage('bulletPick');
                   }
 
-                  if (u < 0.24) {
-                    revChestReach = 1 - smooth01(0.14, 0.24, u);
-                    revPortReach = 0.08 * smooth01(0.16, 0.24, u);
-                  } else if (u < 0.56) {
+                  if (u < 0.18) {
+                    revChestReach = 1;
+                    revPortReach = 0;
+                  } else if (u < 0.44) {
+                    revChestReach = 1 - smooth01(0.18, 0.44, u);
+                    revPortReach = 0.52 * smooth01(0.20, 0.44, u);
+                  } else if (u < 0.72) {
+                    // Step 4: Coaxially align and seat round flush into aligned top-left chamber
                     revChestReach = 0;
-                    revPortReach = 0.08 + 0.47 * smooth01(0.24, 0.56, u);
-                  } else if (u < 0.78) {
-                    revChestReach = 0;
-                    revPortReach = 0.55 + 0.45 * smooth01(0.56, 0.78, u);
+                    revPortReach = 0.52 + 0.48 * smooth01(0.44, 0.72, u);
                   } else {
-                    revPortReach = 1 - smooth01(0.78, 0.96, u);
-                    revChestReach = isLastStep ? 0 : smooth01(0.78, 0.98, u);
+                    // Step 5: Pull hand clear while cylinder ratchets 72°; reach back down for next loop if more empties remain
+                    revPortReach = 1 - smooth01(0.72, 0.96, u);
+                    revChestReach = isLastStep ? 0 : smooth01(0.74, 0.98, u);
                   }
 
-                  revShowHandBullet = u >= 0.15 && u < 0.76;
+                  activeChestSlot =
+                    u >= 0.72 && !isLastStep
+                      ? Math.max(0, Math.min(4, 4 - (activeIdx + 1)))
+                      : Math.max(0, Math.min(4, 4 - activeIdx));
 
-                  if (u >= 0.76 && !step.bulletInPlayed) {
+                  revShowHandBullet = u >= 0.14 && u < 0.72;
+
+                  if (u >= 0.72 && !step.bulletInPlayed) {
                     step.bulletInPlayed = true;
                     revolverChambers[step.slotIdx] = 'live';
                     playerWeapon.setRevolverChamberStates?.(revolverChambers);
@@ -21613,33 +21845,49 @@ export function createSoldierSystem(
                     reloadBumpRollVel -= 0.16;
                   }
 
-                  if (!isLastStep && u >= 0.80 && !step.clickSoundPlayed) {
+                  if (!isLastStep && u >= 0.76 && !step.clickSoundPlayed) {
                     step.clickSoundPlayed = true;
                     audio.playRevolverReloadStage('cylinderClick');
                     reloadBumpRollVel -= 0.14;
                   }
                 }
               } else {
+                // Step 6: Left palm flattens on outer-LEFT flank of swung cylinder and pushes inward to snap shut
                 const closeU = Math.max(0, Math.min(1, (reloadTimer - closeStart) / Math.max(0.1, closeEnd - closeStart)));
-                revCloseAct = smooth01(0.0, 0.24, closeU) * (1 - smooth01(0.58, 0.92, closeU));
+                revCloseAct = smooth01(0.0, 0.26, closeU) * (1 - smooth01(0.56, 0.92, closeU));
               }
+
+              let remainingToPick = 0;
+              for (let si = 0; si < revolverReloadSchedule.length; si++) {
+                if (!revolverReloadSchedule[si].pickSoundPlayed) remainingToPick++;
+              }
+              const totalScheduled = Math.max(1, revolverReloadSchedule.length);
+              const pickedSoFar = totalScheduled - remainingToPick;
+              const revChestSlotsLeft = Math.max(0, 5 - pickedSoFar);
+              const revChestVis =
+                smooth01(0.48, 0.66, reloadTimer) *
+                (1 - smooth01(bulletPhaseEnd - 0.04, bulletPhaseEnd + 0.14, reloadTimer));
 
               playerWeapon.setReloadPose(rT, combatStress, false, false, false, undefined, {
                 handWeight: revHandWeight,
                 chestReach: revChestReach,
                 portReach: revPortReach,
                 latchAct: revLatchAct,
+                ejectAct: revEjectAct,
                 closeAct: revCloseAct,
+                chestVis: revChestVis,
+                chestSlotsLeft: revChestSlotsLeft,
+                activeChestSlot,
                 showHandBullet: revShowHandBullet,
               });
 
-              if (reloadTimer >= 0.09 && !revolverReloadLatchFired) {
+              if (reloadTimer >= 0.10 && !revolverReloadLatchFired) {
                 revolverReloadLatchFired = true;
                 audio.playRevolverReloadStage('latchOpen');
                 reloadBumpRollVel -= 0.34;
                 reloadBumpPitchVel += 0.20;
               }
-              if (reloadTimer >= 0.25 && !revolverReloadDumpFired) {
+              if (reloadTimer >= 0.48 && !revolverReloadDumpFired) {
                 revolverReloadDumpFired = true;
                 let spentIndices = 0;
                 for (let c = 0; c < 5; c++) {
@@ -21653,7 +21901,7 @@ export function createSoldierSystem(
                   playerWeapon.setRevolverChamberStates?.(revolverChambers);
                   weaponMount.computeWorldMatrix(true);
                   const wm = weaponMount.getWorldMatrix();
-                  const _revDumpLocal = new Vector3(-0.072, 0.135, 0.165);
+                  const _revDumpLocal = new Vector3(-0.088, 0.120, 0.145);
                   const _revDumpWorld = Vector3.TransformCoordinates(_revDumpLocal, wm);
                   const _revRight = Vector3.TransformNormal(Vector3.Right(), wm).normalize();
                   const _revUp = Vector3.TransformNormal(Vector3.Up(), wm).normalize();
@@ -21679,7 +21927,7 @@ export function createSoldierSystem(
                 }
                 revolverSpentRounds = 0;
               }
-              if (reloadTimer >= closeStart + 0.26 && !revolverReloadSnapFired) {
+              if (reloadTimer >= closeStart + 0.29 && !revolverReloadSnapFired) {
                 revolverReloadSnapFired = true;
                 for (let c = 0; c < 5; c++) {
                   revolverChambers[c] = 'live';
@@ -21695,18 +21943,20 @@ export function createSoldierSystem(
                 reloadBumpPitchVel -= 0.34;
               }
 
-              // Cant LEFT side of frame UP and muzzle slightly RIGHT so the LEFT-swung cylinder & all 5 chambers face the bodycam cleanly
+              // Photo-accurate weapon presentation cant: muzzle angled up-left, LEFT side & rear cylinder chambers facing bodycam, grip down-right
               const tilt =
-                smooth01(0.05, 0.20, reloadTimer) *
-                (1 - smooth01(closeStart + 0.16, closeEnd - 0.08, reloadTimer));
-              const dumpJerk = Math.sin(smooth01(0.22, 0.38, reloadTimer) * Math.PI);
-              const snapBump = Math.sin(smooth01(closeStart + 0.14, closeStart + 0.36, reloadTimer) * Math.PI);
-              reloadCantPosX = 0.032 * tilt - 0.010 * snapBump;
-              reloadCantPosY = 0.042 * tilt - 0.022 * dumpJerk;
-              reloadCantPosZ = 0.020 * tilt;
-              reloadCantPitch = -0.18 * tilt - 0.26 * dumpJerk;
-              reloadCantYaw = 0.44 * tilt - 0.10 * snapBump;
-              reloadCantRoll = -0.52 * tilt - 0.18 * snapBump;
+                smooth01(0.06, 0.24, reloadTimer) *
+                (1 - smooth01(closeStart + 0.18, closeEnd - 0.06, reloadTimer));
+              const dumpLift =
+                smooth01(0.30, 0.46, reloadTimer) *
+                (1 - smooth01(0.56, 0.74, reloadTimer));
+              const snapBump = Math.sin(smooth01(closeStart + 0.18, closeStart + 0.42, reloadTimer) * Math.PI);
+              reloadCantPosX = 0.040 * tilt - 0.012 * snapBump;
+              reloadCantPosY = 0.010 * tilt + 0.026 * dumpLift;
+              reloadCantPosZ = 0.032 * tilt;
+              reloadCantPitch = -0.46 * tilt - 0.24 * dumpLift;
+              reloadCantYaw = -0.78 * tilt + 0.10 * snapBump;
+              reloadCantRoll = 0.20 * tilt - 0.22 * snapBump;
             } else {
               const catchThreshold = isAkOnly ? 0.068 : isGlockOnly ? 0.075 : 0.018;
               const magOutThreshold = isAkOnly ? 0.128 : isGlockOnly ? 0.12 : 0.058;
@@ -22181,15 +22431,19 @@ export function createSoldierSystem(
             };
             let cylOpen01 = 0;
             let cylSpinRad = -(revolverChamberCursor * REVOLVER_CHAMBER_STEP_RAD);
+            let cylEjectPush01 = 0;
             if (reloadTimer >= 0) {
-              const bulletPhaseEnd = revolverBulletPhaseEnd > 0 ? revolverBulletPhaseEnd : reloadDuration - 0.52;
+              const bulletPhaseEnd = revolverBulletPhaseEnd > 0 ? revolverBulletPhaseEnd : reloadDuration - 0.58;
               cylOpen01 =
-                s01Rev(0.06, 0.20, reloadTimer) *
-                (1 - s01Rev(bulletPhaseEnd + 0.10, bulletPhaseEnd + 0.29, reloadTimer));
-              if (reloadTimer < 0.32) {
+                s01Rev(0.08, 0.28, reloadTimer) *
+                (1 - s01Rev(bulletPhaseEnd + 0.20, bulletPhaseEnd + 0.50, reloadTimer));
+              cylEjectPush01 =
+                s01Rev(0.36, 0.48, reloadTimer) *
+                (1 - s01Rev(0.50, 0.64, reloadTimer));
+              if (reloadTimer < 0.58) {
                 cylSpinRad = revolverReloadOpenSpinStart;
-              } else if (reloadTimer < 0.44) {
-                const idxU = s01Rev(0.32, 0.44, reloadTimer);
+              } else if (reloadTimer < 0.76) {
+                const idxU = s01Rev(0.58, 0.76, reloadTimer);
                 cylSpinRad =
                   revolverReloadOpenSpinStart +
                   (revolverReloadDumpSpinTarget - revolverReloadOpenSpinStart) * idxU;
@@ -22205,7 +22459,7 @@ export function createSoldierSystem(
                 if (step) {
                   const stepDur = Math.max(1e-4, step.endSec - step.startSec);
                   const u = Math.max(0, Math.min(1, (reloadTimer - step.startSec) / stepDur));
-                  const ratchetU = s01Rev(0.78, 0.96, u);
+                  const ratchetU = s01Rev(0.74, 0.94, u);
                   cylSpinRad = step.spinStart + (step.spinEnd - step.spinStart) * ratchetU;
                 }
               } else if (revolverReloadSchedule.length > 0) {
@@ -22216,7 +22470,7 @@ export function createSoldierSystem(
             } else if (weaponInspectBlend > 0.01) {
               cylOpen01 = weaponInspectBlend * 0.55;
             }
-            playerWeapon.setRevolverCylinderState?.(cylOpen01, cylSpinRad);
+            playerWeapon.setRevolverCylinderState?.(cylOpen01, cylSpinRad, cylEjectPush01);
           }
 
           const sightH = isSniper
@@ -24603,35 +24857,42 @@ export function createSoldierSystem(
                 reloadCantYaw = -0.72 * cantW;
                 reloadCantRoll = -0.76 * cantW + 0.12 * pumpP;
               } else if (isRevolverOnly) {
-                const inBulletPhase = reloadFrac >= 0.14 && reloadFrac < 0.86;
-                const bCycle = inBulletPhase ? ((reloadFrac - 0.14) / 0.72) * 5 : 0;
+                const inBulletPhase = reloadFrac >= 0.18 && reloadFrac < 0.86;
+                const bCycle = inBulletPhase ? ((reloadFrac - 0.18) / 0.68) * 5 : 0;
                 const bIndex = Math.min(4, Math.floor(bCycle));
                 const bU = bCycle - bIndex;
-                const bulletHandW = smooth01Npc(0.02, 0.14, reloadFrac) * (1 - smooth01Npc(0.88, 0.98, reloadFrac));
-                const chestR = inBulletPhase ? smooth01Npc(0.0, 0.18, bU) * (1 - smooth01Npc(0.18, 0.34, bU)) : 0;
-                const portR = inBulletPhase ? smooth01Npc(0.24, 0.78, bU) * (1 - smooth01Npc(0.78, 0.96, bU)) : 0;
-                const latchA = smooth01Npc(0.02, 0.08, reloadFrac) * (1 - smooth01Npc(0.10, 0.16, reloadFrac));
-                const closeA = smooth01Npc(0.84, 0.90, reloadFrac) * (1 - smooth01Npc(0.92, 0.99, reloadFrac));
+                const bulletHandW = smooth01Npc(0.02, 0.12, reloadFrac) * (1 - smooth01Npc(0.88, 0.98, reloadFrac));
+                const chestR = inBulletPhase ? smooth01Npc(0.0, 0.18, bU) * (1 - smooth01Npc(0.18, 0.40, bU)) : 0;
+                const portR = inBulletPhase ? smooth01Npc(0.24, 0.72, bU) * (1 - smooth01Npc(0.74, 0.96, bU)) : 0;
+                const latchA = smooth01Npc(0.01, 0.06, reloadFrac) * (1 - smooth01Npc(0.07, 0.11, reloadFrac));
+                const ejectA = smooth01Npc(0.09, 0.13, reloadFrac) * (1 - smooth01Npc(0.14, 0.18, reloadFrac));
+                const closeA = smooth01Npc(0.86, 0.91, reloadFrac) * (1 - smooth01Npc(0.93, 0.99, reloadFrac));
                 fpRig.setReloadPose(reloadFrac, 0.35, false, false, false, undefined, {
                   handWeight: bulletHandW,
                   chestReach: chestR,
                   portReach: portR,
                   latchAct: latchA,
+                  ejectAct: ejectA,
                   closeAct: closeA,
-                  showHandBullet: inBulletPhase && bU > 0.15 && bU < 0.76,
+                  chestVis: 0,
+                  chestSlotsLeft: Math.max(0, 5 - bIndex),
+                  activeChestSlot: Math.max(0, 4 - bIndex),
+                  showHandBullet: inBulletPhase && bU > 0.14 && bU < 0.72,
                 });
-                const cylOpen = smooth01Npc(0.06, 0.16, reloadFrac) * (1 - smooth01Npc(0.86, 0.94, reloadFrac));
+                const cylOpen = smooth01Npc(0.04, 0.10, reloadFrac) * (1 - smooth01Npc(0.88, 0.96, reloadFrac));
                 const cylSpin = inBulletPhase
-                  ? -(bIndex + smooth01Npc(0.78, 0.96, bU)) * REVOLVER_CHAMBER_STEP_RAD
+                  ? -(bIndex + smooth01Npc(0.74, 0.94, bU)) * REVOLVER_CHAMBER_STEP_RAD
                   : 0;
-                fpRig.setRevolverCylinderState?.(cylOpen, cylSpin);
-                const dumpTilt = smooth01Npc(0.06, 0.18, reloadFrac) * (1 - smooth01Npc(0.84, 0.94, reloadFrac));
-                reloadCantPosX = 0.032 * dumpTilt;
-                reloadCantPosY = 0.042 * dumpTilt;
-                reloadCantPosZ = 0.020 * dumpTilt;
-                reloadCantPitch = -0.18 * dumpTilt;
-                reloadCantYaw = 0.44 * dumpTilt;
-                reloadCantRoll = -0.52 * dumpTilt;
+                const cylEjectPush = smooth01Npc(0.10, 0.13, reloadFrac) * (1 - smooth01Npc(0.14, 0.17, reloadFrac));
+                fpRig.setRevolverCylinderState?.(cylOpen, cylSpin, cylEjectPush);
+                const dumpTilt = smooth01Npc(0.04, 0.14, reloadFrac) * (1 - smooth01Npc(0.86, 0.96, reloadFrac));
+                const dumpLift = smooth01Npc(0.09, 0.13, reloadFrac) * (1 - smooth01Npc(0.15, 0.19, reloadFrac));
+                reloadCantPosX = 0.040 * dumpTilt;
+                reloadCantPosY = 0.010 * dumpTilt + 0.026 * dumpLift;
+                reloadCantPosZ = 0.032 * dumpTilt;
+                reloadCantPitch = -0.46 * dumpTilt - 0.24 * dumpLift;
+                reloadCantYaw = -0.78 * dumpTilt;
+                reloadCantRoll = 0.20 * dumpTilt;
               } else {
                 const magDropThr = rWeaponId === 'ak' ? 0.135 : isGlockOnly ? 0.17 : 0.112;
                 const magShowThr = rWeaponId === 'ak' ? 0.281 : isGlockOnly ? 0.28 : 0.365;
@@ -25117,18 +25378,21 @@ export function createSoldierSystem(
                 cantPitch = -0.26 * magSwapCant - 0.12 * rackCant;
                 cantRoll = 0.54 * magSwapCant + 0.72 * rackCant;
               } else if (isRevolverOnly) {
-                const inBulletPhase = reloadFrac >= 0.14 && reloadFrac < 0.86;
-                const bCycle = inBulletPhase ? ((reloadFrac - 0.14) / 0.72) * 5 : 0;
+                const inBulletPhase = reloadFrac >= 0.18 && reloadFrac < 0.86;
+                const bCycle = inBulletPhase ? ((reloadFrac - 0.18) / 0.68) * 5 : 0;
                 const bIndex = Math.min(4, Math.floor(bCycle));
                 const bU = bCycle - bIndex;
+                const cylEjectPush = smooth01Npc(0.10, 0.13, reloadFrac) * (1 - smooth01Npc(0.14, 0.17, reloadFrac));
                 held.setRevolverCylinderState?.(
-                  smooth01Npc(0.06, 0.16, reloadFrac) * (1 - smooth01Npc(0.86, 0.94, reloadFrac)),
-                  inBulletPhase ? -(bIndex + smooth01Npc(0.78, 0.96, bU)) * REVOLVER_CHAMBER_STEP_RAD : 0
+                  smooth01Npc(0.04, 0.10, reloadFrac) * (1 - smooth01Npc(0.88, 0.96, reloadFrac)),
+                  inBulletPhase ? -(bIndex + smooth01Npc(0.74, 0.94, bU)) * REVOLVER_CHAMBER_STEP_RAD : 0,
+                  cylEjectPush
                 );
-                const dumpTilt = smooth01Npc(0.06, 0.18, reloadFrac) * (1 - smooth01Npc(0.84, 0.94, reloadFrac));
-                cantYaw = 0.36 * dumpTilt;
-                cantPitch = -0.18 * dumpTilt;
-                cantRoll = -0.48 * dumpTilt;
+                const dumpTilt = smooth01Npc(0.04, 0.14, reloadFrac) * (1 - smooth01Npc(0.86, 0.96, reloadFrac));
+                const dumpLift = smooth01Npc(0.09, 0.13, reloadFrac) * (1 - smooth01Npc(0.15, 0.19, reloadFrac));
+                cantYaw = -0.78 * dumpTilt;
+                cantPitch = -0.46 * dumpTilt - 0.24 * dumpLift;
+                cantRoll = 0.20 * dumpTilt;
               } else {
                 // AK-74 reload cant
                 cantYaw = -0.24 * reloadEnv;
