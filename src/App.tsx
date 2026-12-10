@@ -141,6 +141,7 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
     glock: 'loading',
     sniper: 'loading',
     shotgun: 'loading',
+    revolver: 'loading',
     tablet: 'loading',
     shaders: 'loading',
   },
@@ -499,6 +500,8 @@ export default function App() {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'sniper' }));
         } else if (e.code === controls.keyBindings.weaponQuaternary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'shotgun' }));
+        } else if (e.code === controls.keyBindings.weaponQuinary) {
+          setOptics((prev) => ({ ...prev, selectedWeapon: 'revolver' }));
         } else if (e.code === controls.keyBindings.switchTacticalMode) {
           setOptics((prev) => ({
             ...prev,
@@ -528,6 +531,7 @@ export default function App() {
     controls.keyBindings.weaponSecondary,
     controls.keyBindings.weaponTertiary,
     controls.keyBindings.weaponQuaternary,
+    controls.keyBindings.weaponQuinary,
     controls.keyBindings.switchTacticalMode,
   ]);
 
@@ -850,7 +854,9 @@ export default function App() {
             ? 'sniper'
             : prev.selectedWeapon === 'sniper'
               ? 'shotgun'
-              : 'ak',
+              : prev.selectedWeapon === 'shotgun'
+                ? 'revolver'
+                : 'ak',
     }));
   }, []);
 

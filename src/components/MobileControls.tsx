@@ -559,7 +559,9 @@ export const MobileControls = memo(function MobileControls({
                 ? 'SNIPER'
                 : selectedWeapon === 'shotgun'
                   ? '12 GA'
-                  : 'GLOCK'}
+                  : selectedWeapon === 'revolver'
+                    ? '.38'
+                    : 'GLOCK'}
           </span>
         </button>
 

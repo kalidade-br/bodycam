@@ -704,7 +704,8 @@ export function createPlayerController(
         mouseCode === kb.weaponPrimary ||
         mouseCode === kb.weaponSecondary ||
         mouseCode === kb.weaponTertiary ||
-        mouseCode === kb.weaponQuaternary
+        mouseCode === kb.weaponQuaternary ||
+        mouseCode === kb.weaponQuinary
       ) {
         endSlidePullAll();
         weaponSwitchHandler?.();
@@ -1135,7 +1136,16 @@ export function createPlayerController(
       playerHp = Math.max(0, playerHp - damage);
       timeSinceHit = 0;
 
-      const calSev = weaponId === 'sniper' ? 1.0 : weaponId === 'shotgun' ? 0.92 : weaponId === 'ak' ? 0.68 : 0.44;
+      const calSev =
+        weaponId === 'sniper'
+          ? 1.0
+          : weaponId === 'shotgun'
+            ? 0.92
+            : weaponId === 'revolver'
+              ? 0.78
+              : weaponId === 'ak'
+                ? 0.68
+                : 0.44;
       const zoneSev =
         hitZone === 'head'
           ? 1.0
@@ -1198,7 +1208,15 @@ export function createPlayerController(
         breathTimer = 0.28;
 
         const nonLethalStagger =
-          (weaponId === 'sniper' ? 1.05 : weaponId === 'shotgun' ? 0.96 : weaponId === 'ak' ? 0.72 : 0.48) *
+          (weaponId === 'sniper'
+            ? 1.05
+            : weaponId === 'shotgun'
+              ? 0.96
+              : weaponId === 'revolver'
+                ? 0.80
+                : weaponId === 'ak'
+                  ? 0.72
+                  : 0.48) *
           (0.75 + zoneSev * 0.35);
         vel.x += bDirX * nonLethalStagger;
         vel.z += bDirZ * nonLethalStagger;
@@ -1233,7 +1251,15 @@ export function createPlayerController(
         deathTargetYawOffset = deathFallSide * (0.28 + Math.random() * 0.36);
 
         const kbSpeed =
-          (weaponId === 'sniper' ? 3.2 : weaponId === 'shotgun' ? 2.9 : weaponId === 'ak' ? 2.4 : 1.7) *
+          (weaponId === 'sniper'
+            ? 3.2
+            : weaponId === 'shotgun'
+              ? 2.9
+              : weaponId === 'revolver'
+                ? 2.55
+                : weaponId === 'ak'
+                  ? 2.4
+                  : 1.7) *
           (hitZone === 'head' ? 1.15 : 1.0);
         vel.x += bDirX * kbSpeed;
         vel.z += bDirZ * kbSpeed;
@@ -2165,7 +2191,7 @@ export function createPlayerController(
         : 0;
       gaitBlend += (targetGait - gaitBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
-      const aimDamp = aimingNow ? (optics.selectedWeapon === 'sniper' ? 0.24 : optics.selectedWeapon === 'shotgun' ? 0.30 : 0.34) : 1.0;
+      const aimDamp = aimingNow ? (optics.selectedWeapon === 'sniper' ? 0.24 : optics.selectedWeapon === 'shotgun' ? 0.30 : optics.selectedWeapon === 'revolver' ? 0.33 : 0.34) : 1.0;
       let walkBobY = 0;
       let walkBobX = 0;
       let walkBobRoll = 0;

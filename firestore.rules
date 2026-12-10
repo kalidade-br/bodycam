@@ -104,7 +104,7 @@ service cloud.firestore {
         && data.matchesPlayed >= 0
         && data.matchesPlayed <= 1000000
         && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
-        && (!('lastWeapon' in data) || (data.lastWeapon is string && data.lastWeapon.size() <= 24 && data.lastWeapon in ['ak', 'glock', 'sniper', 'shotgun']))
+        && (!('lastWeapon' in data) || (data.lastWeapon is string && data.lastWeapon.size() <= 24 && data.lastWeapon in ['ak', 'glock', 'sniper', 'shotgun', 'revolver']))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }

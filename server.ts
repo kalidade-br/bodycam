@@ -50,6 +50,7 @@ const WEAPON_MAX_DAMAGE: Record<WeaponId, number> = {
   glock: 96,
   sniper: 160,
   shotgun: 115,
+  revolver: 132,
 };
 
 const WEAPON_MIN_INTERVAL_MS: Record<WeaponId, number> = {
@@ -57,6 +58,7 @@ const WEAPON_MIN_INTERVAL_MS: Record<WeaponId, number> = {
   glock: 55,
   sniper: 720,
   shotgun: 420,
+  revolver: 300,
 };
 
 interface PlayerSession {
@@ -109,7 +111,9 @@ function sanitizeRoomId(raw: unknown): string {
 }
 
 function sanitizeWeapon(raw: unknown): WeaponId {
-  return raw === 'glock' || raw === 'sniper' || raw === 'shotgun' || raw === 'ak' ? raw : 'ak';
+  return raw === 'glock' || raw === 'sniper' || raw === 'shotgun' || raw === 'revolver' || raw === 'ak'
+    ? raw
+    : 'ak';
 }
 
 function sanitizeTactical(raw: unknown): TacticalDeviceMode {

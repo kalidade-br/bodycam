@@ -23,6 +23,7 @@ const STAGE_ITEMS: Array<{ key: keyof BootLoadProgress['stages']; label: string 
   { key: 'glock', label: 'Glock 19' },
   { key: 'sniper', label: 'Sniper' },
   { key: 'shotgun', label: '12 GA' },
+  { key: 'revolver', label: '.38 Special' },
   { key: 'tablet', label: 'Tablet' },
   { key: 'audio', label: 'Áudio' },
   { key: 'shaders', label: 'Shaders' },

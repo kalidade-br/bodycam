@@ -96,6 +96,7 @@ const CAMERA_FOCUS_OPTIONS: Array<{ id: LobbyCameraFocus; label: string }> = [
   { id: 'ak', label: 'AK-74 (Mãos)' },
   { id: 'sniper', label: 'M24 Sniper (Costas)' },
   { id: 'shotgun', label: 'Remington 870 (12 GA)' },
+  { id: 'revolver', label: '.38 Special (Coldre)' },
   { id: 'glock', label: 'Glock 19 (Perna)' },
 ];
 
@@ -104,6 +105,7 @@ const WEAPON_SLOT_META: Record<WeaponId, { slotLabel: string; focus: LobbyCamera
   glock: { slotLabel: 'Coldre na perna', focus: 'glock' },
   sniper: { slotLabel: 'Nas costas', focus: 'sniper' },
   shotgun: { slotLabel: 'Calibre 12 Pump', focus: 'shotgun' },
+  revolver: { slotLabel: 'Coldre cruzado (.38)', focus: 'revolver' },
 };
 
 const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string }> = [
@@ -154,6 +156,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'weaponSecondary', label: 'Glock 19' },
   { action: 'weaponTertiary', label: 'M24 Sniper' },
   { action: 'weaponQuaternary', label: 'Remington 870 (12 GA)' },
+  { action: 'weaponQuinary', label: 'Revólver .38 Special' },
 ];
 
 export function SafeLobbyScreen({
@@ -436,7 +439,7 @@ export function SafeLobbyScreen({
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white truncate">Preparação do Operador</h2>
               <p className="text-[11px] text-zinc-400 truncate">
-                AK-74 nas mãos · Sniper nas costas · Glock na perna
+                AK-74 nas mãos · Sniper nas costas · Glock na perna · .38 no coldre
               </p>
             </div>
             <div className="flex items-center gap-1 shrink-0">

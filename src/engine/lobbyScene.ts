@@ -45,8 +45,13 @@ import {
   createLobbyRiggedSoldier,
   type LobbyRiggedSoldierHandle,
 } from './soldierSystem';
+import {
+  configureMeshoptDecoder,
+  prepareRevolverHierarchy,
+  type PreparedRevolverRig,
+} from './revolverRig';
 
-export type LobbyCameraFocus = 'full' | 'ak' | 'glock' | 'sniper' | 'shotgun';
+export type LobbyCameraFocus = 'full' | 'ak' | 'glock' | 'sniper' | 'shotgun' | 'revolver';
 
 export interface LobbyLoadProgress {
   ready: boolean;
@@ -271,15 +276,23 @@ function buildNormalizedLobbyWeapon(
   alignNode.parent = root;
 
   const orientNode =
-    weaponId === 'shotgun' ? new TransformNode(`lobbyWpnOrient_${tag}`, scene) : null;
+    weaponId === 'shotgun' || weaponId === 'revolver'
+      ? new TransformNode(`lobbyWpnOrient_${tag}`, scene)
+      : null;
   if (orientNode) {
     orientNode.parent = alignNode;
-    orientNode.rotation.set(0, Math.PI * 0.5, 0);
+    orientNode.rotation.set(0, weaponId === 'shotgun' ? Math.PI * 0.5 : -Math.PI * 0.5, 0);
   }
 
   inst.rootNodes.forEach((rn) => {
     rn.parent = orientNode ?? alignNode;
   });
+
+  let revRig: PreparedRevolverRig | null = null;
+  if (weaponId === 'revolver') {
+    revRig = prepareRevolverHierarchy(inst.rootNodes, scene, `lobby_${tag}`, { receiveShadows: true });
+    revRig?.setCylinderState(0, 0);
+  }
 
   const visibleMeshes: AbstractMesh[] = [];
   const collect = (node: TransformNode | AbstractMesh) => {
@@ -293,7 +306,9 @@ function buildNormalizedLobbyWeapon(
         } else {
           node.isVisible = true;
           if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
-          shadowGen?.addShadowCaster(node, false);
+          if (weaponId !== 'revolver') {
+            shadowGen?.addShadowCaster(node, false);
+          }
           visibleMeshes.push(node);
         }
       }
@@ -326,7 +341,9 @@ function buildNormalizedLobbyWeapon(
         ? 0.88
         : weaponId === 'ak'
           ? 0.86
-          : 0.21;
+          : weaponId === 'revolver'
+            ? 0.23
+            : 0.21;
   const s = targetLength / rawLength;
   alignNode.scaling.setAll(s);
 
@@ -345,7 +362,9 @@ function buildNormalizedLobbyWeapon(
           ? minZScaled + targetLength * 0.34
           : minZScaled + targetLength * 0.34;
   const pivotY =
-    weaponId === 'glock' ? minYScaled + (maxYScaled - minYScaled) * 0.42 : cy;
+    weaponId === 'glock' || weaponId === 'revolver'
+      ? minYScaled + (maxYScaled - minYScaled) * 0.42
+      : cy;
 
   alignNode.position.set(-cx, -pivotY, -pivotZ);
   root.computeWorldMatrix(true);
@@ -357,7 +376,9 @@ function buildNormalizedLobbyWeapon(
     localLength: targetLength,
     dispose() {
       visibleMeshes.forEach((m) => shadowGen?.removeShadowCaster(m, false));
+      revRig?.dispose();
       inst.dispose();
+      orientNode?.dispose();
       alignNode.dispose();
       root.dispose();
     },
@@ -738,10 +759,12 @@ export function createLobbyScene(
   let glockContainer: AssetContainer | null = null;
   let sniperContainer: AssetContainer | null = null;
   let shotgunContainer: AssetContainer | null = null;
+  let revolverContainer: AssetContainer | null = null;
   let riggedSoldier: LobbyRiggedSoldierHandle | null = null;
   let glockAttachment: NormalizedLobbyWeapon | null = null;
   let sniperAttachment: NormalizedLobbyWeapon | null = null;
   let shotgunAttachment: NormalizedLobbyWeapon | null = null;
+  let revolverAttachment: NormalizedLobbyWeapon | null = null;
   let tacMountNode: TransformNode | null = null;
   let extraAccessoryMeshes: Mesh[] = [];
 
@@ -752,6 +775,8 @@ export function createLobbyScene(
     sniperAttachment = null;
     shotgunAttachment?.dispose();
     shotgunAttachment = null;
+    revolverAttachment?.dispose();
+    revolverAttachment = null;
     tacMountNode?.dispose();
     tacMountNode = null;
     extraAccessoryMeshes.forEach((m) => {
@@ -771,6 +796,8 @@ export function createLobbyScene(
     sniperContainer = null;
     shotgunContainer?.dispose();
     shotgunContainer = null;
+    revolverContainer?.dispose();
+    revolverContainer = null;
     breathNode.getChildren().forEach((c) => {
       c.dispose();
     });
@@ -1034,10 +1061,43 @@ export function createLobbyScene(
       glockSlideOut
     );
 
+    // 4. .38 SPECIAL REVOLVER IN LEFT CHEST/BELT CROSS-DRAW HOLSTER
+    if (revolverContainer) {
+      const revHolsterShell = MeshBuilder.CreateBox(
+        'lobbyRevolverHolsterShell',
+        { width: 0.044, height: 0.135, depth: 0.088 },
+        scene
+      );
+      revHolsterShell.position.set(-0.145, 1.01, 0.148);
+      revHolsterShell.rotation.set(0.18, 0.24, -0.42);
+      revHolsterShell.material = kydexMat;
+      revHolsterShell.isPickable = false;
+      revHolsterShell.parent = breathNode;
+      shadowGen?.addShadowCaster(revHolsterShell, false);
+      extraAccessoryMeshes.push(revHolsterShell);
+
+      revolverAttachment = buildNormalizedLobbyWeapon(
+        'revolver',
+        revolverContainer,
+        'revolver_chest',
+        scene,
+        shadowGen
+      );
+      revolverAttachment.root.parent = breathNode;
+      revolverAttachment.root.position.set(-0.142, 1.035, 0.156);
+      const revBarrelDown = new Vector3(0.38, -0.90, 0.22).normalize();
+      const revTopOut = new Vector3(-0.34, 0.10, 0.93).normalize();
+      revolverAttachment.root.rotationQuaternion = buildOrientationQuaternion(
+        revBarrelDown,
+        revTopOut
+      );
+    }
+
     applyTacticalDeviceState(currentOptics.tacticalDevice);
   };
 
   const loadAllAssets = async () => {
+    configureMeshoptDecoder();
     const gen = ++loadGeneration;
     if (readyFallbackTimer !== null) {
       window.clearTimeout(readyFallbackTimer);
@@ -1045,8 +1105,8 @@ export function createLobbyScene(
     }
     clearLoadedOperator();
 
-    const weights = { soldier: 0.46, ak: 0.16, glock: 0.13, sniper: 0.13, shotgun: 0.12 };
-    const prog = { soldier: 0, ak: 0, glock: 0, sniper: 0, shotgun: 0 };
+    const weights = { soldier: 0.40, ak: 0.14, glock: 0.11, sniper: 0.12, shotgun: 0.11, revolver: 0.12 };
+    const prog = { soldier: 0, ak: 0, glock: 0, sniper: 0, shotgun: 0, revolver: 0 };
     const isAborted = () => disposed || gen !== loadGeneration;
 
     const emit = (label: string, ready = false, hasError = false) => {
@@ -1056,7 +1116,8 @@ export function createLobbyScene(
         prog.ak * weights.ak +
         prog.glock * weights.glock +
         prog.sniper * weights.sniper +
-        prog.shotgun * weights.shotgun;
+        prog.shotgun * weights.shotgun +
+        prog.revolver * weights.revolver;
       onProgress({
         ready,
         hasError,
@@ -1068,26 +1129,30 @@ export function createLobbyScene(
     emit('Carregando operador tático 3D...');
 
     try {
-      const [solC, akC, glockC, sniperC, shotgunC] = await Promise.all([
+      const [solC, akC, glockC, sniperC, shotgunC, revolverC] = await Promise.all([
         loadAssetWithCandidates(ENEMY_MODEL_URL, scene, isAborted, (r) => {
           prog.soldier = r;
           emit('Carregando operador tático 3D...');
         }),
         loadAssetWithCandidates('/soldado/ak.glb', scene, isAborted, (r) => {
           prog.ak = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper e Remington 870)...');
+          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
         }),
         loadAssetWithCandidates('/soldado/glock.glb', scene, isAborted, (r) => {
           prog.glock = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper e Remington 870)...');
+          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
         }),
         loadAssetWithCandidates('/soldado/sniper.glb', scene, isAborted, (r) => {
           prog.sniper = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper e Remington 870)...');
+          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
         }),
         loadAssetWithCandidates('/soldado/shotgun.glb', scene, isAborted, (r) => {
           prog.shotgun = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24 Sniper e Remington 870)...');
+          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
+        }),
+        loadAssetWithCandidates('/soldado/revolve_38_special.glb', scene, isAborted, (r) => {
+          prog.revolver = r;
+          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
         }),
       ]);
 
@@ -1097,18 +1162,21 @@ export function createLobbyScene(
         glockC.dispose();
         sniperC.dispose();
         shotgunC.dispose();
+        revolverC.dispose();
         return;
       }
 
       tunePbrMaterials(glockC, scene);
       tunePbrMaterials(sniperC, scene);
       tunePbrMaterials(shotgunC, scene);
+      tunePbrMaterials(revolverC, scene);
 
       soldierContainer = solC;
       akContainer = akC;
       glockContainer = glockC;
       sniperContainer = sniperC;
       shotgunContainer = shotgunC;
+      revolverContainer = revolverC;
 
       riggedSoldier = createLobbyRiggedSoldier(solC, akC, scene, shadowGen);
       await riggedSoldier.prepareSwatAppearance();

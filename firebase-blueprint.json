@@ -91,7 +91,7 @@
         },
         "lastWeapon": {
           "type": "string",
-          "enum": ["ak", "glock", "sniper", "shotgun"],
+          "enum": ["ak", "glock", "sniper", "shotgun", "revolver"],
           "maxLength": 24,
           "description": "Last equipped primary weapon."
         },
