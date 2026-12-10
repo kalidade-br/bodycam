@@ -2827,32 +2827,35 @@ function createFirstPersonWeaponRig(
     revolverHandBulletNode.scaling.setAll(25.5);
 
     const brassMat = new PBRMaterial(`${instPrefix}_revHandBrassMat`, scene);
-    brassMat.albedoColor = new Color3(0.88, 0.67, 0.26);
-    brassMat.metallic = 0.94;
-    brassMat.roughness = 0.18;
+    brassMat.albedoColor = new Color3(0.90, 0.70, 0.28);
+    brassMat.metallic = 0.95;
+    brassMat.roughness = 0.16;
     brassMat.clearCoat.isEnabled = true;
-    brassMat.clearCoat.intensity = 0.36;
-    brassMat.clearCoat.roughness = 0.14;
-    brassMat.directIntensity = 1.38;
-    brassMat.environmentIntensity = 1.25;
+    brassMat.clearCoat.intensity = 0.38;
+    brassMat.clearCoat.roughness = 0.13;
+    brassMat.directIntensity = 1.40;
+    brassMat.environmentIntensity = 1.28;
     brassMat.maxSimultaneousLights = 10;
+    brassMat.backFaceCulling = false;
 
     const copperMat = new PBRMaterial(`${instPrefix}_revHandCopperMat`, scene);
-    copperMat.albedoColor = new Color3(0.76, 0.38, 0.20);
+    copperMat.albedoColor = new Color3(0.78, 0.40, 0.21);
     copperMat.metallic = 0.92;
-    copperMat.roughness = 0.22;
+    copperMat.roughness = 0.21;
     copperMat.clearCoat.isEnabled = true;
-    copperMat.clearCoat.intensity = 0.24;
-    copperMat.clearCoat.roughness = 0.20;
-    copperMat.directIntensity = 1.35;
-    copperMat.environmentIntensity = 1.20;
+    copperMat.clearCoat.intensity = 0.26;
+    copperMat.clearCoat.roughness = 0.18;
+    copperMat.directIntensity = 1.36;
+    copperMat.environmentIntensity = 1.22;
     copperMat.maxSimultaneousLights = 10;
+    copperMat.backFaceCulling = false;
 
     const primerMat = new PBRMaterial(`${instPrefix}_revHandPrimerMat`, scene);
-    primerMat.albedoColor = new Color3(0.82, 0.83, 0.85);
-    primerMat.metallic = 0.94;
-    primerMat.roughness = 0.16;
+    primerMat.albedoColor = new Color3(0.84, 0.85, 0.88);
+    primerMat.metallic = 0.95;
+    primerMat.roughness = 0.15;
     primerMat.maxSimultaneousLights = 10;
+    primerMat.backFaceCulling = false;
 
     revolverHandBulletMats = { brassMat, copperMat, primerMat };
     const handCart = createRevolverCartridgeAssembly(scene, `${instPrefix}_revHandCart`, {
@@ -2883,16 +2886,18 @@ function createFirstPersonWeaponRig(
     revChestCorduraMat.metallic = 0.06;
     revChestCorduraMat.roughness = 0.86;
     revChestCorduraMat.maxSimultaneousLights = 10;
+    revChestCorduraMat.backFaceCulling = false;
 
     revChestLoopMat = new PBRMaterial(`${instPrefix}_revChestLoopMat`, scene);
     revChestLoopMat.albedoColor = new Color3(0.055, 0.058, 0.055);
     revChestLoopMat.metallic = 0.08;
     revChestLoopMat.roughness = 0.82;
     revChestLoopMat.maxSimultaneousLights = 10;
+    revChestLoopMat.backFaceCulling = false;
 
     const backing = MeshBuilder.CreateBox(
       `${instPrefix}_revChestBacking`,
-      { width: 0.114, height: 0.042, depth: 0.008 },
+      { width: 0.124, height: 0.044, depth: 0.009 },
       scene
     );
     backing.material = revChestCorduraMat;
@@ -2905,13 +2910,13 @@ function createFirstPersonWeaponRig(
     revChestAllMeshes.push(backing);
 
     for (let s = 0; s < 5; s++) {
-      const slotX = (s - 2) * 0.0195;
+      const slotX = (s - 2) * 0.0215;
       const loopBox = MeshBuilder.CreateBox(
         `${instPrefix}_revChestLoop_${s}`,
-        { width: 0.0135, height: 0.030, depth: 0.0135 },
+        { width: 0.0165, height: 0.032, depth: 0.0162 },
         scene
       );
-      loopBox.position.set(slotX, -0.003, 0.0075);
+      loopBox.position.set(slotX, -0.003, 0.0085);
       loopBox.material = revChestLoopMat;
       loopBox.isPickable = false;
       loopBox.alwaysSelectAsActiveMesh = true;
@@ -2923,12 +2928,12 @@ function createFirstPersonWeaponRig(
 
       const slotAnchor = new TransformNode(`${instPrefix}_revChestSlotAnchor_${s}`, scene);
       slotAnchor.parent = revChestPouchNode;
-      slotAnchor.position.set(slotX, 0.020, 0.009);
+      slotAnchor.position.set(slotX, 0.020, 0.010);
       revChestSlotAnchors.push(slotAnchor);
 
       const cartMount = new TransformNode(`${instPrefix}_revChestCartMount_${s}`, scene);
       cartMount.parent = revChestPouchNode;
-      cartMount.position.set(slotX, 0.028, 0.009);
+      cartMount.position.set(slotX, 0.028, 0.010);
       // Rim UP (+Y), copper tip tucked down into elastic loop (-Y)
       cartMount.rotation.set(0, 0, Math.PI * 0.5);
       cartMount.scaling.setAll(25.5 * fpScale);
@@ -21460,9 +21465,9 @@ export function createSoldierSystem(
               reloadCantRoll = -0.50 * sideCant;
             } else if (isRevolverOnly) {
               const cylCheck = smooth01Mc(0.08, 0.48, magCheckT);
-              reloadCantPosX = 0.040 * cylCheck;
-              reloadCantPosY = 0.010 * cylCheck;
-              reloadCantPosZ = 0.032 * cylCheck;
+              reloadCantPosX = 0.016 * cylCheck;
+              reloadCantPosY = 0.056 * cylCheck;
+              reloadCantPosZ = -0.054 * cylCheck;
               reloadCantPitch = -0.46 * cylCheck;
               reloadCantYaw = -0.78 * cylCheck;
               reloadCantRoll = 0.20 * cylCheck;
@@ -22335,6 +22340,15 @@ export function createSoldierSystem(
               reloadCantPitch += (-1.3604 + 0.03 * pullNudge) * pEase;
               reloadCantYaw += -0.7346 * pEase;
               reloadCantRoll += (1.7367 + 0.03 * pullNudge) * pEase;
+            } else if (playerWeapon.weaponId === 'revolver') {
+              // Close-up inspection inches from the bodycam lens showcasing brushed silver steel, walnut wood grip, & open cylinder details
+              const sway = Math.sin(elapsedSec * 0.95);
+              reloadCantPosX += (0.018 - 0.016 * sway) * pEase;
+              reloadCantPosY += (0.052 + Math.cos(elapsedSec * 0.95) * 0.008) * pEase;
+              reloadCantPosZ += -0.092 * pEase;
+              reloadCantPitch += (-0.42 + Math.cos(elapsedSec * 0.95) * 0.12) * pEase;
+              reloadCantYaw += (-0.76 + sway * 0.24) * pEase;
+              reloadCantRoll += (0.20 + sway * 0.12) * pEase;
             } else {
               reloadCantPosX += -0.028 * pEase;
               reloadCantPosY += 0.092 * pEase;
@@ -22468,7 +22482,7 @@ export function createSoldierSystem(
             } else if (magCheckActive) {
               cylOpen01 = s01Rev(0.10, 0.45, magCheckT);
             } else if (weaponInspectBlend > 0.01) {
-              cylOpen01 = weaponInspectBlend * 0.55;
+              cylOpen01 = weaponInspectBlend * 0.85;
             }
             playerWeapon.setRevolverCylinderState?.(cylOpen01, cylSpinRad, cylEjectPush01);
           }
@@ -23417,7 +23431,12 @@ export function createSoldierSystem(
       if (playerTablet) {
         const tabletVisible = tabletRaiseBlend > 0.008 && !playerState.isDead;
         camera.minZ =
-          tabletVisible || cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' || proneBlendVm > 0.05
+          tabletVisible ||
+          cameraAdjustTimer >= 0 ||
+          selectedWeapon === 'sniper' ||
+          proneBlendVm > 0.05 ||
+          weaponInspectBlend > 0.02 ||
+          magCheckActive
             ? 0.015
             : 0.05;
         playerTablet.setVisible(tabletVisible);
@@ -23436,7 +23455,11 @@ export function createSoldierSystem(
         }
       } else {
         camera.minZ =
-          cameraAdjustTimer >= 0 || selectedWeapon === 'sniper' || proneBlendVm > 0.05
+          cameraAdjustTimer >= 0 ||
+          selectedWeapon === 'sniper' ||
+          proneBlendVm > 0.05 ||
+          weaponInspectBlend > 0.02 ||
+          magCheckActive
             ? 0.015
             : 0.05;
         latestTabletProjection = null;
@@ -24969,7 +24992,7 @@ export function createSoldierSystem(
               fpRig.setMagCheckPose(null);
               fpRig.setSlidePullPose?.(null);
               if (rWeaponId === 'revolver') {
-                fpRig.setRevolverCylinderState?.(inspBlend > 0.01 ? inspBlend * 0.55 : 0, 0);
+                fpRig.setRevolverCylinderState?.(inspBlend > 0.01 ? inspBlend * 0.85 : 0, 0);
               }
               if (sniperBoltT >= 0) {
                 fpRig.setBoltCycleProgress?.(sniperBoltT);
@@ -24995,6 +25018,14 @@ export function createSoldierSystem(
                 reloadCantPitch += (-1.3604 + 0.03 * pullNudge) * pEase;
                 reloadCantYaw += -0.7346 * pEase;
                 reloadCantRoll += (1.7367 + 0.03 * pullNudge) * pEase;
+              } else if (isRevolverOnly) {
+                const sway = Math.sin(elapsedSec * 0.95);
+                reloadCantPosX += (0.018 - 0.016 * sway) * pEase;
+                reloadCantPosY += (0.052 + Math.cos(elapsedSec * 0.95) * 0.008) * pEase;
+                reloadCantPosZ += -0.092 * pEase;
+                reloadCantPitch += (-0.42 + Math.cos(elapsedSec * 0.95) * 0.12) * pEase;
+                reloadCantYaw += (-0.76 + sway * 0.24) * pEase;
+                reloadCantRoll += (0.20 + sway * 0.12) * pEase;
               } else {
                 reloadCantPosX += -0.028 * pEase;
                 reloadCantPosY += 0.092 * pEase;
