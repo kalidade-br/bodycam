@@ -127,6 +127,7 @@ export type ClientToServerMessage =
     }
   | {
       t: 'state';
+      lifeSeq?: number;
       s: ClientPoseState;
     }
   | {
@@ -169,6 +170,7 @@ export type ServerToClientMessage =
   | {
       t: 'welcome';
       playerId: string;
+      lifeSeq?: number;
       roomId: string;
       killLimit: number;
       matchDurationSec: number;
@@ -239,6 +241,7 @@ export type ServerToClientMessage =
   | {
       t: 'respawn';
       playerId: string;
+      lifeSeq?: number;
       spawn: SpawnPoint;
       hp: number;
       weaponId?: WeaponId;
@@ -253,6 +256,7 @@ export type ServerToClientMessage =
       matchId: string;
       remainingSec: number;
       killLimit: number;
+      lifeSeq?: number;
       spawn: SpawnPoint;
       scoreboard: ScoreboardEntry[];
     }

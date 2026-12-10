@@ -34,6 +34,7 @@ export class MultiplayerClient {
   private closedManually = false;
   private lastPingSentAt = 0;
   public localPlayerId: string | null = null;
+  public localLifeSeq = 0;
   public currentPingMs = 0;
 
   constructor(
@@ -89,6 +90,9 @@ export class MultiplayerClient {
         }
         case 'welcome':
           this.localPlayerId = msg.playerId;
+          if (typeof msg.lifeSeq === 'number') {
+            this.localLifeSeq = msg.lifeSeq;
+          }
           this.handlers.onWelcome?.(msg);
           break;
         case 'snap':
@@ -107,12 +111,18 @@ export class MultiplayerClient {
           this.handlers.onKilled?.(msg);
           break;
         case 'respawn':
+          if (msg.playerId === this.localPlayerId && typeof msg.lifeSeq === 'number') {
+            this.localLifeSeq = msg.lifeSeq;
+          }
           this.handlers.onRespawn?.(msg.playerId, msg.spawn, msg.hp, msg.weaponId);
           break;
         case 'match_ended':
           this.handlers.onMatchEnded?.(msg.summary, msg.scoreboard);
           break;
         case 'match_started':
+          if (typeof msg.lifeSeq === 'number') {
+            this.localLifeSeq = msg.lifeSeq;
+          }
           this.handlers.onMatchStarted?.(msg);
           break;
       }
@@ -162,6 +172,7 @@ export class MultiplayerClient {
     this.ws.send(
       JSON.stringify({
         t: 'state',
+        lifeSeq: this.localLifeSeq || undefined,
         s: { ...state, pingMs: this.currentPingMs },
       })
     );
@@ -215,6 +226,7 @@ export class MultiplayerClient {
       this.ws = null;
     }
     this.localPlayerId = null;
+    this.localLifeSeq = 0;
   }
 }
 

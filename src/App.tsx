@@ -698,6 +698,7 @@ export default function App() {
           setMpKillFeed((prev) => [msg.kill, ...prev].slice(0, 8));
           setMpScoreboard(msg.scoreboard);
           if (msg.kill.victimId === client.localPlayerId) {
+            multiplayerBridgeRef.current?.markLocalDead();
             setMpDeathBanner({
               killerCallsign: msg.kill.killerCallsign,
               weaponId: msg.kill.weaponId,

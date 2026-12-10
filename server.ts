@@ -76,6 +76,7 @@ interface PlayerSession {
   spawnProtectUntil: number;
   lastShotAt: number;
   respawnTimer: ReturnType<typeof setTimeout> | null;
+  lifeSeq: number;
   pose: ClientPoseState;
 }
 
@@ -342,6 +343,7 @@ function restartMatch(room: DeathmatchRoom): void {
     p.headshots = 0;
     p.hp = 100;
     p.alive = true;
+    p.lifeSeq += 1;
     p.spawnProtectUntil = now + SPAWN_PROTECT_MS;
     const sp = pickBestSpawn(room, p.id);
     p.pose = createInitialPose(sp, p.pose.weaponId, p.pose.tacticalDevice);
@@ -354,6 +356,7 @@ function restartMatch(room: DeathmatchRoom): void {
       matchId: room.matchId,
       remainingSec: room.matchDurationSec,
       killLimit: room.killLimit,
+      lifeSeq: p.lifeSeq,
       spawn: { x: p.pose.x, y: p.pose.y, z: p.pose.z, yaw: p.pose.yaw },
       scoreboard,
     });
@@ -371,32 +374,14 @@ function scheduleRespawn(room: DeathmatchRoom, victim: PlayerSession): void {
     const sp = pickBestSpawn(room, victim.id);
     victim.hp = 100;
     victim.alive = true;
+    victim.lifeSeq += 1;
     victim.spawnProtectUntil = Date.now() + SPAWN_PROTECT_MS;
-    victim.pose.x = sp.x;
-    victim.pose.y = sp.y;
-    victim.pose.z = sp.z;
-    victim.pose.yaw = sp.yaw;
-    victim.pose.pitch = 0;
-    victim.pose.speedMs = 0;
-    victim.pose.fwdSpeed = 0;
-    victim.pose.strafeSpeed = 0;
-    victim.pose.isCrouching = false;
-    victim.pose.isProne = false;
-    victim.pose.isCrawling = false;
-    victim.pose.proneBlend = 0;
-    victim.pose.isSliding = false;
-    victim.pose.leanValue = 0;
-
-    victim.pose.isReloading = false;
-    victim.pose.isInspecting = false;
-    victim.pose.isMagChecking = false;
-    victim.pose.isSlidePulling = false;
-    victim.pose.reloadFrac = 0;
-    victim.pose.slidePullFrac = 0;
+    victim.pose = createInitialPose(sp, victim.pose.weaponId, victim.pose.tacticalDevice);
 
     broadcastRoom(room, {
       t: 'respawn',
       playerId: victim.id,
+      lifeSeq: victim.lifeSeq,
       spawn: sp,
       hp: 100,
       weaponId: victim.pose.weaponId,
@@ -517,6 +502,7 @@ async function startServer() {
           spawnProtectUntil: now + SPAWN_PROTECT_MS,
           lastShotAt: 0,
           respawnTimer: null,
+          lifeSeq: 1,
           pose: createInitialPose(spawn, weaponId, tacticalDevice),
         };
         currentSession = session;
@@ -527,6 +513,7 @@ async function startServer() {
         sendJson(ws, {
           t: 'welcome',
           playerId,
+          lifeSeq: session.lifeSeq,
           roomId,
           killLimit: room.killLimit,
           matchDurationSec: room.matchDurationSec,
@@ -579,6 +566,8 @@ async function startServer() {
       }
 
       if (msg.t === 'state') {
+        if (!currentSession.alive || room.phase !== 'active') return;
+        if (typeof msg.lifeSeq === 'number' && msg.lifeSeq !== currentSession.lifeSeq) return;
         const s = msg.s;
         if (!s || typeof s !== 'object') return;
         const p = currentSession.pose;

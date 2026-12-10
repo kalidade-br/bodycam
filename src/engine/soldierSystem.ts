@@ -428,6 +428,7 @@ interface FirstPersonWeaponRig {
   setHidden: (hidden: boolean) => void;
   setTunnelDarkness: (darkness: number, flashlightOn: boolean, world: TrenchWorld) => void;
   setThirdPersonShoulders?: (lWorld: Vector3, rWorld: Vector3) => void;
+  getThirdPersonElbowsWorld?: (outL: Vector3, outR: Vector3) => boolean;
   getAllMeshes?: () => AbstractMesh[];
   getMuzzleWorld: (outPos: Vector3, outFwd: Vector3) => void;
   getFlashlightWorld: (outPos: Vector3, outFwd: Vector3) => boolean;
@@ -1160,6 +1161,9 @@ const _npcLaserDir = new Vector3();
 const _npcLShWorld = new Vector3();
 const _npcRShWorld = new Vector3();
 const _npcShMidWorld = new Vector3();
+const _npcLElbowWorld = new Vector3();
+const _npcRElbowWorld = new Vector3();
+const _npcArmDirTmp = new Vector3();
 const _npcWpFloorTmp = new Vector3();
 
 const REMOTE_STAND_CAM_OFFSET = 1.52;
@@ -3207,26 +3211,263 @@ function createFirstPersonWeaponRig(
       ? weaponRigNodes.magMesh.material
       : null;
 
-  // Extend rear open sleeve cuffs backward into shoulder socket for 1P FOV; skip in 3P so sleeves don't poke behind torso
-  if (!isThirdPerson) {
-    for (let i = 0; i < fpMeshes.length; i++) {
-      const m = fpMeshes[i];
-      if (!(m instanceof Mesh) || !m.skeleton) continue;
-      m.makeGeometryUnique();
-      const posData = m.getVerticesData(VertexBuffer.PositionKind);
-      if (posData && posData.length > 0) {
-        for (let v = 0; v < posData.length; v += 3) {
-          const pz = posData[v + 2];
-          if (pz < -24.0) {
-            posData[v + 2] = pz - ((-24.0 - pz) / 7.4) * 18.0;
+  // Extend rear open sleeve cuffs backward into shoulder socket (full depth in 1P FOV, watertight closed sleeve into shoulder socket in 3P)
+  for (let i = 0; i < fpMeshes.length; i++) {
+    const m = fpMeshes[i];
+    if (!(m instanceof Mesh) || !m.skeleton || !isArmOverlayMesh(m)) continue;
+    m.makeGeometryUnique();
+    const posBuf = m.getVerticesData(VertexBuffer.PositionKind);
+    if (!posBuf || posBuf.length === 0) continue;
+
+    if (!isThirdPerson) {
+      for (let v = 0; v < posBuf.length; v += 3) {
+        const pz = posBuf[v + 2];
+        if (pz < -24.0) {
+          const t = (-24.0 - pz) / 7.4;
+          posBuf[v + 2] = pz - t * 18.0;
+        }
+      }
+      m.updateVerticesData(VertexBuffer.PositionKind, posBuf);
+    } else {
+      const skel = m.skeleton;
+      const lArmIdx = skel.bones.findIndex((b) => /^L_arm_/i.test(b.name));
+      const lElbIdx = skel.bones.findIndex((b) => /^L_elbow_/i.test(b.name));
+      const rArmIdx = skel.bones.findIndex((b) => /^R_arm_/i.test(b.name));
+      const rElbIdx = skel.bones.findIndex((b) => /^R_elbow_/i.test(b.name));
+      const rawInd = m.getIndices();
+      const normBuf = m.getVerticesData(VertexBuffer.NormalKind);
+      const biBuf = m.getVerticesData(VertexBuffer.MatricesIndicesKind);
+      const bwBuf = m.getVerticesData(VertexBuffer.MatricesWeightsKind);
+
+      if (
+        lArmIdx >= 0 &&
+        lElbIdx >= 0 &&
+        rArmIdx >= 0 &&
+        rElbIdx >= 0 &&
+        rawInd &&
+        rawInd.length > 0 &&
+        normBuf &&
+        biBuf &&
+        bwBuf
+      ) {
+        const invMat = new Matrix();
+        const getBoneBindPos = (idx: number) => {
+          skel.bones[idx].getInvertedAbsoluteTransform().invertToRef(invMat);
+          return Vector3.TransformCoordinates(Vector3.Zero(), invMat);
+        };
+        const lA = getBoneBindPos(lArmIdx);
+        const lE = getBoneBindPos(lElbIdx);
+        const rA = getBoneBindPos(rArmIdx);
+        const rE = getBoneBindPos(rElbIdx);
+        const lDir = lE.subtract(lA).normalize();
+        const rDir = rE.subtract(rA).normalize();
+
+        const nOrigVerts = posBuf.length / 3;
+        const kinds = m.getVerticesDataKinds();
+        const extraBuffers: Array<{ kind: string; stride: number; data: number[] }> = [];
+        for (let k = 0; k < kinds.length; k++) {
+          const kind = kinds[k];
+          if (
+            kind === VertexBuffer.PositionKind ||
+            kind === VertexBuffer.NormalKind ||
+            kind === VertexBuffer.MatricesIndicesKind ||
+            kind === VertexBuffer.MatricesWeightsKind
+          ) {
+            continue;
+          }
+          const buf = m.getVerticesData(kind);
+          if (buf && buf.length >= nOrigVerts && buf.length % nOrigVerts === 0) {
+            extraBuffers.push({
+              kind,
+              stride: buf.length / nOrigVerts,
+              data: Array.from(buf),
+            });
           }
         }
-        m.updateVerticesData(VertexBuffer.PositionKind, posData);
-        const bi = m.getBoundingInfo();
-        const pad = new Vector3(24, 24, 24);
-        m.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
+
+        const posArr = Array.from(posBuf);
+        const normArr = Array.from(normBuf);
+        const biArr = Array.from(biBuf);
+        const bwArr = Array.from(bwBuf);
+        const indArr = Array.from(rawInd);
+
+        // Gently tuck existing rear sleeve cuff (<13.5 along upper arm) cleanly inside SWAT deltoid jacket
+        for (let vi = 0; vi < nOrigVerts; vi++) {
+          let wL = 0;
+          let wR = 0;
+          for (let s = 0; s < 4; s++) {
+            const bi = biArr[vi * 4 + s];
+            const bw = bwArr[vi * 4 + s];
+            if (bi === lArmIdx) wL += bw;
+            else if (bi === rArmIdx) wR += bw;
+          }
+          if (wL > 0.7 || wR > 0.7) {
+            const shA = wL >= wR ? lA : rA;
+            const shDir = wL >= wR ? lDir : rDir;
+            const px = posArr[vi * 3];
+            const py = posArr[vi * 3 + 1];
+            const pz = posArr[vi * 3 + 2];
+            const rx = px - shA.x;
+            const ry = py - shA.y;
+            const rz = pz - shA.z;
+            const along = rx * shDir.x + ry * shDir.y + rz * shDir.z;
+            if (along < 13.5) {
+              const t = Math.max(0, Math.min(1, (13.5 - along) / 3.5));
+              const radialScale = 1 - 0.14 * t;
+              const ax = shA.x + shDir.x * along;
+              const ay = shA.y + shDir.y * along;
+              const az = shA.z + shDir.z * along;
+              posArr[vi * 3] = ax + (px - ax) * radialScale;
+              posArr[vi * 3 + 1] = ay + (py - ay) * radialScale;
+              posArr[vi * 3 + 2] = az + (pz - az) * radialScale;
+            }
+          }
+        }
+
+        // Detect open boundary loops on Left & Right upper-arm sleeve rims and extrude watertight sleeves into shoulders
+        const posKey = (vi: number) =>
+          `${Math.round(posArr[vi * 3] * 100)}_${Math.round(posArr[vi * 3 + 1] * 100)}_${Math.round(
+            posArr[vi * 3 + 2] * 100
+          )}`;
+        const halfEdges = new Map<string, { a: number; b: number; c: number; count: number }>();
+        for (let t = 0; t < indArr.length; t += 3) {
+          const tri = [indArr[t], indArr[t + 1], indArr[t + 2]];
+          for (let e = 0; e < 3; e++) {
+            const a = tri[e];
+            const b = tri[(e + 1) % 3];
+            const c = tri[(e + 2) % 3];
+            const ka = posKey(a);
+            const kb = posKey(b);
+            if (ka === kb) continue;
+            const k = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+            const existing = halfEdges.get(k);
+            if (!existing) {
+              halfEdges.set(k, { a, b, c, count: 1 });
+            } else {
+              existing.count++;
+            }
+          }
+        }
+
+        const sides = [
+          {
+            edges: [] as Array<{ a: number; b: number; c: number }>,
+            A: lA,
+            dir: lDir,
+            boneIdx: lArmIdx,
+          },
+          {
+            edges: [] as Array<{ a: number; b: number; c: number }>,
+            A: rA,
+            dir: rDir,
+            boneIdx: rArmIdx,
+          },
+        ];
+        for (const he of halfEdges.values()) {
+          if (he.count === 1 && posArr[he.a * 3 + 2] < -16) {
+            if (posArr[he.a * 3] >= 0) sides[0].edges.push({ a: he.a, b: he.b, c: he.c });
+            else sides[1].edges.push({ a: he.a, b: he.b, c: he.c });
+          }
+        }
+
+        for (let sIdx = 0; sIdx < sides.length; sIdx++) {
+          const s = sides[sIdx];
+          if (s.edges.length === 0) continue;
+
+          let origDotSum = 0;
+          for (let e = 0; e < s.edges.length; e++) {
+            const he = s.edges[e];
+            const pA = new Vector3(posArr[he.a * 3], posArr[he.a * 3 + 1], posArr[he.a * 3 + 2]);
+            const pB = new Vector3(posArr[he.b * 3], posArr[he.b * 3 + 1], posArr[he.b * 3 + 2]);
+            const pC = new Vector3(posArr[he.c * 3], posArr[he.c * 3 + 1], posArr[he.c * 3 + 2]);
+            const nTri = Vector3.Cross(pB.subtract(pA), pC.subtract(pA));
+            const cen = pA.add(pB).add(pC).scale(1 / 3);
+            const rel = cen.subtract(s.A);
+            const rad = rel.subtract(s.dir.scale(Vector3.Dot(rel, s.dir)));
+            origDotSum += Vector3.Dot(nTri, rad);
+          }
+          const positiveWinding = origDotSum >= 0;
+
+          const rimVerts = new Set<number>();
+          for (let e = 0; e < s.edges.length; e++) {
+            rimVerts.add(s.edges[e].a);
+            rimVerts.add(s.edges[e].b);
+          }
+
+          const pushVertexClone = (srcVi: number, p: Vector3, n: Vector3) => {
+            const idx = posArr.length / 3;
+            posArr.push(p.x, p.y, p.z);
+            normArr.push(n.x, n.y, n.z);
+            biArr.push(s.boneIdx, 0, 0, 0);
+            bwArr.push(1, 0, 0, 0);
+            for (let eb = 0; eb < extraBuffers.length; eb++) {
+              const bObj = extraBuffers[eb];
+              const base = srcVi * bObj.stride;
+              for (let c = 0; c < bObj.stride; c++) {
+                bObj.data.push(bObj.data[base + c]);
+              }
+            }
+            return idx;
+          };
+
+          const makeRing = (targetAlong: number, radialScale: number) => {
+            const ringMap = new Map<number, number>();
+            const axisPt = s.A.add(s.dir.scale(targetAlong));
+            for (const vi of rimVerts) {
+              const p = new Vector3(posArr[vi * 3], posArr[vi * 3 + 1], posArr[vi * 3 + 2]);
+              const rel = p.subtract(s.A);
+              const along = Vector3.Dot(rel, s.dir);
+              const rad = rel.subtract(s.dir.scale(along));
+              const newP = axisPt.add(rad.scale(radialScale));
+              const nVec = rad.lengthSquared() > 1e-6 ? rad.normalize() : s.dir.scale(-1);
+              ringMap.set(vi, pushVertexClone(vi, newP, nVec));
+            }
+            return ringMap;
+          };
+
+          const ring1 = makeRing(7.2, 0.78);
+          const ring2 = makeRing(3.0, 0.60);
+          const ring3 = makeRing(-1.2, 0.38);
+          const firstRimVi = rimVerts.values().next().value as number;
+          const capIdx = pushVertexClone(firstRimVi, s.A.add(s.dir.scale(-1.8)), s.dir.scale(-1));
+
+          for (let e = 0; e < s.edges.length; e++) {
+            const he = s.edges[e];
+            const a0 = he.a;
+            const b0 = he.b;
+            const a1 = ring1.get(a0)!;
+            const b1 = ring1.get(b0)!;
+            const a2 = ring2.get(a0)!;
+            const b2 = ring2.get(b0)!;
+            const a3 = ring3.get(a0)!;
+            const b3 = ring3.get(b0)!;
+            if (positiveWinding) {
+              indArr.push(b0, a0, a1, b0, a1, b1);
+              indArr.push(b1, a1, a2, b1, a2, b2);
+              indArr.push(b2, a2, a3, b2, a3, b3);
+              indArr.push(b3, a3, capIdx);
+            } else {
+              indArr.push(a0, b0, a1, b0, b1, a1);
+              indArr.push(a1, b1, a2, b1, b2, a2);
+              indArr.push(a2, b2, a3, b2, b3, a3);
+              indArr.push(a3, b3, capIdx);
+            }
+          }
+        }
+
+        m.setVerticesData(VertexBuffer.PositionKind, new Float32Array(posArr));
+        m.setVerticesData(VertexBuffer.NormalKind, new Float32Array(normArr));
+        m.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(biArr));
+        m.setVerticesData(VertexBuffer.MatricesWeightsKind, new Float32Array(bwArr));
+        for (let eb = 0; eb < extraBuffers.length; eb++) {
+          m.setVerticesData(extraBuffers[eb].kind, new Float32Array(extraBuffers[eb].data));
+        }
+        m.setIndices(indArr);
       }
     }
+    const bi = m.getBoundingInfo();
+    const pad = new Vector3(24, 24, 24);
+    m.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
   }
 
   // Attach muzzle anchor directly to the weapon barrel node at exact bore centerline
@@ -3713,7 +3954,11 @@ function createFirstPersonWeaponRig(
     rArmNode.parent !== null;
 
   let lArmRestPos: Vector3 | null = null;
+  let lElbowRestPos: Vector3 | null = null;
+  let lWristRestPos: Vector3 | null = null;
   let rArmRestPos: Vector3 | null = null;
+  let rElbowRestPos: Vector3 | null = null;
+  let rWristRestPos: Vector3 | null = null;
   let lUpperLen = 0.27;
   let lLowerLen = 0.27;
   let rUpperLen = 0.27;
@@ -3832,6 +4077,8 @@ function createFirstPersonWeaponRig(
       lElbowNode.computeWorldMatrix(true);
       lWristNode.computeWorldMatrix(true);
       lArmRestPos = lArmNode.position.clone();
+      lElbowRestPos = lElbowNode.position.clone();
+      lWristRestPos = lWristNode.position.clone();
       lUpperLen = lElbowNode.position.length() * fpScale;
       lLowerLen = lWristNode.position.length() * fpScale;
       lArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(lArmNode.getWorldMatrix())).normalize();
@@ -3843,6 +4090,8 @@ function createFirstPersonWeaponRig(
       rElbowNode.computeWorldMatrix(true);
       rWristNode.computeWorldMatrix(true);
       rArmRestPos = rArmNode.position.clone();
+      rElbowRestPos = rElbowNode.position.clone();
+      rWristRestPos = rWristNode.position.clone();
       rUpperLen = rElbowNode.position.length() * fpScale;
       rLowerLen = rWristNode.position.length() * fpScale;
       rArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rArmNode.getWorldMatrix())).normalize();
@@ -4150,8 +4399,20 @@ function createFirstPersonWeaponRig(
     if (lArmNode && lArmRestPos) {
       lArmNode.position.copyFrom(lArmRestPos);
     }
+    if (lElbowNode && lElbowRestPos) {
+      lElbowNode.position.copyFrom(lElbowRestPos);
+    }
+    if (lWristNode && lWristRestPos) {
+      lWristNode.position.copyFrom(lWristRestPos);
+    }
     if (rArmNode && rArmRestPos) {
       rArmNode.position.copyFrom(rArmRestPos);
+    }
+    if (rElbowNode && rElbowRestPos) {
+      rElbowNode.position.copyFrom(rElbowRestPos);
+    }
+    if (rWristNode && rWristRestPos) {
+      rWristNode.position.copyFrom(rWristRestPos);
     }
   };
 
@@ -4202,6 +4463,15 @@ function createFirstPersonWeaponRig(
       shotgunFrame !== null &&
       !isMagInspectLeft &&
       camAdjustWeight <= 0.001;
+    const isGlockThirdPersonSupport =
+      isThirdPerson &&
+      wrist === lWristNode &&
+      weaponId === 'glock' &&
+      !(currentClip === 'reload' && customReloadControlled) &&
+      !isMagInspectLeft &&
+      camAdjustWeight <= 0.001 &&
+      rWristNode !== null &&
+      leftArmRig.mid1 !== null;
 
     if (camAdjustWeight > 0.001) {
       const beat1 =
@@ -4463,6 +4733,38 @@ function createFirstPersonWeaponRig(
       Vector3.LerpToRef(_fpTgtWristUp, _fpBoltThumbUpW, sniperBoltHandWeight, _fpTgtWristUp);
       if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
       else _fpTgtWristUp.copyFrom(_fpBoltThumbUpW);
+    } else if (isGlockThirdPersonSupport && rWristNode) {
+      root.computeWorldMatrix(true);
+      rWristNode.computeWorldMatrix(true);
+      const rootWM = root.getWorldMatrix();
+      Vector3.TransformNormalToRef(Vector3.Right(), rootWM, _fpBoltGunR);
+      _fpBoltGunR.normalize();
+      Vector3.TransformNormalToRef(Vector3.Up(), rootWM, _fpBoltGunU);
+      _fpBoltGunU.normalize();
+      Vector3.TransformNormalToRef(Vector3.Forward(), rootWM, _fpBoltGunF);
+      _fpBoltGunF.normalize();
+
+      const rwPos = rWristNode.absolutePosition;
+      _fpTgtWristPos.set(
+        rwPos.x - _fpBoltGunR.x * 0.040 - _fpBoltGunU.x * 0.024 + _fpBoltGunF.x * 0.012,
+        rwPos.y - _fpBoltGunR.y * 0.040 - _fpBoltGunU.y * 0.024 + _fpBoltGunF.y * 0.012,
+        rwPos.z - _fpBoltGunR.z * 0.040 - _fpBoltGunU.z * 0.024 + _fpBoltGunF.z * 0.012
+      );
+      _fpCamAdjHandFwdW
+        .set(
+          _fpBoltGunR.x * 0.62 + _fpBoltGunU.x * 0.08 + _fpBoltGunF.x * 0.78,
+          _fpBoltGunR.y * 0.62 + _fpBoltGunU.y * 0.08 + _fpBoltGunF.y * 0.78,
+          _fpBoltGunR.z * 0.62 + _fpBoltGunU.z * 0.08 + _fpBoltGunF.z * 0.78
+        )
+        .normalize();
+      _fpCamAdjThumbUpW
+        .set(
+          -_fpBoltGunR.x * 0.48 + _fpBoltGunU.x * 0.84 + _fpBoltGunF.x * 0.24,
+          -_fpBoltGunR.y * 0.48 + _fpBoltGunU.y * 0.84 + _fpBoltGunF.y * 0.24,
+          -_fpBoltGunR.z * 0.48 + _fpBoltGunU.z * 0.84 + _fpBoltGunF.z * 0.24
+        )
+        .normalize();
+      _fpTgtWristUp.copyFrom(_fpCamAdjThumbUpW);
     } else {
       Vector3.TransformNormalToRef(wristRef, _fpTgtWristWM, _fpTgtWristUp);
       if (_fpTgtWristUp.lengthSquared() > 1e-6) _fpTgtWristUp.normalize();
@@ -4488,7 +4790,26 @@ function createFirstPersonWeaponRig(
     const rawD0 = _fpToW0.length();
     if (rawD0 < 1e-4) return;
     const maxR = (uLen + lLen) * Math.max(0.84, maxReachFrac - 0.008);
-    if (rawD0 > maxR) {
+    let effULen = uLen;
+    let effLLen = lLen;
+    if (isThirdPerson && hasThirdPersonShoulders) {
+      // Never detach/float the 3P shoulder off the torso socket; dynamically extend sleeve segments when reaching far
+      _fpClampedSh.copyFrom(_fpShWorld);
+      const reachLimit = (uLen + lLen) * 0.992;
+      const stretch = rawD0 > reachLimit ? Math.min(1.42, rawD0 / reachLimit) : 1.0;
+      effULen = uLen * stretch;
+      effLLen = lLen * stretch;
+      const baseElbowRaw = Math.max(1e-4, uLen / fpScale);
+      const baseWristRaw = Math.max(1e-4, lLen / fpScale);
+      if (elbow.position.lengthSquared() > 1e-6) {
+        elbow.position.normalize().scaleInPlace(baseElbowRaw * stretch);
+        elbow.markAsDirty();
+      }
+      if (wrist.position.lengthSquared() > 1e-6) {
+        wrist.position.normalize().scaleInPlace(baseWristRaw * stretch);
+        wrist.markAsDirty();
+      }
+    } else if (rawD0 > maxR) {
       _fpToW0.scaleToRef(maxR / rawD0, _fpScaled);
       _fpTgtWristPos.subtractToRef(_fpScaled, _fpClampedSh);
     } else {
@@ -4503,7 +4824,10 @@ function createFirstPersonWeaponRig(
     _fpTgtWristPos.subtractToRef(arm.absolutePosition, _fpToW);
     const rawD = _fpToW.length();
     if (rawD < 1e-4) return;
-    const d = Math.max(Math.abs(uLen - lLen) + 0.01, Math.min(rawD, (uLen + lLen) * maxReachFrac));
+    const d = Math.max(
+      Math.abs(effULen - effLLen) + 0.01,
+      Math.min(rawD, (effULen + effLLen) * maxReachFrac)
+    );
     _fpToW.scaleToRef(1 / rawD, _fpDir);
 
     _fpPoleWorld.subtractToRef(arm.absolutePosition, _fpPoleVec);
@@ -4531,11 +4855,14 @@ function createFirstPersonWeaponRig(
       }
     }
 
-    const cosA = Math.max(-1, Math.min(1, (uLen * uLen + d * d - lLen * lLen) / (2 * uLen * d)));
+    const cosA = Math.max(
+      -1,
+      Math.min(1, (effULen * effULen + d * d - effLLen * effLLen) / (2 * effULen * d))
+    );
     const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
-    _fpDir.scaleToRef(cosA * uLen, _fpScaled);
+    _fpDir.scaleToRef(cosA * effULen, _fpScaled);
     arm.absolutePosition.addToRef(_fpScaled, _fpElbowPos);
-    _fpPerp.scaleToRef(sinA * uLen, _fpScaled);
+    _fpPerp.scaleToRef(sinA * effULen, _fpScaled);
     _fpElbowPos.addInPlace(_fpScaled);
 
     if (floorProtect > 0 && currentFloorWorldY !== null) {
@@ -4545,7 +4872,7 @@ function createFirstPersonWeaponRig(
         _UNIT_UP.subtractToRef(_fpFloorDirTmp, _fpUpPerp);
         if (_fpUpPerp.lengthSquared() > 1e-5) {
           _fpUpPerp.normalize();
-          const denomY = (_fpUpPerp.y - _fpPerp.y) * Math.max(1e-4, sinA * uLen);
+          const denomY = (_fpUpPerp.y - _fpPerp.y) * Math.max(1e-4, sinA * effULen);
           const neededT =
             denomY > 1e-4
               ? Math.max(0, Math.min(1, ((minElbowWorldY - _fpElbowPos.y) / denomY) * floorProtect))
@@ -4555,9 +4882,9 @@ function createFirstPersonWeaponRig(
           _fpPerp.z += (_fpUpPerp.z - _fpPerp.z) * neededT;
           if (_fpPerp.lengthSquared() > 1e-5) {
             _fpPerp.normalize();
-            _fpDir.scaleToRef(cosA * uLen, _fpScaled);
+            _fpDir.scaleToRef(cosA * effULen, _fpScaled);
             arm.absolutePosition.addToRef(_fpScaled, _fpElbowPos);
-            _fpPerp.scaleToRef(sinA * uLen, _fpScaled);
+            _fpPerp.scaleToRef(sinA * effULen, _fpScaled);
             _fpElbowPos.addInPlace(_fpScaled);
           }
         }
@@ -4759,6 +5086,25 @@ function createFirstPersonWeaponRig(
         );
         tj.node.markAsDirty();
       }
+    } else if (isGlockThirdPersonSupport && leftArmRig.mid1) {
+      wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
+      orientBoneToWorldDir(wrist, leftArmRig.mid1, _fpCamAdjHandFwdW, _fpCamAdjThumbUpW, lThumbRefLocal);
+      for (let i = 0; i < lCamFingerJoints.length; i++) {
+        const fj = lCamFingerJoints[i];
+        if (!fj.node.rotationQuaternion) continue;
+        if (fj.restQ) fj.node.rotationQuaternion.copyFrom(fj.restQ);
+        Quaternion.RotationAxisToRef(Vector3.Up(), -0.26 * fj.weight, _fpCamAdjFingerCurlQ);
+        fj.node.rotationQuaternion.multiplyInPlace(_fpCamAdjFingerCurlQ);
+        fj.node.markAsDirty();
+      }
+      for (let i = 0; i < lCamThumbJoints.length; i++) {
+        const tj = lCamThumbJoints[i];
+        if (!tj.node.rotationQuaternion) continue;
+        if (tj.restQ) tj.node.rotationQuaternion.copyFrom(tj.restQ);
+        Quaternion.RotationAxisToRef(Vector3.Right(), 0.14 * tj.weight, _fpCamAdjThumbCurlQ);
+        tj.node.rotationQuaternion.multiplyInPlace(_fpCamAdjThumbCurlQ);
+        tj.node.markAsDirty();
+      }
     } else {
       wrist.rotationQuaternion.copyFrom(_fpCamAdjAnimWristQ);
     }
@@ -4787,14 +5133,14 @@ function createFirstPersonWeaponRig(
       Vector3.TransformCoordinatesToRef(tpLShoulderW, _fpInvMat, tpLShCam);
       Vector3.TransformCoordinatesToRef(tpRShoulderW, _fpInvMat, tpRShCam);
       tpLPoleCam.set(
-        tpLShCam.x - 0.24 - 0.06 * currentProneBlend,
-        tpLShCam.y - 0.34 * (1 - 0.55 * currentProneBlend),
-        tpLShCam.z - 0.06 + 0.14 * currentProneBlend
+        tpLShCam.x - 0.34 - 0.06 * currentProneBlend,
+        tpLShCam.y - 0.22 * (1 - 0.55 * currentProneBlend),
+        tpLShCam.z + 0.06 + 0.10 * currentProneBlend
       );
       tpRPoleCam.set(
-        tpRShCam.x + 0.25 + 0.06 * currentProneBlend,
-        tpRShCam.y - 0.32 * (1 - 0.55 * currentProneBlend) + 0.06 * sniperBoltHandWeight,
-        tpRShCam.z - 0.08 + 0.12 * currentProneBlend - 0.06 * sniperBoltPullAmt * sniperBoltHandWeight
+        tpRShCam.x + 0.34 + 0.06 * currentProneBlend,
+        tpRShCam.y - 0.22 * (1 - 0.55 * currentProneBlend) + 0.06 * sniperBoltHandWeight,
+        tpRShCam.z + 0.05 + 0.10 * currentProneBlend - 0.05 * sniperBoltPullAmt * sniperBoltHandWeight
       );
     }
     if (canPinLeftArm && lArmNode && lElbowNode && lWristNode && lArmRestPos) {
@@ -4902,7 +5248,7 @@ function createFirstPersonWeaponRig(
         shCam = tpLShCam;
         poleCam = tpLPoleCam;
         maxReach = Math.max(maxReach, 0.992);
-        animElbBlend *= 0.35;
+        animElbBlend = 0;
       }
       solvePinnedArmChain(
         lArmNode,
@@ -4972,7 +5318,7 @@ function createFirstPersonWeaponRig(
         rShCam = tpRShCam;
         rPlCam = tpRPoleCam;
         rMaxReach = 0.992;
-        rAnimElbowBlend *= 0.35;
+        rAnimElbowBlend = 0;
       }
       solvePinnedArmChain(
         rArmNode,
@@ -5081,13 +5427,13 @@ function createFirstPersonWeaponRig(
   };
 
   const beforeAnimObserver = scene.onBeforeAnimationsObservable.add(() => {
-    if (fpRigHidden) return;
+    if (fpRigHidden || isThirdPerson) return;
     if (!(currentClip === 'reload' && customReloadControlled)) {
       restoreShoulderRestPos();
     }
   });
   const afterAnimObserver = scene.onAfterAnimationsObservable.add(() => {
-    if (fpRigHidden) return;
+    if (fpRigHidden || isThirdPerson) return;
     if (canUntwistAkElbow) untwistLeftElbow();
     else if (canPoseGlockLeftHand && !(currentClip === 'reload' && customReloadControlled)) {
       applyGlockLeftHandFlashlight();
@@ -5543,6 +5889,7 @@ function createFirstPersonWeaponRig(
         animGroup.goToFrame(isShotgun ? 398 : range.from);
       } else {
         animGroup.start(isLoop, speed, range.from, range.to, false);
+        if (isThirdPerson) animGroup.pause();
         animGroup.goToFrame(range.from);
       }
       if (canUntwistAkElbow) untwistLeftElbow();
@@ -5606,7 +5953,7 @@ function createFirstPersonWeaponRig(
         if (isGloveOrSkin) {
           cloned.albedoColor = new Color3(0.76, 0.78, 0.80);
         } else {
-          cloned.albedoColor = new Color3(0.32, 0.34, 0.38);
+          cloned.albedoColor = new Color3(0.24, 0.25, 0.29);
           cloned.roughness = Math.max(cloned.roughness ?? 0.7, 0.74);
         }
       }
@@ -6610,7 +6957,10 @@ function createFirstPersonWeaponRig(
       if (currentClip === 'reload' && customReloadControlled) {
         // Reload frames are driven explicitly by setReloadPose()
         return;
-      } else if (currentClip === 'idle' && animGroup) {
+      } else if (isThirdPerson && currentClip === 'reload' && !customReloadControlled) {
+        playAnim('idle', true, 1.0);
+      }
+      if (currentClip === 'idle' && animGroup) {
         restoreShoulderRestPos();
         idlePhase += dt * (1.65 + ex * 1.15);
         // Asymmetric inhale/exhale cycle with secondary drift so breathing never feels robotic
@@ -6624,13 +6974,26 @@ function createFirstPersonWeaponRig(
         else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
       } else if (!clipLoop) {
         clipElapsed += dt * clipSpeed;
-        if (clipElapsed >= clipDuration || (animGroup && !animGroup.isPlaying)) {
+        if (clipElapsed >= clipDuration || (!isThirdPerson && animGroup && !animGroup.isPlaying)) {
           playAnim('idle', true, 1.0);
-        } else if (canPoseGlockLeftHand) {
-          applyGlockLeftHandFlashlight();
+        } else {
+          if (isThirdPerson && animGroup) {
+            restoreShoulderRestPos();
+            const r = FP_CLIPS[weaponId][currentClip];
+            animGroup.goToFrame(Math.min(r.to, r.from + clipElapsed * animFps));
+          }
+          if (canUntwistAkElbow) untwistLeftElbow();
+          else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
         }
-      } else if (canPoseGlockLeftHand) {
-        applyGlockLeftHandFlashlight();
+      } else {
+        if (isThirdPerson && animGroup) {
+          restoreShoulderRestPos();
+          const r = FP_CLIPS[weaponId][currentClip];
+          clipElapsed = (clipElapsed + dt * clipSpeed) % Math.max(1e-4, clipDuration);
+          animGroup.goToFrame(Math.min(r.to, r.from + clipElapsed * animFps));
+        }
+        if (canUntwistAkElbow) untwistLeftElbow();
+        else if (canPoseGlockLeftHand) applyGlockLeftHandFlashlight();
       }
     },
     setHidden(hidden: boolean) {
@@ -6657,6 +7020,33 @@ function createFirstPersonWeaponRig(
       hasThirdPersonShoulders = true;
       tpLShoulderW.copyFrom(lWorld);
       tpRShoulderW.copyFrom(rWorld);
+      if (isThirdPerson) {
+        if (canUntwistAkElbow) untwistLeftElbow();
+        else if (canPoseGlockLeftHand && !(currentClip === 'reload' && customReloadControlled)) {
+          applyGlockLeftHandFlashlight();
+        }
+        applyGlockBlowbackPose();
+        pinShouldersAndSolveIK();
+        syncRigidMagToLeftWrist();
+        if (hasPendingHandMagDelta && magInspectRigidWeight <= 0.001) {
+          applyHandAndMagDelta(
+            pendingHandMagDelta.dx,
+            pendingHandMagDelta.dy,
+            pendingHandMagDelta.dz,
+            pendingHandMagDelta.pitch,
+            pendingHandMagDelta.yaw,
+            pendingHandMagDelta.roll
+          );
+        }
+      }
+    },
+    getThirdPersonElbowsWorld(outL: Vector3, outR: Vector3): boolean {
+      if (!lElbowNode || !rElbowNode) return false;
+      lElbowNode.computeWorldMatrix(true);
+      rElbowNode.computeWorldMatrix(true);
+      outL.copyFrom(lElbowNode.absolutePosition);
+      outR.copyFrom(rElbowNode.absolutePosition);
+      return true;
     },
     getAllMeshes(): AbstractMesh[] {
       return fpAllMeshes;
@@ -8080,32 +8470,83 @@ function createSoldierInstance(
   if (object8Mesh && object8Mesh.skeleton) {
     const skel = object8Mesh.skeleton;
     const rawInd = object8Mesh.getIndices();
+    const pos8 = object8Mesh.getVerticesData(VertexBuffer.PositionKind);
     const bi = object8Mesh.getVerticesData(VertexBuffer.MatricesIndicesKind);
     const bw = object8Mesh.getVerticesData(VertexBuffer.MatricesWeightsKind);
-    if (rawInd && rawInd.length > 0 && bi && bw) {
-      const armBones = new Set<number>();
-      const shBones = new Set<number>();
+    if (rawInd && rawInd.length > 0 && pos8 && bi && bw) {
+      const leftUpperBones = new Set<number>();
+      const rightUpperBones = new Set<number>();
+      const leftForeBones = new Set<number>();
+      const rightForeBones = new Set<number>();
+      let lArmIdx = -1;
+      let lForeIdx = -1;
+      let rArmIdx = -1;
+      let rForeIdx = -1;
       for (let b = 0; b < skel.bones.length; b++) {
         const bName = skel.bones[b].name;
-        if (/LeftArm|LeftForeArm|LeftHand|RightArm|RightForeArm|RightHand/i.test(bName)) {
-          armBones.add(b);
-        } else if (/LeftShoulder|RightShoulder/i.test(bName)) {
-          shBones.add(b);
+        if (/LeftForeArm|LeftHand/i.test(bName)) {
+          leftForeBones.add(b);
+          if (lForeIdx < 0 && /LeftForeArm/i.test(bName)) lForeIdx = b;
+        } else if (/RightForeArm|RightHand/i.test(bName)) {
+          rightForeBones.add(b);
+          if (rForeIdx < 0 && /RightForeArm/i.test(bName)) rForeIdx = b;
+        } else if (/LeftArm/i.test(bName)) {
+          leftUpperBones.add(b);
+          if (lArmIdx < 0) lArmIdx = b;
+        } else if (/RightArm/i.test(bName)) {
+          rightUpperBones.add(b);
+          if (rArmIdx < 0) rArmIdx = b;
         }
       }
-      if (armBones.size > 0) {
+      if (lArmIdx >= 0 && lForeIdx >= 0 && rArmIdx >= 0 && rForeIdx >= 0) {
+        const invMat = new Matrix();
+        const getLocalBindPos = (idx: number) => {
+          skel.bones[idx].getInvertedAbsoluteTransform().invertToRef(invMat);
+          return Vector3.TransformCoordinates(Vector3.Zero(), invMat);
+        };
+        const lA = getLocalBindPos(lArmIdx);
+        const lF = getLocalBindPos(lForeIdx);
+        const rA = getLocalBindPos(rArmIdx);
+        const rF = getLocalBindPos(rForeIdx);
+        const lDir = lF.subtract(lA);
+        const rDir = rF.subtract(rA);
+        const lArmLen = Math.max(1e-4, lDir.length());
+        const rArmLen = Math.max(1e-4, rDir.length());
+        lDir.scaleInPlace(1 / lArmLen);
+        rDir.scaleInPlace(1 / rArmLen);
+
         const nVerts = bi.length / 4;
         const vertArm = new Uint8Array(nVerts);
+        const cutFrac = 0.46;
         for (let vi = 0; vi < nVerts; vi++) {
-          let armW = 0;
-          let shW = 0;
+          let lfw = 0;
+          let rfw = 0;
+          let luw = 0;
+          let ruw = 0;
           for (let slot = 0; slot < 4; slot++) {
             const bIdx = Math.max(0, Math.min(skel.bones.length - 1, bi[vi * 4 + slot]));
             const w = bw[vi * 4 + slot];
-            if (armBones.has(bIdx)) armW += w;
-            else if (shBones.has(bIdx)) shW += w;
+            if (leftForeBones.has(bIdx)) lfw += w;
+            else if (rightForeBones.has(bIdx)) rfw += w;
+            else if (leftUpperBones.has(bIdx)) luw += w;
+            else if (rightUpperBones.has(bIdx)) ruw += w;
           }
-          if (armW > 0.22 || shW > 0.44) vertArm[vi] = 1;
+          // Cut symmetrically past the SWAT deltoid/short-sleeve cuff (~46% down upper arm) so shoulders & armpits stay 100% solid
+          if (lfw > 0.15 || rfw > 0.15) {
+            vertArm[vi] = 1;
+            continue;
+          }
+          const vx = pos8[vi * 3];
+          const vy = pos8[vi * 3 + 1];
+          const vz = pos8[vi * 3 + 2];
+          if (luw > 0.35) {
+            const along = (vx - lA.x) * lDir.x + (vy - lA.y) * lDir.y + (vz - lA.z) * lDir.z;
+            if (along > lArmLen * cutFrac) vertArm[vi] = 1;
+          }
+          if (ruw > 0.35) {
+            const along = (vx - rA.x) * rDir.x + (vy - rA.y) * rDir.y + (vz - rA.z) * rDir.z;
+            if (along > rArmLen * cutFrac) vertArm[vi] = 1;
+          }
         }
         const kept: number[] = [];
         for (let t = 0; t < rawInd.length; t += 3) {
@@ -15841,12 +16282,12 @@ export function createSoldierSystem(
   const resetNpcOnRespawn = (
     npc: NpcSoldier,
     x: number,
-    y: number,
+    _y: number,
     z: number,
     yaw: number,
     weaponId: WeaponId
   ) => {
-    const sy = y || world.getGroundHeight(x, z);
+    const sy = world.getGroundHeight(x, z);
     npc.ragdoll?.dispose();
     npc.ragdoll = null;
     npc.wounds.forEach((w) => w.anchor.dispose());
@@ -15909,6 +16350,12 @@ export function createSoldierSystem(
     npc.hitSlideVz = 0;
     npc.preDeathBuf = createPreDeathSnapshotBuffer();
     npc.latestPreDeathState = null;
+    npc.crouching = false;
+    npc.stridePhase = 0;
+    npc.prevStrideSin = 0;
+    npc.crawlPhase = 0;
+    npc.deathDir = 1;
+    npc.crawlBloodAccum = 0;
     npc.reloadTimer = 0;
     npc.remoteSniperBoltTimer = -1;
     npc.remoteShotgunPumpTimer = -1;
@@ -15917,6 +16364,24 @@ export function createSoldierSystem(
     npc.remoteSlidePullBlend = 0;
     npc.remoteAimBlend = 0;
     npc.remoteSprintBlend = 0;
+    npc.remoteProneBlend = 0;
+    npc.remoteIsProne = false;
+    npc.remoteIsCrawling = false;
+    npc.remoteIsSliding = false;
+    npc.remoteIsAirborne = false;
+    npc.remoteIsAiming = false;
+    npc.remoteLeanValue = 0;
+    npc.remoteSpeedMs = 0;
+    npc.remoteFwdSpeed = 0;
+    npc.remoteStrafeSpeed = 0;
+    npc.remoteIsReloading = false;
+    npc.remoteWasReloading = false;
+    npc.remoteIsInspecting = false;
+    npc.remoteIsMagChecking = false;
+    npc.remoteWasMagChecking = false;
+    npc.remoteIsSlidePulling = false;
+    npc.remoteReloadFrac = 0;
+    npc.remoteSlidePullFrac = 0;
 
     resetNpcBloodStains(npc);
     resetSoldierInstancePoseOnRespawn(npc.instance, x, sy, z, yaw);
@@ -15930,6 +16395,17 @@ export function createSoldierSystem(
     npc.remoteTargetZ = z;
     npc.remoteTargetYaw = yaw;
     npc.remoteTargetAimPitch = 0;
+
+    if (npc.remoteEyeMount) {
+      npc.remoteEyeMount.position.set(x, sy + REMOTE_STAND_CAM_OFFSET, z);
+      npc.remoteEyeMount.rotationQuaternion = null;
+      npc.remoteEyeMount.rotation.set(0, yaw, 0);
+    }
+    if (npc.remoteWeaponMount) {
+      npc.remoteWeaponMount.position.set(0, 0, 0);
+      npc.remoteWeaponMount.rotationQuaternion = null;
+      npc.remoteWeaponMount.rotation.set(0, 0, 0);
+    }
 
     swapRemoteNpcWeapon(npc, weaponId);
     if (npc.remoteFpRig) {
@@ -15959,6 +16435,7 @@ export function createSoldierSystem(
   const spawnRemoteSwatPlayer = (rp: RemotePlayerSnapshot): NpcSoldier | null => {
     if (!enemyContainer) return null;
     const sy = world.getGroundHeight(rp.x, rp.z);
+    const spawnY = !rp.isAirborne && Math.abs(rp.y - (-1.15)) < 0.02 ? sy : (rp.y || sy);
     const inst = createSoldierInstance(
       enemyContainer,
       `remote_${rp.id}_${vfxSeq++}`,
@@ -15976,11 +16453,11 @@ export function createSoldierSystem(
     if (rp.isCrouching) {
       inst.crouchBlend = 1.0;
     }
-    inst.root.position.set(rp.x, rp.y || sy, rp.z);
+    inst.root.position.set(rp.x, spawnY, rp.z);
 
     const npcFlashlight = new SpotLight(
       `remoteFlash_${rp.id}_${vfxSeq++}`,
-      new Vector3(rp.x, (rp.y || sy) + 1.25, rp.z),
+      new Vector3(rp.x, spawnY + 1.25, rp.z),
       new Vector3(0, 0, -1),
       1.08,
       3.9,
@@ -16022,7 +16499,7 @@ export function createSoldierSystem(
       waypoints: [[rp.x, rp.z]],
       waypointIdx: 0,
       x: rp.x,
-      y: rp.y || sy,
+      y: spawnY,
       z: rp.z,
       yaw: rp.yaw,
       aimPitch: rp.pitch,
@@ -16066,7 +16543,7 @@ export function createSoldierSystem(
       alertTimer: 0,
       suppressTimer: 0,
       lastThreatX: rp.x,
-      lastThreatY: (rp.y || sy) + 1.35,
+      lastThreatY: spawnY + 1.35,
       lastThreatZ: rp.z,
       knowsPlayerPos: false,
       wounds: [],
@@ -16123,7 +16600,7 @@ export function createSoldierSystem(
       remoteId: rp.id,
       remoteCallsign: rp.callsign,
       remoteTargetX: rp.x,
-      remoteTargetY: rp.y || sy,
+      remoteTargetY: spawnY,
       remoteTargetZ: rp.z,
       remoteTargetYaw: rp.yaw,
       remoteTargetAimPitch: rp.pitch,
@@ -16208,9 +16685,18 @@ export function createSoldierSystem(
         npc = spawnRemoteSwatPlayer(rp) ?? undefined;
         continue;
       }
+      if (rp.alive && npc.status !== 'active') {
+        resetNpcOnRespawn(npc, rp.x, rp.y, rp.z, rp.yaw, rp.weaponId);
+      }
+
+      const targetY =
+        !rp.isAirborne && Math.abs(rp.y - (-1.15)) < 0.02
+          ? world.getGroundHeight(rp.x, rp.z)
+          : rp.y;
+
       npc.remoteCallsign = rp.callsign;
       npc.remoteTargetX = rp.x;
-      npc.remoteTargetY = rp.y;
+      npc.remoteTargetY = targetY;
       npc.remoteTargetZ = rp.z;
       npc.remoteTargetYaw = rp.yaw;
       npc.remoteTargetAimPitch = rp.pitch;
@@ -16226,7 +16712,7 @@ export function createSoldierSystem(
       npc.remoteIsAiming = rp.isAiming;
       npc.remoteFlashlightOn = rp.flashlightOn;
       npc.remoteTacticalDevice = rp.tacticalDevice;
-      npc.crouching = rp.isCrouching;
+      npc.crouching = Boolean(rp.isCrouching);
       npc.hp = rp.hp;
 
       if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon || !npc.remoteFpRig) {
@@ -16262,10 +16748,7 @@ export function createSoldierSystem(
       npc.remoteWasReloading = rp.isReloading;
       npc.remoteIsReloading = rp.isReloading;
 
-      if (rp.alive && npc.status !== 'active') {
-        resetNpcOnRespawn(npc, rp.x, rp.y, rp.z, rp.yaw, rp.weaponId);
-        npc.crouching = Boolean(rp.isCrouching);
-      } else if (!rp.alive && npc.status !== 'dead') {
+      if (!rp.alive && npc.status !== 'dead') {
         const prevStatus = npc.status;
         enterDeadState(npc, prevStatus, 'torso', Math.sin(rp.yaw), Math.cos(rp.yaw), 0);
       }
@@ -22126,8 +22609,11 @@ export function createSoldierSystem(
           }
         } else if (npc.isRemotePlayer) {
           const tx = npc.remoteTargetX ?? npc.x;
-          const ty = npc.remoteTargetY ?? npc.y;
+          let ty = npc.remoteTargetY ?? npc.y;
           const tz = npc.remoteTargetZ ?? npc.z;
+          if (!npc.remoteIsAirborne && Math.abs(ty - (-1.15)) < 0.02) {
+            ty = world.getGroundHeight(tx, tz);
+          }
           const tYaw = npc.remoteTargetYaw ?? npc.yaw;
           const tPitch = npc.remoteTargetAimPitch ?? npc.aimPitch;
           const snapDist = Math.hypot(tx - npc.x, tz - npc.z);
@@ -23258,6 +23744,7 @@ export function createSoldierSystem(
             const recoilZ = recoilKick * (isAk ? 0.028 : 0.022);
             const recoilPitch = recoilKick * (isAk ? 0.065 : 0.095);
 
+            const tpZPull = isSniperOnly ? -0.085 * aimClamped * (1 - pb * 0.5) : 0;
             if (isAk) {
               const hipX = 0.045 + bobX - rSprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX + crawlPosX;
               const hipY =
@@ -23281,7 +23768,7 @@ export function createSoldierSystem(
               wpMount.position.set(
                 hipX + (adsX - hipX) * aimClamped + aimArcX + reloadCantPosX + swapPosX,
                 hipY + (adsY - hipY) * aimClamped + aimArcY + recoilZ * 0.10 + reloadCantPosY + swapPosY,
-                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ
+                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ - tpZPull
               );
 
               const hipRx =
@@ -23318,7 +23805,7 @@ export function createSoldierSystem(
               wpMount.position.set(
                 hipX + (adsX - hipX) * aimClamped + aimArcX + reloadCantPosX + swapPosX,
                 hipY + (adsY - hipY) * aimClamped + aimArcY + recoilZ * 0.12 + reloadCantPosY + swapPosY,
-                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ
+                hipZ + (adsZ - hipZ) * aimClamped + aimArcZ - recoilZ + reloadCantPosZ + swapPosZ - tpZPull
               );
 
               const hipRx =
@@ -23376,26 +23863,44 @@ export function createSoldierSystem(
               crawlDirStrafe
             );
 
-            // Pin 1P shoulders directly to torso shoulder deltoid sockets with slight inward tuck
+            eyeMount.computeWorldMatrix(true);
+            wpMount.computeWorldMatrix(true);
+
+            // Pin 1P shoulders directly into torso jacket deltoid sockets and align torso deltoids toward solved elbows
             npc.instance.root.computeWorldMatrix(true);
             const rj = npc.instance.joints;
             if (rj.leftArm && rj.rightArm) {
               rj.leftArm.computeWorldMatrix(true);
               rj.rightArm.computeWorldMatrix(true);
-              _npcLShWorld.copyFrom(rj.leftArm.absolutePosition);
-              _npcRShWorld.copyFrom(rj.rightArm.absolutePosition);
-              _npcShMidWorld.set(
-                (_npcLShWorld.x + _npcRShWorld.x) * 0.5,
-                (_npcLShWorld.y + _npcRShWorld.y) * 0.5 - 0.012,
-                (_npcLShWorld.z + _npcRShWorld.z) * 0.5
+              _npcLShWorld.set(
+                rj.leftArm.absolutePosition.x,
+                rj.leftArm.absolutePosition.y - 0.004,
+                rj.leftArm.absolutePosition.z
               );
-              Vector3.LerpToRef(_npcLShWorld, _npcShMidWorld, 0.10, _npcLShWorld);
-              Vector3.LerpToRef(_npcRShWorld, _npcShMidWorld, 0.10, _npcRShWorld);
+              _npcRShWorld.set(
+                rj.rightArm.absolutePosition.x,
+                rj.rightArm.absolutePosition.y - 0.004,
+                rj.rightArm.absolutePosition.z
+              );
               fpRig.setThirdPersonShoulders?.(_npcLShWorld, _npcRShWorld);
-            }
 
-            eyeMount.computeWorldMatrix(true);
-            wpMount.computeWorldMatrix(true);
+              if (
+                rj.leftForeArm &&
+                rj.rightForeArm &&
+                fpRig.getThirdPersonElbowsWorld?.(_npcLElbowWorld, _npcRElbowWorld)
+              ) {
+                _npcLElbowWorld.subtractToRef(rj.leftArm.absolutePosition, _npcArmDirTmp);
+                if (_npcArmDirTmp.lengthSquared() > 1e-4) {
+                  _npcArmDirTmp.normalize();
+                  orientBoneToWorldDir(rj.leftArm, rj.leftForeArm, _npcArmDirTmp);
+                }
+                _npcRElbowWorld.subtractToRef(rj.rightArm.absolutePosition, _npcArmDirTmp);
+                if (_npcArmDirTmp.lengthSquared() > 1e-4) {
+                  _npcArmDirTmp.normalize();
+                  orientBoneToWorldDir(rj.rightArm, rj.rightForeArm, _npcArmDirTmp);
+                }
+              }
+            }
 
             if (npc.remoteLaserBeam) {
               if (remoteLaserOn && fpRig.getLaserWorld(_npcLaserPos, _npcLaserDir)) {

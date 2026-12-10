@@ -82,6 +82,7 @@ export interface MultiplayerViewportBridge {
   ) => void;
   respawnLocalPlayer: (x: number, z: number, yaw: number, hp: number) => void;
   resetLocalMatchLoadout: (x: number, z: number, yaw: number) => void;
+  markLocalDead: () => void;
 }
 
 interface BodycamViewportProps {
@@ -486,6 +487,9 @@ export function BodycamViewport({
       };
     }
 
+    let mpPoseSendTimer = 0;
+    let lastMpPoseKey = '';
+
     if (multiplayerBridgeRef) {
       multiplayerBridgeRef.current = {
         syncRemotePlayers: (players, localPlayerId) =>
@@ -518,12 +522,19 @@ export function BodycamViewport({
           controller.teleportTo(x, z, yaw);
           controller.setAuthoritativeHp(hp);
           soldiers.resetLocalCombatLoadout();
+          mpPoseSendTimer = 1;
+          lastMpPoseKey = '';
         },
         resetLocalMatchLoadout: (x, z, yaw) => {
           world.resetDestructibles();
           controller.teleportTo(x, z, yaw);
           controller.setAuthoritativeHp(100);
           soldiers.resetLocalCombatLoadout();
+          mpPoseSendTimer = 1;
+          lastMpPoseKey = '';
+        },
+        markLocalDead: () => {
+          controller.setAuthoritativeHp(0);
         },
       };
     }
@@ -538,8 +549,6 @@ export function BodycamViewport({
     let lastTimeMs = performance.now();
     let elapsedSec = 0;
     let telemetryTimer = 0;
-    let mpPoseSendTimer = 0;
-    let lastMpPoseKey = '';
 
     const onPointerLockChange = () => {
       const lockedToCanvas = document.pointerLockElement === canvas;
@@ -633,7 +642,7 @@ export function BodycamViewport({
         currentOptics.lensDistortion
       );
 
-      if (isMp && multiplayerClientRef?.current && !bodyState.isDead) {
+      if (isMp && multiplayerClientRef?.current?.localPlayerId && !bodyState.isDead) {
         mpPoseSendTimer += dt;
         const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${bodyState.isCrouching ? 1 : 0}|${bodyState.isProne ? 1 : 0}|${bodyState.isSliding ? 1 : 0}|${bodyState.flashlightOn ? 1 : 0}|${combatTelemetry.isReloading ? 1 : 0}|${combatTelemetry.isInspectingWeapon ? 1 : 0}|${combatTelemetry.isMagCheckBusy ? 1 : 0}|${combatTelemetry.isSlidePullBusy ? 1 : 0}|${bodyState.isAiming ? 1 : 0}`;
         if (mpPoseSendTimer >= 0.032 || discreteKey !== lastMpPoseKey) {
