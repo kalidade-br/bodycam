@@ -2540,7 +2540,14 @@ export class ProceduralAudio {
   }
 
   public playRevolverReloadStage(
-    stage: 'latchOpen' | 'dumpBrass' | 'speedload' | 'cylinderSnap'
+    stage:
+      | 'latchOpen'
+      | 'dumpBrass'
+      | 'bulletPick'
+      | 'bulletIn'
+      | 'cylinderClick'
+      | 'speedload'
+      | 'cylinderSnap'
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
@@ -2554,7 +2561,7 @@ export class ProceduralAudio {
       clickOsc.frequency.setValueAtTime(1420, now);
       clickOsc.frequency.exponentialRampToValueAtTime(520, now + 0.026);
       clickGain.gain.setValueAtTime(0.001, now);
-      clickGain.gain.linearRampToValueAtTime(0.14, now + 0.002);
+      clickGain.gain.linearRampToValueAtTime(0.15, now + 0.002);
       clickGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.036);
       clickOsc.connect(clickGain);
       this.routeToAcousticBus(clickGain, 0.94, 0.14);
@@ -2567,7 +2574,7 @@ export class ProceduralAudio {
       swingOsc.frequency.setValueAtTime(420, now + 0.032);
       swingOsc.frequency.exponentialRampToValueAtTime(680, now + 0.095);
       swingGain.gain.setValueAtTime(0.001, now + 0.03);
-      swingGain.gain.linearRampToValueAtTime(0.075, now + 0.042);
+      swingGain.gain.linearRampToValueAtTime(0.08, now + 0.042);
       swingGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.11);
       swingOsc.connect(swingGain);
       this.routeToAcousticBus(swingGain, 0.92, 0.16);
@@ -2585,7 +2592,7 @@ export class ProceduralAudio {
       bp.Q.setValueAtTime(1.4, now);
       const ng = this.ctx.createGain();
       ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime(0.11, now + 0.006);
+      ng.gain.linearRampToValueAtTime(0.12, now + 0.006);
       ng.gain.exponentialRampToValueAtTime(0.0006, now + 0.085);
       n.connect(bp);
       bp.connect(ng);
@@ -2599,13 +2606,120 @@ export class ProceduralAudio {
         osc.type = 'sine';
         osc.frequency.setValueAtTime(3400 + k * 280 + Math.random() * 350, t);
         g.gain.setValueAtTime(0.001, t);
-        g.gain.linearRampToValueAtTime(0.045, t + 0.002);
+        g.gain.linearRampToValueAtTime(0.048, t + 0.002);
         g.gain.exponentialRampToValueAtTime(0.0004, t + 0.048);
         osc.connect(g);
         this.routeToAcousticBus(g, 0.92, 0.22);
         osc.start(t);
         osc.stop(t + 0.055);
       }
+      return;
+    }
+
+    if (stage === 'bulletPick') {
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2150 + Math.random() * 240, now);
+      bp.Q.setValueAtTime(1.9, now);
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.001, now);
+      ng.gain.linearRampToValueAtTime(0.085, now + 0.005);
+      ng.gain.exponentialRampToValueAtTime(0.0005, now + 0.046);
+      n.connect(bp);
+      bp.connect(ng);
+      this.routeToAcousticBus(ng, 0.95, 0.10);
+      n.start(now, Math.random() * 0.4, 0.055);
+
+      const clink = this.ctx.createOscillator();
+      const cGain = this.ctx.createGain();
+      clink.type = 'sine';
+      clink.frequency.setValueAtTime(3650 + Math.random() * 280, now + 0.008);
+      cGain.gain.setValueAtTime(0.001, now + 0.008);
+      cGain.gain.linearRampToValueAtTime(0.028, now + 0.011);
+      cGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.036);
+      clink.connect(cGain);
+      this.routeToAcousticBus(cGain, 0.94, 0.12);
+      clink.start(now + 0.008);
+      clink.stop(now + 0.04);
+      return;
+    }
+
+    if (stage === 'bulletIn') {
+      const jitter = 0.94 + Math.random() * 0.12;
+      // Brass case sliding smoothly down steel cylinder bore
+      const slideNoise = this.ctx.createBufferSource();
+      slideNoise.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2950 * jitter, now);
+      bp.frequency.exponentialRampToValueAtTime(1850 * jitter, now + 0.045);
+      bp.Q.setValueAtTime(2.6, now);
+      const sGain = this.ctx.createGain();
+      sGain.gain.setValueAtTime(0.001, now);
+      sGain.gain.linearRampToValueAtTime(0.11, now + 0.006);
+      sGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.052);
+      slideNoise.connect(bp);
+      bp.connect(sGain);
+      this.routeToAcousticBus(sGain, 0.95, 0.12);
+      slideNoise.start(now, Math.random() * 0.4, 0.06);
+
+      // Crisp brass rim seating against cylinder face
+      const seatOsc = this.ctx.createOscillator();
+      const seatGain = this.ctx.createGain();
+      const tSeat = now + 0.022;
+      seatOsc.type = 'triangle';
+      seatOsc.frequency.setValueAtTime(1920 * jitter, tSeat);
+      seatOsc.frequency.exponentialRampToValueAtTime(760 * jitter, tSeat + 0.024);
+      seatGain.gain.setValueAtTime(0.001, tSeat);
+      seatGain.gain.linearRampToValueAtTime(0.15, tSeat + 0.002);
+      seatGain.gain.exponentialRampToValueAtTime(0.0005, tSeat + 0.034);
+      seatOsc.connect(seatGain);
+      this.routeToAcousticBus(seatGain, 0.96, 0.16);
+      seatOsc.start(tSeat);
+      seatOsc.stop(tSeat + 0.04);
+
+      const ping = this.ctx.createOscillator();
+      const pGain = this.ctx.createGain();
+      ping.type = 'sine';
+      ping.frequency.setValueAtTime(4100 * jitter, tSeat + 0.002);
+      pGain.gain.setValueAtTime(0.001, tSeat + 0.002);
+      pGain.gain.linearRampToValueAtTime(0.042, tSeat + 0.004);
+      pGain.gain.exponentialRampToValueAtTime(0.0004, tSeat + 0.042);
+      ping.connect(pGain);
+      this.routeToAcousticBus(pGain, 0.94, 0.18);
+      ping.start(tSeat + 0.002);
+      ping.stop(tSeat + 0.048);
+      return;
+    }
+
+    if (stage === 'cylinderClick') {
+      const jitter = 0.96 + Math.random() * 0.08;
+      const tickOsc = this.ctx.createOscillator();
+      const tickGain = this.ctx.createGain();
+      tickOsc.type = 'triangle';
+      tickOsc.frequency.setValueAtTime(2480 * jitter, now);
+      tickOsc.frequency.exponentialRampToValueAtTime(980 * jitter, now + 0.016);
+      tickGain.gain.setValueAtTime(0.001, now);
+      tickGain.gain.linearRampToValueAtTime(0.13, now + 0.0015);
+      tickGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.024);
+      tickOsc.connect(tickGain);
+      this.routeToAcousticBus(tickGain, 0.96, 0.15);
+      tickOsc.start(now);
+      tickOsc.stop(now + 0.028);
+
+      const pawlOsc = this.ctx.createOscillator();
+      const pawlGain = this.ctx.createGain();
+      pawlOsc.type = 'sine';
+      pawlOsc.frequency.setValueAtTime(3850 * jitter, now + 0.005);
+      pawlGain.gain.setValueAtTime(0.001, now + 0.005);
+      pawlGain.gain.linearRampToValueAtTime(0.045, now + 0.007);
+      pawlGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.028);
+      pawlOsc.connect(pawlGain);
+      this.routeToAcousticBus(pawlGain, 0.95, 0.16);
+      pawlOsc.start(now + 0.005);
+      pawlOsc.stop(now + 0.032);
       return;
     }
 
@@ -2635,7 +2749,7 @@ export class ProceduralAudio {
     lockOsc.frequency.setValueAtTime(1120, now);
     lockOsc.frequency.exponentialRampToValueAtTime(240, now + 0.036);
     lockGain.gain.setValueAtTime(0.001, now);
-    lockGain.gain.linearRampToValueAtTime(0.22, now + 0.002);
+    lockGain.gain.linearRampToValueAtTime(0.24, now + 0.002);
     lockGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.052);
     lockOsc.connect(lockGain);
     this.routeToAcousticBus(lockGain, 0.95, 0.20);
@@ -2647,7 +2761,7 @@ export class ProceduralAudio {
     latchOsc.type = 'sine';
     latchOsc.frequency.setValueAtTime(2950, now + 0.012);
     latchGain.gain.setValueAtTime(0.001, now + 0.012);
-    latchGain.gain.linearRampToValueAtTime(0.095, now + 0.014);
+    latchGain.gain.linearRampToValueAtTime(0.10, now + 0.014);
     latchGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.068);
     latchOsc.connect(latchGain);
     this.routeToAcousticBus(latchGain, 0.95, 0.22);
