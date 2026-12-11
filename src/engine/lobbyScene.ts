@@ -6,6 +6,7 @@ import {
   Color4,
   Constants,
   DirectionalLight,
+  DynamicTexture,
   Effect,
   Engine,
   HemisphericLight,
@@ -33,6 +34,7 @@ import {
   detectTouchDevice,
   ENEMY_MODEL_URL,
   getPublicAssetCandidates,
+  REVOLVER_REMOTE_FALLBACK_URL,
   type GraphicsQuality,
   type LightingPreset,
   type OpticsConfig,
@@ -177,7 +179,6 @@ async function fetchGlbBytes(
       const buf = await res.arrayBuffer();
       bytes = new Uint8Array(buf);
     }
-    onProgress?.(0.98);
     const isGlbMagic =
       bytes.byteLength >= 20 &&
       bytes[0] === 0x67 &&
@@ -187,6 +188,7 @@ async function fetchGlbBytes(
     if (!isGlbMagic) {
       throw new Error(`Invalid GLB header from ${url}`);
     }
+    onProgress?.(0.98);
     return bytes;
   } finally {
     if (timeoutId) {
@@ -199,11 +201,19 @@ async function loadAssetWithCandidates(
   assetPath: string,
   scene: Scene,
   isAborted: () => boolean,
-  onProgress?: (ratio: number) => void
+  onProgress?: (ratio: number) => void,
+  extraFallbackUrls?: string[]
 ): Promise<AssetContainer> {
   RegisterGLTF2Loader();
   RegisterGLTFFileLoader();
   const candidates = getPublicAssetCandidates(assetPath);
+  if (extraFallbackUrls) {
+    for (const extra of extraFallbackUrls) {
+      if (extra && !candidates.includes(extra)) {
+        candidates.push(extra);
+      }
+    }
+  }
   const fileName = assetPath.split('/').pop() || 'model.glb';
   let lastError: unknown;
   for (const url of candidates) {
@@ -494,14 +504,52 @@ interface CameraPresetTarget {
 }
 
 // Rigged 2.glb faces +Z (right shoulder +X, left shoulder -X).
-// alpha = PI/2 - 0.34 places camera at front (+Z) slightly to viewer's left (+X),
-// matching the Bodycam 3/4 portrait look with red rim light on viewer's left.
-const INITIAL_PORTRAIT_VIEW: CameraPresetTarget = {
-  alpha: Math.PI / 2 - 0.34,
-  beta: 1.47,
-  radius: 1.28,
-  targetY: 1.39,
+// Default 'full' frames the entire standing operator from tactical boots to head on the staging floor.
+const CAMERA_PRESETS: Record<LobbyCameraFocus, CameraPresetTarget> = {
+  full: {
+    alpha: Math.PI / 2 - 0.34,
+    beta: 1.44,
+    radius: 2.78,
+    targetY: 0.96,
+  },
+  ak: {
+    alpha: Math.PI / 2 - 0.28,
+    beta: 1.44,
+    radius: 1.06,
+    targetY: 1.24,
+  },
+  sniper: {
+    alpha: -Math.PI / 2 + 0.38,
+    beta: 1.38,
+    radius: 1.24,
+    targetY: 1.25,
+  },
+  shotgun: {
+    alpha: -Math.PI / 2 - 0.44,
+    beta: 1.42,
+    radius: 1.2,
+    targetY: 1.16,
+  },
+  revolver: {
+    alpha: Math.PI / 2 + 0.78,
+    beta: 1.46,
+    radius: 0.96,
+    targetY: 0.94,
+  },
+  glock: {
+    alpha: Math.PI / 2 - 0.72,
+    beta: 1.5,
+    radius: 1.0,
+    targetY: 0.72,
+  },
 };
+
+function shortestAngleDiff(from: number, to: number): number {
+  let diff = (to - from) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return diff;
+}
 
 export function createLobbyScene(
   canvas: HTMLCanvasElement,
@@ -528,14 +576,16 @@ export function createLobbyScene(
     useMaterialMeshMap: true,
     useClonedMeshMap: true,
   });
-  scene.clearColor = new Color4(0, 0, 0, 1);
-  scene.fogMode = Scene.FOGMODE_NONE;
+  scene.clearColor = new Color4(0.032, 0.038, 0.048, 1);
+  scene.fogMode = Scene.FOGMODE_EXP2;
+  scene.fogDensity = 0.072;
+  scene.fogColor = new Color3(0.032, 0.038, 0.048);
   scene.collisionsEnabled = false;
   scene.physicsEnabled = false;
   scene.skipPointerMovePicking = true;
   scene.constantlyUpdateMeshUnderPointer = false;
 
-  // Minimal studio HDR reflection cube: bright overhead white, crimson +X side bounce, pitch-black void
+  // Studio HDR reflection cube: bright overhead white, crimson +X side bounce, grounded dark floor bounce
   const envSize = 8;
   const envFaces = Array.from({ length: 6 }, (_, faceIdx) => {
     const data = new Uint8Array(envSize * envSize * 4);
@@ -545,25 +595,25 @@ export function createLobbyScene(
         const idx = (y * envSize + x) * 4;
         if (faceIdx === 2) {
           // +Y overhead softbox
-          data[idx] = 240;
-          data[idx + 1] = 242;
-          data[idx + 2] = 246;
+          data[idx] = 242;
+          data[idx + 1] = 245;
+          data[idx + 2] = 250;
         } else if (faceIdx === 3) {
-          // -Y pitch dark void below
-          data[idx] = 4;
-          data[idx + 1] = 4;
-          data[idx + 2] = 6;
+          // -Y tactical concrete floor bounce
+          data[idx] = 26;
+          data[idx + 1] = 28;
+          data[idx + 2] = 34;
         } else if (faceIdx === 0) {
           // +X crimson red side bounce (viewer's left)
-          const topFade = Math.pow(1 - v, 2.2);
-          data[idx] = Math.round(52 + topFade * 95);
-          data[idx + 1] = Math.round(8 + topFade * 16);
-          data[idx + 2] = Math.round(8 + topFade * 16);
+          const topFade = Math.pow(1 - v, 2.0);
+          data[idx] = Math.round(62 + topFade * 105);
+          data[idx + 1] = Math.round(14 + topFade * 20);
+          data[idx + 2] = Math.round(16 + topFade * 22);
         } else {
-          const topFade = Math.pow(1 - v, 2.5);
-          data[idx] = Math.round(8 + topFade * 85);
-          data[idx + 1] = Math.round(8 + topFade * 88);
-          data[idx + 2] = Math.round(10 + topFade * 95);
+          const topFade = Math.pow(1 - v, 2.2);
+          data[idx] = Math.round(22 + topFade * 95);
+          data[idx + 1] = Math.round(25 + topFade * 100);
+          data[idx + 2] = Math.round(32 + topFade * 112);
         }
         data[idx + 3] = 255;
       }
@@ -579,71 +629,192 @@ export function createLobbyScene(
     true
   );
   scene.environmentTexture = envCubeTex;
-  scene.environmentIntensity = 0.22;
+  scene.environmentIntensity = 0.44;
 
-  const baseTarget = new Vector3(0, INITIAL_PORTRAIT_VIEW.targetY, 0);
+  const initialPreset = CAMERA_PRESETS.full;
+  const baseTarget = new Vector3(0, initialPreset.targetY, 0);
   const camera = new ArcRotateCamera(
     'lobbyOrbitCamera',
-    INITIAL_PORTRAIT_VIEW.alpha,
-    INITIAL_PORTRAIT_VIEW.beta,
-    INITIAL_PORTRAIT_VIEW.radius,
+    initialPreset.alpha,
+    initialPreset.beta,
+    initialPreset.radius,
     baseTarget.clone(),
     scene
   );
-  // Strictly locked Bodycam portrait camera (no orbit/pan/zoom)
   camera.fov = 0.62;
   camera.minZ = 0.08;
   camera.maxZ = 45;
   camera.panningSensibility = 0;
+  camera.lowerRadiusLimit = 0.72;
+  camera.upperRadiusLimit = 3.85;
+  camera.lowerBetaLimit = 0.52;
+  camera.upperBetaLimit = 1.66;
+  camera.wheelDeltaPercentage = 0.04;
+  camera.angularSensibilityX = 850;
+  camera.angularSensibilityY = 850;
+  camera.inertia = 0.84;
+  camera.attachControl(canvas, true);
 
-  // Studio Black-Void Lighting: Strong white overhead top light + vivid crimson red left-side rim light
-  const hemiLight = new HemisphericLight('lobbyHemiFill', new Vector3(0, 1, 0.15), scene);
-  hemiLight.diffuse = new Color3(0.42, 0.44, 0.48);
-  hemiLight.groundColor = new Color3(0.015, 0.015, 0.02);
-  hemiLight.intensity = 0.18;
+  // Grounded Tactical Staging Area (concrete floor, circular ready-pad, steel ring, backdrop structures)
+  const floorTex = new DynamicTexture(
+    'lobbyStageFloorTex',
+    { width: 512, height: 512 },
+    scene,
+    true,
+    Texture.TRILINEAR_SAMPLINGMODE
+  );
+  const fCtx = floorTex.getContext() as unknown as CanvasRenderingContext2D;
+  fCtx.fillStyle = '#1b1f26';
+  fCtx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 420; i++) {
+    const px = (i * 73) % 512;
+    const py = (i * 139) % 512;
+    const r = 4 + (i % 16);
+    fCtx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.024)' : 'rgba(0,0,0,0.09)';
+    fCtx.beginPath();
+    fCtx.arc(px, py, r, 0, Math.PI * 2);
+    fCtx.fill();
+  }
+  fCtx.strokeStyle = 'rgba(255,255,255,0.045)';
+  fCtx.lineWidth = 2;
+  for (let g = 0; g <= 512; g += 128) {
+    fCtx.beginPath();
+    fCtx.moveTo(g, 0);
+    fCtx.lineTo(g, 512);
+    fCtx.stroke();
+    fCtx.beginPath();
+    fCtx.moveTo(0, g);
+    fCtx.lineTo(512, g);
+    fCtx.stroke();
+  }
+  floorTex.update(false);
+  floorTex.uScale = 6;
+  floorTex.vScale = 6;
+  applyMaxAnisotropy(floorTex, scene);
+
+  const stageFloorMat = new PBRMaterial('lobbyStageFloorMat', scene);
+  stageFloorMat.albedoTexture = floorTex;
+  stageFloorMat.roughness = 0.84;
+  stageFloorMat.metallic = 0.08;
+  stageFloorMat.environmentIntensity = 0.45;
+  stageFloorMat.maxSimultaneousLights = 6;
+
+  const stageFloor = MeshBuilder.CreateGround(
+    'lobbyStageFloor',
+    { width: 28, height: 28, subdivisions: 2 },
+    scene
+  );
+  stageFloor.position.y = -0.002;
+  stageFloor.material = stageFloorMat;
+  stageFloor.receiveShadows = true;
+  stageFloor.isPickable = false;
+
+  const stagePadMat = new PBRMaterial('lobbyStagePadMat', scene);
+  stagePadMat.albedoColor = new Color3(0.08, 0.09, 0.11);
+  stagePadMat.roughness = 0.62;
+  stagePadMat.metallic = 0.28;
+  stagePadMat.maxSimultaneousLights = 6;
+
+  const stagePad = MeshBuilder.CreateCylinder(
+    'lobbyStagePad',
+    { height: 0.024, diameter: 1.75, tessellation: 48 },
+    scene
+  );
+  stagePad.position.y = -0.012;
+  stagePad.material = stagePadMat;
+  stagePad.receiveShadows = true;
+  stagePad.isPickable = false;
+
+  const stageRingMat = new PBRMaterial('lobbyStageRingMat', scene);
+  stageRingMat.albedoColor = new Color3(0.24, 0.2, 0.14);
+  stageRingMat.emissiveColor = new Color3(0.18, 0.12, 0.03);
+  stageRingMat.roughness = 0.35;
+  stageRingMat.metallic = 0.72;
+  stageRingMat.maxSimultaneousLights = 6;
+
+  const stageRing = MeshBuilder.CreateTorus(
+    'lobbyStageRing',
+    { diameter: 1.76, thickness: 0.016, tessellation: 64 },
+    scene
+  );
+  stageRing.position.y = 0.002;
+  stageRing.material = stageRingMat;
+  stageRing.isPickable = false;
+
+  // Distant tactical hangar pillars & concrete barriers for spatial depth
+  const pillarMat = new PBRMaterial('lobbyStagePillarMat', scene);
+  pillarMat.albedoColor = new Color3(0.06, 0.068, 0.082);
+  pillarMat.roughness = 0.85;
+  pillarMat.metallic = 0.14;
+  pillarMat.maxSimultaneousLights = 6;
+
+  const stageProps: Mesh[] = [stageFloor, stagePad, stageRing];
+  [
+    { x: -2.6, y: 1.9, z: -3.8, w: 0.52, h: 3.8, d: 0.52 },
+    { x: 2.3, y: 1.9, z: -4.1, w: 0.52, h: 3.8, d: 0.52 },
+    { x: -1.35, y: 0.42, z: -2.85, w: 1.25, h: 0.84, d: 0.48 },
+    { x: 1.55, y: 0.36, z: -2.95, w: 0.96, h: 0.72, d: 0.62 },
+  ].forEach((b, idx) => {
+    const box = MeshBuilder.CreateBox(
+      `lobbyStageProp_${idx}`,
+      { width: b.w, height: b.h, depth: b.d },
+      scene
+    );
+    box.position.set(b.x, b.y, b.z);
+    box.material = pillarMat;
+    box.receiveShadows = true;
+    box.isPickable = false;
+    stageProps.push(box);
+  });
+
+  // Three-Point Studio & Staging Lighting: overhead key, soft ambient fill, and crimson side rim
+  const hemiLight = new HemisphericLight('lobbyHemiFill', new Vector3(0, 1, 0.18), scene);
+  hemiLight.diffuse = new Color3(0.54, 0.58, 0.66);
+  hemiLight.groundColor = new Color3(0.09, 0.1, 0.12);
+  hemiLight.intensity = 0.36;
 
   const keyLight = new DirectionalLight(
     'lobbyOverheadKeyLight',
-    new Vector3(-0.08, -0.95, -0.28).normalize(),
+    new Vector3(-0.14, -0.92, -0.36).normalize(),
     scene
   );
-  keyLight.position = new Vector3(0.25, 4.4, 1.2);
-  keyLight.diffuse = new Color3(1.0, 0.99, 0.98);
-  keyLight.intensity = 2.4;
+  keyLight.position = new Vector3(0.45, 4.6, 1.5);
+  keyLight.diffuse = new Color3(1.0, 0.98, 0.95);
+  keyLight.intensity = 2.25;
 
   const overheadSpot = new SpotLight(
     'lobbyWhiteOverheadSpot',
-    new Vector3(0.04, 3.15, 0.56),
-    new Vector3(-0.02, -0.96, -0.26).normalize(),
-    Math.PI * 0.44,
-    2.0,
-    scene
-  );
-  overheadSpot.diffuse = new Color3(1.0, 1.0, 1.0);
-  overheadSpot.intensity = 15.0;
-
-  // Positioned on +X (viewer's left side) grazing right shoulder, collar, arm, and balaclava edge
-  const redRimLight = new SpotLight(
-    'lobbyRedSideRimLight',
-    new Vector3(2.15, 1.48, 0.24),
-    new Vector3(-0.96, -0.06, -0.22).normalize(),
+    new Vector3(0.06, 3.3, 0.65),
+    new Vector3(-0.02, -0.96, -0.24).normalize(),
     Math.PI * 0.48,
     1.8,
     scene
   );
-  redRimLight.diffuse = new Color3(1.0, 0.045, 0.035);
-  redRimLight.intensity = 22;
+  overheadSpot.diffuse = new Color3(1.0, 0.99, 0.97);
+  overheadSpot.intensity = 13.5;
+
+  // Positioned on +X (viewer's left side) sculpting shoulder, armor, weapon, and silhouette
+  const redRimLight = new SpotLight(
+    'lobbyRedSideRimLight',
+    new Vector3(2.25, 1.55, -0.35),
+    new Vector3(-0.95, -0.1, 0.25).normalize(),
+    Math.PI * 0.54,
+    1.6,
+    scene
+  );
+  redRimLight.diffuse = new Color3(1.0, 0.1, 0.08);
+  redRimLight.intensity = 18.0;
 
   const fillSpot = new SpotLight(
     'lobbySubtleWeaponFill',
-    new Vector3(-1.35, 1.26, 1.95),
-    new Vector3(0.52, -0.1, -0.84).normalize(),
-    Math.PI * 0.56,
-    2.2,
+    new Vector3(-1.45, 1.35, 2.2),
+    new Vector3(0.48, -0.14, -0.86).normalize(),
+    Math.PI * 0.62,
+    2.0,
     scene
   );
-  fillSpot.diffuse = new Color3(0.86, 0.9, 0.98);
-  fillSpot.intensity = 2.8;
+  fillSpot.diffuse = new Color3(0.76, 0.84, 0.96);
+  fillSpot.intensity = 4.4;
 
   const isMobileDevice = detectTouchDevice();
   const createConfiguredShadowGen = (wantShadows: ShadowQuality): ShadowGenerator | null => {
@@ -720,9 +891,9 @@ export function createLobbyScene(
   kydexMat.maxSimultaneousLights = 6;
 
   const strapMat = new PBRMaterial('lobbyNylonStrapMat', scene);
-  strapMat.albedoColor = new Color3(0.055, 0.06, 0.072);
-  strapMat.metallic = 0.05;
-  strapMat.roughness = 0.86;
+  strapMat.albedoColor = new Color3(0.025, 0.028, 0.034);
+  strapMat.metallic = 0.04;
+  strapMat.roughness = 0.9;
   strapMat.maxSimultaneousLights = 6;
 
   const tacHousingMat = new PBRMaterial('lobbyTacBodyMat', scene);
@@ -816,61 +987,69 @@ export function createLobbyScene(
     const isIr = opts.irNightMode;
 
     if (isIr) {
-      scene.clearColor = new Color4(0.005, 0.014, 0.008, 1);
-      hemiLight.diffuse = new Color3(0.28, 0.62, 0.36);
-      hemiLight.groundColor = new Color3(0.01, 0.03, 0.015);
-      hemiLight.intensity = 0.24;
-      keyLight.diffuse = new Color3(0.58, 0.98, 0.68);
+      scene.clearColor = new Color4(0.008, 0.026, 0.015, 1);
+      scene.fogColor = new Color3(0.008, 0.026, 0.015);
+      hemiLight.diffuse = new Color3(0.32, 0.7, 0.42);
+      hemiLight.groundColor = new Color3(0.04, 0.1, 0.06);
+      hemiLight.intensity = 0.38;
+      keyLight.diffuse = new Color3(0.6, 0.98, 0.7);
       keyLight.intensity = 2.0;
-      overheadSpot.diffuse = new Color3(0.68, 1.0, 0.76);
+      overheadSpot.diffuse = new Color3(0.7, 1.0, 0.78);
       overheadSpot.intensity = 12.5;
       redRimLight.diffuse = new Color3(0.32, 0.95, 0.52);
       redRimLight.intensity = 14;
-      fillSpot.diffuse = new Color3(0.28, 0.65, 0.42);
-      fillSpot.intensity = 3.0;
-      scene.environmentIntensity = 0.22;
+      fillSpot.diffuse = new Color3(0.34, 0.75, 0.48);
+      fillSpot.intensity = 4.2;
+      stageRingMat.emissiveColor = new Color3(0.06, 0.24, 0.1);
+      scene.environmentIntensity = 0.42;
     } else if (preset === 'night') {
-      scene.clearColor = new Color4(0, 0, 0, 1);
-      hemiLight.diffuse = new Color3(0.32, 0.36, 0.45);
-      hemiLight.groundColor = new Color3(0.01, 0.01, 0.015);
-      hemiLight.intensity = 0.14;
+      scene.clearColor = new Color4(0.014, 0.018, 0.026, 1);
+      scene.fogColor = new Color3(0.014, 0.018, 0.026);
+      hemiLight.diffuse = new Color3(0.38, 0.44, 0.56);
+      hemiLight.groundColor = new Color3(0.06, 0.07, 0.09);
+      hemiLight.intensity = 0.28;
       keyLight.diffuse = new Color3(0.92, 0.96, 1.0);
-      keyLight.intensity = 2.2;
+      keyLight.intensity = 2.1;
       overheadSpot.diffuse = new Color3(0.94, 0.97, 1.0);
-      overheadSpot.intensity = 14;
-      redRimLight.diffuse = new Color3(1.0, 0.04, 0.035);
-      redRimLight.intensity = 22;
-      fillSpot.diffuse = new Color3(0.75, 0.82, 0.95);
-      fillSpot.intensity = 2.2;
-      scene.environmentIntensity = 0.18;
+      overheadSpot.intensity = 13.0;
+      redRimLight.diffuse = new Color3(1.0, 0.08, 0.06);
+      redRimLight.intensity = 18.0;
+      fillSpot.diffuse = new Color3(0.68, 0.78, 0.96);
+      fillSpot.intensity = 3.6;
+      stageRingMat.emissiveColor = new Color3(0.18, 0.08, 0.03);
+      scene.environmentIntensity = 0.36;
     } else if (preset === 'dusk') {
-      scene.clearColor = new Color4(0, 0, 0, 1);
-      hemiLight.diffuse = new Color3(0.45, 0.42, 0.46);
-      hemiLight.groundColor = new Color3(0.015, 0.012, 0.015);
-      hemiLight.intensity = 0.18;
-      keyLight.diffuse = new Color3(1.0, 0.96, 0.92);
-      keyLight.intensity = 2.4;
-      overheadSpot.diffuse = new Color3(1.0, 0.98, 0.95);
-      overheadSpot.intensity = 15;
-      redRimLight.diffuse = new Color3(1.0, 0.045, 0.03);
-      redRimLight.intensity = 22;
-      fillSpot.diffuse = new Color3(0.86, 0.88, 0.94);
-      fillSpot.intensity = 2.6;
-      scene.environmentIntensity = 0.22;
+      scene.clearColor = new Color4(0.042, 0.034, 0.045, 1);
+      scene.fogColor = new Color3(0.042, 0.034, 0.045);
+      hemiLight.diffuse = new Color3(0.56, 0.5, 0.54);
+      hemiLight.groundColor = new Color3(0.09, 0.08, 0.09);
+      hemiLight.intensity = 0.36;
+      keyLight.diffuse = new Color3(1.0, 0.95, 0.88);
+      keyLight.intensity = 2.3;
+      overheadSpot.diffuse = new Color3(1.0, 0.97, 0.92);
+      overheadSpot.intensity = 13.5;
+      redRimLight.diffuse = new Color3(1.0, 0.1, 0.06);
+      redRimLight.intensity = 18.0;
+      fillSpot.diffuse = new Color3(0.84, 0.84, 0.92);
+      fillSpot.intensity = 4.2;
+      stageRingMat.emissiveColor = new Color3(0.2, 0.12, 0.03);
+      scene.environmentIntensity = 0.44;
     } else {
-      scene.clearColor = new Color4(0, 0, 0, 1);
-      hemiLight.diffuse = new Color3(0.42, 0.44, 0.48);
-      hemiLight.groundColor = new Color3(0.015, 0.015, 0.02);
-      hemiLight.intensity = 0.18;
-      keyLight.diffuse = new Color3(1.0, 0.99, 0.98);
-      keyLight.intensity = 2.4;
-      overheadSpot.diffuse = new Color3(1.0, 1.0, 1.0);
-      overheadSpot.intensity = 15.0;
-      redRimLight.diffuse = new Color3(1.0, 0.045, 0.035);
-      redRimLight.intensity = 22;
-      fillSpot.diffuse = new Color3(0.86, 0.9, 0.98);
-      fillSpot.intensity = 2.8;
-      scene.environmentIntensity = 0.22;
+      scene.clearColor = new Color4(0.032, 0.038, 0.048, 1);
+      scene.fogColor = new Color3(0.032, 0.038, 0.048);
+      hemiLight.diffuse = new Color3(0.62, 0.66, 0.74);
+      hemiLight.groundColor = new Color3(0.11, 0.12, 0.15);
+      hemiLight.intensity = 0.44;
+      keyLight.diffuse = new Color3(1.0, 0.98, 0.95);
+      keyLight.intensity = 2.35;
+      overheadSpot.diffuse = new Color3(1.0, 0.99, 0.97);
+      overheadSpot.intensity = 14.5;
+      redRimLight.diffuse = new Color3(1.0, 0.1, 0.08);
+      redRimLight.intensity = 18.0;
+      fillSpot.diffuse = new Color3(0.8, 0.88, 0.98);
+      fillSpot.intensity = 5.6;
+      stageRingMat.emissiveColor = new Color3(0.18, 0.12, 0.03);
+      scene.environmentIntensity = 0.48;
     }
 
     const wantShadows: ShadowQuality =
@@ -921,7 +1100,7 @@ export function createLobbyScene(
   };
 
   const attachBackAndThighGear = () => {
-    if (!riggedSoldier || !glockContainer || !sniperContainer) return;
+    if (!riggedSoldier) return;
 
     // 1. Tactical Flashlight/Laser Pod mounted cleanly on the held AK-74 rail
     if (riggedSoldier.heldWeapon) {
@@ -949,35 +1128,37 @@ export function createLobbyScene(
     }
 
     // 2. M24 SNIPER SLUNG FLUSH AGAINST THE BACK (-Z surface at ~-0.155m)
-    sniperAttachment = buildNormalizedLobbyWeapon(
-      'sniper',
-      sniperContainer,
-      'sniper_back',
-      scene,
-      shadowGen
-    );
-    sniperAttachment.root.parent = breathNode;
-    sniperAttachment.root.position.set(-0.01, 1.24, -0.172);
-    const sniperForward = new Vector3(0.64, 0.76, 0.03).normalize();
-    const sniperScopeOut = new Vector3(-0.76, 0.63, -0.14).normalize();
-    sniperAttachment.root.rotationQuaternion = buildOrientationQuaternion(
-      sniperForward,
-      sniperScopeOut
-    );
+    if (sniperContainer) {
+      sniperAttachment = buildNormalizedLobbyWeapon(
+        'sniper',
+        sniperContainer,
+        'sniper_back',
+        scene,
+        shadowGen
+      );
+      sniperAttachment.root.parent = breathNode;
+      sniperAttachment.root.position.set(-0.01, 1.24, -0.172);
+      const sniperForward = new Vector3(0.64, 0.76, 0.03).normalize();
+      const sniperScopeOut = new Vector3(-0.76, 0.63, -0.14).normalize();
+      sniperAttachment.root.rotationQuaternion = buildOrientationQuaternion(
+        sniperForward,
+        sniperScopeOut
+      );
 
-    const slingUpper = MeshBuilder.CreateBox(
-      'lobbySniperSlingStrap',
-      { width: 0.036, height: 0.56, depth: 0.012 },
-      scene
-    );
-    slingUpper.position.set(0.0, 1.29, -0.16);
-    slingUpper.rotation.z = -0.58;
-    slingUpper.rotation.x = -0.04;
-    slingUpper.material = strapMat;
-    slingUpper.isPickable = false;
-    slingUpper.parent = breathNode;
-    shadowGen?.addShadowCaster(slingUpper, false);
-    extraAccessoryMeshes.push(slingUpper);
+      const slingUpper = MeshBuilder.CreateBox(
+        'lobbySniperSlingStrap',
+        { width: 0.036, height: 0.56, depth: 0.012 },
+        scene
+      );
+      slingUpper.position.set(0.0, 1.29, -0.16);
+      slingUpper.rotation.z = -0.58;
+      slingUpper.rotation.x = -0.04;
+      slingUpper.material = strapMat;
+      slingUpper.isPickable = false;
+      slingUpper.parent = breathNode;
+      shadowGen?.addShadowCaster(slingUpper, false);
+      extraAccessoryMeshes.push(slingUpper);
+    }
 
     // 2B. REMINGTON 870 12GA SLUNG VERTICALLY ON THE LEFT BACK PACK SIDE
     if (shotgunContainer) {
@@ -1011,65 +1192,67 @@ export function createLobbyScene(
       extraAccessoryMeshes.push(sgTacPod);
     }
 
-    // 3. GLOCK 19 HOLSTERED ON THE OUTER RIGHT THIGH (+X = +0.212m)
-    const legHolsterGroup = new TransformNode('lobbyThighHolsterGroup', scene);
-    legHolsterGroup.parent = breathNode;
-    legHolsterGroup.position.set(0.116, 0.72, 0.004);
+    // 3. GLOCK 19 HOLSTERED ON THE OUTER RIGHT THIGH (+X)
+    if (glockContainer) {
+      const legHolsterGroup = new TransformNode('lobbyThighHolsterGroup', scene);
+      legHolsterGroup.parent = breathNode;
+      legHolsterGroup.position.set(0.096, 0.72, 0.004);
 
-    [-0.042, 0.042].forEach((dy, idx) => {
-      const strap = MeshBuilder.CreateTorus(
-        `lobbyThighStrap_${idx}`,
-        { diameter: 0.2, thickness: 0.016, tessellation: 28 },
+      [-0.04, 0.04].forEach((dy, idx) => {
+        const strap = MeshBuilder.CreateTorus(
+          `lobbyThighStrap_${idx}`,
+          { diameter: 0.162, thickness: 0.014, tessellation: 28 },
+          scene
+        );
+        strap.scaling.set(0.95, 0.72, 1.06);
+        strap.position.y = dy;
+        strap.material = strapMat;
+        strap.isPickable = false;
+        strap.parent = legHolsterGroup;
+        shadowGen?.addShadowCaster(strap, false);
+        extraAccessoryMeshes.push(strap);
+      });
+
+      const holsterShell = MeshBuilder.CreateBox(
+        'lobbyHolsterShell',
+        { width: 0.036, height: 0.145, depth: 0.076 },
         scene
       );
-      strap.scaling.set(0.96, 0.72, 1.06);
-      strap.position.y = dy;
-      strap.material = strapMat;
-      strap.isPickable = false;
-      strap.parent = legHolsterGroup;
-      shadowGen?.addShadowCaster(strap, false);
-      extraAccessoryMeshes.push(strap);
-    });
+      holsterShell.position.set(0.086, 0.0, 0.0);
+      holsterShell.rotation.x = -0.08;
+      holsterShell.rotation.z = -0.05;
+      holsterShell.material = kydexMat;
+      holsterShell.isPickable = false;
+      holsterShell.parent = legHolsterGroup;
+      shadowGen?.addShadowCaster(holsterShell, false);
+      extraAccessoryMeshes.push(holsterShell);
 
-    const holsterShell = MeshBuilder.CreateBox(
-      'lobbyHolsterShell',
-      { width: 0.036, height: 0.145, depth: 0.076 },
-      scene
-    );
-    holsterShell.position.set(0.096, 0.0, 0.0);
-    holsterShell.rotation.x = -0.08;
-    holsterShell.rotation.z = -0.05;
-    holsterShell.material = kydexMat;
-    holsterShell.isPickable = false;
-    holsterShell.parent = legHolsterGroup;
-    shadowGen?.addShadowCaster(holsterShell, false);
-    extraAccessoryMeshes.push(holsterShell);
+      glockAttachment = buildNormalizedLobbyWeapon(
+        'glock',
+        glockContainer,
+        'glock_thigh',
+        scene,
+        shadowGen
+      );
+      glockAttachment.root.parent = legHolsterGroup;
+      glockAttachment.root.position.set(0.094, 0.036, 0.004);
+      const glockBarrelDown = new Vector3(-0.04, -0.98, 0.18).normalize();
+      const glockSlideOut = new Vector3(0.22, -0.18, -0.95).normalize();
+      glockAttachment.root.rotationQuaternion = buildOrientationQuaternion(
+        glockBarrelDown,
+        glockSlideOut
+      );
+    }
 
-    glockAttachment = buildNormalizedLobbyWeapon(
-      'glock',
-      glockContainer,
-      'glock_thigh',
-      scene,
-      shadowGen
-    );
-    glockAttachment.root.parent = legHolsterGroup;
-    glockAttachment.root.position.set(0.104, 0.036, 0.004);
-    const glockBarrelDown = new Vector3(-0.04, -0.98, 0.18).normalize();
-    const glockSlideOut = new Vector3(0.22, -0.18, -0.95).normalize();
-    glockAttachment.root.rotationQuaternion = buildOrientationQuaternion(
-      glockBarrelDown,
-      glockSlideOut
-    );
-
-    // 4. .38 SPECIAL REVOLVER IN LEFT CHEST/BELT CROSS-DRAW HOLSTER
+    // 4. .38 SPECIAL REVOLVER IN LEFT HIP / BELT CROSS-DRAW HOLSTER (clear of AK-74)
     if (revolverContainer) {
       const revHolsterShell = MeshBuilder.CreateBox(
         'lobbyRevolverHolsterShell',
-        { width: 0.044, height: 0.135, depth: 0.088 },
+        { width: 0.044, height: 0.13, depth: 0.084 },
         scene
       );
-      revHolsterShell.position.set(-0.145, 1.01, 0.148);
-      revHolsterShell.rotation.set(0.18, 0.24, -0.42);
+      revHolsterShell.position.set(-0.185, 0.94, 0.048);
+      revHolsterShell.rotation.set(0.22, -0.32, 0.16);
       revHolsterShell.material = kydexMat;
       revHolsterShell.isPickable = false;
       revHolsterShell.parent = breathNode;
@@ -1084,9 +1267,9 @@ export function createLobbyScene(
         shadowGen
       );
       revolverAttachment.root.parent = breathNode;
-      revolverAttachment.root.position.set(-0.142, 1.035, 0.156);
-      const revBarrelDown = new Vector3(0.38, -0.90, 0.22).normalize();
-      const revTopOut = new Vector3(-0.34, 0.10, 0.93).normalize();
+      revolverAttachment.root.position.set(-0.192, 0.965, 0.052);
+      const revBarrelDown = new Vector3(0.14, -0.94, 0.31).normalize();
+      const revTopOut = new Vector3(-0.88, -0.05, 0.46).normalize();
       revolverAttachment.root.rotationQuaternion = buildOrientationQuaternion(
         revBarrelDown,
         revTopOut
@@ -1129,47 +1312,70 @@ export function createLobbyScene(
     emit('Carregando operador tático 3D...');
 
     try {
-      const [solC, akC, glockC, sniperC, shotgunC, revolverC] = await Promise.all([
+      const [solRes, akRes, glockRes, sniperRes, shotgunRes, revolverRes] = await Promise.allSettled([
         loadAssetWithCandidates(ENEMY_MODEL_URL, scene, isAborted, (r) => {
           prog.soldier = r;
-          emit('Carregando operador tático 3D...');
+          emit('');
         }),
         loadAssetWithCandidates('/soldado/ak.glb', scene, isAborted, (r) => {
           prog.ak = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
+          emit('');
         }),
         loadAssetWithCandidates('/soldado/glock.glb', scene, isAborted, (r) => {
           prog.glock = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
+          emit('');
         }),
         loadAssetWithCandidates('/soldado/sniper.glb', scene, isAborted, (r) => {
           prog.sniper = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
+          emit('');
         }),
         loadAssetWithCandidates('/soldado/shotgun.glb', scene, isAborted, (r) => {
           prog.shotgun = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
+          emit('');
         }),
-        loadAssetWithCandidates('/soldado/revolve_38_special.glb', scene, isAborted, (r) => {
-          prog.revolver = r;
-          emit('Preparando armamentos (AK-74, Glock 19, M24, Remington 870 e .38 Special)...');
-        }),
+        loadAssetWithCandidates(
+          '/soldado/revolve_38_special.glb',
+          scene,
+          isAborted,
+          (r) => {
+            prog.revolver = r;
+            emit('');
+          },
+          [REVOLVER_REMOTE_FALLBACK_URL]
+        ),
       ]);
+
+      if (solRes.status !== 'fulfilled' || akRes.status !== 'fulfilled') {
+        if (solRes.status === 'fulfilled') solRes.value.dispose();
+        if (akRes.status === 'fulfilled') akRes.value.dispose();
+        if (glockRes.status === 'fulfilled') glockRes.value.dispose();
+        if (sniperRes.status === 'fulfilled') sniperRes.value.dispose();
+        if (shotgunRes.status === 'fulfilled') shotgunRes.value.dispose();
+        if (revolverRes.status === 'fulfilled') revolverRes.value.dispose();
+        throw (solRes.status === 'rejected' ? solRes.reason : akRes.status === 'rejected' ? akRes.reason : new Error('Failed to load core lobby assets'));
+      }
+
+      const solC = solRes.value;
+      const akC = akRes.value;
+      const glockC = glockRes.status === 'fulfilled' ? glockRes.value : null;
+      const sniperC = sniperRes.status === 'fulfilled' ? sniperRes.value : null;
+      const shotgunC = shotgunRes.status === 'fulfilled' ? shotgunRes.value : null;
+      const revolverC = revolverRes.status === 'fulfilled' ? revolverRes.value : null;
 
       if (isAborted()) {
         solC.dispose();
         akC.dispose();
-        glockC.dispose();
-        sniperC.dispose();
-        shotgunC.dispose();
-        revolverC.dispose();
+        glockC?.dispose();
+        sniperC?.dispose();
+        shotgunC?.dispose();
+        revolverC?.dispose();
         return;
       }
 
-      tunePbrMaterials(glockC, scene);
-      tunePbrMaterials(sniperC, scene);
-      tunePbrMaterials(shotgunC, scene);
-      tunePbrMaterials(revolverC, scene);
+      if (glockC) tunePbrMaterials(glockC, scene);
+      if (sniperC) tunePbrMaterials(sniperC, scene);
+      if (shotgunC) tunePbrMaterials(shotgunC, scene);
+      if (revolverC) tunePbrMaterials(revolverC, scene);
 
       soldierContainer = solC;
       akContainer = akC;
@@ -1179,7 +1385,11 @@ export function createLobbyScene(
       revolverContainer = revolverC;
 
       riggedSoldier = createLobbyRiggedSoldier(solC, akC, scene, shadowGen);
-      await riggedSoldier.prepareSwatAppearance();
+      try {
+        await riggedSoldier.prepareSwatAppearance();
+      } catch (appearanceErr) {
+        console.warn('Lobby SWAT texture remapping fallback:', appearanceErr);
+      }
       if (isAborted()) return;
       riggedSoldier.root.parent = breathNode;
       riggedSoldier.updatePose(0);
@@ -1187,7 +1397,7 @@ export function createLobbyScene(
       attachBackAndThighGear();
       applyLightingAndGraphics(currentOptics);
 
-      emit('Compilando cena do lobby...', false);
+      emit('', false);
       let completed = false;
       const finishLobby = () => {
         if (completed || isAborted()) return;
@@ -1237,6 +1447,15 @@ export function createLobbyScene(
   const onContextRestored = () => {
     engine.resize();
   };
+  let desiredPreset: CameraPresetTarget = { ...CAMERA_PRESETS.full };
+  let presetTransitionActive = false;
+  let currentTargetY = CAMERA_PRESETS.full.targetY;
+
+  const stopPresetOnUserInput = () => {
+    presetTransitionActive = false;
+  };
+  canvas.addEventListener('pointerdown', stopPresetOnUserInput);
+  canvas.addEventListener('wheel', stopPresetOnUserInput, { passive: true });
   canvas.addEventListener('webglcontextlost', onContextLost);
   canvas.addEventListener('webglcontextrestored', onContextRestored);
 
@@ -1249,7 +1468,6 @@ export function createLobbyScene(
   const fallbackHeadCenter = new Vector3(0, 1.62, 0.035);
   const lobbyViewDir = new Vector3();
   const lobbyScreenRight = new Vector3();
-  const lobbyTargetVec = new Vector3();
   const lobbyViewProj = new Matrix();
   const lobbyCamRight = new Vector3();
   const lobbyCamFwd = new Vector3();
@@ -1257,6 +1475,7 @@ export function createLobbyScene(
   const lobbyLeftWorld = new Vector3();
   const lobbyRightWorld = new Vector3();
   const lobbyTmpScaled = new Vector3();
+  const headWorldFwd = new Vector3();
 
   engine.runRenderLoop(() => {
     if (disposed) return;
@@ -1268,23 +1487,38 @@ export function createLobbyScene(
     riggedSoldier?.updatePose(elapsed);
     operatorRig.rotation.y = Math.sin(elapsed * 0.42) * 0.015;
 
-    // Keep camera strictly locked to the Bodycam portrait angle
-    camera.alpha = INITIAL_PORTRAIT_VIEW.alpha;
-    camera.beta = INITIAL_PORTRAIT_VIEW.beta;
-    camera.radius = INITIAL_PORTRAIT_VIEW.radius;
+    if (presetTransitionActive) {
+      const k = 1 - Math.exp(-7.5 * dt);
+      const dAlpha = shortestAngleDiff(camera.alpha, desiredPreset.alpha);
+      camera.alpha += dAlpha * k;
+      camera.beta += (desiredPreset.beta - camera.beta) * k;
+      camera.radius += (desiredPreset.radius - camera.radius) * k;
+      currentTargetY += (desiredPreset.targetY - currentTargetY) * k;
+      if (
+        Math.abs(dAlpha) < 0.002 &&
+        Math.abs(desiredPreset.beta - camera.beta) < 0.002 &&
+        Math.abs(desiredPreset.radius - camera.radius) < 0.004 &&
+        Math.abs(desiredPreset.targetY - currentTargetY) < 0.002
+      ) {
+        camera.alpha = desiredPreset.alpha;
+        camera.beta = desiredPreset.beta;
+        camera.radius = desiredPreset.radius;
+        currentTargetY = desiredPreset.targetY;
+        presetTransitionActive = false;
+      }
+    }
 
-    baseTarget.subtractToRef(camera.position, lobbyViewDir);
-    lobbyViewDir.y = 0;
+    // Offset target slightly to viewer's right so the 3D operator stands cleanly left of the side panel
+    lobbyViewDir.set(-camera.position.x, 0, -camera.position.z);
     if (lobbyViewDir.lengthSquared() < 1e-4) lobbyViewDir.set(0, 0, 1);
     lobbyViewDir.normalize();
     Vector3.CrossToRef(worldUp, lobbyViewDir, lobbyScreenRight).normalize();
-    const shiftMeters = rightPanelFraction * camera.radius * 0.3;
-    lobbyTargetVec.set(
+    const shiftMeters = rightPanelFraction * camera.radius * 0.24;
+    camera.target.set(
       lobbyScreenRight.x * shiftMeters,
-      INITIAL_PORTRAIT_VIEW.targetY,
+      currentTargetY,
       lobbyScreenRight.z * shiftMeters
     );
-    camera.setTarget(lobbyTargetVec);
     camera.computeWorldMatrix();
 
     // Project full-face box from calibrated headAttach coordinates using fresh viewProj
@@ -1295,23 +1529,21 @@ export function createLobbyScene(
 
     if (riggedSoldier?.headAttach) {
       riggedSoldier.headAttach.computeWorldMatrix(true);
-      Vector3.TransformCoordinatesFromFloatsToRef(
-        0,
-        0.088,
-        0.042,
-        riggedSoldier.headAttach.getWorldMatrix(),
-        faceCenterWorld
-      );
+      const headWM = riggedSoldier.headAttach.getWorldMatrix();
+      Vector3.TransformCoordinatesFromFloatsToRef(0, 0.072, 0.048, headWM, faceCenterWorld);
+      Vector3.TransformNormalToRef(Vector3.Forward(), headWM, headWorldFwd).normalize();
     } else {
       faceCenterWorld.copyFrom(fallbackHeadCenter);
+      headWorldFwd.set(0, 0, 1);
     }
 
     faceCenterWorld.subtractToRef(camera.position, lobbyToCenter);
     const dCenter = Vector3.Dot(lobbyToCenter, lobbyCamFwd);
+    const facingFront = Vector3.Dot(headWorldFwd, lobbyToCenter) < -0.15;
 
-    if (dCenter > 0.2) {
-      const halfWidthM = 0.122;
-      const halfHeightM = 0.106;
+    if (dCenter > 0.2 && facingFront) {
+      const halfWidthM = 0.095;
+      const halfHeightM = 0.062;
       lobbyCamRight.scaleToRef(halfWidthM, lobbyTmpScaled);
       faceCenterWorld.subtractToRef(lobbyTmpScaled, lobbyLeftWorld);
       faceCenterWorld.addToRef(lobbyTmpScaled, lobbyRightWorld);
@@ -1335,8 +1567,9 @@ export function createLobbyScene(
   });
 
   return {
-    setFocusPreset(_focus: LobbyCameraFocus) {
-      // Camera intentionally locked so imperfections outside portrait framing stay hidden
+    setFocusPreset(focus: LobbyCameraFocus) {
+      desiredPreset = { ...(CAMERA_PRESETS[focus] ?? CAMERA_PRESETS.full) };
+      presetTransitionActive = true;
     },
     applyOptics(next: OpticsConfig) {
       currentOptics = { ...next };
@@ -1356,10 +1589,13 @@ export function createLobbyScene(
         window.clearTimeout(readyFallbackTimer);
         readyFallbackTimer = null;
       }
+      canvas.removeEventListener('pointerdown', stopPresetOnUserInput);
+      canvas.removeEventListener('wheel', stopPresetOnUserInput);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       canvas.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('resize', onResize);
       resizeObserver?.disconnect();
+      camera.detachControl();
       engine.stopRenderLoop();
       clearLoadedOperator();
       faceMosaicPost.dispose(camera);
@@ -1368,6 +1604,12 @@ export function createLobbyScene(
       kydexMat.dispose();
       strapMat.dispose();
       tacHousingMat.dispose();
+      stageProps.forEach((m) => m.dispose());
+      stageFloorMat.dispose();
+      stagePadMat.dispose();
+      stageRingMat.dispose();
+      pillarMat.dispose();
+      floorTex.dispose();
       shadowGen?.dispose();
       envCubeTex.dispose();
       scene.dispose();

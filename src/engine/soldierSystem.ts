@@ -46,6 +46,7 @@ import {
   detectTouchDevice,
   ENEMY_MODEL_URL,
   getPublicAssetCandidates,
+  REVOLVER_REMOTE_FALLBACK_URL,
   TABLET_MODEL_URL,
   TABLET_REMOTE_FALLBACK_URL,
   WEAPON_PROFILES,
@@ -136,7 +137,6 @@ async function fetchGlbBytes(
       bytes = new Uint8Array(buf);
     }
 
-    onProgress?.(0.98);
     const isGlbMagic =
       bytes.byteLength >= 20 &&
       bytes[0] === 0x67 &&
@@ -147,6 +147,7 @@ async function fetchGlbBytes(
       const contentType = res.headers.get('content-type') || 'unknown';
       throw new Error(`Invalid GLB header from ${url} (${contentType}, ${bytes.byteLength} bytes)`);
     }
+    onProgress?.(0.98);
     return bytes;
   } finally {
     if (timeoutId) {
@@ -17953,15 +17954,21 @@ export function createSoldierSystem(
         emitAssetProgress();
         return { id: wp.id, container: existing };
       }
-      const container = await loadGlbAssetContainer(wp.url, scene, isAborted, (f) => {
-        if (isAborted()) return;
-        if (wp.id === 'ak') assetProgress.akProgress = Math.max(assetProgress.akProgress, f * 0.96);
-        else if (wp.id === 'sniper') assetProgress.sniperProgress = Math.max(assetProgress.sniperProgress, f * 0.96);
-        else if (wp.id === 'shotgun') assetProgress.shotgunProgress = Math.max(assetProgress.shotgunProgress, f * 0.96);
-        else if (wp.id === 'revolver') assetProgress.revolverProgress = Math.max(assetProgress.revolverProgress, f * 0.96);
-        else assetProgress.glockProgress = Math.max(assetProgress.glockProgress, f * 0.96);
-        emitAssetProgress();
-      });
+      const container = await loadGlbAssetContainer(
+        wp.url,
+        scene,
+        isAborted,
+        (f) => {
+          if (isAborted()) return;
+          if (wp.id === 'ak') assetProgress.akProgress = Math.max(assetProgress.akProgress, f * 0.96);
+          else if (wp.id === 'sniper') assetProgress.sniperProgress = Math.max(assetProgress.sniperProgress, f * 0.96);
+          else if (wp.id === 'shotgun') assetProgress.shotgunProgress = Math.max(assetProgress.shotgunProgress, f * 0.96);
+          else if (wp.id === 'revolver') assetProgress.revolverProgress = Math.max(assetProgress.revolverProgress, f * 0.96);
+          else assetProgress.glockProgress = Math.max(assetProgress.glockProgress, f * 0.96);
+          emitAssetProgress();
+        },
+        wp.id === 'revolver' ? [REVOLVER_REMOTE_FALLBACK_URL] : undefined
+      );
       if (isAborted()) {
         container.dispose();
         return null;
@@ -26682,18 +26689,41 @@ export function createLobbyRiggedSoldier(
 
       const swatTex = buildSwatCamoTextureSync(srcCanvas, role, invertY, scene);
       const clonedMat = origMat.clone(`lobbySwatMat_${role}`);
+      if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) {
+        clonedMat.bumpTexture.dispose();
+      }
+      clonedMat.bumpTexture = origMat.bumpTexture;
+      if (clonedMat.metallicTexture && clonedMat.metallicTexture !== origMat.metallicTexture) {
+        clonedMat.metallicTexture.dispose();
+      }
+      clonedMat.metallicTexture = origMat.metallicTexture;
+      if (clonedMat.ambientTexture && clonedMat.ambientTexture !== origMat.ambientTexture) {
+        clonedMat.ambientTexture.dispose();
+      }
+      clonedMat.ambientTexture = origMat.ambientTexture;
+      if (clonedMat.emissiveTexture && clonedMat.emissiveTexture !== origMat.emissiveTexture) {
+        clonedMat.emissiveTexture.dispose();
+      }
+      clonedMat.emissiveTexture = origMat.emissiveTexture;
+      if (clonedMat.opacityTexture && clonedMat.opacityTexture !== origMat.opacityTexture) {
+        clonedMat.opacityTexture.dispose();
+      }
+      clonedMat.opacityTexture = origMat.opacityTexture;
+      if (clonedMat.albedoTexture && clonedMat.albedoTexture !== origMat.albedoTexture) {
+        clonedMat.albedoTexture.dispose();
+      }
       clonedMat.albedoTexture = swatTex;
       clonedMat.albedoColor = Color3.White();
-      clonedMat.roughness = role === 'gloves' ? 0.64 : 0.74;
+      clonedMat.roughness = role === 'gloves' ? 0.64 : 0.72;
       clonedMat.metallic = role === 'gloves' ? 0.08 : 0.06;
-      clonedMat.environmentIntensity = 0.34;
-      clonedMat.directIntensity = 1.24;
+      clonedMat.environmentIntensity = 0.62;
+      clonedMat.directIntensity = 1.28;
       clonedMat.maxSimultaneousLights = 6;
       if (!IS_MOBILE) {
         clonedMat.sheen.isEnabled = true;
-        clonedMat.sheen.intensity = 0.2;
-        clonedMat.sheen.roughness = 0.68;
-        clonedMat.sheen.color = new Color3(0.26, 0.3, 0.38);
+        clonedMat.sheen.intensity = 0.22;
+        clonedMat.sheen.roughness = 0.66;
+        clonedMat.sheen.color = new Color3(0.32, 0.36, 0.44);
       }
       m.material = clonedMat;
       swatTextures.push(swatTex);
@@ -26787,7 +26817,7 @@ export function createLobbyRiggedSoldier(
     // Position AK-74 across upper chest/mid-torso at low-ready patrol angle
     const held = inst.heldWeapon;
     if (held && j.rightIK && j.leftIK) {
-      held.root.position.set(0.054, 1.21 + breath * 0.004, 0.228);
+      held.root.position.set(0.044, 1.19 + breath * 0.004, 0.232);
       // Barrel points forward (+Z) and slightly left (-X) & slightly downward (-Y)
       aimDir.set(-0.56, -0.22, 0.8).normalize();
       Vector3.CrossToRef(Vector3.Up(), aimDir, wRight);
@@ -26807,9 +26837,9 @@ export function createLobbyRiggedSoldier(
       Vector3.TransformNormalToRef(Vector3.Forward(), wMat, wFwd).normalize();
 
       // Right hand (+X) on AK pistol grip, left hand (-X) on AK handguard
-      localPos.set(0.015, -0.022, -0.015);
+      localPos.set(0.008, -0.048, -0.025);
       Vector3.TransformCoordinatesToRef(localPos, wMat, rPalmTarget);
-      localPos.set(-0.012, 0.024, 0.225);
+      localPos.set(-0.015, 0.006, 0.245);
       Vector3.TransformCoordinatesToRef(localPos, wMat, lPalmTarget);
 
       const rArmAbs = j.rightIK.arm.absolutePosition;

@@ -6,6 +6,8 @@ export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
 export const TABLET_MODEL_URL = '/soldado/tablet.glb';
 export const TABLET_REMOTE_FALLBACK_URL = 'https://kalidade-br.github.io/bodycam/soldado/tablet.glb';
+export const REVOLVER_REMOTE_FALLBACK_URL =
+  'https://kalidade-br.github.io/bodycam/soldado/revolve_38_special.glb';
 
 export function resolvePublicAssetUrl(assetPath: string): string {
   const cleanRel = assetPath.replace(/^\/+/, '');
@@ -116,7 +118,7 @@ export interface OpticsConfig {
 }
 
 export const LOADING_SCREEN_IMAGE_URL =
-  '/assets/aistudio/eac544a21dcc96696c3245b96f993811882d401d_c52c6d51.jpg';
+  '/src/assets/images/bodycam_loading_3d_1796996922691.jpg';
 
 export type AssetStageStatus = 'loading' | 'ready' | 'error';
 
