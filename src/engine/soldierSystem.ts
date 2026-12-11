@@ -9,6 +9,7 @@ import {
   BoundingInfo,
   Camera,
   Color3,
+  Constants,
   DynamicTexture,
   Effect,
   Engine,
@@ -2827,42 +2828,49 @@ function createFirstPersonWeaponRig(
     revolverHandBulletNode.scaling.setAll(25.5);
 
     const brassMat = new PBRMaterial(`${instPrefix}_revHandBrassMat`, scene);
-    brassMat.albedoColor = new Color3(0.90, 0.70, 0.28);
-    brassMat.metallic = 0.95;
-    brassMat.roughness = 0.16;
+    brassMat.albedoColor = new Color3(0.92, 0.72, 0.28);
+    brassMat.metallic = 0.92;
+    brassMat.roughness = 0.18;
     brassMat.clearCoat.isEnabled = true;
-    brassMat.clearCoat.intensity = 0.38;
-    brassMat.clearCoat.roughness = 0.13;
-    brassMat.directIntensity = 1.40;
-    brassMat.environmentIntensity = 1.28;
+    brassMat.clearCoat.intensity = 0.35;
+    brassMat.clearCoat.roughness = 0.14;
+    brassMat.directIntensity = 1.38;
+    brassMat.environmentIntensity = 1.25;
     brassMat.maxSimultaneousLights = 10;
-    brassMat.backFaceCulling = false;
+    brassMat.backFaceCulling = true;
 
     const copperMat = new PBRMaterial(`${instPrefix}_revHandCopperMat`, scene);
-    copperMat.albedoColor = new Color3(0.78, 0.40, 0.21);
-    copperMat.metallic = 0.92;
-    copperMat.roughness = 0.21;
+    copperMat.albedoColor = new Color3(0.80, 0.41, 0.20);
+    copperMat.metallic = 0.90;
+    copperMat.roughness = 0.22;
     copperMat.clearCoat.isEnabled = true;
-    copperMat.clearCoat.intensity = 0.26;
+    copperMat.clearCoat.intensity = 0.24;
     copperMat.clearCoat.roughness = 0.18;
-    copperMat.directIntensity = 1.36;
-    copperMat.environmentIntensity = 1.22;
+    copperMat.directIntensity = 1.34;
+    copperMat.environmentIntensity = 1.20;
     copperMat.maxSimultaneousLights = 10;
-    copperMat.backFaceCulling = false;
+    copperMat.backFaceCulling = true;
 
     const primerMat = new PBRMaterial(`${instPrefix}_revHandPrimerMat`, scene);
-    primerMat.albedoColor = new Color3(0.84, 0.85, 0.88);
-    primerMat.metallic = 0.95;
+    primerMat.albedoColor = new Color3(0.88, 0.89, 0.92);
+    primerMat.metallic = 0.94;
     primerMat.roughness = 0.15;
+    primerMat.directIntensity = 1.35;
+    primerMat.environmentIntensity = 1.24;
     primerMat.maxSimultaneousLights = 10;
-    primerMat.backFaceCulling = false;
+    primerMat.backFaceCulling = true;
 
     revolverHandBulletMats = { brassMat, copperMat, primerMat };
-    const handCart = createRevolverCartridgeAssembly(scene, `${instPrefix}_revHandCart`, {
-      brassMat,
-      copperMat,
-      primerMat,
-    });
+    const handCart = createRevolverCartridgeAssembly(
+      scene,
+      `${instPrefix}_revHandCart`,
+      {
+        brassMat,
+        copperMat,
+        primerMat,
+      },
+      Constants.MATERIAL_ClockWiseSideOrientation
+    );
     handCart.root.parent = revolverHandBulletNode;
     revolverHandBulletMeshes = handCart.allMeshes;
     for (let i = 0; i < revolverHandBulletMeshes.length; i++) {
@@ -2886,14 +2894,14 @@ function createFirstPersonWeaponRig(
     revChestCorduraMat.metallic = 0.06;
     revChestCorduraMat.roughness = 0.86;
     revChestCorduraMat.maxSimultaneousLights = 10;
-    revChestCorduraMat.backFaceCulling = false;
+    revChestCorduraMat.backFaceCulling = true;
 
     revChestLoopMat = new PBRMaterial(`${instPrefix}_revChestLoopMat`, scene);
     revChestLoopMat.albedoColor = new Color3(0.055, 0.058, 0.055);
     revChestLoopMat.metallic = 0.08;
     revChestLoopMat.roughness = 0.82;
     revChestLoopMat.maxSimultaneousLights = 10;
-    revChestLoopMat.backFaceCulling = false;
+    revChestLoopMat.backFaceCulling = true;
 
     const backing = MeshBuilder.CreateBox(
       `${instPrefix}_revChestBacking`,
