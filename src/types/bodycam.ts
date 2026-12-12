@@ -39,36 +39,61 @@ export function getPublicAssetCandidates(assetPath: string): string[] {
 export interface WeaponProfile {
   id: WeaponId;
   name: string;
+  caliber: string;
+  roleLabel: string;
   url: string;
+  imageUrl: string;
 }
+
+export const LOBBY_BACKDROP_IMAGE_URL =
+  '/src/assets/images/tactical_armory_bg_1797087087818.jpg';
 
 export const WEAPON_PROFILES: WeaponProfile[] = [
   {
     id: 'ak',
     name: 'AK-74',
+    caliber: '5.45×39mm',
+    roleLabel: 'Fuzil de Assalto',
     url: '/soldado/ak.glb',
+    imageUrl: '/src/assets/images/ak74_side_profile_1797087087305.jpg',
   },
   {
     id: 'glock',
     name: 'Glock 19',
+    caliber: '9×19mm',
+    roleLabel: 'Pistola Tática',
     url: '/soldado/glock.glb',
+    imageUrl: '/src/assets/images/glock19_side_profile_1797087086614.jpg',
   },
   {
     id: 'sniper',
     name: 'M24 Sniper',
+    caliber: '7.62×51mm',
+    roleLabel: 'Rifle de Precisão',
     url: '/soldado/sniper.glb',
+    imageUrl: '/src/assets/images/m24_sniper_profile_1797087087029.jpg',
   },
   {
     id: 'shotgun',
     name: 'Remington 870',
+    caliber: 'Calibre 12',
+    roleLabel: 'Escopeta Pump',
     url: '/soldado/shotgun.glb',
+    imageUrl: '/src/assets/images/remington_shotgun_profile_1797087087704.jpg',
   },
   {
     id: 'revolver',
     name: '.38 Special',
+    caliber: '.38 SPL',
+    roleLabel: 'Revólver Compacto',
     url: '/soldado/revolve_38_special.glb',
+    imageUrl: '/src/assets/images/revolver_side_profile_1797087086781.jpg',
   },
 ];
+
+export function getWeaponProfile(weaponId: WeaponId): WeaponProfile {
+  return WEAPON_PROFILES.find((w) => w.id === weaponId) ?? WEAPON_PROFILES[0];
+}
 
 export type MovementStance =
   | 'IDLE'

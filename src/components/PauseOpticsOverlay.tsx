@@ -48,6 +48,7 @@ import {
   type TelemetryState,
 } from '../types/bodycam';
 import type { GameMode } from '../types/multiplayer';
+import { WeaponProfileImage } from './WeaponProfileImage';
 
 const TABLET_LOGICAL_WIDTH = 720;
 const TABLET_LOGICAL_HEIGHT = 480;
@@ -831,8 +832,12 @@ export function PauseOpticsOverlay({
                     )
                   }
                   title="Trocar Arma"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-zinc-100 cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-white/6 hover:bg-white/12 border border-white/10 text-zinc-100 cursor-pointer whitespace-nowrap"
                 >
+                  <WeaponProfileImage
+                    weaponId={optics.selectedWeapon}
+                    className="w-8 h-3.5 rounded-sm bg-[#0b0f17] shrink-0"
+                  />
                   <span className="text-amber-300 font-semibold">{weaponLabel}</span>
                   <span className="text-zinc-300 tabular-nums">
                     {telemetry.ammo}/{telemetry.maxAmmo}
@@ -1017,13 +1022,28 @@ export function PauseOpticsOverlay({
                           key={wp.id}
                           type="button"
                           onClick={() => updateField('selectedWeapon', wp.id)}
-                          className={`min-h-[38px] px-2 py-1.5 rounded-md border text-[11px] font-mono font-semibold transition-colors cursor-pointer ${
+                          className={`rounded-md border overflow-hidden text-left transition-colors cursor-pointer flex flex-col ${
                             active
-                              ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                              : 'bg-white/5 text-zinc-300 border-white/10 hover:bg-white/10'
+                              ? 'bg-amber-400/18 text-amber-200 border-amber-400'
+                              : 'bg-[#0b1018] text-zinc-300 border-white/10 hover:bg-white/10'
                           }`}
                         >
-                          {wp.name}
+                          <div className="w-full bg-[#0b0f17] px-1.5 pt-1.5 pb-1 border-b border-white/8">
+                            <WeaponProfileImage
+                              weaponId={wp.id}
+                              className="w-full h-10 rounded-sm"
+                            />
+                          </div>
+                          <div className="px-2 py-1 flex items-center justify-between gap-1 font-mono text-[10px] font-semibold">
+                            <span className="truncate">{wp.name}</span>
+                            <span
+                              className={`text-[9px] font-normal ${
+                                active ? 'text-amber-300/90' : 'text-zinc-400'
+                              }`}
+                            >
+                              {wp.caliber}
+                            </span>
+                          </div>
                         </button>
                       );
                     })}

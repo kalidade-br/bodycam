@@ -28,6 +28,7 @@ import {
   type TacticalDeviceMode,
   type WeaponId,
 } from '../types/bodycam';
+import { WeaponProfileImage } from './WeaponProfileImage';
 
 interface MobileControlsProps {
   controllerRef: React.RefObject<PlayerControllerHandle | null>;
@@ -549,10 +550,14 @@ export const MobileControls = memo(function MobileControls({
             onToggleWeapon();
           }}
           aria-label="Trocar Arma"
-          className="min-w-[44px] min-h-[42px] px-2.5 sm:px-3 flex items-center gap-1.5 rounded-lg bg-black/78 border border-amber-400/45 text-[11px] font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
+          className="min-w-[44px] min-h-[42px] px-2 sm:px-2.5 flex items-center gap-1.5 rounded-lg bg-black/78 border border-amber-400/45 text-[11px] font-mono font-semibold text-amber-300 active:scale-95 transition-transform cursor-pointer"
         >
-          <ArrowLeftRight className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-          <span>
+          <WeaponProfileImage
+            weaponId={selectedWeapon}
+            className="w-10 h-5 rounded bg-[#0b0f17] shrink-0"
+          />
+          <ArrowLeftRight className="w-3 h-3 text-amber-400 shrink-0" />
+          <span className="whitespace-nowrap">
             {selectedWeapon === 'ak'
               ? 'AK-74'
               : selectedWeapon === 'sniper'

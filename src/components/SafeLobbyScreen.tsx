@@ -1,10 +1,7 @@
 import {
-  Camera,
   CheckCircle2,
   Crosshair,
   Crown,
-  Eye,
-  EyeOff,
   Flashlight,
   Gamepad2,
   Globe,
@@ -31,12 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import {
-  createLobbyScene,
-  type LobbyCameraFocus,
-  type LobbyLoadProgress,
-  type LobbySceneHandle,
-} from '../engine/lobbyScene';
+import type { LobbyLoadProgress } from '../engine/lobbyScene';
 import {
   fetchTopLeaderboard,
   type PlayerCareerProfile,
@@ -50,6 +42,9 @@ import {
   createPs2GamepadBindings,
   formatInputCode,
   getTargetGamepads,
+  getWeaponProfile,
+  LOBBY_BACKDROP_IMAGE_URL,
+  resolvePublicAssetUrl,
   WEAPON_PROFILES,
   type ControlSettings,
   type GraphicsQuality,
@@ -64,6 +59,7 @@ import {
   type WeaponId,
 } from '../types/bodycam';
 import type { GameMode, RoomStatusInfo } from '../types/multiplayer';
+import { WeaponProfileImage } from './WeaponProfileImage';
 
 type LobbyTab = 'loadout' | 'optics' | 'controls' | 'audiohud';
 
@@ -93,21 +89,12 @@ interface SafeLobbyScreenProps {
   retryLoadSignal: number;
 }
 
-const CAMERA_FOCUS_OPTIONS: Array<{ id: LobbyCameraFocus; label: string }> = [
-  { id: 'full', label: 'Corpo Inteiro' },
-  { id: 'ak', label: 'AK-74' },
-  { id: 'sniper', label: 'M24 Sniper' },
-  { id: 'shotgun', label: 'Remington 870' },
-  { id: 'revolver', label: '.38 Special' },
-  { id: 'glock', label: 'Glock 19' },
-];
-
-const WEAPON_SLOT_META: Record<WeaponId, { slotLabel: string; focus: LobbyCameraFocus }> = {
-  ak: { slotLabel: 'Empunhada', focus: 'ak' },
-  glock: { slotLabel: 'Coldre na perna', focus: 'glock' },
-  sniper: { slotLabel: 'Nas costas', focus: 'sniper' },
-  shotgun: { slotLabel: 'Mochila tática', focus: 'shotgun' },
-  revolver: { slotLabel: 'Coldre peitoral', focus: 'revolver' },
+const WEAPON_SLOT_META: Record<WeaponId, { slotIndex: string; slotLabel: string }> = {
+  ak: { slotIndex: '1', slotLabel: 'Primária · Automática' },
+  glock: { slotIndex: '2', slotLabel: 'Secundária · Semiautomática' },
+  sniper: { slotIndex: '3', slotLabel: 'Longo Alcance · Ferrolho' },
+  shotgun: { slotIndex: '4', slotLabel: 'Curta Distância · Pump' },
+  revolver: { slotIndex: '5', slotLabel: 'Reserva · Tambor 6x' },
 };
 
 const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string }> = [
@@ -162,7 +149,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
 ];
 
 const NAV_TABS: Array<{ id: LobbyTab; label: string; Icon: typeof Shield }> = [
-  { id: 'loadout', label: 'Equipamento', Icon: Shield },
+  { id: 'loadout', label: 'Armamento', Icon: Shield },
   { id: 'optics', label: 'Óptica e Vídeo', Icon: Sliders },
   { id: 'controls', label: 'Controles', Icon: Keyboard },
   { id: 'audiohud', label: 'Áudio e HUD', Icon: LayoutGrid },
@@ -194,49 +181,25 @@ export function SafeLobbyScreen({
   retryLoadSignal,
 }: SafeLobbyScreenProps) {
   const [activeTab, setActiveTab] = useState<LobbyTab>('loadout');
-  const [cameraFocus, setCameraFocus] = useState<LobbyCameraFocus>('full');
-  const [panelCompact, setPanelCompact] = useState(false);
   const [listeningKeyAction, setListeningKeyAction] = useState<KeyAction | null>(null);
   const [padCount, setPadCount] = useState(0);
   const [roomInfo, setRoomInfo] = useState<RoomStatusInfo | null>(null);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [leaderboard, setLeaderboard] = useState<PlayerCareerProfile[]>([]);
   const [leaderboardLoading, setLeaderboardLoading] = useState(false);
+  const [backdropFailed, setBackdropFailed] = useState(false);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const sceneHandleRef = useRef<LobbySceneHandle | null>(null);
-  const opticsRef = useRef<OpticsConfig>(optics);
   const onProgressRef = useRef(onLobbyProgress);
-  const lastRetryRef = useRef(retryLoadSignal);
-
-  opticsRef.current = optics;
   onProgressRef.current = onLobbyProgress;
 
+  // Lobby has no 3D soldier stage to load — mark ready immediately so menus open cleanly
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const handle = createLobbyScene(canvas, opticsRef.current, (prog) => {
-      onProgressRef.current(prog);
+    onProgressRef.current({
+      ready: true,
+      hasError: false,
+      percent: 100,
+      stageLabel: '',
     });
-    sceneHandleRef.current = handle;
-    return () => {
-      sceneHandleRef.current = null;
-      handle.dispose();
-    };
-  }, []);
-
-  useEffect(() => {
-    sceneHandleRef.current?.applyOptics(optics);
-  }, [optics]);
-
-  useEffect(() => {
-    sceneHandleRef.current?.setRightPanelFraction(panelCompact ? 0 : 0.34);
-  }, [panelCompact]);
-
-  useEffect(() => {
-    if (retryLoadSignal === lastRetryRef.current) return;
-    lastRetryRef.current = retryLoadSignal;
-    sceneHandleRef.current?.retryLoad();
   }, [retryLoadSignal]);
 
   // USB Gamepad connection check
@@ -354,11 +317,6 @@ export function SafeLobbyScreen({
     });
   };
 
-  const handleSelectCameraFocus = (focus: LobbyCameraFocus) => {
-    setCameraFocus(focus);
-    sceneHandleRef.current?.setFocusPreset(focus);
-  };
-
   const avgHudScale =
     (controls.hudLayout.touchTopBar.scale +
       controls.hudLayout.touchJoystick.scale +
@@ -378,47 +336,49 @@ export function SafeLobbyScreen({
     onChangeControls({ ...controls, hudLayout: next });
   };
 
-  const selectedWeaponName =
-    WEAPON_PROFILES.find((w) => w.id === optics.selectedWeapon)?.name ?? 'AK-74';
+  const activeWeapon = getWeaponProfile(optics.selectedWeapon);
+  const activeWeaponMeta = WEAPON_SLOT_META[activeWeapon.id];
+  const backdropUrl = resolvePublicAssetUrl(LOBBY_BACKDROP_IMAGE_URL);
 
   return (
-    <div className="relative w-full h-full overflow-hidden bg-[#080a0e] select-none">
-      {/* Full-viewport interactive 3D Lobby Stage */}
-      <canvas
-        ref={canvasRef}
-        tabIndex={0}
-        className="block w-full h-full outline-none touch-none cursor-grab active:cursor-grabbing"
-        aria-label="Lobby Seguro 3D — Inspeção do Operador"
-      />
-
-      {/* Top and Bottom subtle contrast scrims for crisp game UI legibility */}
+    <div className="relative w-full h-full overflow-hidden bg-[#080b10] text-zinc-100 select-none flex flex-col">
+      {/* Tactical Armory Backdrop (no character) */}
       <div
-        className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-black/75 via-black/35 to-transparent z-[5]"
+        className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,#18202c_0%,#0b0f17_55%,#06080c_100%)]"
         aria-hidden="true"
       />
+      {!backdropFailed && (
+        <img
+          src={backdropUrl}
+          alt=""
+          referrerPolicy="no-referrer"
+          onError={() => setBackdropFailed(true)}
+          className="absolute inset-0 w-full h-full object-cover object-center opacity-50"
+        />
+      )}
       <div
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-28 bg-gradient-to-t from-black/80 via-black/35 to-transparent z-[5]"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#070a0f]/80 via-[#070a0f]/60 to-[#05070b]/92"
         aria-hidden="true"
       />
 
       {/* Top Game Navigation Header */}
       {!isHiddenByEditor && (
-        <header className="absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-4 py-3 sm:px-6">
-          {/* Brand Title */}
-          <div className="flex items-baseline gap-3 min-w-0 shrink-0">
-            <h1 className="text-base sm:text-lg font-bold tracking-wider text-white whitespace-nowrap">
-              BODYCAM
-            </h1>
-            <span className="hidden md:inline text-xs text-zinc-400 whitespace-nowrap">
-              Zona Segura · Campo de Provas
-            </span>
-          </div>
+        <header className="relative z-20 shrink-0 border-b border-white/10 bg-[#080c12]/72 backdrop-blur-md">
+          <div className="max-w-6xl mx-auto flex items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+            {/* Brand Title */}
+            <div className="flex items-baseline gap-3 min-w-0 shrink-0">
+              <h1 className="text-base sm:text-lg font-bold tracking-wider text-white whitespace-nowrap">
+                BODYCAM
+              </h1>
+              <span className="hidden lg:inline text-xs text-zinc-400 whitespace-nowrap">
+                Arsenal e Preparação
+              </span>
+            </div>
 
-          {/* Center Game Navigation Tabs */}
-          {!panelCompact && (
+            {/* Center Game Navigation Tabs */}
             <nav
               aria-label="Menu principal do lobby"
-              className="hidden md:flex items-center gap-1 rounded-lg bg-black/55 border border-white/10 p-1 backdrop-blur-md"
+              className="hidden md:flex items-center gap-1 rounded-lg bg-black/50 border border-white/10 p-1"
             >
               {NAV_TABS.map(({ id, label, Icon }) => {
                 const active = activeTab === id;
@@ -439,355 +399,135 @@ export function SafeLobbyScreen({
                 );
               })}
             </nav>
-          )}
 
-          {/* Right Player & Screen Controls */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleOpenLeaderboard}
-              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-white/12 bg-black/55 hover:bg-white/12 text-xs font-medium text-zinc-200 backdrop-blur-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Trophy className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Ranking</span>
-            </button>
+            {/* Right Player & Screen Controls */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleOpenLeaderboard}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-white/12 bg-black/55 hover:bg-white/12 text-xs font-medium text-zinc-200 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Ranking</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => onChangeScreenMode(screenMode === 'square' ? 'normal' : 'square')}
-              title={screenMode === 'square' ? 'Modo Tela Normal' : 'Modo 1:1'}
-              className={`w-9 h-9 inline-flex items-center justify-center rounded-md border backdrop-blur-md transition-colors cursor-pointer ${
-                screenMode === 'square'
-                  ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
-                  : 'bg-black/55 border-white/12 text-zinc-300 hover:bg-white/12'
-              }`}
-            >
-              <Square className="w-3.5 h-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() => onChangeScreenMode(screenMode === 'square' ? 'normal' : 'square')}
+                title={screenMode === 'square' ? 'Modo Tela Normal' : 'Modo 1:1'}
+                className={`w-9 h-9 inline-flex items-center justify-center rounded-md border transition-colors cursor-pointer ${
+                  screenMode === 'square'
+                    ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
+                    : 'bg-black/55 border-white/12 text-zinc-300 hover:bg-white/12'
+                }`}
+              >
+                <Square className="w-3.5 h-3.5" />
+              </button>
 
-            <button
-              type="button"
-              onClick={onToggleFullscreen}
-              title={screenMode === 'fullscreen' ? 'Sair da Tela Cheia' : 'Tela Cheia'}
-              className={`w-9 h-9 inline-flex items-center justify-center rounded-md border backdrop-blur-md transition-colors cursor-pointer ${
-                screenMode === 'fullscreen'
-                  ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
-                  : 'bg-black/55 border-white/12 text-zinc-300 hover:bg-white/12'
-              }`}
-            >
-              {screenMode === 'fullscreen' ? (
-                <Minimize className="w-3.5 h-3.5" />
-              ) : (
-                <Maximize className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPanelCompact((prev) => !prev)}
-              title={panelCompact ? 'Mostrar painel do lobby' : 'Ocultar painel para inspecionar'}
-              className={`min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border backdrop-blur-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                panelCompact
-                  ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
-                  : 'bg-black/55 border-white/12 text-zinc-200 hover:bg-white/12'
-              }`}
-            >
-              {panelCompact ? (
-                <>
-                  <Eye className="w-3.5 h-3.5" />
-                  <span>Menu</span>
-                </>
-              ) : (
-                <EyeOff className="w-3.5 h-3.5" />
-              )}
-            </button>
-          </div>
-        </header>
-      )}
-
-      {/* Left Operator Stage Callsign & Inspection Controls */}
-      {!isHiddenByEditor && (
-        <div className="absolute left-4 bottom-4 sm:left-6 sm:bottom-6 z-10 flex flex-col gap-2.5 max-w-[calc(100vw-2rem)] lg:max-w-[54vw]">
-          <div className="pointer-events-none flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-300">
-            <span className="font-semibold text-white">{callsign}</span>
-            <span aria-hidden="true" className="text-zinc-500">
-              ·
-            </span>
-            <span className="text-amber-300 font-medium">{selectedWeaponName}</span>
-            <span aria-hidden="true" className="text-zinc-500">
-              ·
-            </span>
-            <span className="text-zinc-400">Arraste para girar 360° · Scroll para zoom</span>
+              <button
+                type="button"
+                onClick={onToggleFullscreen}
+                title={screenMode === 'fullscreen' ? 'Sair da Tela Cheia' : 'Tela Cheia'}
+                className={`w-9 h-9 inline-flex items-center justify-center rounded-md border transition-colors cursor-pointer ${
+                  screenMode === 'fullscreen'
+                    ? 'bg-amber-400/20 border-amber-400/50 text-amber-300'
+                    : 'bg-black/55 border-white/12 text-zinc-300 hover:bg-white/12'
+                }`}
+              >
+                {screenMode === 'fullscreen' ? (
+                  <Minimize className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
           </div>
 
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label="Ângulos de inspeção do operador"
+          {/* Mobile Tabs Strip */}
+          <nav
+            aria-label="Seções de configuração"
+            className="md:hidden px-4 pb-2 flex items-center gap-1.5 overflow-x-auto"
           >
-            <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-zinc-400 mr-1">
-              <Camera className="w-3.5 h-3.5" />
-              Câmera:
-            </span>
-            {CAMERA_FOCUS_OPTIONS.map((opt) => {
-              const active = cameraFocus === opt.id;
+            {NAV_TABS.map(({ id, label, Icon }) => {
+              const active = activeTab === id;
               return (
                 <button
-                  key={opt.id}
+                  key={id}
                   type="button"
-                  onClick={() => handleSelectCameraFocus(opt.id)}
-                  className={`min-h-[36px] px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 backdrop-blur-md ${
+                  onClick={() => setActiveTab(id)}
+                  className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
-                      : 'bg-black/60 text-zinc-200 border-white/12 hover:bg-white/12'
+                      ? 'bg-amber-400 text-zinc-950 font-semibold'
+                      : 'bg-white/6 text-zinc-300 hover:bg-white/10'
                   }`}
                 >
-                  {opt.label}
+                  <Icon className="w-3.5 h-3.5" />
+                  {label}
                 </button>
               );
             })}
-          </div>
-        </div>
+          </nav>
+        </header>
       )}
 
-      {/* Bottom-Right Play CTA when panel is hidden in inspection mode */}
-      {!isHiddenByEditor && panelCompact && (
-        <div className="absolute right-4 bottom-4 sm:right-6 sm:bottom-6 z-20">
-          <button
-            type="button"
-            onClick={onEnterCombat}
-            className={`min-h-[48px] px-6 py-3 rounded-lg text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-2xl transition-colors cursor-pointer whitespace-nowrap ${
-              gameMode === 'multiplayer'
-                ? 'bg-emerald-400 hover:bg-emerald-300'
-                : 'bg-amber-400 hover:bg-amber-300'
-            }`}
-          >
-            <Play className="w-4 h-4 fill-current" />
-            {gameMode === 'multiplayer' ? 'Entrar no Deathmatch Online' : 'Entrar em Combate'}
-          </button>
-        </div>
-      )}
-
-      {/* Right-Side Game Lobby Drawer + Prominent Play CTA */}
-      {!isHiddenByEditor && !panelCompact && (
-        <aside
-          aria-label="Painel de preparação do operador"
-          className="absolute top-16 right-4 bottom-4 sm:top-16 sm:right-6 sm:bottom-6 z-20 w-[min(92vw,376px)] lg:w-[404px] flex flex-col gap-3 pointer-events-none"
-        >
-          {/* Floating Translucent Game Configuration Card */}
-          <div className="pointer-events-auto flex-1 min-h-0 flex flex-col rounded-xl border border-white/12 bg-[#090d13]/82 backdrop-blur-md text-zinc-100 shadow-2xl overflow-hidden">
-            {/* Compact Mobile Tabs (visible on narrow screens where header nav hides) */}
-            <nav
-              aria-label="Seções de configuração"
-              className="md:hidden shrink-0 px-3 py-2 border-b border-white/10 flex items-center gap-1 overflow-x-auto"
-            >
-              {NAV_TABS.map(({ id, label, Icon }) => {
-                const active = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setActiveTab(id)}
-                    className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'bg-amber-400 text-zinc-950 font-semibold'
-                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {label}
-                  </button>
-                );
-              })}
-            </nav>
-
-            {/* Scrollable Tab Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-4">
-              {/* TAB 1: LOADOUT, MODE & ACCOUNT */}
-              {activeTab === 'loadout' && (
-                <>
-                  <section className="space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <h2 className="text-xs font-semibold text-zinc-200">Modo de Jogo</h2>
-                      {gameMode === 'multiplayer' && roomInfo && (
-                        <span className="font-mono text-[11px] tabular-nums text-emerald-300">
-                          {roomInfo.players}/{roomInfo.maxPlayers} online
-                        </span>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onChangeGameMode('normal')}
-                        className={`min-h-[48px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                          gameMode === 'normal'
-                            ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                            : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
-                          <Shield className="w-3.5 h-3.5 shrink-0" />
-                          Solo (Bots)
+      {/* Main Lobby Content Area */}
+      {!isHiddenByEditor && (
+        <div className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain">
+          <div className="max-w-6xl mx-auto p-4 sm:p-6">
+            {/* TAB 1: ARMAMENTO, MODO & CONTA */}
+            {activeTab === 'loadout' && (
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                {/* Left Showcase (7 cols): Featured Weapon + Side-Profile Weapon Selection Grid */}
+                <section className="md:col-span-7 flex flex-col gap-3">
+                  {/* Featured Active Weapon Side-Profile Showcase */}
+                  <div className="rounded-xl border border-white/12 bg-[#0c1017]/90 backdrop-blur-md overflow-hidden shadow-2xl">
+                    <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-white/10 bg-black/35">
+                      <div>
+                        <div className="text-[11px] font-medium text-amber-400">
+                          Arma Selecionada · Slot {activeWeaponMeta.slotIndex}
                         </div>
-                        <div
-                          className={`mt-0.5 text-[10px] truncate ${
-                            gameMode === 'normal' ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
-                          }`}
-                        >
-                          Trincheira vs Bots AI
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => onChangeGameMode('multiplayer')}
-                        className={`min-h-[48px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                          gameMode === 'multiplayer'
-                            ? 'bg-emerald-400 text-zinc-950 border-emerald-300'
-                            : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
-                          <Globe className="w-3.5 h-3.5 shrink-0" />
-                          Online PvP
-                        </div>
-                        <div
-                          className={`mt-0.5 text-[10px] truncate ${
-                            gameMode === 'multiplayer'
-                              ? 'text-zinc-900/80 font-medium'
-                              : 'text-zinc-400'
-                          }`}
-                        >
-                          Deathmatch · SWAT vs SWAT
-                        </div>
-                      </button>
-                    </div>
-
-                    {gameMode === 'multiplayer' && (
-                      <div className="pt-2 space-y-2.5 border-t border-white/10">
-                        <div>
-                          <label className="block text-[11px] text-zinc-300 mb-1">
-                            Apelido / Callsign
-                          </label>
-                          <input
-                            type="text"
-                            maxLength={20}
-                            value={callsign}
-                            onChange={(e) => onChangeCallsign(e.target.value)}
-                            onBlur={(e) => onCommitCallsign(e.target.value)}
-                            placeholder="Ex: SWAT-GHOST"
-                            className="w-full px-2.5 py-1.5 rounded-md bg-black/60 border border-white/15 text-xs font-mono text-white outline-none focus:border-emerald-400"
-                          />
-                        </div>
-
-                        {isGoogleSignedIn && careerProfile ? (
-                          <div className="p-2.5 rounded-md bg-sky-500/10 border border-sky-400/25 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                {careerProfile.photoURL ? (
-                                  <img
-                                    src={careerProfile.photoURL}
-                                    alt=""
-                                    className="w-7 h-7 rounded-full object-cover border border-white/25 shrink-0"
-                                    referrerPolicy="no-referrer"
-                                  />
-                                ) : (
-                                  <div className="w-7 h-7 rounded-full bg-white/10 flex items-center justify-center shrink-0">
-                                    <UserIcon className="w-3.5 h-3.5 text-zinc-300" />
-                                  </div>
-                                )}
-                                <div className="min-w-0">
-                                  <div className="text-xs font-semibold text-white flex items-center gap-1 truncate">
-                                    <span className="truncate">{careerProfile.callsign}</span>
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                                  </div>
-                                  <div className="text-[10px] text-sky-300">
-                                    Perfil salvo na nuvem
-                                  </div>
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={onSignOutGoogle}
-                                disabled={authBusy}
-                                className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-[10px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                              >
-                                <LogOut className="w-3 h-3" />
-                                Sair
-                              </button>
-                            </div>
-                            <div className="grid grid-cols-4 gap-1 text-center font-mono text-[10px] tabular-nums pt-1 border-t border-white/10">
-                              <div>
-                                <div className="text-emerald-300 font-semibold">
-                                  {careerProfile.kills}
-                                </div>
-                                <div className="text-zinc-400">Kills</div>
-                              </div>
-                              <div>
-                                <div className="text-red-300 font-semibold">
-                                  {careerProfile.deaths}
-                                </div>
-                                <div className="text-zinc-400">Mortes</div>
-                              </div>
-                              <div>
-                                <div className="text-amber-300 font-semibold">
-                                  {careerProfile.wins}
-                                </div>
-                                <div className="text-zinc-400">1° Lugar</div>
-                              </div>
-                              <div>
-                                <div className="text-zinc-200 font-semibold">
-                                  {careerProfile.podiums}
-                                </div>
-                                <div className="text-zinc-400">Pódios</div>
-                              </div>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="flex items-center justify-between gap-2 pt-1">
-                            <span className="text-[10px] text-zinc-400 leading-tight">
-                              Login opcional para salvar kills e vitórias.
-                            </span>
-                            <button
-                              type="button"
-                              onClick={onSignInGoogle}
-                              disabled={authBusy}
-                              className="px-2.5 py-1.5 rounded-md bg-white/10 hover:bg-white/18 border border-white/20 text-[11px] font-medium text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-                            >
-                              <LogIn className="w-3.5 h-3.5 text-sky-400" />
-                              {authBusy ? 'Entrando...' : 'Entrar Google'}
-                            </button>
-                          </div>
-                        )}
-
-                        {authError && <p className="text-[10px] text-red-400">{authError}</p>}
-
-                        <div className="flex items-center justify-between pt-1 border-t border-white/10 text-[10px] text-zinc-400">
-                          <span className="inline-flex items-center gap-1">
-                            <Users className="w-3 h-3 text-emerald-400" />
-                            Arena-1 · 20 Kills / 5 min
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleOpenLeaderboard}
-                            className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-medium cursor-pointer whitespace-nowrap"
-                          >
-                            <Trophy className="w-3 h-3" />
-                            Ranking Global
-                          </button>
-                        </div>
+                        <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">
+                          {activeWeapon.name}
+                        </h2>
                       </div>
-                    )}
-                  </section>
+                      <div className="text-right font-mono">
+                        <div className="text-xs font-semibold text-zinc-100">
+                          {activeWeapon.caliber}
+                        </div>
+                        <div className="text-[11px] text-zinc-400">{activeWeapon.roleLabel}</div>
+                      </div>
+                    </div>
 
-                  <section className="pt-3 border-t border-white/10">
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="text-xs font-semibold text-zinc-200">Arma Principal</h3>
-                      <span className="font-mono text-[11px] text-amber-300">
-                        {selectedWeaponName}
+                    <div className="bg-[#0c1017] px-3 py-2 flex items-center justify-center">
+                      <WeaponProfileImage
+                        weaponId={activeWeapon.id}
+                        className="w-full h-28 sm:h-36 bg-transparent"
+                      />
+                    </div>
+
+                    <div className="px-4 py-2 border-t border-white/10 bg-black/30 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-300">
+                      <span>{activeWeaponMeta.slotLabel}</span>
+                      <span className="font-mono text-zinc-400">
+                        Acessório:{' '}
+                        <strong className="text-zinc-100">
+                          {optics.tacticalDevice === 'laser' ? 'Laser Vermelho' : 'Lanterna Tática'}
+                        </strong>
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                  </div>
+
+                  {/* All 5 Weapons Side-Profile Selection Cards */}
+                  <div className="rounded-xl border border-white/12 bg-[#0c1017]/90 backdrop-blur-md p-3.5 shadow-2xl">
+                    <div className="flex items-center justify-between mb-2.5">
+                      <h3 className="text-xs font-semibold text-zinc-200">
+                        Selecionar Arma Principal
+                      </h3>
+                      <span className="text-[11px] text-zinc-400">
+                        Teclas 1–5 alternam em combate
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       {WEAPON_PROFILES.map((wp) => {
                         const active = optics.selectedWeapon === wp.id;
                         const meta = WEAPON_SLOT_META[wp.id];
@@ -795,224 +535,447 @@ export function SafeLobbyScreen({
                           <button
                             key={wp.id}
                             type="button"
-                            onClick={() => {
-                              updateField('selectedWeapon', wp.id);
-                              handleSelectCameraFocus(meta.focus);
-                            }}
-                            className={`min-h-[52px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            onClick={() => updateField('selectedWeapon', wp.id)}
+                            className={`group rounded-lg border overflow-hidden text-left transition-all cursor-pointer flex flex-col ${
                               active
-                                ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                                : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                                ? 'border-amber-400 bg-amber-400/14 ring-1 ring-amber-400/60 shadow-lg'
+                                : 'border-white/10 bg-[#0d121c]/95 hover:border-white/25 hover:bg-white/[0.06]'
                             }`}
                           >
-                            <div className="text-xs font-semibold whitespace-nowrap">{wp.name}</div>
-                            <div
-                              className={`mt-0.5 text-[10px] whitespace-nowrap ${
-                                active ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
-                              }`}
-                            >
-                              {meta.slotLabel}
+                            <div className="w-full bg-[#0b0f17] border-b border-white/8">
+                              <WeaponProfileImage
+                                weaponId={wp.id}
+                                className="w-full h-16 sm:h-[72px]"
+                                imgClassName="transition-transform duration-200 group-hover:scale-[1.03]"
+                              />
+                            </div>
+                            <div className="px-2.5 py-1.5 flex items-center justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <div
+                                  className={`text-xs font-semibold truncate ${
+                                    active ? 'text-amber-300' : 'text-zinc-100'
+                                  }`}
+                                >
+                                  {wp.name}
+                                </div>
+                                <div className="text-[10px] text-zinc-400 truncate">
+                                  {wp.caliber}
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                                  active
+                                    ? 'bg-amber-400 text-zinc-950 border-amber-300 font-bold'
+                                    : 'bg-white/5 text-zinc-400 border-white/10'
+                                }`}
+                              >
+                                {meta.slotIndex}
+                              </span>
                             </div>
                           </button>
                         );
                       })}
                     </div>
-                  </section>
+                  </div>
+                </section>
 
-                  <section className="pt-3 border-t border-white/10">
-                    <h3 className="text-xs font-semibold text-zinc-200 mb-2">Acessório Tático</h3>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => updateField('tacticalDevice', 'flashlight')}
-                        className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                          optics.tacticalDevice === 'flashlight'
-                            ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
-                            : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        <Flashlight className="w-3.5 h-3.5" />
-                        Lanterna
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateField('tacticalDevice', 'laser')}
-                        className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
-                          optics.tacticalDevice === 'laser'
-                            ? 'bg-red-500 text-white border-red-400 font-semibold'
-                            : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
-                        }`}
-                      >
-                        <Crosshair className="w-3.5 h-3.5" />
-                        Laser Vermelho
-                      </button>
-                    </div>
-                  </section>
-
-                  <section className="pt-3 border-t border-white/10 space-y-2.5">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-                      <Sun className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Clima e Iluminação</span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      {(
-                        [
-                          { id: 'overcast', label: 'Nublado' },
-                          { id: 'dusk', label: 'Entardecer' },
-                          { id: 'night', label: 'Noturno' },
-                        ] as Array<{ id: LightingPreset; label: string }>
-                      ).map((preset) => (
+                {/* Right Command Column (5 cols): Mode, Account, Tactical Attachment, Weather & Play CTA */}
+                <aside className="md:col-span-5 flex flex-col gap-3">
+                  <div className="rounded-xl border border-white/12 bg-[#0a0e16]/85 backdrop-blur-md p-4 space-y-4 shadow-2xl">
+                    {/* Game Mode */}
+                    <section className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h2 className="text-xs font-semibold text-zinc-200">Modo de Jogo</h2>
+                        {gameMode === 'multiplayer' && roomInfo && (
+                          <span className="font-mono text-[11px] tabular-nums text-emerald-300">
+                            {roomInfo.players}/{roomInfo.maxPlayers} online
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
                         <button
-                          key={preset.id}
                           type="button"
-                          onClick={() => updateField('lightingPreset', preset.id)}
-                          className={`min-h-[38px] px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                            optics.lightingPreset === preset.id
+                          onClick={() => onChangeGameMode('normal')}
+                          className={`min-h-[52px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            gameMode === 'normal'
+                              ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                              : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+                            <Shield className="w-3.5 h-3.5 shrink-0" />
+                            Solo (Bots)
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[10px] truncate ${
+                              gameMode === 'normal' ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
+                            }`}
+                          >
+                            Trincheira vs Bots AI
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onChangeGameMode('multiplayer')}
+                          className={`min-h-[52px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            gameMode === 'multiplayer'
+                              ? 'bg-emerald-400 text-zinc-950 border-emerald-300'
+                              : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+                            <Globe className="w-3.5 h-3.5 shrink-0" />
+                            Online PvP
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[10px] truncate ${
+                              gameMode === 'multiplayer'
+                                ? 'text-zinc-900/80 font-medium'
+                                : 'text-zinc-400'
+                            }`}
+                          >
+                            Deathmatch · SWAT vs SWAT
+                          </div>
+                        </button>
+                      </div>
+
+                      {gameMode === 'multiplayer' && (
+                        <div className="pt-2.5 space-y-2.5 border-t border-white/10">
+                          <div>
+                            <label className="block text-[11px] text-zinc-300 mb-1">
+                              Apelido / Callsign
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={20}
+                              value={callsign}
+                              onChange={(e) => onChangeCallsign(e.target.value)}
+                              onBlur={(e) => onCommitCallsign(e.target.value)}
+                              placeholder="Ex: SWAT-GHOST"
+                              className="w-full px-2.5 py-1.5 rounded-md bg-black/60 border border-white/15 text-xs font-mono text-white outline-none focus:border-emerald-400"
+                            />
+                          </div>
+
+                          {isGoogleSignedIn && careerProfile ? (
+                            <div className="p-2.5 rounded-md bg-sky-500/10 border border-sky-400/25 space-y-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  {careerProfile.photoURL ? (
+                                    <img
+                                      src={careerProfile.photoURL}
+                                      alt=""
+                                      className="w-7 h-7 rounded-full object-cover border border-white/25 shrink-0"
+                                      referrerPolicy="no-referrer"
+                                    />
+                                  ) : (
+                                    <div className="w-7 h-7 rounded-full bg-white/10 flex items-center justify-center shrink-0">
+                                      <UserIcon className="w-3.5 h-3.5 text-zinc-300" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-semibold text-white flex items-center gap-1 truncate">
+                                      <span className="truncate">{careerProfile.callsign}</span>
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                    </div>
+                                    <div className="text-[10px] text-sky-300">
+                                      Perfil salvo na nuvem
+                                    </div>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={onSignOutGoogle}
+                                  disabled={authBusy}
+                                  className="px-2 py-1 rounded bg-white/8 hover:bg-white/15 border border-white/15 text-[10px] text-zinc-200 inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                                >
+                                  <LogOut className="w-3 h-3" />
+                                  Sair
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-4 gap-1 text-center font-mono text-[10px] tabular-nums pt-1 border-t border-white/10">
+                                <div>
+                                  <div className="text-emerald-300 font-semibold">
+                                    {careerProfile.kills}
+                                  </div>
+                                  <div className="text-zinc-400">Kills</div>
+                                </div>
+                                <div>
+                                  <div className="text-red-300 font-semibold">
+                                    {careerProfile.deaths}
+                                  </div>
+                                  <div className="text-zinc-400">Mortes</div>
+                                </div>
+                                <div>
+                                  <div className="text-amber-300 font-semibold">
+                                    {careerProfile.wins}
+                                  </div>
+                                  <div className="text-zinc-400">1° Lugar</div>
+                                </div>
+                                <div>
+                                  <div className="text-zinc-200 font-semibold">
+                                    {careerProfile.podiums}
+                                  </div>
+                                  <div className="text-zinc-400">Pódios</div>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              <span className="text-[10px] text-zinc-400 leading-tight">
+                                Login opcional para salvar kills e vitórias.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={onSignInGoogle}
+                                disabled={authBusy}
+                                className="px-2.5 py-1.5 rounded-md bg-white/10 hover:bg-white/18 border border-white/20 text-[11px] font-medium text-white inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <LogIn className="w-3.5 h-3.5 text-sky-400" />
+                                {authBusy ? 'Entrando...' : 'Entrar Google'}
+                              </button>
+                            </div>
+                          )}
+
+                          {authError && <p className="text-[10px] text-red-400">{authError}</p>}
+
+                          <div className="flex items-center justify-between pt-1 border-t border-white/10 text-[10px] text-zinc-400">
+                            <span className="inline-flex items-center gap-1">
+                              <Users className="w-3 h-3 text-emerald-400" />
+                              Arena-1 · 20 Kills / 5 min
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleOpenLeaderboard}
+                              className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 font-medium cursor-pointer whitespace-nowrap"
+                            >
+                              <Trophy className="w-3 h-3" />
+                              Ranking Global
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </section>
+
+                    {/* Tactical Attachment */}
+                    <section className="pt-3 border-t border-white/10">
+                      <h3 className="text-xs font-semibold text-zinc-200 mb-2">Acessório Tático</h3>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => updateField('tacticalDevice', 'flashlight')}
+                          className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                            optics.tacticalDevice === 'flashlight'
                               ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
                               : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
                           }`}
                         >
-                          {preset.label}
+                          <Flashlight className="w-3.5 h-3.5" />
+                          Lanterna
                         </button>
-                      ))}
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => updateField('tacticalDevice', 'laser')}
+                          className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
+                            optics.tacticalDevice === 'laser'
+                              ? 'bg-red-500 text-white border-red-400 font-semibold'
+                              : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <Crosshair className="w-3.5 h-3.5" />
+                          Laser Vermelho
+                        </button>
+                      </div>
+                    </section>
 
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => updateField('irNightMode', !optics.irNightMode)}
-                        className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          optics.irNightMode
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                            : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
-                        }`}
-                      >
-                        Visão IR: {optics.irNightMode ? 'Ativa' : 'Deslig.'}
-                      </button>
+                    {/* Climate & Lighting */}
+                    <section className="pt-3 border-t border-white/10 space-y-2.5">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
+                        <Sun className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Clima e Iluminação</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: 'overcast', label: 'Nublado' },
+                            { id: 'dusk', label: 'Entardecer' },
+                            { id: 'night', label: 'Noturno' },
+                          ] as Array<{ id: LightingPreset; label: string }>
+                        ).map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => updateField('lightingPreset', preset.id)}
+                            className={`min-h-[38px] px-2 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              optics.lightingPreset === preset.id
+                                ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
+                                : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() => updateField('showReticle', !optics.showReticle)}
-                        className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          optics.showReticle
-                            ? 'bg-amber-400/20 border-amber-400/50 text-amber-200'
-                            : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
-                        }`}
-                      >
-                        Retícula: {optics.showReticle ? 'Visível' : 'Oculta'}
-                      </button>
-                    </div>
-                  </section>
-                </>
-              )}
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => updateField('irNightMode', !optics.irNightMode)}
+                          className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            optics.irNightMode
+                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                              : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Visão IR: {optics.irNightMode ? 'Ativa' : 'Deslig.'}
+                        </button>
 
-              {/* TAB 2: OPTICS & VIDEO */}
-              {activeTab === 'optics' && (
-                <>
+                        <button
+                          type="button"
+                          onClick={() => updateField('showReticle', !optics.showReticle)}
+                          className={`min-h-[40px] px-3 py-2 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            optics.showReticle
+                              ? 'bg-amber-400/20 border-amber-400/50 text-amber-200'
+                              : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                          }`}
+                        >
+                          Retícula: {optics.showReticle ? 'Visível' : 'Oculta'}
+                        </button>
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Dominant Play CTA */}
+                  <button
+                    type="button"
+                    onClick={onEnterCombat}
+                    className={`w-full min-h-[54px] px-5 py-3 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-colors cursor-pointer whitespace-nowrap ${
+                      gameMode === 'multiplayer'
+                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        : 'bg-amber-400 hover:bg-amber-300'
+                    }`}
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    {gameMode === 'multiplayer'
+                      ? 'Entrar no Deathmatch Online'
+                      : 'Entrar em Combate (Solo)'}
+                  </button>
+                </aside>
+              </div>
+            )}
+
+            {/* TAB 2: OPTICS & VIDEO */}
+            {activeTab === 'optics' && (
+              <div className="max-w-3xl mx-auto space-y-4">
+                <div className="rounded-xl border border-white/12 bg-[#0a0e16]/85 backdrop-blur-md p-5 space-y-5 shadow-2xl">
                   <section className="space-y-3">
                     <h2 className="text-xs font-semibold text-zinc-200">Lente e Sensor Bodycam</h2>
 
-                    <label className="block">
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">Campo de Visão (FOV)</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {optics.fovDegrees}°
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={70}
-                        max={125}
-                        step={1}
-                        value={optics.fovDegrees}
-                        onChange={(e) => updateField('fovDegrees', Number(e.target.value))}
-                        className="optics-slider w-full"
-                      />
-                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <label className="block">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">Campo de Visão (FOV)</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {optics.fovDegrees}°
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={70}
+                          max={125}
+                          step={1}
+                          value={optics.fovDegrees}
+                          onChange={(e) => updateField('fovDegrees', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                      </label>
 
-                    <label className="block">
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">Distorção Olho de Peixe</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {Math.round(optics.lensDistortion * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={0.55}
-                        step={0.01}
-                        value={optics.lensDistortion}
-                        onChange={(e) => updateField('lensDistortion', Number(e.target.value))}
-                        className="optics-slider w-full"
-                      />
-                    </label>
+                      <label className="block">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">Distorção Olho de Peixe</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round(optics.lensDistortion * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.55}
+                          step={0.01}
+                          value={optics.lensDistortion}
+                          onChange={(e) => updateField('lensDistortion', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                      </label>
 
-                    <label className="block">
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">Aberração Cromática</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {Math.round(optics.chromaticAberration * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.02}
-                        value={optics.chromaticAberration}
-                        onChange={(e) =>
-                          updateField('chromaticAberration', Number(e.target.value))
-                        }
-                        className="optics-slider w-full"
-                      />
-                    </label>
+                      <label className="block">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">Aberração Cromática</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round(optics.chromaticAberration * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={optics.chromaticAberration}
+                          onChange={(e) =>
+                            updateField('chromaticAberration', Number(e.target.value))
+                          }
+                          className="optics-slider w-full"
+                        />
+                      </label>
 
-                    <label className="block">
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">Granulação CMOS</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {Math.round(optics.sensorGrain * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.02}
-                        value={optics.sensorGrain}
-                        onChange={(e) => updateField('sensorGrain', Number(e.target.value))}
-                        className="optics-slider w-full"
-                      />
-                    </label>
+                      <label className="block">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">Granulação CMOS</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round(optics.sensorGrain * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={optics.sensorGrain}
+                          onChange={(e) => updateField('sensorGrain', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                      </label>
 
-                    <label className="block">
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-zinc-300">Vinheta da Lente</span>
-                        <span className="font-mono tabular-nums text-amber-300">
-                          {Math.round(optics.vignette * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.02}
-                        value={optics.vignette}
-                        onChange={(e) => updateField('vignette', Number(e.target.value))}
-                        className="optics-slider w-full"
-                      />
-                    </label>
+                      <label className="block sm:col-span-2">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-zinc-300">Vinheta da Lente</span>
+                          <span className="font-mono tabular-nums text-amber-300">
+                            {Math.round(optics.vignette * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.02}
+                          value={optics.vignette}
+                          onChange={(e) => updateField('vignette', Number(e.target.value))}
+                          className="optics-slider w-full"
+                        />
+                      </label>
+                    </div>
                   </section>
 
-                  <section className="pt-3 border-t border-white/10 space-y-3">
+                  <section className="pt-4 border-t border-white/10 space-y-3.5">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
                       <Monitor className="w-3.5 h-3.5 text-amber-400" />
                       <span>Resolução e Qualidade Gráfica</span>
                     </div>
 
                     <div>
-                      <div className="text-[11px] text-zinc-400 mb-1.5">Resolução de Renderização</div>
+                      <div className="text-[11px] text-zinc-400 mb-1.5">
+                        Resolução de Renderização
+                      </div>
                       <div className="grid grid-cols-4 gap-1.5">
                         {RESOLUTION_OPTIONS.map((res) => (
                           <button
@@ -1033,7 +996,7 @@ export function SafeLobbyScreen({
 
                     <div>
                       <div className="text-[11px] text-zinc-400 mb-1.5">Qualidade Gráfica</div>
-                      <div className="grid grid-cols-3 gap-1.5">
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
                         {GRAPHICS_OPTIONS.map((gq) => (
                           <button
                             key={gq.id}
@@ -1071,12 +1034,31 @@ export function SafeLobbyScreen({
                       </div>
                     </div>
                   </section>
-                </>
-              )}
+                </div>
 
-              {/* TAB 3: CONTROLS & KEYBINDS */}
-              {activeTab === 'controls' && (
-                <>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={onEnterCombat}
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                      gameMode === 'multiplayer'
+                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        : 'bg-amber-400 hover:bg-amber-300'
+                    }`}
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    {gameMode === 'multiplayer'
+                      ? 'Entrar no Deathmatch Online'
+                      : 'Entrar em Combate (Solo)'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: CONTROLS & KEYBINDS */}
+            {activeTab === 'controls' && (
+              <div className="max-w-3xl mx-auto space-y-4">
+                <div className="rounded-xl border border-white/12 bg-[#0a0e16]/85 backdrop-blur-md p-5 space-y-5 shadow-2xl">
                   <section className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
@@ -1175,7 +1157,7 @@ export function SafeLobbyScreen({
                     </div>
                   </section>
 
-                  <section className="pt-3 border-t border-white/10 space-y-2.5">
+                  <section className="pt-4 border-t border-white/10 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
                         <Gamepad2 className="w-3.5 h-3.5 text-amber-400" />
@@ -1261,11 +1243,9 @@ export function SafeLobbyScreen({
                     </div>
                   </section>
 
-                  <section className="pt-3 border-t border-white/10">
+                  <section className="pt-4 border-t border-white/10">
                     <div className="flex items-center justify-between mb-2">
-                      <h3 className="text-xs font-semibold text-zinc-200">
-                        Teclado e Mouse
-                      </h3>
+                      <h3 className="text-xs font-semibold text-zinc-200">Teclado e Mouse</h3>
                       <button
                         type="button"
                         onClick={() =>
@@ -1281,7 +1261,7 @@ export function SafeLobbyScreen({
                       </button>
                     </div>
 
-                    <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {KEY_ACTION_ITEMS.map(({ action, label }) => {
                         const listening = listeningKeyAction === action;
                         return (
@@ -1293,7 +1273,7 @@ export function SafeLobbyScreen({
                             <button
                               type="button"
                               onClick={() => setListeningKeyAction(listening ? null : action)}
-                              className={`min-w-[104px] px-2.5 py-1 rounded border font-mono text-[11px] cursor-pointer whitespace-nowrap shrink-0 ${
+                              className={`min-w-[96px] px-2 py-1 rounded border font-mono text-[11px] cursor-pointer whitespace-nowrap shrink-0 ${
                                 listening
                                   ? 'bg-amber-400 text-zinc-950 border-amber-300 font-semibold'
                                   : 'bg-black/60 text-zinc-100 border-white/15 hover:border-amber-400/60'
@@ -1308,12 +1288,31 @@ export function SafeLobbyScreen({
                       })}
                     </div>
                   </section>
-                </>
-              )}
+                </div>
 
-              {/* TAB 4: AUDIO & HUD */}
-              {activeTab === 'audiohud' && (
-                <>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={onEnterCombat}
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                      gameMode === 'multiplayer'
+                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        : 'bg-amber-400 hover:bg-amber-300'
+                    }`}
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    {gameMode === 'multiplayer'
+                      ? 'Entrar no Deathmatch Online'
+                      : 'Entrar em Combate (Solo)'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 4: AUDIO & HUD */}
+            {activeTab === 'audiohud' && (
+              <div className="max-w-3xl mx-auto space-y-4">
+                <div className="rounded-xl border border-white/12 bg-[#0a0e16]/85 backdrop-blur-md p-5 space-y-5 shadow-2xl">
                   <section className="space-y-2.5">
                     <h2 className="text-xs font-semibold text-zinc-200">Áudio da Simulação</h2>
                     <button
@@ -1339,7 +1338,7 @@ export function SafeLobbyScreen({
                     </button>
                   </section>
 
-                  <section className="pt-3 border-t border-white/10 space-y-3">
+                  <section className="pt-4 border-t border-white/10 space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-xs font-semibold text-zinc-200">Interface Tática (HUD)</h3>
                       <button
@@ -1401,7 +1400,7 @@ export function SafeLobbyScreen({
                     </button>
                   </section>
 
-                  <section className="pt-3 border-t border-white/10">
+                  <section className="pt-4 border-t border-white/10">
                     <button
                       type="button"
                       onClick={() => {
@@ -1419,27 +1418,28 @@ export function SafeLobbyScreen({
                       Restaurar Todas as Configurações
                     </button>
                   </section>
-                </>
-              )}
-            </div>
-          </div>
+                </div>
 
-          {/* Dominant Game Play CTA */}
-          <button
-            type="button"
-            onClick={onEnterCombat}
-            className={`pointer-events-auto shrink-0 w-full min-h-[52px] px-5 py-3 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-colors cursor-pointer whitespace-nowrap ${
-              gameMode === 'multiplayer'
-                ? 'bg-emerald-400 hover:bg-emerald-300'
-                : 'bg-amber-400 hover:bg-amber-300'
-            }`}
-          >
-            <Play className="w-4 h-4 fill-current" />
-            {gameMode === 'multiplayer'
-              ? 'Entrar no Deathmatch Online'
-              : 'Entrar em Combate (Solo)'}
-          </button>
-        </aside>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={onEnterCombat}
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                      gameMode === 'multiplayer'
+                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        : 'bg-amber-400 hover:bg-amber-300'
+                    }`}
+                  >
+                    <Play className="w-4 h-4 fill-current" />
+                    {gameMode === 'multiplayer'
+                      ? 'Entrar no Deathmatch Online'
+                      : 'Entrar em Combate (Solo)'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {/* Global Career Leaderboard Modal */}

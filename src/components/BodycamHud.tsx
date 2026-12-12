@@ -1,6 +1,12 @@
 import { RotateCcw } from 'lucide-react';
-import type { OpticsConfig, TelemetryState } from '../types/bodycam';
+import {
+  getWeaponProfile,
+  WEAPON_PROFILES,
+  type OpticsConfig,
+  type TelemetryState,
+} from '../types/bodycam';
 import type { GameMode } from '../types/multiplayer';
+import { WeaponProfileImage } from './WeaponProfileImage';
 
 interface BodycamHudProps {
   telemetry: TelemetryState;
@@ -22,6 +28,8 @@ export function BodycamHud({
   magCheckRef,
 }: BodycamHudProps) {
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
+  const activeWeapon = getWeaponProfile(optics.selectedWeapon);
+  const lowAmmo = telemetry.ammo <= Math.max(2, Math.ceil(telemetry.maxAmmo * 0.25));
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 font-mono text-white/90">
@@ -56,7 +64,7 @@ export function BodycamHud({
             className={`text-[11px] font-semibold tabular-nums leading-none tracking-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
               telemetry.ammo === 0
                 ? 'text-red-400'
-                : telemetry.ammo <= Math.max(2, Math.ceil(telemetry.maxAmmo * 0.25))
+                : lowAmmo
                   ? 'text-amber-300'
                   : 'text-white/95'
             }`}
@@ -67,6 +75,100 @@ export function BodycamHud({
             )}
           </span>
         </div>
+      )}
+
+      {/* Active Weapon Side-Profile HUD Card during live combat */}
+      {isLocked && !telemetry.isDead && !telemetry.deathDisconnected && (
+        optics.touchControls ? (
+          <div
+            className="absolute top-2.5 left-3 flex items-center gap-2 px-2 py-1.5 rounded-lg bg-[#080c13]/80 border border-white/15 backdrop-blur-md shadow-lg"
+            aria-label={`Arma equipada: ${activeWeapon.name}`}
+          >
+            <WeaponProfileImage
+              weaponId={activeWeapon.id}
+              className="w-16 h-8 rounded bg-[#0b0f17] shrink-0"
+            />
+            <div className="min-w-0 pr-1">
+              <div className="text-[10px] font-semibold text-amber-300 leading-tight whitespace-nowrap">
+                {activeWeapon.name}
+              </div>
+              <div className="text-[11px] font-bold tabular-nums leading-tight whitespace-nowrap">
+                <span className={telemetry.ammo === 0 ? 'text-red-400' : lowAmmo ? 'text-amber-300' : 'text-white'}>
+                  {telemetry.ammo}
+                </span>
+                <span className="text-zinc-400 text-[10px]">/{telemetry.maxAmmo}</span>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div
+            className="absolute bottom-5 right-6 flex flex-col items-end gap-1.5"
+            aria-label={`Arma equipada: ${activeWeapon.name}`}
+          >
+            <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-[#080c13]/82 border border-white/14 backdrop-blur-md shadow-2xl">
+              <WeaponProfileImage
+                weaponId={activeWeapon.id}
+                className="w-36 h-14 rounded-lg border border-white/8 shrink-0"
+              />
+              <div className="text-right min-w-[92px]">
+                <div className="text-xs font-bold text-white leading-tight whitespace-nowrap">
+                  {activeWeapon.name}
+                </div>
+                <div className="text-[10px] text-zinc-400 leading-tight whitespace-nowrap">
+                  {activeWeapon.caliber}
+                </div>
+                <div className="mt-1 flex items-baseline justify-end gap-1 tabular-nums">
+                  {telemetry.isReloading ? (
+                    <span className="text-[11px] font-semibold text-amber-300 tracking-wide">
+                      RECARREGANDO
+                    </span>
+                  ) : (
+                    <>
+                      <span
+                        className={`text-lg font-bold leading-none ${
+                          telemetry.ammo === 0
+                            ? 'text-red-400'
+                            : lowAmmo
+                              ? 'text-amber-300'
+                              : 'text-white'
+                        }`}
+                      >
+                        {telemetry.ammo}
+                      </span>
+                      <span className="text-[11px] text-zinc-400">/{telemetry.maxAmmo}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Compact 1-5 Weapon Loadout Strip */}
+            <div className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#080c13]/75 border border-white/10 backdrop-blur-md">
+              {WEAPON_PROFILES.map((wp, idx) => {
+                const active = optics.selectedWeapon === wp.id;
+                return (
+                  <div
+                    key={wp.id}
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors ${
+                      active
+                        ? 'bg-amber-400/20 border-amber-400/70'
+                        : 'bg-white/[0.03] border-white/5 opacity-60'
+                    }`}
+                  >
+                    <span
+                      className={`text-[9px] font-bold tabular-nums ${
+                        active ? 'text-amber-300' : 'text-zinc-400'
+                      }`}
+                    >
+                      {idx + 1}
+                    </span>
+                    <WeaponProfileImage weaponId={wp.id} className="w-9 h-4 rounded-sm" />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )
       )}
 
       {/* Signal Disconnected Overlay (shown only in Normal solo mode after blackout) */}
@@ -94,4 +196,3 @@ export function BodycamHud({
     </div>
   );
 }
-
