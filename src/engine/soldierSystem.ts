@@ -50,6 +50,7 @@ import {
   TABLET_MODEL_URL,
   TABLET_REMOTE_FALLBACK_URL,
   WEAPON_PROFILES,
+  createDefaultTrainingConfig,
   type FaceBlurBox,
   type GraphicsQuality,
   type LaserGlareState,
@@ -58,6 +59,7 @@ import {
   type TabletScreenPoint,
   type TabletScreenProjection,
   type TacticalDeviceMode,
+  type TrainingConfig,
   type WeaponId,
 } from '../types/bodycam';
 import type { RemotePlayerSnapshot } from '../types/multiplayer';
@@ -81,6 +83,7 @@ import {
   type PreparedRevolverRig,
   type RevolverChamberState,
 } from './revolverRig';
+import type { BenchWeaponSlot, PlateHitResult, TrainingRangeWorld } from './trainingRangeWorld';
 import type { ColliderBox, DebrisFloorSample, DebrisHit, DebrisSurfaceKind, TreeCrashEvent, TrenchWorld } from './trenchWorld';
 
 const IS_MOBILE = detectTouchDevice();
@@ -727,6 +730,9 @@ interface NpcSoldier {
   remoteFpRig?: FirstPersonWeaponRig;
   remoteAimBlend?: number;
   remoteSprintBlend?: number;
+  isTrainingBot?: boolean;
+  trainingSpawn?: { x: number; z: number; yaw: number };
+  trainingRespawnTimer?: number;
 }
 
 interface InstancedMeshPool {
@@ -800,6 +806,9 @@ export interface CombatCallbacks {
   onCameraHandAdjust?: () => void;
   onAssetProgress?: (snapshot: SoldierAssetProgressSnapshot) => void;
   multiplayerMode?: boolean;
+  trainingMode?: boolean;
+  initialTrainingConfig?: TrainingConfig;
+  onBenchWeaponPickup?: (weaponId: WeaponId) => void;
   onLocalFire?: (
     weaponId: WeaponId,
     ox: number,
@@ -851,6 +860,9 @@ export interface SoldierSystemHandle {
   setWeaponInspect: (active: boolean) => void;
   resetCombat: () => void;
   resetLocalCombatLoadout: () => void;
+  setTrainingConfig: (config: TrainingConfig) => void;
+  resetTrainingRange: () => void;
+  pickupNearbyBenchWeapon: () => boolean;
   syncRemotePlayers: (players: RemotePlayerSnapshot[], localPlayerId: string | null) => void;
   triggerRemoteFire: (
     playerId: string,
@@ -12982,6 +12994,108 @@ export function createSoldierSystem(
   let playerBodySwatGen = 0;
   let npcSoldiers: NpcSoldier[] = [];
 
+  const isTrainingMode = Boolean(callbacks?.trainingMode);
+  let trainingConfig: TrainingConfig = callbacks?.initialTrainingConfig
+    ? { ...callbacks.initialTrainingConfig }
+    : createDefaultTrainingConfig();
+  const trainingRangeWorld =
+    isTrainingMode && 'isTrainingRange' in world ? (world as TrainingRangeWorld) : null;
+  const benchWeaponEntities: Array<{
+    slot: BenchWeaponSlot;
+    attachment: WeaponAttachment;
+    markerRing: Mesh;
+    markerMat: StandardMaterial;
+  }> = [];
+  let nearbyBenchWeapon: WeaponId | null = null;
+  let trainingHits = 0;
+  let trainingHeadshots = 0;
+  let trainingLastDamage = 0;
+  let trainingLastZone: string | null = null;
+
+  const getTrainingBotMaxHp = (): number => {
+    if (trainingConfig.botHealthMode === 'infinite') return 999999;
+    if (trainingConfig.botHealthMode === 'custom') {
+      return Math.max(20, Math.min(1000, Math.round(trainingConfig.botCustomHealth || 100)));
+    }
+    return 100;
+  };
+
+  const applyTrainingStanceToNpc = (npc: NpcSoldier) => {
+    if (trainingConfig.botStance === 'prone') {
+      npc.forcedCrouch = false;
+      npc.crouching = false;
+      npc.remoteIsProne = true;
+      npc.remoteProneBlend = 1.0;
+    } else if (trainingConfig.botStance === 'crouching') {
+      npc.forcedCrouch = true;
+      npc.crouching = true;
+      npc.instance.crouchBlend = 1.0;
+      npc.remoteIsProne = false;
+      npc.remoteProneBlend = 0;
+    } else {
+      npc.forcedCrouch = false;
+      npc.crouching = false;
+      npc.instance.crouchBlend = 0;
+      npc.remoteIsProne = false;
+      npc.remoteProneBlend = 0;
+    }
+  };
+
+  const disposeBenchWeapons = () => {
+    for (const bw of benchWeaponEntities) {
+      bw.attachment.dispose();
+      bw.markerRing.dispose();
+      bw.markerMat.dispose();
+    }
+    benchWeaponEntities.length = 0;
+    nearbyBenchWeapon = null;
+  };
+
+  const rebuildBenchWeapons = () => {
+    disposeBenchWeapons();
+    if (!trainingRangeWorld) return;
+    const slots = trainingRangeWorld.getWeaponBenchSlots();
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const wc = weaponContainers.get(slot.weaponId);
+      if (!wc) continue;
+      const att = createNormalizedWeapon(slot.weaponId, wc, `bench_${slot.weaponId}`, world, scene, true, true);
+      att.root.position.set(slot.x, slot.y + 0.06, slot.z);
+      att.root.rotationQuaternion = null;
+      att.root.rotation.set(0, slot.yaw, Math.PI * 0.5);
+      att.root.computeWorldMatrix(true);
+
+      let minY = Infinity;
+      for (const m of att.meshes) {
+        m.computeWorldMatrix(true);
+        const bi = m.getBoundingInfo();
+        if (bi && bi.boundingBox.minimumWorld.y < minY) {
+          minY = bi.boundingBox.minimumWorld.y;
+        }
+      }
+      if (Number.isFinite(minY)) {
+        att.root.position.y += (slot.y + 0.008) - minY;
+      }
+
+      const markerRing = MeshBuilder.CreateDisc(
+        `benchMarker_${slot.weaponId}`,
+        { radius: 0.24, tessellation: 24 },
+        scene
+      );
+      markerRing.position.set(slot.x, slot.y + 0.004, slot.z);
+      markerRing.rotation.x = Math.PI * 0.5;
+      markerRing.isPickable = false;
+      const markerMat = new StandardMaterial(`benchMarkerMat_${slot.weaponId}`, scene);
+      markerMat.diffuseColor = new Color3(0.95, 0.72, 0.26);
+      markerMat.emissiveColor = new Color3(0.95, 0.72, 0.26);
+      markerMat.alpha = 0.08;
+      markerMat.disableLighting = true;
+      markerRing.material = markerMat;
+
+      benchWeaponEntities.push({ slot, attachment: att, markerRing, markerMat });
+    }
+  };
+
   let sprintBlend = 0;
   let crouchBlendVm = 0;
   let proneBlendVm = 0;
@@ -17647,6 +17761,199 @@ export function createSoldierSystem(
       return;
     }
 
+    if (isTrainingMode) {
+      rebuildBenchWeapons();
+      trainingRangeWorld?.setPlatesVisible(
+        trainingConfig.targetMode === 'plates' || trainingConfig.targetMode === 'both'
+      );
+
+      const spawnBotsWanted =
+        trainingConfig.targetMode === 'bots' || trainingConfig.targetMode === 'both';
+      if (spawnBotsWanted) {
+        const trainingStations: Array<{ x: number; z: number; weaponId: WeaponId }> = [
+          { x: -5.1, z: 13.8, weaponId: 'ak' },
+          { x: 3.4, z: 14.4, weaponId: 'glock' },
+          { x: -1.6, z: 19.8, weaponId: 'ak' },
+          { x: 5.8, z: 21.8, weaponId: 'glock' },
+          { x: -6.2, z: 24.6, weaponId: 'ak' },
+          { x: 1.2, z: 26.8, weaponId: 'ak' },
+        ];
+        const count = Math.max(1, Math.min(trainingStations.length, Math.round(trainingConfig.botCount)));
+        const maxHp = getTrainingBotMaxHp();
+
+        for (let idx = 0; idx < count; idx++) {
+          const st = trainingStations[idx];
+          const sy = world.getGroundHeight(st.x, st.z);
+          const inst = createSoldierInstance(
+            enemyContainer,
+            `train_bot_${idx}`,
+            st.weaponId,
+            weaponContainers,
+            world,
+            scene,
+            microTex.fabricBump,
+            microTex.grimeBump
+          );
+          inst.root.position.set(st.x, sy, st.z);
+
+          const npcFlashlight = new SpotLight(
+            `trainFlash_${idx}`,
+            new Vector3(st.x, sy + 1.25, st.z),
+            new Vector3(0, 0, -1),
+            1.08,
+            3.9,
+            scene
+          );
+          npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
+          npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
+          npcFlashlight.range = 78;
+          npcFlashlight.intensity = 0;
+
+          const flashlightLens = MeshBuilder.CreatePlane(
+            `trainFlashLens_${idx}`,
+            { size: 0.14 },
+            scene
+          );
+          flashlightLens.material = npcFlashLensMat;
+          flashlightLens.billboardMode = Mesh.BILLBOARDMODE_ALL;
+          flashlightLens.isPickable = false;
+          flashlightLens.isVisible = false;
+
+          const npc: NpcSoldier = {
+            team: 'enemy',
+            weaponId: st.weaponId,
+            instance: inst,
+            waypoints: [[st.x, st.z]],
+            waypointIdx: 0,
+            x: st.x,
+            y: sy,
+            z: st.z,
+            yaw: Math.PI,
+            aimPitch: 0,
+            stridePhase: 0,
+            prevStrideSin: 0,
+            crawlPhase: 0,
+            pauseTimer: 0,
+            crouching: trainingConfig.botStance === 'crouching',
+            phaseOffset: idx * 1.3,
+            hp: maxHp,
+            partHp: {
+              head: 80,
+              torso: 135,
+              leftArm: 52,
+              rightArm: 52,
+              leftLeg: 56,
+              rightLeg: 56,
+            },
+            severedParts: {
+              head: false,
+              torsoRuptured: false,
+              leftArm: 'none',
+              rightArm: 'none',
+              leftLeg: 'none',
+              rightLeg: 'none',
+            },
+            status: 'active',
+            deathDir: idx % 2 === 0 ? 1 : -1,
+            deathStyle: 'supine_sprawl',
+            deadSeed: (idx * 0.37 + 0.19) % 1,
+            deathEndYaw: 0,
+            deathStartPitch: 0,
+            deathStartYaw: 0,
+            deathStartRoll: 0,
+            deathStartHipDropM: 0,
+            wallNormalX: 0,
+            wallNormalZ: 0,
+            wallTargetX: st.x,
+            wallTargetZ: st.z,
+            fallVelX: 0,
+            fallVelZ: 0,
+            vy: 0,
+            grounded: true,
+            slopeVx: 0,
+            slopeVz: 0,
+            flinchTimer: 0,
+            recoilKick: 0,
+            fireCooldown: 0.5 + idx * 0.2,
+            burstRemaining: 0,
+            ammo: st.weaponId === 'ak' ? 30 : 17,
+            maxAmmo: st.weaponId === 'ak' ? 30 : 17,
+            reloadTimer: 0,
+            reloadDuration: st.weaponId === 'ak' ? 2.85 : 2.05,
+            coverTimer: 99,
+            alertTimer: 0,
+            suppressTimer: 0,
+            lastThreatX: 0,
+            lastThreatY: 1.4,
+            lastThreatZ: -11.35,
+            knowsPlayerPos: false,
+            wounds: [],
+            goreStumps: [],
+            bloodPool: null,
+            crawlBloodAccum: 0,
+            headGoreMeshes: [],
+            injuredSide: idx % 2 === 0 ? 'left' : 'right',
+            fatalZone: null,
+            pendingHeadGore: false,
+            deathProgress: 0,
+            fallPitchDir: 1,
+            hitHeadVelP: 0,
+            hitHeadVelR: 0,
+            hitHeadOffP: 0,
+            hitHeadOffR: 0,
+            hitTorsoVelP: 0,
+            hitTorsoVelR: 0,
+            hitTorsoOffP: 0,
+            hitTorsoOffR: 0,
+            hitLimbVelL: 0,
+            hitLimbVelR: 0,
+            hitLimbOffL: 0,
+            hitLimbOffR: 0,
+            hitSlideVx: 0,
+            hitSlideVz: 0,
+            weaponDropState: null,
+            hasHelmet: true,
+            helmetDropState: null,
+            settledDead: false,
+            losCheckTimer: idx * 0.03,
+            cachedThreatNpcIdx: -2,
+            blurVisTimer: idx * 0.02,
+            cachedBlurVisible: true,
+            flashlight: npcFlashlight,
+            flashlightLens,
+            forcedCrouch: trainingConfig.botStance === 'crouching',
+            bleedRate: 0,
+            agonyType: 'chest',
+            agonyGroanTimer: 0.8,
+            diedFromAgony: false,
+            tunnelDarkActive: false,
+            tunnelClonedMats: [],
+            deathStartCrouchBlend: 0,
+            sightExposure: 0,
+            suspicionLookTimer: 0,
+            ragdoll: null,
+            preDeathBuf: createPreDeathSnapshotBuffer(),
+            latestPreDeathState: null,
+            moveVelX: 0,
+            moveVelY: 0,
+            moveVelZ: 0,
+            isTrainingBot: true,
+            trainingSpawn: { x: st.x, z: st.z, yaw: Math.PI },
+            trainingRespawnTimer: 0,
+          };
+          applyTrainingStanceToNpc(npc);
+          for (let mIdx = 0; mIdx < inst.meshes.length; mIdx++) {
+            npcMeshLookup.set(inst.meshes[mIdx], npc);
+          }
+          if (inst.balaclavaMesh) {
+            npcMeshLookup.set(inst.balaclavaMesh, npc);
+          }
+          npcSoldiers.push(npc);
+        }
+      }
+      return;
+    }
+
     const spawns: Array<{
       weaponId: WeaponId;
       route: Array<[number, number]>;
@@ -18496,27 +18803,66 @@ export function createSoldierSystem(
       npc.suppressTimer = Math.max(npc.suppressTimer, 4.2);
     }
 
+    if (isPlayerShot && npc.isTrainingBot) {
+      trainingHits += 1;
+      if (hitZone === 'head') trainingHeadshots += 1;
+      trainingLastDamage = Math.round(damage);
+      trainingLastZone =
+        hitZone === 'head'
+          ? 'Cabeça'
+          : hitZone === 'torso'
+            ? organZone === 'abdomen'
+              ? 'Abdômen'
+              : 'Peito'
+            : hitZone === 'leftArm' || hitZone === 'rightArm'
+              ? 'Braço'
+              : 'Perna';
+    }
+
+    if (npc.isTrainingBot && trainingConfig.botHealthMode === 'infinite') {
+      npc.hp = 999999;
+      npc.status = 'active';
+      npc.flinchTimer = 0.28;
+      if (hitZone === 'head' && npc.hasHelmet) {
+        const dropDir = new Vector3(bDirX, 0.18, bDirZ).normalize();
+        detachHelmetFromNpc(npc, dropDir, 0.52);
+      }
+      return;
+    }
+
+    const customTrainingBot = Boolean(npc.isTrainingBot && trainingConfig.botHealthMode === 'custom');
+
     if (hitZone === 'head') {
       if (npc.hasHelmet) {
         const dropDir = new Vector3(bDirX, 0.18, bDirZ).normalize();
         detachHelmetFromNpc(npc, dropDir, 0.52);
       }
+      if (customTrainingBot) {
+        npc.hp = Math.max(0, npc.hp - damage);
+        if (npc.hp > 0) {
+          return;
+        }
+      } else {
+        npc.hp = 0;
+      }
       const prevStatus = npc.status;
-      npc.hp = 0;
       npc.fatalZone = 'head';
       enterDeadState(npc, prevStatus, 'head', bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
       if (!npc.severedParts.head) {
         npc.pendingHeadGore = true;
       }
+      if (npc.isTrainingBot) npc.trainingRespawnTimer = 2.6;
       audio.playLanding(6.8, { x: npc.x, y: npc.y, z: npc.z });
       return;
     }
 
     npc.hp = Math.max(0, npc.hp - damage);
-    npc.bleedRate = Math.min(
-      8.5,
-      npc.bleedRate + (hitZone === 'torso' ? (organZone === 'chest' ? 1.25 : 0.95) : 0.65)
-    );
+    npc.bleedRate = customTrainingBot
+      ? 0
+      : Math.min(
+          8.5,
+          npc.bleedRate + (hitZone === 'torso' ? (organZone === 'chest' ? 1.25 : 0.95) : 0.65)
+        );
 
     const distToAttacker = Math.hypot(npc.x - attackerX, npc.z - attackerZ);
 
@@ -18524,7 +18870,13 @@ export function createSoldierSystem(
       const bothArmsSevered =
         npc.severedParts.leftArm !== 'none' && npc.severedParts.rightArm !== 'none';
 
-      if ((hitZone === 'leftLeg' || hitZone === 'rightLeg') && !bothArmsSevered) {
+      if (customTrainingBot) {
+        if (npc.hp <= 0) {
+          enterDeadState(npc, 'active', hitZone, bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
+          npc.trainingRespawnTimer = 2.6;
+          audio.playLanding(5.8, { x: npc.x, y: npc.y, z: npc.z });
+        }
+      } else if ((hitZone === 'leftLeg' || hitZone === 'rightLeg') && !bothArmsSevered) {
         npc.deathStartCrouchBlend = Math.max(npc.instance.crouchBlend, npc.crouching ? 0.85 : 0);
         npc.status = 'crawling';
         npc.fatalZone = hitZone;
@@ -18541,6 +18893,7 @@ export function createSoldierSystem(
         );
         npc.agonyGroanTimer = 0.4 + Math.random() * 0.7;
         npc.crouching = false;
+        if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
         ensureNpcHavokRagdoll(
           npc,
           'agony_crawling',
@@ -18562,6 +18915,7 @@ export function createSoldierSystem(
         // Fatal vital-organ / chest hit: drop to ground in bullet direction and agonize clutching wound before bleeding out
         if (npc.severedParts.torsoRuptured || damage >= 95) {
           enterDeadState(npc, 'active', 'torso', bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
+          if (npc.isTrainingBot) npc.trainingRespawnTimer = 2.6;
           audio.playLanding(6.0, { x: npc.x, y: npc.y, z: npc.z });
         } else {
           npc.deathStartCrouchBlend = Math.max(npc.instance.crouchBlend, npc.crouching ? 0.85 : 0);
@@ -18578,6 +18932,7 @@ export function createSoldierSystem(
           );
           npc.agonyGroanTimer = 0.25 + Math.random() * 0.45;
           npc.crouching = false;
+          if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
           ensureNpcHavokRagdoll(
             npc,
             'agony_downed',
@@ -18606,6 +18961,7 @@ export function createSoldierSystem(
         npc.bleedRate = Math.max(npc.bleedRate, 2.6 + Math.random() * 1.2);
         npc.agonyGroanTimer = 0.35 + Math.random() * 0.6;
         npc.crouching = false;
+        if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
         ensureNpcHavokRagdoll(
           npc,
           'agony_downed',
@@ -18628,6 +18984,7 @@ export function createSoldierSystem(
       if (npc.hp <= 0) {
         const prevStatus = npc.status;
         enterDeadState(npc, prevStatus, hitZone, bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
+        if (npc.isTrainingBot) npc.trainingRespawnTimer = 2.6;
         audio.playLanding(4.5, { x: npc.x, y: npc.y, z: npc.z });
       }
     }
@@ -19253,9 +19610,23 @@ export function createSoldierSystem(
           }
         }
 
-        // Test shooting fallen helmets on the ground if no soldier body part is closer
+        // Test silhouette target plates in Training Mode
+        let hitPlate: PlateHitResult | null = null;
+        if (
+          trainingRangeWorld &&
+          (trainingConfig.targetMode === 'plates' || trainingConfig.targetMode === 'both')
+        ) {
+          const pr = trainingRangeWorld.raycastTargetPlate(segOrigin, curDir, closestDist);
+          if (pr && pr.dist < closestDist) {
+            closestDist = pr.dist;
+            hitPlate = pr;
+            hitNpc = null;
+          }
+        }
+
+        // Test shooting fallen helmets on the ground if no soldier body part or plate is closer
         let hitDroppedHelmetNpc: NpcSoldier | null = null;
-        if (!hitNpc) {
+        if (!hitNpc && !hitPlate) {
           for (const npc of npcSoldiers) {
             const hd = npc.helmetDropState;
             if (npc.hasHelmet || !hd) continue;
@@ -19366,6 +19737,29 @@ export function createSoldierSystem(
             continue;
           }
           break;
+        } else if (hitPlate && trainingRangeWorld) {
+          trainingRangeWorld.registerPlateHitVisual(hitPlate.plateIndex, impactPoint);
+          spawnImpactBurst(impactPoint, false, hitPlate.zone === 'head' ? 1.2 : 0.85);
+          audio.playMaterialImpact('wood', totalTraveled, impactPoint);
+          const basePlateDmg = isSniper ? 115 : isRevolver ? 66 : isAk ? 38 : isShotgun ? 24 : 28;
+          trainingHits += 1;
+          if (hitPlate.zone === 'head') trainingHeadshots += 1;
+          trainingLastDamage = Math.round(basePlateDmg * hitPlate.damageMultiplier * dmgMul);
+          trainingLastZone =
+            hitPlate.zone === 'head'
+              ? 'Cabeça (Placa)'
+              : hitPlate.zone === 'bullseye'
+                ? 'Centro X (Placa)'
+                : hitPlate.zone === 'torso'
+                  ? 'Torso (Placa)'
+                  : 'Borda (Placa)';
+          if (penPower > 0.25 && isSniper) {
+            penPower -= 0.22;
+            dmgMul *= 0.72;
+            segOrigin = impactPoint.add(curDir.scale(0.08));
+            continue;
+          }
+          break;
         } else if (hitDroppedHelmetNpc && hitDroppedHelmetNpc.helmetDropState) {
           const hd = hitDroppedHelmetNpc.helmetDropState;
           paintBulletHoleOnHelmet(hitDroppedHelmetNpc, impactPoint);
@@ -19442,7 +19836,7 @@ export function createSoldierSystem(
     const isAk = shooter.weaponId === 'ak';
     shooter.recoilKick = 1.0;
 
-    const eyeH = shooter.crouching ? 1.02 : 1.44;
+    const eyeH = (shooter.remoteProneBlend ?? 0) > 0.5 ? 0.36 : shooter.crouching ? 1.02 : 1.44;
     const fwdX = Math.sin(shooter.yaw);
     const fwdZ = Math.cos(shooter.yaw);
     const muzzlePos = new Vector3(shooter.x + fwdX * 0.45, shooter.y + eyeH - 0.12, shooter.z + fwdZ * 0.45);
@@ -20158,6 +20552,63 @@ export function createSoldierSystem(
       aimBlendVel = 0;
       playerDeathBloodSpawned = false;
     },
+    setTrainingConfig(config: TrainingConfig) {
+      if (!isTrainingMode) return;
+      const needsRespawn =
+        trainingConfig.targetMode !== config.targetMode ||
+        trainingConfig.botCount !== config.botCount;
+      const hpModeChanged =
+        trainingConfig.botHealthMode !== config.botHealthMode ||
+        trainingConfig.botCustomHealth !== config.botCustomHealth;
+      trainingConfig = { ...config };
+      trainingRangeWorld?.setPlatesVisible(
+        config.targetMode === 'plates' || config.targetMode === 'both'
+      );
+      if (needsRespawn) {
+        rebuildActors();
+        return;
+      }
+      const nextMaxHp = getTrainingBotMaxHp();
+      for (const npc of npcSoldiers) {
+        if (!npc.isTrainingBot) continue;
+        applyTrainingStanceToNpc(npc);
+        if (hpModeChanged && npc.status === 'active') {
+          npc.hp = nextMaxHp;
+        }
+        if (!trainingConfig.botsShootBack) {
+          npc.alertTimer = 0;
+          npc.cachedThreatNpcIdx = -2;
+          npc.burstRemaining = 0;
+          npc.knowsPlayerPos = false;
+        }
+      }
+    },
+    resetTrainingRange() {
+      if (!isTrainingMode) return;
+      trainingHits = 0;
+      trainingHeadshots = 0;
+      trainingLastDamage = 0;
+      trainingLastZone = null;
+      trainingRangeWorld?.resetPlates();
+      this.resetCombat();
+    },
+    pickupNearbyBenchWeapon() {
+      if (!isTrainingMode || !nearbyBenchWeapon) return false;
+      const picked = nearbyBenchWeapon;
+      const wMax = getWeaponMaxMag(picked);
+      magAmmoByWeapon[picked] = Math.max(0, wMax - 1);
+      chamberByWeapon[picked] = true;
+      if (picked === 'revolver') {
+        revolverSpinSteps = 0;
+        revolverSpentRounds = 0;
+        revolverChamberCursor = 0;
+        revolverChambers.fill('live');
+      }
+      this.setSelection(picked);
+      callbacks?.onBenchWeaponPickup?.(picked);
+      audio.playReloadStage('magTap');
+      return true;
+    },
     syncRemotePlayers(players: RemotePlayerSnapshot[], localPlayerId: string | null) {
       applyRemoteSyncList(players, localPlayerId);
     },
@@ -20354,6 +20805,11 @@ export function createSoldierSystem(
         friendlyFireTimer: 0,
         enemiesRemaining,
         alliesRemaining: 0,
+        nearbyBenchWeapon: isTrainingMode ? nearbyBenchWeapon : null,
+        trainingHits: isTrainingMode ? trainingHits : 0,
+        trainingHeadshots: isTrainingMode ? trainingHeadshots : 0,
+        trainingLastDamage: isTrainingMode ? trainingLastDamage : 0,
+        trainingLastZone: isTrainingMode ? trainingLastZone : null,
       };
     },
     getLoadState() {
@@ -23526,6 +23982,16 @@ export function createSoldierSystem(
           npc.remoteSlidePullBlend = 0;
           npc.remoteAimBlend = 0;
           npc.remoteSprintBlend = 0;
+          if (npc.isTrainingBot && npc.trainingSpawn) {
+            npc.trainingRespawnTimer = (npc.trainingRespawnTimer ?? 2.6) - clampedDt;
+            if ((npc.trainingRespawnTimer ?? 0) <= 0) {
+              const sp = npc.trainingSpawn;
+              resetNpcOnRespawn(npc, sp.x, world.getGroundHeight(sp.x, sp.z), sp.z, sp.yaw, npc.weaponId);
+              npc.hp = getTrainingBotMaxHp();
+              applyTrainingStanceToNpc(npc);
+              npc.trainingRespawnTimer = 0;
+            }
+          }
         } else {
           if (npc.reloadTimer > 0) {
             npc.reloadTimer = Math.max(0, npc.reloadTimer - clampedDt);
@@ -23912,6 +24378,93 @@ export function createSoldierSystem(
             const rate = isProneState ? 4.4 : npcSpeed > 4.5 ? 2.8 : 2.55;
             npc.stridePhase += Math.max(0.6, npcSpeed) * rate * clampedDt;
             npc.crawlPhase = npc.stridePhase;
+          }
+        } else if (npc.isTrainingBot) {
+          // Stationary Training Mode bot: respects configured posture (standing / crouching / prone) and optional real combat firing
+          applyTrainingStanceToNpc(npc);
+          const eyeOffsetY =
+            (npc.remoteProneBlend ?? 0) > 0.5 ? 0.38 : npc.crouching ? 1.05 : 1.48;
+          const npcEye = _aiEye.set(npc.x, npc.y + eyeOffsetY, npc.z);
+
+          if (!trainingConfig.botsShootBack || playerState.isDead) {
+            npc.alertTimer = 0;
+            npc.suppressTimer = 0;
+            npc.sightExposure = 0;
+            npc.cachedThreatNpcIdx = -2;
+            npc.burstRemaining = 0;
+            const targetYaw = Math.PI;
+            let diff = targetYaw - npc.yaw;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            npc.yaw += diff * (1 - Math.exp(-7 * clampedDt));
+            npc.aimPitch *= 1 - Math.exp(-6 * clampedDt);
+            headScan = Math.sin(elapsedSec * 0.9 + npc.phaseOffset) * 0.08;
+          } else {
+            const pTargetX = playerState.x;
+            const pTargetZ = playerState.z;
+            const pSightY =
+              playerState.y + (playerState.isProne ? 0.38 : playerState.isCrouching ? 0.78 : 1.32);
+            _aiTgt.set(pTargetX, pSightY, pTargetZ);
+            const dx = pTargetX - npc.x;
+            const dz = pTargetZ - npc.z;
+            const flatDist = Math.max(0.1, Math.hypot(dx, dz));
+            const targetYaw = Math.atan2(dx, dz);
+            let diff = targetYaw - npc.yaw;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            npc.yaw += diff * (1 - Math.exp(-9 * clampedDt));
+
+            const dy = pSightY - npcEye.y;
+            const targetPitch = Math.max(-0.45, Math.min(0.45, -Math.atan2(dy, flatDist)));
+            npc.aimPitch += (targetPitch - npc.aimPitch) * (1 - Math.exp(-8 * clampedDt));
+
+            npc.losCheckTimer -= clampedDt;
+            if (npc.losCheckTimer <= 0) {
+              npc.losCheckTimer = 0.14 + Math.random() * 0.04;
+              _aiTgt.subtractToRef(npcEye, _aiDelta);
+              const d = _aiDelta.length();
+              if (d < 55) {
+                if (d > 0.4) _aiDelta.scaleInPlace(1 / d);
+                const hitDist = d > 0.4 ? world.raycast(npcEye, _aiDelta, d - 0.35) : null;
+                npc.cachedThreatNpcIdx = hitDist === null || hitDist >= d - 0.45 ? -1 : -2;
+              } else {
+                npc.cachedThreatNpcIdx = -2;
+              }
+            }
+
+            if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
+              const isAk = npc.weaponId === 'ak';
+              npc.reloadDuration = isAk ? 2.85 : 2.05;
+              npc.reloadTimer = npc.reloadDuration;
+              npc.burstRemaining = 0;
+              npc.fireCooldown = npc.reloadDuration + 0.22;
+            } else if (
+              npc.cachedThreatNpcIdx === -1 &&
+              npc.reloadTimer <= 0 &&
+              Math.abs(diff) < 0.32 &&
+              npc.fireCooldown <= 0
+            ) {
+              if (npc.burstRemaining <= 0) {
+                npc.burstRemaining = npc.weaponId === 'ak' ? 3 + Math.floor(Math.random() * 3) : 2 + Math.floor(Math.random() * 3);
+              }
+              fireNpcBullet(npc, _aiTgt, playerState, 'scare_los');
+              npc.ammo = Math.max(0, npc.ammo - 1);
+              npc.burstRemaining -= 1;
+              if (npc.ammo <= 0) {
+                const isAk = npc.weaponId === 'ak';
+                npc.reloadDuration = isAk ? 2.85 : 2.05;
+                npc.reloadTimer = npc.reloadDuration;
+                npc.burstRemaining = 0;
+                npc.fireCooldown = npc.reloadDuration + 0.22;
+              } else {
+                npc.fireCooldown =
+                  npc.burstRemaining > 0
+                    ? npc.weaponId === 'ak'
+                      ? 0.12 + Math.random() * 0.05
+                      : 0.18 + Math.random() * 0.06
+                    : 1.05 + Math.random() * 1.15;
+              }
+            }
           }
         } else {
           // Active combat & patrol AI (Staggered LOS raycasts + scratch vectors for zero-GC mobile performance)
@@ -24414,8 +24967,9 @@ export function createSoldierSystem(
 
         if (!npc.settledDead && !npc.ragdoll) {
           const flinchStrength = npc.flinchTimer > 0 ? npc.flinchTimer / 0.34 : 0;
-          const remoteProneB = npc.isRemotePlayer ? (npc.remoteProneBlend ?? 0) : 0;
-          if (npc.isRemotePlayer && npc.status === 'active' && remoteProneB > 0.04) {
+          const remoteProneB =
+            npc.isRemotePlayer || npc.isTrainingBot ? (npc.remoteProneBlend ?? 0) : 0;
+          if ((npc.isRemotePlayer || npc.isTrainingBot) && npc.status === 'active' && remoteProneB > 0.04) {
             const remoteBodyProxy: PlayerBodyState = {
               x: npc.x,
               y: npc.y,
@@ -25312,7 +25866,10 @@ export function createSoldierSystem(
             const isGlockOnly = held.weaponId === 'glock';
             const isRevolverOnly = held.weaponId === 'revolver';
 
-            const remoteProneB = npc.isRemotePlayer ? Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0)) : 0;
+            const remoteProneB =
+              npc.isRemotePlayer || npc.isTrainingBot
+                ? Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0))
+                : 0;
             const isAdsRemote = Boolean(npc.isRemotePlayer && npc.remoteIsAiming && remoteProneB < 0.3);
 
             const isReloadActive =
@@ -26320,6 +26877,40 @@ export function createSoldierSystem(
         });
       }
 
+      if (trainingRangeWorld && benchWeaponEntities.length > 0 && !playerState.isDead) {
+        const camFwd = camera.getDirection(Vector3.Forward()).normalize();
+        let bestId: WeaponId | null = null;
+        let bestScore = Infinity;
+        for (let bi = 0; bi < benchWeaponEntities.length; bi++) {
+          const bw = benchWeaponEntities[bi];
+          const dx = bw.slot.x - camera.position.x;
+          const dy = bw.slot.y + 0.04 - camera.position.y;
+          const dz = bw.slot.z - camera.position.z;
+          const dist = Math.hypot(dx, dy, dz);
+          const flatDist = Math.hypot(bw.slot.x - playerState.x, bw.slot.z - playerState.z);
+          if (flatDist <= 2.75 && dist <= 3.1) {
+            const dot = (dx * camFwd.x + dy * camFwd.y + dz * camFwd.z) / Math.max(0.01, dist);
+            if (dot > 0.38 || flatDist < 1.35) {
+              const score = dist * (1.35 - Math.max(0, dot) * 0.55);
+              if (score < bestScore) {
+                bestScore = score;
+                bestId = bw.slot.weaponId;
+              }
+            }
+          }
+        }
+        nearbyBenchWeapon = bestId;
+        for (let bi = 0; bi < benchWeaponEntities.length; bi++) {
+          const bw = benchWeaponEntities[bi];
+          const isHot = bw.slot.weaponId === nearbyBenchWeapon;
+          bw.markerMat.alpha = isHot ? 0.36 + 0.14 * Math.sin(elapsedSec * 5.0) : 0.06;
+          const s = isHot ? 1.15 : 0.9;
+          bw.markerRing.scaling.set(s, s, s);
+        }
+      } else {
+        nearbyBenchWeapon = null;
+      }
+
       return blurBoxes;
     },
     dispose() {
@@ -26442,6 +27033,7 @@ export function createSoldierSystem(
       weaponMount?.dispose();
       weaponMount = null;
       disposePlayerBody();
+      disposeBenchWeapons();
       npcSoldiers.forEach(disposeNpcVisuals);
       npcSoldiers = [];
       ragdollPhysics?.disposeAllRagdolls();

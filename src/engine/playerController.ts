@@ -12,6 +12,7 @@ import {
   type OpticsConfig,
   type PlayerHitZone,
   type TelemetryState,
+  type TrainingHealthMode,
   type VirtualInputState,
   type WeaponId,
 } from '../types/bodycam';
@@ -55,6 +56,11 @@ export interface CombatStatsSnapshot {
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
+  nearbyBenchWeapon?: WeaponId | null;
+  trainingHits?: number;
+  trainingHeadshots?: number;
+  trainingLastDamage?: number;
+  trainingLastZone?: string | null;
 }
 
 export interface SlidePullHandlers {
@@ -134,6 +140,8 @@ export interface PlayerControllerHandle {
   setMagCheckHandler: (handler: ((holding: boolean) => void) | null) => void;
   setWeaponSwitchHandler: (handler: (() => void) | null) => void;
   setPauseHandler: (handler: (() => void) | null) => void;
+  setInteractHandler: (handler: (() => boolean) | null) => void;
+  setPlayerHealthConfig: (mode: TrainingHealthMode, customHp: number) => void;
   setSlidePullHandlers: (handlers: SlidePullHandlers | null) => void;
   setControlSettings: (settings: ControlSettings) => void;
   triggerReload: () => void;
@@ -166,12 +174,22 @@ export function createPlayerController(
   audio: ProceduralAudio,
   initialOptics: OpticsConfig,
   initialControls?: ControlSettings,
-  isMultiplayer = false
+  isMultiplayer = false,
+  isTrainingMode = false
 ): PlayerControllerHandle {
-  const spawnY = world.getGroundHeight(SAFE_SPAWN_X, SAFE_SPAWN_Z);
+  const trainingSpawn =
+    isTrainingMode &&
+    'getTrainingSpawn' in world &&
+    typeof (world as { getTrainingSpawn?: () => { x: number; z: number; yaw: number } }).getTrainingSpawn === 'function'
+      ? (world as { getTrainingSpawn: () => { x: number; z: number; yaw: number } }).getTrainingSpawn()
+      : null;
+  const defaultSpawnX = trainingSpawn ? trainingSpawn.x : SAFE_SPAWN_X;
+  const defaultSpawnZ = trainingSpawn ? trainingSpawn.z : SAFE_SPAWN_Z;
+  const defaultSpawnYaw = trainingSpawn ? trainingSpawn.yaw : SAFE_SPAWN_YAW;
+  const spawnY = world.getGroundHeight(defaultSpawnX, defaultSpawnZ);
   const camera = new UniversalCamera(
     'bodycamRig',
-    new Vector3(SAFE_SPAWN_X, spawnY + STAND_CAM_OFFSET, SAFE_SPAWN_Z),
+    new Vector3(defaultSpawnX, spawnY + STAND_CAM_OFFSET, defaultSpawnZ),
     scene
   );
   camera.minZ = 0.05;
@@ -184,6 +202,7 @@ export function createPlayerController(
   let magCheckHandler: ((holding: boolean) => void) | null = null;
   let weaponSwitchHandler: (() => void) | null = null;
   let pauseHandler: (() => void) | null = null;
+  let interactHandler: (() => boolean) | null = null;
   let slidePullHandlers: SlidePullHandlers | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
   let currentTacticalDevice = initialOptics.tacticalDevice;
@@ -192,8 +211,8 @@ export function createPlayerController(
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
     'tacFlashlight',
-    new Vector3(SAFE_SPAWN_X + 0.14, spawnY + STAND_CAM_OFFSET - 0.12, SAFE_SPAWN_Z),
-    new Vector3(Math.sin(SAFE_SPAWN_YAW), 0, Math.cos(SAFE_SPAWN_YAW)),
+    new Vector3(defaultSpawnX + 0.14, spawnY + STAND_CAM_OFFSET - 0.12, defaultSpawnZ),
+    new Vector3(Math.sin(defaultSpawnYaw), 0, Math.cos(defaultSpawnYaw)),
     1.38,
     2.6,
     scene
@@ -205,8 +224,8 @@ export function createPlayerController(
   flashlight.renderPriority = 85;
   scene.sortLightsByPriority();
 
-  // Physical state (feet position inside safe covered Rear Support Dugout Bunker)
-  const pos = new Vector3(SAFE_SPAWN_X, spawnY, SAFE_SPAWN_Z);
+  // Physical state
+  const pos = new Vector3(defaultSpawnX, spawnY, defaultSpawnZ);
   const vel = new Vector3(0, 0, 0);
   let grounded = true;
   let coyoteTimer = 0;
@@ -234,6 +253,9 @@ export function createPlayerController(
   let bodyMomentumRollVel = 0;
 
   // Combat, health, suppression & weapon recoil state
+  let playerHealthMode: TrainingHealthMode = 'standard';
+  let playerCustomMaxHp = 100;
+  let playerMaxHp = 100;
   let playerHp = 100;
   let isDead = false;
   let damageFlash = 0;
@@ -292,9 +314,9 @@ export function createPlayerController(
   const MAX_FREE_PITCH_DOWN = 0.13; // ~7.4 deg downward free weapon sweep
   const MAX_PITCH = (84 * Math.PI) / 180;
 
-  let targetYaw = SAFE_SPAWN_YAW;
+  let targetYaw = defaultSpawnYaw;
   let targetPitch = 0.02;
-  let smoothYaw = SAFE_SPAWN_YAW;
+  let smoothYaw = defaultSpawnYaw;
   let smoothYawVel = 0;
   let smoothPitch = 0.02;
   let smoothPitchVel = 0;
@@ -304,7 +326,7 @@ export function createPlayerController(
   let smoothFreeYawVel = 0;
   let smoothFreePitch = 0;
   let smoothFreePitchVel = 0;
-  let prevSmoothYaw = SAFE_SPAWN_YAW;
+  let prevSmoothYaw = defaultSpawnYaw;
   let prevSmoothPitch = 0.02;
   let latestYawRate = 0;
   let latestPitchRate = 0;
@@ -567,6 +589,9 @@ export function createPlayerController(
     if (!pointerLocked || isDead) return;
     if (e.repeat) return;
     const code = e.code;
+    if (code === 'KeyE' && interactHandler?.()) {
+      return;
+    }
     keys.add(code);
 
     const kb = controlSettings.keyBindings;
@@ -1041,6 +1066,29 @@ export function createPlayerController(
     setPauseHandler(handler: (() => void) | null) {
       pauseHandler = handler;
     },
+    setInteractHandler(handler: (() => boolean) | null) {
+      interactHandler = handler;
+    },
+    setPlayerHealthConfig(mode: TrainingHealthMode, customHp: number) {
+      playerHealthMode = mode;
+      playerCustomMaxHp = Math.max(20, Math.min(1000, Math.round(customHp || 100)));
+      if (mode === 'infinite') {
+        playerMaxHp = 999999;
+        playerHp = 999999;
+        isDead = false;
+      } else if (mode === 'custom') {
+        playerMaxHp = playerCustomMaxHp;
+        playerHp = playerMaxHp;
+        isDead = false;
+      } else {
+        playerMaxHp = 100;
+        playerHp = Math.min(playerHp, 100);
+        if (playerHp <= 0 || playerHp > 100) {
+          playerHp = 100;
+          isDead = false;
+        }
+      }
+    },
     setSlidePullHandlers(handlers: SlidePullHandlers | null) {
       slidePullHandlers = handlers;
     },
@@ -1133,7 +1181,9 @@ export function createPlayerController(
       weaponId: WeaponId = 'ak'
     ) {
       if (isDead) return;
-      playerHp = Math.max(0, playerHp - damage);
+      if (playerHealthMode !== 'infinite') {
+        playerHp = Math.max(0, playerHp - damage);
+      }
       timeSinceHit = 0;
 
       const calSev =
@@ -1480,9 +1530,9 @@ export function createPlayerController(
       applyPlayerLookWithRecoilComp(dx * sensitivity, dy * sensitivity);
     },
     resetPosition() {
-      this.teleportTo(SAFE_SPAWN_X, SAFE_SPAWN_Z, SAFE_SPAWN_YAW);
+      this.teleportTo(defaultSpawnX, defaultSpawnZ, defaultSpawnYaw);
     },
-    teleportTo(spawnX: number, spawnZ: number, spawnYaw = SAFE_SPAWN_YAW) {
+    teleportTo(spawnX: number, spawnZ: number, spawnYaw = defaultSpawnYaw) {
       const y0 = world.getGroundHeight(spawnX, spawnZ);
       pos.set(spawnX, y0, spawnZ);
       vel.set(0, 0, 0);
@@ -1539,7 +1589,7 @@ export function createPlayerController(
       smoothLeanOffset = 0;
       smoothLeanForwardPeek = 0;
       virtualInput.lean = 0;
-      playerHp = 100;
+      playerHp = playerHealthMode === 'infinite' ? 999999 : playerMaxHp;
       isDead = false;
       damageFlash = 0;
       suppression = 0;
@@ -1625,7 +1675,7 @@ export function createPlayerController(
 
       if (!isDead && playerBleedTimer > 0) {
         playerBleedTimer = Math.max(0, playerBleedTimer - clampedDt);
-        if (!isMultiplayer && playerHp > 12) {
+        if (!isMultiplayer && playerHealthMode !== 'infinite' && playerHp > 12) {
           const bleedDrain = (0.45 + playerBleedSeverity * 0.90) * clampedDt;
           playerHp = Math.max(12, playerHp - bleedDrain);
         }
@@ -1635,8 +1685,19 @@ export function createPlayerController(
         }
       }
 
-      if (!isMultiplayer && !isDead && playerBleedTimer <= 0 && timeSinceHit > 5.0 && playerHp < 100) {
-        playerHp = Math.min(100, playerHp + 2.2 * clampedDt);
+      if (
+        !isMultiplayer &&
+        !isDead &&
+        playerHealthMode !== 'infinite' &&
+        playerBleedTimer <= 0 &&
+        timeSinceHit > 5.0 &&
+        playerHp < playerMaxHp
+      ) {
+        playerHp = Math.min(playerMaxHp, playerHp + 3.2 * clampedDt);
+      }
+
+      if (isTrainingMode && isDead && deathElapsed >= 2.6) {
+        this.resetPosition();
       }
 
       if (isDead) {
@@ -2723,12 +2784,18 @@ export function createPlayerController(
           isCheckingMag: combatStats.isCheckingMag,
           isInspectingWeapon: Boolean(combatStats.isInspectingWeapon),
           isAiming: aimingNow,
-          playerHp: Math.round(playerHp),
+          playerHp: playerHealthMode === 'infinite' ? 999999 : Math.round(playerHp),
           isDead,
           deathDisconnected,
           friendlyFireTimer: combatStats.friendlyFireTimer,
           enemiesRemaining: combatStats.enemiesRemaining,
           alliesRemaining: combatStats.alliesRemaining,
+          nearbyBenchWeapon: combatStats.nearbyBenchWeapon ?? null,
+          trainingHits: combatStats.trainingHits ?? 0,
+          trainingHeadshots: combatStats.trainingHeadshots ?? 0,
+          trainingLastDamage: combatStats.trainingLastDamage ?? 0,
+          trainingLastZone: combatStats.trainingLastZone ?? null,
+          trainingMaxHp: playerHealthMode === 'infinite' ? 999999 : playerMaxHp,
         },
       };
     },

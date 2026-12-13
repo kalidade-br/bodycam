@@ -20,6 +20,7 @@ import {
   Smartphone,
   Square,
   Sun,
+  Target,
   Trophy,
   User as UserIcon,
   Users,
@@ -56,9 +57,11 @@ import {
   type ScreenDisplayMode,
   type SensitivityConfig,
   type ShadowQuality,
+  type TrainingConfig,
   type WeaponId,
 } from '../types/bodycam';
 import type { GameMode, RoomStatusInfo } from '../types/multiplayer';
+import { TrainingConfigPanel } from './TrainingConfigPanel';
 import { WeaponProfileImage } from './WeaponProfileImage';
 
 type LobbyTab = 'loadout' | 'optics' | 'controls' | 'audiohud';
@@ -68,6 +71,7 @@ interface SafeLobbyScreenProps {
   controls: ControlSettings;
   screenMode: ScreenDisplayMode;
   gameMode: GameMode;
+  trainingConfig: TrainingConfig;
   callsign: string;
   careerProfile: PlayerCareerProfile | null;
   isGoogleSignedIn: boolean;
@@ -75,6 +79,7 @@ interface SafeLobbyScreenProps {
   authError: string | null;
   isHiddenByEditor?: boolean;
   onChangeGameMode: (mode: GameMode) => void;
+  onChangeTrainingConfig: (next: TrainingConfig) => void;
   onChangeCallsign: (next: string) => void;
   onCommitCallsign: (next: string) => void;
   onSignInGoogle: () => void;
@@ -160,6 +165,7 @@ export function SafeLobbyScreen({
   controls,
   screenMode,
   gameMode,
+  trainingConfig,
   callsign,
   careerProfile,
   isGoogleSignedIn,
@@ -167,6 +173,7 @@ export function SafeLobbyScreen({
   authError,
   isHiddenByEditor = false,
   onChangeGameMode,
+  onChangeTrainingConfig,
   onChangeCallsign,
   onCommitCallsign,
   onSignInGoogle,
@@ -592,39 +599,63 @@ export function SafeLobbyScreen({
                           </span>
                         )}
                       </div>
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-3 gap-2">
                         <button
                           type="button"
                           onClick={() => onChangeGameMode('normal')}
-                          className={`min-h-[52px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                          className={`min-h-[54px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
                             gameMode === 'normal'
                               ? 'bg-amber-400 text-zinc-950 border-amber-300'
                               : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
                           }`}
                         >
-                          <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+                          <div className="text-xs font-semibold flex items-center gap-1 whitespace-nowrap">
                             <Shield className="w-3.5 h-3.5 shrink-0" />
-                            Solo (Bots)
+                            Solo
                           </div>
                           <div
                             className={`mt-0.5 text-[10px] truncate ${
                               gameMode === 'normal' ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
                             }`}
                           >
-                            Trincheira vs Bots AI
+                            Trincheira AI
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => onChangeGameMode('training')}
+                          className={`min-h-[54px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            gameMode === 'training'
+                              ? 'bg-sky-400 text-zinc-950 border-sky-300'
+                              : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold flex items-center gap-1 whitespace-nowrap">
+                            <Target className="w-3.5 h-3.5 shrink-0" />
+                            Treino
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[10px] truncate ${
+                              gameMode === 'training'
+                                ? 'text-zinc-900/80 font-medium'
+                                : 'text-zinc-400'
+                            }`}
+                          >
+                            Estande e Bots
                           </div>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => onChangeGameMode('multiplayer')}
-                          className={`min-h-[52px] px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                          className={`min-h-[54px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
                             gameMode === 'multiplayer'
                               ? 'bg-emerald-400 text-zinc-950 border-emerald-300'
                               : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
                           }`}
                         >
-                          <div className="text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+                          <div className="text-xs font-semibold flex items-center gap-1 whitespace-nowrap">
                             <Globe className="w-3.5 h-3.5 shrink-0" />
                             Online PvP
                           </div>
@@ -635,10 +666,20 @@ export function SafeLobbyScreen({
                                 : 'text-zinc-400'
                             }`}
                           >
-                            Deathmatch · SWAT vs SWAT
+                            SWAT vs SWAT
                           </div>
                         </button>
                       </div>
+
+                      {gameMode === 'training' && (
+                        <div className="pt-2.5 border-t border-white/10">
+                          <TrainingConfigPanel
+                            config={trainingConfig}
+                            onChange={onChangeTrainingConfig}
+                            compact
+                          />
+                        </div>
+                      )}
 
                       {gameMode === 'multiplayer' && (
                         <div className="pt-2.5 space-y-2.5 border-t border-white/10">
@@ -852,13 +893,17 @@ export function SafeLobbyScreen({
                     className={`w-full min-h-[54px] px-5 py-3 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-colors cursor-pointer whitespace-nowrap ${
                       gameMode === 'multiplayer'
                         ? 'bg-emerald-400 hover:bg-emerald-300'
-                        : 'bg-amber-400 hover:bg-amber-300'
+                        : gameMode === 'training'
+                          ? 'bg-sky-400 hover:bg-sky-300'
+                          : 'bg-amber-400 hover:bg-amber-300'
                     }`}
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
                       ? 'Entrar no Deathmatch Online'
-                      : 'Entrar em Combate (Solo)'}
+                      : gameMode === 'training'
+                        ? 'Entrar no Treinamento'
+                        : 'Entrar em Combate (Solo)'}
                   </button>
                 </aside>
               </div>

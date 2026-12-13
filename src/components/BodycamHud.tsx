@@ -1,9 +1,10 @@
-import { RotateCcw } from 'lucide-react';
+import { Hand, RotateCcw, Sliders, Target } from 'lucide-react';
 import {
   getWeaponProfile,
   WEAPON_PROFILES,
   type OpticsConfig,
   type TelemetryState,
+  type TrainingConfig,
 } from '../types/bodycam';
 import type { GameMode } from '../types/multiplayer';
 import { WeaponProfileImage } from './WeaponProfileImage';
@@ -13,6 +14,8 @@ interface BodycamHudProps {
   optics: OpticsConfig;
   isLocked: boolean;
   gameMode?: GameMode;
+  trainingConfig?: TrainingConfig;
+  onOpenTrainingConfig?: () => void;
   onRedeploy?: () => void;
   reticleRef?: React.RefObject<HTMLDivElement | null>;
   magCheckRef?: React.RefObject<HTMLDivElement | null>;
@@ -23,6 +26,8 @@ export function BodycamHud({
   optics,
   isLocked,
   gameMode = 'normal',
+  trainingConfig,
+  onOpenTrainingConfig,
   onRedeploy,
   reticleRef,
   magCheckRef,
@@ -30,6 +35,11 @@ export function BodycamHud({
   const reticleSpread = Math.min(18, telemetry.speedMs * 2.1) * (telemetry.isAiming ? 0.25 : 1);
   const activeWeapon = getWeaponProfile(optics.selectedWeapon);
   const lowAmmo = telemetry.ammo <= Math.max(2, Math.ceil(telemetry.maxAmmo * 0.25));
+  const benchWeapon = telemetry.nearbyBenchWeapon
+    ? getWeaponProfile(telemetry.nearbyBenchWeapon)
+    : null;
+  const isBenchEquipped = Boolean(benchWeapon && benchWeapon.id === optics.selectedWeapon);
+  const isInfinitePlayerHp = Boolean(telemetry.trainingMaxHp && telemetry.trainingMaxHp >= 999999);
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 font-mono text-white/90">
@@ -76,6 +86,114 @@ export function BodycamHud({
           </span>
         </div>
       )}
+
+      {/* Training Range Compact Telemetry Chip */}
+      {gameMode === 'training' && isLocked && !telemetry.isDead && !telemetry.deathDisconnected && (
+        <div
+          className={`absolute ${
+            optics.touchControls ? 'top-14 left-3' : 'top-4 left-5'
+          } flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg bg-[#080c13]/82 border border-sky-400/35 backdrop-blur-md shadow-xl text-[11px] tabular-nums`}
+        >
+          <span className="inline-flex items-center gap-1 text-sky-300 font-bold">
+            <Target className="w-3.5 h-3.5" />
+            TREINO
+          </span>
+          <span className="text-white/25">|</span>
+          <span>
+            HP:{' '}
+            <strong className={isInfinitePlayerHp ? 'text-emerald-300' : 'text-white'}>
+              {isInfinitePlayerHp ? '∞' : Math.round(telemetry.playerHp)}
+            </strong>
+          </span>
+          <span className="text-white/25">|</span>
+          <span>
+            Acertos: <strong className="text-amber-300">{telemetry.trainingHits ?? 0}</strong>
+          </span>
+          <span>
+            HS: <strong className="text-red-300">{telemetry.trainingHeadshots ?? 0}</strong>
+          </span>
+          {(telemetry.trainingLastDamage ?? 0) > 0 && (
+            <>
+              <span className="text-white/25">|</span>
+              <span className="text-emerald-300">
+                +{telemetry.trainingLastDamage}
+                {telemetry.trainingLastZone ? ` (${telemetry.trainingLastZone})` : ''}
+              </span>
+            </>
+          )}
+          {trainingConfig && (
+            <>
+              <span className="text-white/25 hidden sm:inline">|</span>
+              <span className="text-[10px] text-zinc-300 hidden sm:inline">
+                {trainingConfig.targetMode === 'plates'
+                  ? 'Placas'
+                  : trainingConfig.targetMode === 'bots'
+                    ? `${trainingConfig.botCount} Bots (${
+                        trainingConfig.botStance === 'prone'
+                          ? 'Deit.'
+                          : trainingConfig.botStance === 'crouching'
+                            ? 'Agach.'
+                            : 'Em Pé'
+                      })`
+                    : `Placas + ${trainingConfig.botCount} Bots`}
+              </span>
+            </>
+          )}
+          {!optics.touchControls && onOpenTrainingConfig && (
+            <button
+              type="button"
+              onClick={onOpenTrainingConfig}
+              className="pointer-events-auto ml-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-400/20 border border-sky-400/45 text-[10px] text-sky-200 hover:bg-sky-400/30 cursor-pointer whitespace-nowrap"
+            >
+              <Sliders className="w-3 h-3" />
+              [B] Config
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Bench Weapon Pickup Prompt with Hand Icon */}
+      {gameMode === 'training' &&
+        isLocked &&
+        !telemetry.isDead &&
+        !telemetry.deathDisconnected &&
+        benchWeapon && (
+          <div
+            className={`absolute left-1/2 -translate-x-1/2 ${
+              optics.touchControls ? 'top-16' : 'bottom-24'
+            } flex items-center gap-2.5 px-3 py-2 rounded-xl bg-[#080c13]/92 border border-amber-400/65 backdrop-blur-md shadow-[0_10px_30px_rgba(0,0,0,0.75)]`}
+            aria-live="polite"
+          >
+            <div className="w-9 h-9 rounded-lg bg-amber-400/20 border border-amber-400/70 flex items-center justify-center text-amber-300 shrink-0">
+              <Hand className="w-5 h-5" />
+            </div>
+            <WeaponProfileImage
+              weaponId={benchWeapon.id}
+              className="w-16 h-8 rounded border border-white/10 shrink-0"
+            />
+            <div className="min-w-0 pr-1">
+              <div className="text-xs font-bold text-white leading-tight whitespace-nowrap">
+                {benchWeapon.name}
+              </div>
+              <div className="text-[10px] text-zinc-400 leading-tight whitespace-nowrap">
+                {benchWeapon.caliber}
+              </div>
+            </div>
+            <div
+              className={`px-2 py-1 rounded-md border text-[10px] font-bold whitespace-nowrap shrink-0 ${
+                isBenchEquipped
+                  ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300'
+                  : 'bg-amber-400 text-zinc-950 border-amber-300'
+              }`}
+            >
+              {isBenchEquipped
+                ? 'Equipada'
+                : optics.touchControls
+                  ? 'Pegar'
+                  : '[E] Pegar'}
+            </div>
+          </div>
+        )}
 
       {/* Active Weapon Side-Profile HUD Card during live combat */}
       {isLocked && !telemetry.isDead && !telemetry.deathDisconnected && (
@@ -171,7 +289,7 @@ export function BodycamHud({
         )
       )}
 
-      {/* Signal Disconnected Overlay (shown only in Normal solo mode after blackout) */}
+      {/* Signal Disconnected Overlay (shown only in Normal/Training solo mode after blackout) */}
       {telemetry.deathDisconnected && gameMode !== 'multiplayer' && (
         <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black p-6">
           <div className="max-w-sm w-full bg-zinc-950/90 border border-red-500/35 rounded-xl p-6 text-center shadow-2xl">
@@ -188,7 +306,7 @@ export function BodycamHud({
               className="mt-5 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold tracking-wider cursor-pointer transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              RECONECTAR À TRINCHEIRA
+              {gameMode === 'training' ? 'VOLTAR AO ESTANDE' : 'RECONECTAR À TRINCHEIRA'}
             </button>
           </div>
         </div>
@@ -196,3 +314,4 @@ export function BodycamHud({
     </div>
   );
 }
+

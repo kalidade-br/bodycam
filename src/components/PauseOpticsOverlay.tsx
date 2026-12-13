@@ -16,6 +16,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Target,
   Volume2,
   VolumeX,
   Zap,
@@ -46,8 +47,10 @@ import {
   type ShadowQuality,
   type TabletScreenProjection,
   type TelemetryState,
+  type TrainingConfig,
 } from '../types/bodycam';
 import type { GameMode } from '../types/multiplayer';
+import { TrainingConfigPanel } from './TrainingConfigPanel';
 import { WeaponProfileImage } from './WeaponProfileImage';
 
 const TABLET_LOGICAL_WIDTH = 720;
@@ -162,7 +165,7 @@ function formatTargetResolution(preset: ResolutionPreset): string {
   return isLandscape ? `${longTarget}×${shortTarget}` : `${shortTarget}×${longTarget}`;
 }
 
-type PauseTab = 'optics' | 'kbm' | 'gamepad' | 'hud';
+type PauseTab = 'optics' | 'training' | 'kbm' | 'gamepad' | 'hud';
 
 interface PauseOpticsOverlayProps {
   optics: OpticsConfig;
@@ -171,6 +174,9 @@ interface PauseOpticsOverlayProps {
   soldierLoadState: 'loading' | 'ready' | 'error';
   screenMode: ScreenDisplayMode;
   gameMode?: GameMode;
+  trainingConfig?: TrainingConfig;
+  onChangeTrainingConfig?: (next: TrainingConfig) => void;
+  onResetTrainingRange?: () => void;
   registerProjectionHandler: (handler: ((proj: TabletScreenProjection | null) => void) | null) => void;
   onPointerTablet: (u: number, v: number, active: boolean) => void;
   onTapTablet: (u: number, v: number, isAction?: boolean) => void;
@@ -278,6 +284,9 @@ export function PauseOpticsOverlay({
   soldierLoadState,
   screenMode,
   gameMode = 'normal',
+  trainingConfig,
+  onChangeTrainingConfig,
+  onResetTrainingRange,
   registerProjectionHandler,
   onPointerTablet,
   onTapTablet,
@@ -804,13 +813,30 @@ export function PauseOpticsOverlay({
               {/* Integrated Live Operator Mini-HUD */}
               <div className="flex items-center gap-1.5 font-mono text-[10px]">
                 <div className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-white/5 border border-white/10">
-                  <span className={hpPct <= 35 ? 'text-red-400 font-semibold' : 'text-emerald-300 font-semibold'}>
-                    HP {hpPct}
+                  <span
+                    className={
+                      telemetry.trainingMaxHp && telemetry.trainingMaxHp >= 999999
+                        ? 'text-emerald-300 font-semibold'
+                        : hpPct <= 35
+                          ? 'text-red-400 font-semibold'
+                          : 'text-emerald-300 font-semibold'
+                    }
+                  >
+                    HP{' '}
+                    {telemetry.trainingMaxHp && telemetry.trainingMaxHp >= 999999
+                      ? '∞'
+                      : Math.round(telemetry.playerHp)}
                   </span>
                   <div className="w-8 h-1 rounded-full bg-white/10 overflow-hidden">
                     <div
                       className={`h-full ${hpPct <= 35 ? 'bg-red-500' : 'bg-emerald-400'}`}
-                      style={{ width: `${hpPct}%` }}
+                      style={{
+                        width: `${
+                          telemetry.trainingMaxHp && telemetry.trainingMaxHp >= 999999
+                            ? 100
+                            : hpPct
+                        }%`,
+                      }}
                     />
                   </div>
                 </div>
@@ -868,7 +894,12 @@ export function PauseOpticsOverlay({
                 </button>
 
                 <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-zinc-300 tabular-nums whitespace-nowrap">
-                  {headingStr}° · {gameMode === 'multiplayer' ? 'DEATHMATCH' : `${telemetry.enemiesRemaining} HOSTIS`}
+                  {headingStr}° ·{' '}
+                  {gameMode === 'multiplayer'
+                    ? 'DEATHMATCH'
+                    : gameMode === 'training'
+                      ? 'ESTANDE DE TREINO'
+                      : `${telemetry.enemiesRemaining} HOSTIS`}
                 </span>
               </div>
             </div>
@@ -941,6 +972,21 @@ export function PauseOpticsOverlay({
               Geral &amp; Gráficos
             </button>
 
+            {gameMode === 'training' && trainingConfig && onChangeTrainingConfig && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('training')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'training'
+                    ? 'bg-sky-400 text-zinc-950 font-semibold'
+                    : 'bg-white/5 text-sky-300 hover:bg-white/10'
+                }`}
+              >
+                <Target className="w-3 h-3" />
+                Treino
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setActiveTab('kbm')}
@@ -984,6 +1030,17 @@ export function PauseOpticsOverlay({
 
         {/* Scrollable Tablet Viewport */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-pan-y">
+          {/* TRAINING CONFIG TAB */}
+          {activeTab === 'training' && gameMode === 'training' && trainingConfig && onChangeTrainingConfig && (
+            <div className="p-3.5 max-w-2xl mx-auto">
+              <TrainingConfigPanel
+                config={trainingConfig}
+                onChange={onChangeTrainingConfig}
+                compact
+                onResetRange={onResetTrainingRange}
+              />
+            </div>
+          )}
           {/* TAB 1: OPTICS & WORLD */}
           {activeTab === 'optics' && (
             <div className="grid grid-cols-12 divide-x divide-white/10">

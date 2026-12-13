@@ -1,10 +1,12 @@
 import type { User } from 'firebase/auth';
+import { Target, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BodycamHud } from './components/BodycamHud';
 import {
   BodycamViewport,
   type MultiplayerViewportBridge,
   type TabletInteractionBridge,
+  type TrainingViewportBridge,
 } from './components/BodycamViewport';
 import { HudCustomizerOverlay } from './components/HudCustomizerOverlay';
 import { LoadingScreen } from './components/LoadingScreen';
@@ -15,6 +17,7 @@ import {
 } from './components/MultiplayerOverlays';
 import { PauseOpticsOverlay } from './components/PauseOpticsOverlay';
 import { SafeLobbyScreen } from './components/SafeLobbyScreen';
+import { TrainingConfigPanel } from './components/TrainingConfigPanel';
 import type { LobbyLoadProgress } from './engine/lobbyScene';
 import type { PlayerControllerHandle } from './engine/playerController';
 import { MultiplayerClient } from './net/multiplayerClient';
@@ -34,15 +37,19 @@ import {
   loadControlSettings,
   loadOpticsConfig,
   loadScreenMode,
+  loadTrainingConfig,
   saveControlSettings,
   saveOpticsConfig,
   saveScreenMode,
+  saveTrainingConfig,
   type BootLoadProgress,
   type ControlSettings,
   type OpticsConfig,
   type ScreenDisplayMode,
   type TabletScreenProjection,
   type TelemetryState,
+  type TrainingConfig,
+  type WeaponId,
 } from './types/bodycam';
 import type {
   GameMode,
@@ -160,7 +167,10 @@ const CALLSIGN_STORAGE_KEY = 'bodycam_callsign_v1';
 function loadInitialGameMode(): GameMode {
   try {
     const raw = window.localStorage.getItem(GAME_MODE_STORAGE_KEY);
-    return raw === 'multiplayer' ? 'multiplayer' : 'normal';
+    if (raw === 'multiplayer' || raw === 'training' || raw === 'normal') {
+      return raw;
+    }
+    return 'normal';
   } catch {
     return 'normal';
   }
@@ -187,6 +197,8 @@ export default function App() {
 
   const [optics, setOptics] = useState<OpticsConfig>(() => loadOpticsConfig());
   const [controls, setControls] = useState<ControlSettings>(() => loadControlSettings());
+  const [trainingConfig, setTrainingConfig] = useState<TrainingConfig>(() => loadTrainingConfig());
+  const [trainingConfigOpen, setTrainingConfigOpen] = useState(false);
   const [hasStartedLoading, setHasStartedLoading] = useState<boolean>(() => checkIsLandscape());
   const [screenMode, setScreenMode] = useState<ScreenDisplayMode>(() => loadScreenMode());
   const [isLocked, setIsLocked] = useState(false);
@@ -221,6 +233,7 @@ export default function App() {
   const reticleRef = useRef<HTMLDivElement | null>(null);
   const magCheckRef = useRef<HTMLDivElement | null>(null);
   const tabletBridgeRef = useRef<TabletInteractionBridge | null>(null);
+  const trainingBridgeRef = useRef<TrainingViewportBridge | null>(null);
   const multiplayerBridgeRef = useRef<MultiplayerViewportBridge | null>(null);
   const multiplayerClientRef = useRef<MultiplayerClient | null>(null);
   const tabletProjectionHandlerRef = useRef<((proj: TabletScreenProjection | null) => void) | null>(null);
@@ -448,13 +461,84 @@ export default function App() {
   }, [controls]);
 
   useEffect(() => {
+    saveTrainingConfig(trainingConfig);
+  }, [trainingConfig]);
+
+  useEffect(() => {
     if (screenMode !== 'fullscreen') {
       saveScreenMode(screenMode);
     }
   }, [screenMode]);
 
+  const handleEnterView = useCallback(() => {
+    if (!bootProgress.ready) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.focus();
+    setIsCustomizingHud(false);
+    setTrainingConfigOpen(false);
+    setIsLocked(true);
+
+    if (optics.touchControls) {
+      return;
+    }
+
+    try {
+      const maybePromise = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {
+          // Stay active in drag-look fallback mode
+        });
+      }
+    } catch {
+      // Stay active in drag-look fallback mode
+    }
+  }, [bootProgress.ready, optics.touchControls]);
+
+  const handleOpenMenu = useCallback(() => {
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    setTrainingConfigOpen(false);
+    setIsLocked(false);
+  }, []);
+
+  const handleOpenTrainingConfig = useCallback(() => {
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    setIsLocked(false);
+    setTrainingConfigOpen(true);
+  }, []);
+
+  const handleCloseTrainingConfig = useCallback(() => {
+    setTrainingConfigOpen(false);
+    handleEnterView();
+  }, [handleEnterView]);
+
+  const handleResetTrainingRange = useCallback(() => {
+    trainingBridgeRef.current?.resetRange();
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.code === 'KeyB' &&
+        gamePhase === 'combat' &&
+        gameMode === 'training' &&
+        bootProgress.ready &&
+        !isCustomizingHud &&
+        !telemetry.isDead
+      ) {
+        e.preventDefault();
+        if (trainingConfigOpen) {
+          handleCloseTrainingConfig();
+        } else if (isLocked) {
+          handleOpenTrainingConfig();
+        }
+        return;
+      }
+
       if (
         e.code === 'Tab' &&
         gamePhase === 'combat' &&
@@ -478,6 +562,10 @@ export default function App() {
       }
 
       if (e.code === 'Escape') {
+        if (trainingConfigOpen) {
+          setTrainingConfigOpen(false);
+          return;
+        }
         if (mpShowScoreboard) {
           setMpShowScoreboard(false);
           return;
@@ -491,7 +579,7 @@ export default function App() {
           return;
         }
       }
-      if (isLocked && !isCustomizingHud && !mpShowScoreboard) {
+      if (isLocked && !isCustomizingHud && !mpShowScoreboard && !trainingConfigOpen) {
         if (e.code === controls.keyBindings.weaponPrimary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'ak' }));
         } else if (e.code === controls.keyBindings.weaponSecondary) {
@@ -525,8 +613,12 @@ export default function App() {
     bootProgress.ready,
     mpMatchSummary,
     mpShowScoreboard,
+    trainingConfigOpen,
+    telemetry.isDead,
     isLocked,
     isCustomizingHud,
+    handleOpenTrainingConfig,
+    handleCloseTrainingConfig,
     controls.keyBindings.weaponPrimary,
     controls.keyBindings.weaponSecondary,
     controls.keyBindings.weaponTertiary,
@@ -534,37 +626,6 @@ export default function App() {
     controls.keyBindings.weaponQuinary,
     controls.keyBindings.switchTacticalMode,
   ]);
-
-  const handleEnterView = useCallback(() => {
-    if (!bootProgress.ready) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    canvas.focus();
-    setIsCustomizingHud(false);
-    setIsLocked(true);
-
-    if (optics.touchControls) {
-      return;
-    }
-
-    try {
-      const maybePromise = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(() => {
-          // Stay active in drag-look fallback mode
-        });
-      }
-    } catch {
-      // Stay active in drag-look fallback mode
-    }
-  }, [bootProgress.ready, optics.touchControls]);
-
-  const handleOpenMenu = useCallback(() => {
-    if (document.pointerLockElement) {
-      document.exitPointerLock();
-    }
-    setIsLocked(false);
-  }, []);
 
   // Auto-enter 1st-person combat as soon as combat world finishes loading after clicking "Entrar em Combate"
   useEffect(() => {
@@ -801,6 +862,7 @@ export default function App() {
   const handleEnterCombatFromLobby = useCallback(() => {
     autoEnterCombatRef.current = true;
     setIsCustomizingHud(false);
+    setTrainingConfigOpen(false);
     setIsLocked(false);
     setMpShowScoreboard(false);
     setMpDeathBanner(null);
@@ -826,6 +888,7 @@ export default function App() {
     autoEnterCombatRef.current = false;
     setIsLocked(false);
     setIsCustomizingHud(false);
+    setTrainingConfigOpen(false);
     setMpShowScoreboard(false);
     setMpDeathBanner(null);
     setMpMatchSummary(null);
@@ -843,6 +906,12 @@ export default function App() {
     setResetSignal((n) => n + 1);
     handleEnterView();
   }, [handleEnterView]);
+
+  const handleSelectWeapon = useCallback((weaponId: WeaponId) => {
+    setOptics((prev) =>
+      prev.selectedWeapon === weaponId ? prev : { ...prev, selectedWeapon: weaponId }
+    );
+  }, []);
 
   const handleToggleWeapon = useCallback(() => {
     setOptics((prev) => ({
@@ -897,6 +966,7 @@ export default function App() {
     !isLocked &&
     !telemetry.isDead &&
     !isCustomizingHud &&
+    !trainingConfigOpen &&
     !mpShowScoreboard &&
     !mpMatchSummary;
 
@@ -928,6 +998,7 @@ export default function App() {
             controls={controls}
             screenMode={screenMode}
             gameMode={gameMode}
+            trainingConfig={trainingConfig}
             callsign={callsign}
             careerProfile={careerProfile}
             isGoogleSignedIn={Boolean(firebaseUser)}
@@ -935,6 +1006,7 @@ export default function App() {
             authError={authError}
             isHiddenByEditor={isCustomizingHud}
             onChangeGameMode={handleChangeGameMode}
+            onChangeTrainingConfig={setTrainingConfig}
             onChangeCallsign={handleChangeCallsign}
             onCommitCallsign={handleCommitCallsign}
             onSignInGoogle={() => void handleSignInGoogle()}
@@ -957,6 +1029,8 @@ export default function App() {
             isLocked={isLocked}
             isMenuOpen={isTabletMenuOpen}
             gameMode={gameMode}
+            trainingConfig={trainingConfig}
+            trainingBridgeRef={trainingBridgeRef}
             multiplayerClientRef={multiplayerClientRef}
             multiplayerBridgeRef={multiplayerBridgeRef}
             onLockChange={setIsLocked}
@@ -966,6 +1040,7 @@ export default function App() {
             onTabletProjectionFrame={handleTabletProjectionFrame}
             tabletBridgeRef={tabletBridgeRef}
             onToggleWeapon={handleToggleWeapon}
+            onSelectWeapon={handleSelectWeapon}
             onOpenMenu={handleOpenMenu}
             resetSignal={resetSignal}
             retryLoadSignal={retryLoadSignal}
@@ -986,6 +1061,8 @@ export default function App() {
               optics={optics}
               isLocked={isLocked}
               gameMode={gameMode}
+              trainingConfig={trainingConfig}
+              onOpenTrainingConfig={handleOpenTrainingConfig}
               onRedeploy={handleRedeploy}
               reticleRef={reticleRef}
               magCheckRef={magCheckRef}
@@ -1041,6 +1118,9 @@ export default function App() {
             soldierLoadState={soldierLoadState}
             screenMode={screenMode}
             gameMode={gameMode}
+            trainingConfig={trainingConfig}
+            onChangeTrainingConfig={setTrainingConfig}
+            onResetTrainingRange={handleResetTrainingRange}
             registerProjectionHandler={registerTabletProjectionHandler}
             onPointerTablet={handlePointerTablet}
             onTapTablet={handleTapTablet}
@@ -1055,6 +1135,50 @@ export default function App() {
             onRetryModels={() => setRetryLoadSignal((n) => n + 1)}
           />
         )}
+
+        {gamePhase === 'combat' &&
+          gameMode === 'training' &&
+          hasStartedLoading &&
+          bootProgress.ready &&
+          trainingConfigOpen &&
+          !isCustomizingHud && (
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
+              <div className="w-full max-w-lg rounded-2xl border border-sky-400/35 bg-[#0a0f17]/96 p-5 shadow-2xl space-y-4">
+                <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+                  <div className="flex items-center gap-2">
+                    <Target className="w-4 h-4 text-sky-400 shrink-0" />
+                    <h2 className="text-sm font-bold text-white tracking-tight">
+                      Configurações do Treinamento
+                    </h2>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCloseTrainingConfig}
+                    aria-label="Fechar configurações do treinamento"
+                    className="w-8 h-8 rounded-lg bg-white/8 hover:bg-white/15 border border-white/15 flex items-center justify-center text-zinc-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <TrainingConfigPanel
+                  config={trainingConfig}
+                  onChange={setTrainingConfig}
+                  onResetRange={handleResetTrainingRange}
+                />
+
+                <div className="pt-2 border-t border-white/10 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseTrainingConfig}
+                    className="min-h-[42px] px-5 py-2 rounded-xl bg-sky-400 hover:bg-sky-300 text-zinc-950 text-xs font-bold tracking-wide cursor-pointer whitespace-nowrap"
+                  >
+                    Voltar ao Estande
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
       </div>
 
       {gamePhase === 'combat' &&
@@ -1076,12 +1200,16 @@ export default function App() {
             selectedWeapon={optics.selectedWeapon}
             screenMode={screenMode}
             isMultiplayer={gameMode === 'multiplayer'}
+            isTraining={gameMode === 'training'}
+            nearbyBenchWeapon={telemetry.nearbyBenchWeapon ?? null}
             playerCount={mpScoreboard.length}
             hudLayout={controls.hudLayout}
             onToggleWeapon={handleToggleWeapon}
             onToggleTacticalDevice={handleToggleTacticalDevice}
             onOpenMenu={handleOpenMenu}
             onToggleFullscreen={handleToggleFullscreen}
+            onPickupBenchWeapon={() => trainingBridgeRef.current?.pickupBenchWeapon()}
+            onOpenTrainingConfig={handleOpenTrainingConfig}
             onToggleScoreboard={() => {
               if (document.pointerLockElement) document.exitPointerLock();
               setIsLocked(false);

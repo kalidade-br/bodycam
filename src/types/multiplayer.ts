@@ -1,6 +1,6 @@
 import type { PlayerHitZone, TacticalDeviceMode, WeaponId } from './bodycam';
 
-export type GameMode = 'normal' | 'multiplayer';
+export type GameMode = 'normal' | 'multiplayer' | 'training';
 export type MatchPhase = 'active' | 'ended';
 
 export interface ClientPoseState {

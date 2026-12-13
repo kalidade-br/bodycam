@@ -229,12 +229,18 @@ export interface TelemetryState {
   isCheckingMag: boolean;
   isInspectingWeapon?: boolean;
   isAiming: boolean;
-  playerHp: number; // 0 to 100
+  playerHp: number; // 0 to 1000
   isDead: boolean;
   deathDisconnected: boolean;
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
+  nearbyBenchWeapon?: WeaponId | null;
+  trainingHits?: number;
+  trainingHeadshots?: number;
+  trainingLastDamage?: number;
+  trainingLastZone?: string | null;
+  trainingMaxHp?: number;
 }
 
 export interface LaserGlareState {
@@ -913,3 +919,75 @@ export function saveScreenMode(mode: ScreenDisplayMode): void {
     // Ignore storage quota errors
   }
 }
+
+export type TrainingTargetMode = 'plates' | 'bots' | 'both';
+export type TrainingBotStance = 'standing' | 'crouching' | 'prone';
+export type TrainingHealthMode = 'standard' | 'infinite' | 'custom';
+
+export interface TrainingConfig {
+  targetMode: TrainingTargetMode;
+  botStance: TrainingBotStance;
+  botHealthMode: TrainingHealthMode;
+  botCustomHealth: number;
+  playerHealthMode: TrainingHealthMode;
+  playerCustomHealth: number;
+  botsShootBack: boolean;
+  botCount: number;
+}
+
+const TRAINING_CONFIG_STORAGE_KEY = 'bodycam_training_config_v1';
+const VALID_TRAINING_TARGETS: readonly TrainingTargetMode[] = ['plates', 'bots', 'both'];
+const VALID_TRAINING_STANCES: readonly TrainingBotStance[] = ['standing', 'crouching', 'prone'];
+const VALID_TRAINING_HEALTH: readonly TrainingHealthMode[] = ['standard', 'infinite', 'custom'];
+
+export function createDefaultTrainingConfig(): TrainingConfig {
+  return {
+    targetMode: 'both',
+    botStance: 'standing',
+    botHealthMode: 'standard',
+    botCustomHealth: 250,
+    playerHealthMode: 'standard',
+    playerCustomHealth: 200,
+    botsShootBack: false,
+    botCount: 4,
+  };
+}
+
+export function loadTrainingConfig(): TrainingConfig {
+  const defaults = createDefaultTrainingConfig();
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(TRAINING_CONFIG_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<TrainingConfig>;
+    return {
+      targetMode: pickValid(parsed.targetMode, VALID_TRAINING_TARGETS, defaults.targetMode),
+      botStance: pickValid(parsed.botStance, VALID_TRAINING_STANCES, defaults.botStance),
+      botHealthMode: pickValid(parsed.botHealthMode, VALID_TRAINING_HEALTH, defaults.botHealthMode),
+      botCustomHealth: Math.round(clampNum(parsed.botCustomHealth, defaults.botCustomHealth, 20, 1000)),
+      playerHealthMode: pickValid(
+        parsed.playerHealthMode,
+        VALID_TRAINING_HEALTH,
+        defaults.playerHealthMode
+      ),
+      playerCustomHealth: Math.round(
+        clampNum(parsed.playerCustomHealth, defaults.playerCustomHealth, 20, 1000)
+      ),
+      botsShootBack:
+        typeof parsed.botsShootBack === 'boolean' ? parsed.botsShootBack : defaults.botsShootBack,
+      botCount: Math.round(clampNum(parsed.botCount, defaults.botCount, 1, 6)),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveTrainingConfig(cfg: TrainingConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TRAINING_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+

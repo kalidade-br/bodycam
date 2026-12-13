@@ -12,16 +12,19 @@ import {
   type SoldierAssetProgressSnapshot,
   type SoldierSystemHandle,
 } from '../engine/soldierSystem';
+import { buildTrainingRangeWorld } from '../engine/trainingRangeWorld';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
-import type {
-  BootLoadProgress,
-  ControlSettings,
-  OpticsConfig,
-  PlayerHitZone,
-  ResolutionPreset,
-  TabletScreenProjection,
-  TelemetryState,
-  WeaponId,
+import {
+  createDefaultTrainingConfig,
+  type BootLoadProgress,
+  type ControlSettings,
+  type OpticsConfig,
+  type PlayerHitZone,
+  type ResolutionPreset,
+  type TabletScreenProjection,
+  type TelemetryState,
+  type TrainingConfig,
+  type WeaponId,
 } from '../types/bodycam';
 import type { MultiplayerClient } from '../net/multiplayerClient';
 import type { GameMode, RemotePlayerSnapshot } from '../types/multiplayer';
@@ -29,6 +32,11 @@ import type { GameMode, RemotePlayerSnapshot } from '../types/multiplayer';
 export interface TabletInteractionBridge {
   setPointer: (u: number, v: number, active: boolean) => void;
   triggerTap: (u: number, v: number, isAction?: boolean) => void;
+}
+
+export interface TrainingViewportBridge {
+  pickupBenchWeapon: () => boolean;
+  resetRange: () => void;
 }
 
 export interface MultiplayerViewportBridge {
@@ -91,6 +99,8 @@ interface BodycamViewportProps {
   isLocked: boolean;
   isMenuOpen: boolean;
   gameMode?: GameMode;
+  trainingConfig?: TrainingConfig;
+  trainingBridgeRef?: React.RefObject<TrainingViewportBridge | null>;
   multiplayerClientRef?: React.RefObject<MultiplayerClient | null>;
   multiplayerBridgeRef?: React.RefObject<MultiplayerViewportBridge | null>;
   onLockChange: (locked: boolean) => void;
@@ -100,6 +110,7 @@ interface BodycamViewportProps {
   onTabletProjectionFrame?: (projection: TabletScreenProjection | null) => void;
   tabletBridgeRef?: React.RefObject<TabletInteractionBridge | null>;
   onToggleWeapon: () => void;
+  onSelectWeapon?: (weaponId: WeaponId) => void;
   onOpenMenu: () => void;
   resetSignal: number;
   retryLoadSignal?: number;
@@ -141,6 +152,8 @@ export function BodycamViewport({
   isLocked,
   isMenuOpen,
   gameMode = 'normal',
+  trainingConfig,
+  trainingBridgeRef,
   multiplayerClientRef,
   multiplayerBridgeRef,
   onLockChange,
@@ -150,6 +163,7 @@ export function BodycamViewport({
   onTabletProjectionFrame,
   tabletBridgeRef,
   onToggleWeapon,
+  onSelectWeapon,
   onOpenMenu,
   resetSignal,
   retryLoadSignal = 0,
@@ -163,12 +177,14 @@ export function BodycamViewport({
   const isLockedRef = useRef<boolean>(isLocked);
   const isMenuOpenRef = useRef<boolean>(isMenuOpen);
   const gameModeRef = useRef<GameMode>(gameMode);
+  const trainingConfigRef = useRef<TrainingConfig>(trainingConfig ?? createDefaultTrainingConfig());
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
   const onSoldierLoadStateRef = useRef(onSoldierLoadState);
   const onBootProgressRef = useRef(onBootProgress);
   const onTabletProjectionFrameRef = useRef(onTabletProjectionFrame);
   const onToggleWeaponRef = useRef(onToggleWeapon);
+  const onSelectWeaponRef = useRef(onSelectWeapon);
   const onOpenMenuRef = useRef(onOpenMenu);
 
   opticsRef.current = optics;
@@ -176,12 +192,14 @@ export function BodycamViewport({
   isLockedRef.current = isLocked;
   isMenuOpenRef.current = isMenuOpen;
   gameModeRef.current = gameMode;
+  trainingConfigRef.current = trainingConfig ?? createDefaultTrainingConfig();
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
   onSoldierLoadStateRef.current = onSoldierLoadState;
   onBootProgressRef.current = onBootProgress;
   onTabletProjectionFrameRef.current = onTabletProjectionFrame;
   onToggleWeaponRef.current = onToggleWeapon;
+  onSelectWeaponRef.current = onSelectWeapon;
   onOpenMenuRef.current = onOpenMenu;
 
   const engineRef = useRef<Engine | null>(null);
@@ -228,20 +246,28 @@ export function BodycamViewport({
     instrumentation.captureInterFrameTime = false;
     instrumentation.captureActiveMeshesEvaluationTime = false;
 
-    const world = buildTrenchWorld(scene);
+    const isMp = gameModeRef.current === 'multiplayer';
+    const isTraining = gameModeRef.current === 'training';
+    const world = isTraining ? buildTrainingRangeWorld(scene) : buildTrenchWorld(scene);
     const audio = new ProceduralAudio();
     audio.setEnabled(opticsRef.current.audioEnabled);
 
-    const isMp = gameModeRef.current === 'multiplayer';
     const controller = createPlayerController(
       scene,
       world,
       audio,
       opticsRef.current,
       controlsRef.current,
-      isMp
+      isMp,
+      isTraining
     );
     controller.setPointerLocked(isLockedRef.current);
+    if (isTraining) {
+      controller.setPlayerHealthConfig(
+        trainingConfigRef.current.playerHealthMode,
+        trainingConfigRef.current.playerCustomHealth
+      );
+    }
 
     let effectDisposed = false;
     let worldReady = false;
@@ -415,6 +441,11 @@ export function BodycamViewport({
       (state) => onSoldierLoadStateRef.current(state),
       {
         multiplayerMode: isMp,
+        trainingMode: isTraining,
+        initialTrainingConfig: trainingConfigRef.current,
+        onBenchWeaponPickup: (weaponId) => {
+          onSelectWeaponRef.current?.(weaponId);
+        },
         onLocalFire: (weaponId, ox, oy, oz, dx, dy, dz) => {
           multiplayerClientRef?.current?.sendFire(weaponId, ox, oy, oz, dx, dy, dz);
         },
@@ -474,6 +505,7 @@ export function BodycamViewport({
     controller.setMagCheckHandler((holding) => soldiers.setMagCheckHeld(holding));
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
     controller.setPauseHandler(() => onOpenMenuRef.current());
+    controller.setInteractHandler(() => soldiers.pickupNearbyBenchWeapon());
     controller.setSlidePullHandlers({
       tryBeginAtPoint: soldiers.tryBeginGlockSlidePullAtScreenPoint,
       startKeyHold: soldiers.beginGlockSlidePullKeyHold,
@@ -493,6 +525,16 @@ export function BodycamViewport({
       tabletBridgeRef.current = {
         setPointer: (u, v, active) => soldiers.setTabletPointer(u, v, active),
         triggerTap: (u, v, isAction) => soldiers.triggerTabletTap(u, v, isAction),
+      };
+    }
+
+    if (trainingBridgeRef) {
+      trainingBridgeRef.current = {
+        pickupBenchWeapon: () => soldiers.pickupNearbyBenchWeapon(),
+        resetRange: () => {
+          soldiers.resetTrainingRange();
+          controller.resetPosition();
+        },
       };
     }
 
@@ -802,6 +844,9 @@ export function BodycamViewport({
       if (tabletBridgeRef) {
         tabletBridgeRef.current = null;
       }
+      if (trainingBridgeRef) {
+        trainingBridgeRef.current = null;
+      }
       if (multiplayerBridgeRef) {
         multiplayerBridgeRef.current = null;
       }
@@ -816,6 +861,7 @@ export function BodycamViewport({
       ragdollPhysicsRef.current?.dispose();
       ragdollPhysicsRef.current = null;
       postProcess.dispose();
+      controller.setInteractHandler(null);
       controller.setSlidePullHandlers(null);
       controller.dispose();
       world.dispose();
@@ -836,6 +882,7 @@ export function BodycamViewport({
     reticleRef,
     magCheckRef,
     tabletBridgeRef,
+    trainingBridgeRef,
     multiplayerClientRef,
     multiplayerBridgeRef,
   ]);
@@ -887,11 +934,24 @@ export function BodycamViewport({
   }, [optics.resolutionPreset, canvasRef]);
 
   useEffect(() => {
+    if (!trainingConfig || gameMode !== 'training') return;
+    soldiersRef.current?.setTrainingConfig(trainingConfig);
+    controllerRef.current?.setPlayerHealthConfig(
+      trainingConfig.playerHealthMode,
+      trainingConfig.playerCustomHealth
+    );
+  }, [trainingConfig, gameMode, controllerRef]);
+
+  useEffect(() => {
     if (resetSignal === lastResetSignalRef.current) return;
     lastResetSignalRef.current = resetSignal;
     controllerRef.current?.resetPosition();
     worldRef.current?.resetDestructibles();
-    soldiersRef.current?.resetCombat();
+    if (gameModeRef.current === 'training') {
+      soldiersRef.current?.resetTrainingRange();
+    } else {
+      soldiersRef.current?.resetCombat();
+    }
   }, [resetSignal, controllerRef]);
 
   useEffect(() => {

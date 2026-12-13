@@ -9,12 +9,14 @@ import {
   Eye,
   Flame,
   Flashlight,
+  Hand,
   Lock,
   Maximize,
   Minimize,
   MoveHorizontal,
   RotateCw,
   Tablet,
+  Target,
   Unlock,
   Users,
 } from 'lucide-react';
@@ -42,6 +44,8 @@ interface MobileControlsProps {
   selectedWeapon: WeaponId;
   screenMode: ScreenDisplayMode;
   isMultiplayer?: boolean;
+  isTraining?: boolean;
+  nearbyBenchWeapon?: WeaponId | null;
   playerCount?: number;
   hudLayout?: HudLayoutConfig;
   onToggleWeapon: () => void;
@@ -49,6 +53,8 @@ interface MobileControlsProps {
   onOpenMenu: () => void;
   onToggleFullscreen: () => void;
   onToggleScoreboard?: () => void;
+  onPickupBenchWeapon?: () => void;
+  onOpenTrainingConfig?: () => void;
 }
 
 const DEFAULT_LAYOUT = createDefaultHudLayout();
@@ -109,6 +115,8 @@ export const MobileControls = memo(function MobileControls({
   selectedWeapon,
   screenMode,
   isMultiplayer = false,
+  isTraining = false,
+  nearbyBenchWeapon = null,
   playerCount = 0,
   hudLayout = DEFAULT_LAYOUT,
   onToggleWeapon,
@@ -116,6 +124,8 @@ export const MobileControls = memo(function MobileControls({
   onOpenMenu,
   onToggleFullscreen,
   onToggleScoreboard,
+  onPickupBenchWeapon,
+  onOpenTrainingConfig,
 }: MobileControlsProps) {
   const stickRef = useRef<HTMLDivElement | null>(null);
   const knobRef = useRef<HTMLDivElement | null>(null);
@@ -588,6 +598,22 @@ export const MobileControls = memo(function MobileControls({
           <span>ARMA</span>
         </button>
 
+        {isTraining && onOpenTrainingConfig && (
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              onOpenTrainingConfig();
+            }}
+            aria-label="Configurações do Treinamento"
+            className="min-w-[42px] min-h-[42px] px-2.5 flex items-center gap-1 rounded-lg bg-sky-500/20 border border-sky-400/55 text-[11px] font-mono font-semibold text-sky-200 active:scale-95 transition-transform cursor-pointer whitespace-nowrap"
+          >
+            <Target className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+            <span>TREINO</span>
+          </button>
+        )}
+
         {isMultiplayer && onToggleScoreboard && (
           <button
             type="button"
@@ -604,6 +630,23 @@ export const MobileControls = memo(function MobileControls({
           </button>
         )}
       </div>
+
+      {/* Bench Weapon Pickup Touch Button with Hand Icon */}
+      {isTraining && nearbyBenchWeapon && onPickupBenchWeapon && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onPickupBenchWeapon();
+          }}
+          aria-label="Pegar arma da bancada"
+          className="pointer-events-auto fixed bottom-24 left-1/2 -translate-x-1/2 z-30 min-h-[48px] px-4 py-2 rounded-2xl bg-amber-400 text-zinc-950 border-2 border-amber-200 shadow-[0_10px_28px_rgba(0,0,0,0.7)] flex items-center gap-2 font-mono text-xs font-bold active:scale-95 transition-transform cursor-pointer touch-none whitespace-nowrap"
+        >
+          <Hand className="w-5 h-5 shrink-0" />
+          <span>PEGAR ARMA</span>
+        </button>
+      )}
 
       {/* Left Thumb: Analog Movement Pad (+ optional Auto-Lean) */}
       <div
