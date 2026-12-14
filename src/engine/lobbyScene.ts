@@ -34,7 +34,6 @@ import {
   detectTouchDevice,
   ENEMY_MODEL_URL,
   getPublicAssetCandidates,
-  REVOLVER_REMOTE_FALLBACK_URL,
   type GraphicsQuality,
   type LightingPreset,
   type OpticsConfig,
@@ -47,13 +46,8 @@ import {
   createLobbyRiggedSoldier,
   type LobbyRiggedSoldierHandle,
 } from './soldierSystem';
-import {
-  configureMeshoptDecoder,
-  prepareRevolverHierarchy,
-  type PreparedRevolverRig,
-} from './revolverRig';
 
-export type LobbyCameraFocus = 'full' | 'ak' | 'glock' | 'sniper' | 'shotgun' | 'revolver';
+export type LobbyCameraFocus = 'full' | 'ak' | 'glock' | 'sniper' | 'shotgun';
 
 export interface LobbyLoadProgress {
   ready: boolean;
@@ -286,23 +280,17 @@ function buildNormalizedLobbyWeapon(
   alignNode.parent = root;
 
   const orientNode =
-    weaponId === 'shotgun' || weaponId === 'revolver'
+    weaponId === 'shotgun'
       ? new TransformNode(`lobbyWpnOrient_${tag}`, scene)
       : null;
   if (orientNode) {
     orientNode.parent = alignNode;
-    orientNode.rotation.set(0, weaponId === 'shotgun' ? Math.PI * 0.5 : -Math.PI * 0.5, 0);
+    orientNode.rotation.set(0, Math.PI * 0.5, 0);
   }
 
   inst.rootNodes.forEach((rn) => {
     rn.parent = orientNode ?? alignNode;
   });
-
-  let revRig: PreparedRevolverRig | null = null;
-  if (weaponId === 'revolver') {
-    revRig = prepareRevolverHierarchy(inst.rootNodes, scene, `lobby_${tag}`, { receiveShadows: true });
-    revRig?.setCylinderState(0, 0);
-  }
 
   const visibleMeshes: AbstractMesh[] = [];
   const collect = (node: TransformNode | AbstractMesh) => {
@@ -316,9 +304,7 @@ function buildNormalizedLobbyWeapon(
         } else {
           node.isVisible = true;
           if (!(node instanceof InstancedMesh)) node.receiveShadows = true;
-          if (weaponId !== 'revolver') {
-            shadowGen?.addShadowCaster(node, false);
-          }
+          shadowGen?.addShadowCaster(node, false);
           visibleMeshes.push(node);
         }
       }
@@ -351,9 +337,7 @@ function buildNormalizedLobbyWeapon(
         ? 0.88
         : weaponId === 'ak'
           ? 0.86
-          : weaponId === 'revolver'
-            ? 0.23
-            : 0.21;
+          : 0.21;
   const s = targetLength / rawLength;
   alignNode.scaling.setAll(s);
 
@@ -372,7 +356,7 @@ function buildNormalizedLobbyWeapon(
           ? minZScaled + targetLength * 0.34
           : minZScaled + targetLength * 0.34;
   const pivotY =
-    weaponId === 'glock' || weaponId === 'revolver'
+    weaponId === 'glock'
       ? minYScaled + (maxYScaled - minYScaled) * 0.42
       : cy;
 
@@ -386,7 +370,6 @@ function buildNormalizedLobbyWeapon(
     localLength: targetLength,
     dispose() {
       visibleMeshes.forEach((m) => shadowGen?.removeShadowCaster(m, false));
-      revRig?.dispose();
       inst.dispose();
       orientNode?.dispose();
       alignNode.dispose();
@@ -529,12 +512,6 @@ const CAMERA_PRESETS: Record<LobbyCameraFocus, CameraPresetTarget> = {
     beta: 1.42,
     radius: 1.2,
     targetY: 1.16,
-  },
-  revolver: {
-    alpha: Math.PI / 2 + 0.78,
-    beta: 1.46,
-    radius: 0.96,
-    targetY: 0.94,
   },
   glock: {
     alpha: Math.PI / 2 - 0.72,
@@ -930,12 +907,10 @@ export function createLobbyScene(
   let glockContainer: AssetContainer | null = null;
   let sniperContainer: AssetContainer | null = null;
   let shotgunContainer: AssetContainer | null = null;
-  let revolverContainer: AssetContainer | null = null;
   let riggedSoldier: LobbyRiggedSoldierHandle | null = null;
   let glockAttachment: NormalizedLobbyWeapon | null = null;
   let sniperAttachment: NormalizedLobbyWeapon | null = null;
   let shotgunAttachment: NormalizedLobbyWeapon | null = null;
-  let revolverAttachment: NormalizedLobbyWeapon | null = null;
   let tacMountNode: TransformNode | null = null;
   let extraAccessoryMeshes: Mesh[] = [];
 
@@ -946,8 +921,6 @@ export function createLobbyScene(
     sniperAttachment = null;
     shotgunAttachment?.dispose();
     shotgunAttachment = null;
-    revolverAttachment?.dispose();
-    revolverAttachment = null;
     tacMountNode?.dispose();
     tacMountNode = null;
     extraAccessoryMeshes.forEach((m) => {
@@ -967,8 +940,6 @@ export function createLobbyScene(
     sniperContainer = null;
     shotgunContainer?.dispose();
     shotgunContainer = null;
-    revolverContainer?.dispose();
-    revolverContainer = null;
     breathNode.getChildren().forEach((c) => {
       c.dispose();
     });
@@ -1244,43 +1215,10 @@ export function createLobbyScene(
       );
     }
 
-    // 4. .38 SPECIAL REVOLVER IN LEFT HIP / BELT CROSS-DRAW HOLSTER (clear of AK-74)
-    if (revolverContainer) {
-      const revHolsterShell = MeshBuilder.CreateBox(
-        'lobbyRevolverHolsterShell',
-        { width: 0.044, height: 0.13, depth: 0.084 },
-        scene
-      );
-      revHolsterShell.position.set(-0.185, 0.94, 0.048);
-      revHolsterShell.rotation.set(0.22, -0.32, 0.16);
-      revHolsterShell.material = kydexMat;
-      revHolsterShell.isPickable = false;
-      revHolsterShell.parent = breathNode;
-      shadowGen?.addShadowCaster(revHolsterShell, false);
-      extraAccessoryMeshes.push(revHolsterShell);
-
-      revolverAttachment = buildNormalizedLobbyWeapon(
-        'revolver',
-        revolverContainer,
-        'revolver_chest',
-        scene,
-        shadowGen
-      );
-      revolverAttachment.root.parent = breathNode;
-      revolverAttachment.root.position.set(-0.192, 0.965, 0.052);
-      const revBarrelDown = new Vector3(0.14, -0.94, 0.31).normalize();
-      const revTopOut = new Vector3(-0.88, -0.05, 0.46).normalize();
-      revolverAttachment.root.rotationQuaternion = buildOrientationQuaternion(
-        revBarrelDown,
-        revTopOut
-      );
-    }
-
     applyTacticalDeviceState(currentOptics.tacticalDevice);
   };
 
   const loadAllAssets = async () => {
-    configureMeshoptDecoder();
     const gen = ++loadGeneration;
     if (readyFallbackTimer !== null) {
       window.clearTimeout(readyFallbackTimer);
@@ -1288,8 +1226,8 @@ export function createLobbyScene(
     }
     clearLoadedOperator();
 
-    const weights = { soldier: 0.40, ak: 0.14, glock: 0.11, sniper: 0.12, shotgun: 0.11, revolver: 0.12 };
-    const prog = { soldier: 0, ak: 0, glock: 0, sniper: 0, shotgun: 0, revolver: 0 };
+    const weights = { soldier: 0.44, ak: 0.16, glock: 0.13, sniper: 0.14, shotgun: 0.13 };
+    const prog = { soldier: 0, ak: 0, glock: 0, sniper: 0, shotgun: 0 };
     const isAborted = () => disposed || gen !== loadGeneration;
 
     const emit = (label: string, ready = false, hasError = false) => {
@@ -1299,8 +1237,7 @@ export function createLobbyScene(
         prog.ak * weights.ak +
         prog.glock * weights.glock +
         prog.sniper * weights.sniper +
-        prog.shotgun * weights.shotgun +
-        prog.revolver * weights.revolver;
+        prog.shotgun * weights.shotgun;
       onProgress({
         ready,
         hasError,
@@ -1312,7 +1249,7 @@ export function createLobbyScene(
     emit('Carregando operador tático 3D...');
 
     try {
-      const [solRes, akRes, glockRes, sniperRes, shotgunRes, revolverRes] = await Promise.allSettled([
+      const [solRes, akRes, glockRes, sniperRes, shotgunRes] = await Promise.allSettled([
         loadAssetWithCandidates(ENEMY_MODEL_URL, scene, isAborted, (r) => {
           prog.soldier = r;
           emit('');
@@ -1333,16 +1270,6 @@ export function createLobbyScene(
           prog.shotgun = r;
           emit('');
         }),
-        loadAssetWithCandidates(
-          '/soldado/revolve_38_special.glb',
-          scene,
-          isAborted,
-          (r) => {
-            prog.revolver = r;
-            emit('');
-          },
-          [REVOLVER_REMOTE_FALLBACK_URL]
-        ),
       ]);
 
       if (solRes.status !== 'fulfilled' || akRes.status !== 'fulfilled') {
@@ -1351,7 +1278,6 @@ export function createLobbyScene(
         if (glockRes.status === 'fulfilled') glockRes.value.dispose();
         if (sniperRes.status === 'fulfilled') sniperRes.value.dispose();
         if (shotgunRes.status === 'fulfilled') shotgunRes.value.dispose();
-        if (revolverRes.status === 'fulfilled') revolverRes.value.dispose();
         throw (solRes.status === 'rejected' ? solRes.reason : akRes.status === 'rejected' ? akRes.reason : new Error('Failed to load core lobby assets'));
       }
 
@@ -1360,7 +1286,6 @@ export function createLobbyScene(
       const glockC = glockRes.status === 'fulfilled' ? glockRes.value : null;
       const sniperC = sniperRes.status === 'fulfilled' ? sniperRes.value : null;
       const shotgunC = shotgunRes.status === 'fulfilled' ? shotgunRes.value : null;
-      const revolverC = revolverRes.status === 'fulfilled' ? revolverRes.value : null;
 
       if (isAborted()) {
         solC.dispose();
@@ -1368,21 +1293,18 @@ export function createLobbyScene(
         glockC?.dispose();
         sniperC?.dispose();
         shotgunC?.dispose();
-        revolverC?.dispose();
         return;
       }
 
       if (glockC) tunePbrMaterials(glockC, scene);
       if (sniperC) tunePbrMaterials(sniperC, scene);
       if (shotgunC) tunePbrMaterials(shotgunC, scene);
-      if (revolverC) tunePbrMaterials(revolverC, scene);
 
       soldierContainer = solC;
       akContainer = akC;
       glockContainer = glockC;
       sniperContainer = sniperC;
       shotgunContainer = shotgunC;
-      revolverContainer = revolverC;
 
       riggedSoldier = createLobbyRiggedSoldier(solC, akC, scene, shadowGen);
       try {

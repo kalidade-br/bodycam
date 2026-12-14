@@ -61,6 +61,13 @@ export interface CombatStatsSnapshot {
   trainingHeadshots?: number;
   trainingLastDamage?: number;
   trainingLastZone?: string | null;
+  zombieWave?: number;
+  zombiesRemainingInWave?: number;
+  zombieKills?: number;
+  zombieHordeActive?: boolean;
+  zombieIntermissionSec?: number;
+  zombieBossActive?: boolean;
+  zombieWaveBannerTimer?: number;
 }
 
 export interface SlidePullHandlers {
@@ -164,6 +171,7 @@ export interface PlayerControllerHandle {
   resetPosition: () => void;
   teleportTo: (x: number, z: number, yaw?: number) => void;
   setAuthoritativeHp: (hp: number) => void;
+  healPlayer: (amount: number) => void;
   setPointerLocked: (locked: boolean) => void;
   dispose: () => void;
 }
@@ -183,9 +191,10 @@ export function createPlayerController(
     typeof (world as { getTrainingSpawn?: () => { x: number; z: number; yaw: number } }).getTrainingSpawn === 'function'
       ? (world as { getTrainingSpawn: () => { x: number; z: number; yaw: number } }).getTrainingSpawn()
       : null;
-  const defaultSpawnX = trainingSpawn ? trainingSpawn.x : SAFE_SPAWN_X;
-  const defaultSpawnZ = trainingSpawn ? trainingSpawn.z : SAFE_SPAWN_Z;
-  const defaultSpawnYaw = trainingSpawn ? trainingSpawn.yaw : SAFE_SPAWN_YAW;
+  const worldSpawn = !trainingSpawn ? world.getPlayerSpawn?.() ?? null : null;
+  const defaultSpawnX = trainingSpawn ? trainingSpawn.x : worldSpawn ? worldSpawn.x : SAFE_SPAWN_X;
+  const defaultSpawnZ = trainingSpawn ? trainingSpawn.z : worldSpawn ? worldSpawn.z : SAFE_SPAWN_Z;
+  const defaultSpawnYaw = trainingSpawn ? trainingSpawn.yaw : worldSpawn ? worldSpawn.yaw : SAFE_SPAWN_YAW;
   const spawnY = world.getGroundHeight(defaultSpawnX, defaultSpawnZ);
   const camera = new UniversalCamera(
     'bodycamRig',
@@ -729,8 +738,7 @@ export function createPlayerController(
         mouseCode === kb.weaponPrimary ||
         mouseCode === kb.weaponSecondary ||
         mouseCode === kb.weaponTertiary ||
-        mouseCode === kb.weaponQuaternary ||
-        mouseCode === kb.weaponQuinary
+        mouseCode === kb.weaponQuaternary
       ) {
         endSlidePullAll();
         weaponSwitchHandler?.();
@@ -1191,11 +1199,9 @@ export function createPlayerController(
           ? 1.0
           : weaponId === 'shotgun'
             ? 0.92
-            : weaponId === 'revolver'
-              ? 0.78
-              : weaponId === 'ak'
-                ? 0.68
-                : 0.44;
+            : weaponId === 'ak'
+              ? 0.68
+              : 0.44;
       const zoneSev =
         hitZone === 'head'
           ? 1.0
@@ -1262,11 +1268,9 @@ export function createPlayerController(
             ? 1.05
             : weaponId === 'shotgun'
               ? 0.96
-              : weaponId === 'revolver'
-                ? 0.80
-                : weaponId === 'ak'
-                  ? 0.72
-                  : 0.48) *
+              : weaponId === 'ak'
+                ? 0.72
+                : 0.48) *
           (0.75 + zoneSev * 0.35);
         vel.x += bDirX * nonLethalStagger;
         vel.z += bDirZ * nonLethalStagger;
@@ -1305,11 +1309,9 @@ export function createPlayerController(
             ? 3.2
             : weaponId === 'shotgun'
               ? 2.9
-              : weaponId === 'revolver'
-                ? 2.55
-                : weaponId === 'ak'
-                  ? 2.4
-                  : 1.7) *
+              : weaponId === 'ak'
+                ? 2.4
+                : 1.7) *
           (hitZone === 'head' ? 1.15 : 1.0);
         vel.x += bDirX * kbSpeed;
         vel.z += bDirZ * kbSpeed;
@@ -1658,6 +1660,13 @@ export function createPlayerController(
         deathHeartbeatStage = 0;
         deathStartCamY = camMountY;
       }
+    },
+    healPlayer(amount: number) {
+      if (isDead || playerHealthMode === 'infinite') return;
+      playerHp = Math.min(playerMaxHp, playerHp + Math.max(0, amount));
+      playerBleedTimer = 0;
+      playerBleedSeverity = 0;
+      damageFlash = Math.max(0, damageFlash - 0.5);
     },
     update(dt: number, elapsedSec: number, optics: OpticsConfig) {
       const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
@@ -2252,7 +2261,7 @@ export function createPlayerController(
         : 0;
       gaitBlend += (targetGait - gaitBlend) * (1 - Math.exp(-8.5 * clampedDt));
 
-      const aimDamp = aimingNow ? (optics.selectedWeapon === 'sniper' ? 0.24 : optics.selectedWeapon === 'shotgun' ? 0.30 : optics.selectedWeapon === 'revolver' ? 0.33 : 0.34) : 1.0;
+      const aimDamp = aimingNow ? (optics.selectedWeapon === 'sniper' ? 0.24 : optics.selectedWeapon === 'shotgun' ? 0.30 : 0.34) : 1.0;
       let walkBobY = 0;
       let walkBobX = 0;
       let walkBobRoll = 0;
@@ -2796,6 +2805,13 @@ export function createPlayerController(
           trainingLastDamage: combatStats.trainingLastDamage ?? 0,
           trainingLastZone: combatStats.trainingLastZone ?? null,
           trainingMaxHp: playerHealthMode === 'infinite' ? 999999 : playerMaxHp,
+          zombieWave: combatStats.zombieWave,
+          zombiesRemainingInWave: combatStats.zombiesRemainingInWave,
+          zombieKills: combatStats.zombieKills,
+          zombieHordeActive: combatStats.zombieHordeActive,
+          zombieIntermissionSec: combatStats.zombieIntermissionSec,
+          zombieBossActive: combatStats.zombieBossActive,
+          zombieWaveBannerTimer: combatStats.zombieWaveBannerTimer,
         },
       };
     },

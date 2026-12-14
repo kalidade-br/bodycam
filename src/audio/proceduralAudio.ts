@@ -9,7 +9,7 @@ export interface AudioVec3 {
 }
 
 export interface BulletPassByOptions {
-  weapon: 'ak' | 'glock' | 'sniper' | 'shotgun' | 'revolver';
+  weapon: 'ak' | 'glock' | 'sniper' | 'shotgun';
   missDist: number;
   shotDist: number;
   cpaPos: AudioVec3;
@@ -257,6 +257,8 @@ export class ProceduralAudio {
   >();
 
   private enabled = true;
+  private zombieAudioMode = false;
+  private lastZombieGroanMs = 0;
   private artilleryTimer: number | null = null;
   private lastShellSoundMs = 0;
   private lastTunnelAmount = -1;
@@ -1007,21 +1009,36 @@ export class ProceduralAudio {
     this.windLfo = lfo;
   }
 
+  public setZombieAudioMode(enabled: boolean): void {
+    this.zombieAudioMode = enabled;
+    if (enabled && this.artilleryTimer !== null) {
+      window.clearTimeout(this.artilleryTimer);
+      this.artilleryTimer = null;
+    } else if (!enabled && this.ctx && this.artilleryTimer === null) {
+      this.scheduleDistantArtillery();
+    }
+    if (this.windFilter && this.ctx) {
+      this.windFilter.frequency.setValueAtTime(enabled ? 195 : 285, this.ctx.currentTime);
+    }
+  }
+
   private scheduleDistantArtillery(): void {
-    if (this.artilleryTimer !== null) return;
+    if (this.zombieAudioMode || this.artilleryTimer !== null) return;
     const triggerNext = () => {
       const delayMs = 11000 + Math.random() * 17000;
       this.artilleryTimer = window.setTimeout(() => {
         this.artilleryTimer = null;
-        this.playDistantArtillery();
-        triggerNext();
+        if (!this.zombieAudioMode) {
+          this.playDistantArtillery();
+          triggerNext();
+        }
       }, delayMs);
     };
     triggerNext();
   }
 
   private playDistantArtillery(): void {
-    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
 
     // Muffled sub-bass horizon thud + organic valley tail
@@ -2539,238 +2556,8 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
-  public playRevolverReloadStage(
-    stage:
-      | 'latchOpen'
-      | 'dumpBrass'
-      | 'bulletPick'
-      | 'bulletIn'
-      | 'cylinderClick'
-      | 'speedload'
-      | 'cylinderSnap'
-  ): void {
-    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
-      return;
-    }
-    const now = this.ctx.currentTime;
-
-    if (stage === 'latchOpen') {
-      const clickOsc = this.ctx.createOscillator();
-      const clickGain = this.ctx.createGain();
-      clickOsc.type = 'triangle';
-      clickOsc.frequency.setValueAtTime(1420, now);
-      clickOsc.frequency.exponentialRampToValueAtTime(520, now + 0.026);
-      clickGain.gain.setValueAtTime(0.001, now);
-      clickGain.gain.linearRampToValueAtTime(0.15, now + 0.002);
-      clickGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.036);
-      clickOsc.connect(clickGain);
-      this.routeToAcousticBus(clickGain, 0.94, 0.14);
-      clickOsc.start(now);
-      clickOsc.stop(now + 0.042);
-
-      const swingOsc = this.ctx.createOscillator();
-      const swingGain = this.ctx.createGain();
-      swingOsc.type = 'sine';
-      swingOsc.frequency.setValueAtTime(420, now + 0.032);
-      swingOsc.frequency.exponentialRampToValueAtTime(680, now + 0.095);
-      swingGain.gain.setValueAtTime(0.001, now + 0.03);
-      swingGain.gain.linearRampToValueAtTime(0.08, now + 0.042);
-      swingGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.11);
-      swingOsc.connect(swingGain);
-      this.routeToAcousticBus(swingGain, 0.92, 0.16);
-      swingOsc.start(now + 0.03);
-      swingOsc.stop(now + 0.115);
-      return;
-    }
-
-    if (stage === 'dumpBrass') {
-      const n = this.ctx.createBufferSource();
-      n.buffer = this.noiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2800, now);
-      bp.Q.setValueAtTime(1.4, now);
-      const ng = this.ctx.createGain();
-      ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime(0.12, now + 0.006);
-      ng.gain.exponentialRampToValueAtTime(0.0006, now + 0.085);
-      n.connect(bp);
-      bp.connect(ng);
-      this.routeToAcousticBus(ng, 0.94, 0.18);
-      n.start(now, Math.random() * 0.4, 0.095);
-
-      for (let k = 0; k < 4; k++) {
-        const t = now + k * 0.032 + Math.random() * 0.01;
-        const osc = this.ctx.createOscillator();
-        const g = this.ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(3400 + k * 280 + Math.random() * 350, t);
-        g.gain.setValueAtTime(0.001, t);
-        g.gain.linearRampToValueAtTime(0.048, t + 0.002);
-        g.gain.exponentialRampToValueAtTime(0.0004, t + 0.048);
-        osc.connect(g);
-        this.routeToAcousticBus(g, 0.92, 0.22);
-        osc.start(t);
-        osc.stop(t + 0.055);
-      }
-      return;
-    }
-
-    if (stage === 'bulletPick') {
-      const n = this.ctx.createBufferSource();
-      n.buffer = this.noiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2150 + Math.random() * 240, now);
-      bp.Q.setValueAtTime(1.9, now);
-      const ng = this.ctx.createGain();
-      ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime(0.085, now + 0.005);
-      ng.gain.exponentialRampToValueAtTime(0.0005, now + 0.046);
-      n.connect(bp);
-      bp.connect(ng);
-      this.routeToAcousticBus(ng, 0.95, 0.10);
-      n.start(now, Math.random() * 0.4, 0.055);
-
-      const clink = this.ctx.createOscillator();
-      const cGain = this.ctx.createGain();
-      clink.type = 'sine';
-      clink.frequency.setValueAtTime(3650 + Math.random() * 280, now + 0.008);
-      cGain.gain.setValueAtTime(0.001, now + 0.008);
-      cGain.gain.linearRampToValueAtTime(0.028, now + 0.011);
-      cGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.036);
-      clink.connect(cGain);
-      this.routeToAcousticBus(cGain, 0.94, 0.12);
-      clink.start(now + 0.008);
-      clink.stop(now + 0.04);
-      return;
-    }
-
-    if (stage === 'bulletIn') {
-      const jitter = 0.94 + Math.random() * 0.12;
-      // Brass case sliding smoothly down steel cylinder bore
-      const slideNoise = this.ctx.createBufferSource();
-      slideNoise.buffer = this.noiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(2950 * jitter, now);
-      bp.frequency.exponentialRampToValueAtTime(1850 * jitter, now + 0.045);
-      bp.Q.setValueAtTime(2.6, now);
-      const sGain = this.ctx.createGain();
-      sGain.gain.setValueAtTime(0.001, now);
-      sGain.gain.linearRampToValueAtTime(0.11, now + 0.006);
-      sGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.052);
-      slideNoise.connect(bp);
-      bp.connect(sGain);
-      this.routeToAcousticBus(sGain, 0.95, 0.12);
-      slideNoise.start(now, Math.random() * 0.4, 0.06);
-
-      // Crisp brass rim seating against cylinder face
-      const seatOsc = this.ctx.createOscillator();
-      const seatGain = this.ctx.createGain();
-      const tSeat = now + 0.022;
-      seatOsc.type = 'triangle';
-      seatOsc.frequency.setValueAtTime(1920 * jitter, tSeat);
-      seatOsc.frequency.exponentialRampToValueAtTime(760 * jitter, tSeat + 0.024);
-      seatGain.gain.setValueAtTime(0.001, tSeat);
-      seatGain.gain.linearRampToValueAtTime(0.15, tSeat + 0.002);
-      seatGain.gain.exponentialRampToValueAtTime(0.0005, tSeat + 0.034);
-      seatOsc.connect(seatGain);
-      this.routeToAcousticBus(seatGain, 0.96, 0.16);
-      seatOsc.start(tSeat);
-      seatOsc.stop(tSeat + 0.04);
-
-      const ping = this.ctx.createOscillator();
-      const pGain = this.ctx.createGain();
-      ping.type = 'sine';
-      ping.frequency.setValueAtTime(4100 * jitter, tSeat + 0.002);
-      pGain.gain.setValueAtTime(0.001, tSeat + 0.002);
-      pGain.gain.linearRampToValueAtTime(0.042, tSeat + 0.004);
-      pGain.gain.exponentialRampToValueAtTime(0.0004, tSeat + 0.042);
-      ping.connect(pGain);
-      this.routeToAcousticBus(pGain, 0.94, 0.18);
-      ping.start(tSeat + 0.002);
-      ping.stop(tSeat + 0.048);
-      return;
-    }
-
-    if (stage === 'cylinderClick') {
-      const jitter = 0.96 + Math.random() * 0.08;
-      const tickOsc = this.ctx.createOscillator();
-      const tickGain = this.ctx.createGain();
-      tickOsc.type = 'triangle';
-      tickOsc.frequency.setValueAtTime(2480 * jitter, now);
-      tickOsc.frequency.exponentialRampToValueAtTime(980 * jitter, now + 0.016);
-      tickGain.gain.setValueAtTime(0.001, now);
-      tickGain.gain.linearRampToValueAtTime(0.13, now + 0.0015);
-      tickGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.024);
-      tickOsc.connect(tickGain);
-      this.routeToAcousticBus(tickGain, 0.96, 0.15);
-      tickOsc.start(now);
-      tickOsc.stop(now + 0.028);
-
-      const pawlOsc = this.ctx.createOscillator();
-      const pawlGain = this.ctx.createGain();
-      pawlOsc.type = 'sine';
-      pawlOsc.frequency.setValueAtTime(3850 * jitter, now + 0.005);
-      pawlGain.gain.setValueAtTime(0.001, now + 0.005);
-      pawlGain.gain.linearRampToValueAtTime(0.045, now + 0.007);
-      pawlGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.028);
-      pawlOsc.connect(pawlGain);
-      this.routeToAcousticBus(pawlGain, 0.95, 0.16);
-      pawlOsc.start(now + 0.005);
-      pawlOsc.stop(now + 0.032);
-      return;
-    }
-
-    if (stage === 'speedload') {
-      for (let k = 0; k < 5; k++) {
-        const t = now + k * 0.022;
-        const osc = this.ctx.createOscillator();
-        const g = this.ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(1780 + k * 140, t);
-        osc.frequency.exponentialRampToValueAtTime(840 + k * 60, t + 0.024);
-        g.gain.setValueAtTime(0.001, t);
-        g.gain.linearRampToValueAtTime(0.078, t + 0.002);
-        g.gain.exponentialRampToValueAtTime(0.0005, t + 0.032);
-        osc.connect(g);
-        this.routeToAcousticBus(g, 0.95, 0.14);
-        osc.start(t);
-        osc.stop(t + 0.036);
-      }
-      return;
-    }
-
-    // cylinderSnap: solid steel frame-lock clack
-    const lockOsc = this.ctx.createOscillator();
-    const lockGain = this.ctx.createGain();
-    lockOsc.type = 'triangle';
-    lockOsc.frequency.setValueAtTime(1120, now);
-    lockOsc.frequency.exponentialRampToValueAtTime(240, now + 0.036);
-    lockGain.gain.setValueAtTime(0.001, now);
-    lockGain.gain.linearRampToValueAtTime(0.24, now + 0.002);
-    lockGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.052);
-    lockOsc.connect(lockGain);
-    this.routeToAcousticBus(lockGain, 0.95, 0.20);
-    lockOsc.start(now);
-    lockOsc.stop(now + 0.058);
-
-    const latchOsc = this.ctx.createOscillator();
-    const latchGain = this.ctx.createGain();
-    latchOsc.type = 'sine';
-    latchOsc.frequency.setValueAtTime(2950, now + 0.012);
-    latchGain.gain.setValueAtTime(0.001, now + 0.012);
-    latchGain.gain.linearRampToValueAtTime(0.10, now + 0.014);
-    latchGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.068);
-    latchOsc.connect(latchGain);
-    this.routeToAcousticBus(latchGain, 0.95, 0.22);
-    latchOsc.start(now + 0.012);
-    latchOsc.stop(now + 0.075);
-  }
-
   public playGunshot(
-    weapon: 'ak' | 'glock' | 'sniper' | 'shotgun' | 'revolver',
+    weapon: 'ak' | 'glock' | 'sniper' | 'shotgun',
     distanceM = 0,
     worldPos?: AudioVec3,
     occluded = false
@@ -2782,7 +2569,6 @@ export class ProceduralAudio {
     const isPlayerShot = distanceM <= 0.5 && !worldPos;
     const isSniper = weapon === 'sniper';
     const isShotgun = weapon === 'shotgun';
-    const isRevolver = weapon === 'revolver';
     const isAk = weapon === 'ak';
     // Realistic speed-of-sound propagation delay for distant shots (~343 m/s),
     // letting close bullet flyby cracks arrive right before distant muzzle reports
@@ -2795,10 +2581,10 @@ export class ProceduralAudio {
 
     // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo; shotgun punches wide low-end; Glock stays dry
     const wetSend = isPlayerShot
-      ? (isSniper ? 0.48 : isShotgun ? 0.42 : isRevolver ? 0.34 : isAk ? 0.28 : 0.14)
+      ? (isSniper ? 0.48 : isShotgun ? 0.42 : isAk ? 0.28 : 0.14)
       : Math.min(
           0.98,
-          (isSniper ? 0.56 : isShotgun ? 0.48 : isRevolver ? 0.40 : isAk ? 0.36 : 0.22) +
+          (isSniper ? 0.56 : isShotgun ? 0.48 : isAk ? 0.36 : 0.22) +
             Math.min(0.45, distanceM * 0.018) +
             (occluded ? 0.24 : 0)
         );
@@ -2806,8 +2592,8 @@ export class ProceduralAudio {
       ? 1.0
       : Math.max(0.32, 1.0 - Math.min(0.42, distanceM * 0.012)) * (occluded ? 0.68 : 1.0);
 
-    // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun/revolver shots
-    if (isPlayerShot && (isSniper || isShotgun || isRevolver || isAk)) {
+    // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun shots
+    if (isPlayerShot && (isSniper || isShotgun || isAk)) {
       const punch = this.ctx.createOscillator();
       const punchGain = this.ctx.createGain();
       punch.type = 'sine';
@@ -2994,66 +2780,6 @@ export class ProceduralAudio {
       return;
     }
 
-    if (isRevolver) {
-      // Heavy .38 Special revolver crack: punchy glock/pistol core + sharp cylinder-gap whip crack & steel lock ping
-      const glockSlot = this.samples.glock;
-      if (glockSlot.buffer) {
-        const src = this.ctx.createBufferSource();
-        src.buffer = glockSlot.buffer;
-        src.playbackRate.value = 0.76 + Math.random() * 0.035;
-
-        const airLp = this.ctx.createBiquadFilter();
-        airLp.type = 'lowpass';
-        const revCutoff = isPlayerShot
-          ? 14800
-          : Math.max(360, 11800 * Math.exp(-distanceM * 0.04) * occlCutoffMul);
-        airLp.frequency.setValueAtTime(revCutoff, now);
-
-        const mainGain = this.ctx.createGain();
-        mainGain.gain.setValueAtTime((isPlayerShot ? 1.18 : 0.98) * atten, now);
-
-        src.connect(airLp);
-        airLp.connect(mainGain);
-        this.routeToAcousticBus(mainGain, dryScale, wetSend, worldPos);
-        const playDur = Math.min(1.45, Math.max(0.2, glockSlot.buffer.duration - glockSlot.trimStart));
-        src.start(now, glockSlot.trimStart, playDur);
-      }
-
-      const crackNoise = this.ctx.createBufferSource();
-      crackNoise.buffer = this.noiseBuffer;
-      const crackBp = this.ctx.createBiquadFilter();
-      crackBp.type = 'bandpass';
-      crackBp.frequency.setValueAtTime(
-        (isPlayerShot ? 2650 : Math.max(760, 2650 - distanceM * 40)) * (occluded ? 0.55 : 1.0),
-        now
-      );
-      crackBp.Q.setValueAtTime(0.82, now);
-      const crackGain = this.ctx.createGain();
-      crackGain.gain.setValueAtTime(0.001, now);
-      crackGain.gain.linearRampToValueAtTime(0.32 * atten, now + 0.002);
-      crackGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
-      crackNoise.connect(crackBp);
-      crackBp.connect(crackGain);
-      this.routeToAcousticBus(crackGain, dryScale, wetSend * 0.8, worldPos);
-      crackNoise.start(now, Math.random() * 0.5, 0.15);
-
-      const tailNoise = this.ctx.createBufferSource();
-      tailNoise.buffer = this.noiseBuffer;
-      const tailLp = this.ctx.createBiquadFilter();
-      tailLp.type = 'lowpass';
-      tailLp.frequency.setValueAtTime(1450 * (occluded ? 0.52 : 1.0), now);
-      tailLp.frequency.exponentialRampToValueAtTime(160, now + 0.36);
-      const tailGain = this.ctx.createGain();
-      tailGain.gain.setValueAtTime(0.001, now);
-      tailGain.gain.linearRampToValueAtTime(0.26 * atten, now + 0.003);
-      tailGain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
-      tailNoise.connect(tailLp);
-      tailLp.connect(tailGain);
-      this.routeToAcousticBus(tailGain, dryScale, wetSend, worldPos);
-      tailNoise.start(now, Math.random() * 0.4, 0.42);
-      return;
-    }
-
     // Real MP3 weapon gunshot processed in real time with distance absorption, occlusion & 3D HRTF space
     const slot = this.samples[weapon];
     if (slot.buffer) {
@@ -3224,13 +2950,12 @@ export class ProceduralAudio {
     const occluded = Boolean(opts.occluded);
     const isSniper = opts.weapon === 'sniper';
     const isShotgun = opts.weapon === 'shotgun';
-    const isRevolver = opts.weapon === 'revolver';
     const isAk = opts.weapon === 'ak';
-    const isSupersonic = isSniper || isAk || isShotgun || isRevolver;
+    const isSupersonic = isSniper || isAk || isShotgun;
 
     // Closeness curve: razor-sharp when passing <0.7m by your ear, smoothly tapering toward 4.2m
     const closeness = 1.0 / (1.0 + Math.pow(missDist * 0.60, 1.35));
-    const calMul = isSniper ? 1.18 : isAk ? 1.0 : isRevolver ? 0.94 : 0.82;
+    const calMul = isSniper ? 1.18 : isAk ? 1.0 : 0.82;
     const occlGain = occluded ? 0.58 : 1.0;
     const masterAmp = Math.min(1.05, 0.92 * closeness * calMul * occlGain);
 
@@ -4136,6 +3861,136 @@ export class ProceduralAudio {
       lp.connect(nGain);
       this.routeIntimate(nGain);
       tapNoise.start(t, Math.random() * 0.5, 0.065);
+    });
+  }
+
+  public playZombieGroan(
+    distanceM: number,
+    variant: 'walker' | 'runner' | 'brute' = 'walker',
+    worldPos?: AudioVec3
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastZombieGroanMs < 360) return;
+    this.lastZombieGroanMs = nowMs;
+
+    const now = this.ctx.currentTime;
+    const distAtten = Math.max(0.08, Math.min(1.0, 1.0 - distanceM / 28));
+    const baseFreq =
+      variant === 'brute' ? 76 + Math.random() * 16 : variant === 'runner' ? 175 + Math.random() * 48 : 108 + Math.random() * 28;
+    const dur = variant === 'runner' ? 0.38 : variant === 'brute' ? 0.85 : 0.62;
+
+    const osc1 = this.ctx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(baseFreq, now);
+    osc1.frequency.exponentialRampToValueAtTime(Math.max(42, baseFreq * 0.68), now + dur);
+
+    const osc2 = this.ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.setValueAtTime(baseFreq * 1.48, now);
+    osc2.frequency.exponentialRampToValueAtTime(Math.max(55, baseFreq * 0.92), now + dur);
+
+    const formant = this.ctx.createBiquadFilter();
+    formant.type = 'bandpass';
+    formant.frequency.setValueAtTime(variant === 'brute' ? 320 : variant === 'runner' ? 820 : 510, now);
+    formant.frequency.exponentialRampToValueAtTime(variant === 'brute' ? 190 : 340, now + dur);
+    formant.Q.value = variant === 'runner' ? 2.4 : 3.2;
+
+    const g = this.ctx.createGain();
+    const peak = (variant === 'brute' ? 0.24 : 0.16) * distAtten;
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(peak, now + 0.07);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    osc1.connect(formant);
+    osc2.connect(formant);
+    formant.connect(g);
+    this.routeToAcousticBus(g, 0.72, 0.34, worldPos);
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + dur + 0.03);
+    osc2.stop(now + dur + 0.03);
+  }
+
+  public playZombieHordeAlert(): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const freqs = [92.5, 98.0, 138.6, 277.2];
+    freqs.forEach((freq, idx) => {
+      if (!this.ctx) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = idx < 2 ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.linearRampToValueAtTime(freq * (idx === 3 ? 1.04 : 0.96), now + 1.5);
+
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(idx >= 2 ? 1200 : 420, now);
+      lp.frequency.exponentialRampToValueAtTime(220, now + 1.65);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(idx === 0 ? 0.14 : 0.075, now + 0.22);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 1.75);
+
+      osc.connect(lp);
+      lp.connect(g);
+      this.routeToAcousticBus(g, 0.55, 0.62);
+      osc.start(now);
+      osc.stop(now + 1.8);
+    });
+  }
+
+  public playZombieClawHit(): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1650, now);
+    bp.frequency.exponentialRampToValueAtTime(420, now + 0.16);
+    bp.Q.value = 1.4;
+    const nGain = this.ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.26, now + 0.014);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    noise.connect(bp);
+    bp.connect(nGain);
+    this.routeIntimate(nGain);
+    noise.start(now, Math.random() * 0.4, 0.2);
+
+    const sub = this.ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(118, now);
+    sub.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+    const sGain = this.ctx.createGain();
+    sGain.gain.setValueAtTime(0.28, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    sub.connect(sGain);
+    this.routeIntimate(sGain);
+    sub.start(now);
+    sub.stop(now + 0.17);
+  }
+
+  public playWaveClear(): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    [330, 440, 554.37].forEach((freq, i) => {
+      if (!this.ctx) return;
+      const t = now + i * 0.085;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.09, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      osc.connect(g);
+      this.routeIntimate(g);
+      osc.start(t);
+      osc.stop(t + 0.48);
     });
   }
 

@@ -1,4 +1,4 @@
-import { Hand, RotateCcw, Sliders, Target } from 'lucide-react';
+import { Hand, RotateCcw, Skull, Sliders, Target } from 'lucide-react';
 import {
   getWeaponProfile,
   WEAPON_PROFILES,
@@ -152,6 +152,78 @@ export function BodycamHud({
         </div>
       )}
 
+      {/* Left 4 Dead Zombie Mode Telemetry Strip */}
+      {gameMode === 'zombies' && isLocked && !telemetry.isDead && !telemetry.deathDisconnected && (
+        <div
+          className={`absolute ${
+            optics.touchControls ? 'top-14 left-3' : 'top-4 left-5'
+          } flex flex-wrap items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#14070a]/85 border border-rose-500/45 backdrop-blur-md shadow-xl text-[11px] tabular-nums`}
+        >
+          <span className="inline-flex items-center gap-1.5 text-rose-300 font-bold whitespace-nowrap">
+            <Skull className="w-3.5 h-3.5" />
+            ONDA {telemetry.zombieWave ?? 1}
+          </span>
+          <span className="text-white/25">·</span>
+          <span className="whitespace-nowrap">
+            HP{' '}
+            <strong
+              className={
+                telemetry.playerHp <= 30
+                  ? 'text-red-400'
+                  : telemetry.playerHp <= 60
+                    ? 'text-amber-300'
+                    : 'text-emerald-300'
+              }
+            >
+              {Math.round(telemetry.playerHp)}
+            </strong>
+          </span>
+          <span className="text-white/25">·</span>
+          <span className="whitespace-nowrap">
+            RESTANTES{' '}
+            <strong className="text-rose-200">{telemetry.zombiesRemainingInWave ?? 0}</strong>
+          </span>
+          <span className="text-white/25">·</span>
+          <span className="whitespace-nowrap">
+            ABATES <strong className="text-amber-300">{telemetry.zombieKills ?? 0}</strong>
+          </span>
+          {telemetry.zombieBossActive && (
+            <>
+              <span className="text-white/25">·</span>
+              <span className="text-red-300 font-bold tracking-wide whitespace-nowrap">
+                BRUTE ATIVO
+              </span>
+            </>
+          )}
+          {(telemetry.zombieIntermissionSec ?? 0) > 0 && (
+            <>
+              <span className="text-white/25">·</span>
+              <span className="text-emerald-300 font-semibold whitespace-nowrap">
+                PRÓXIMA ONDA EM {telemetry.zombieIntermissionSec}s (+40 HP e MUNIÇÃO)
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Zombie Horde Incoming Banner */}
+      {gameMode === 'zombies' &&
+        isLocked &&
+        !telemetry.isDead &&
+        !telemetry.deathDisconnected &&
+        (telemetry.zombieWaveBannerTimer ?? 0) > 0 && (
+          <div className="absolute top-20 left-1/2 -translate-x-1/2 px-5 py-2.5 rounded-lg bg-[#1c060b]/90 border border-rose-500/60 backdrop-blur-md shadow-2xl text-center">
+            <div className="text-xs font-bold tracking-[0.2em] text-rose-400">
+              ALERTA DE HORDA · ONDA {telemetry.zombieWave ?? 1}
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-200 whitespace-nowrap">
+              {telemetry.zombieBossActive
+                ? 'Brute infectado detectado na névoa'
+                : 'Infectados avançando pelas trincheiras'}
+            </div>
+          </div>
+        )}
+
       {/* Bench Weapon Pickup Prompt with Hand Icon */}
       {gameMode === 'training' &&
         isLocked &&
@@ -260,7 +332,7 @@ export function BodycamHud({
               </div>
             </div>
 
-            {/* Compact 1-5 Weapon Loadout Strip */}
+            {/* Compact 1-4 Weapon Loadout Strip */}
             <div className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#080c13]/75 border border-white/10 backdrop-blur-md">
               {WEAPON_PROFILES.map((wp, idx) => {
                 const active = optics.selectedWeapon === wp.id;
@@ -294,11 +366,17 @@ export function BodycamHud({
         <div className="pointer-events-auto absolute inset-0 z-30 flex items-center justify-center bg-black p-6">
           <div className="max-w-sm w-full bg-zinc-950/90 border border-red-500/35 rounded-xl p-6 text-center shadow-2xl">
             <div className="text-xs font-semibold tracking-[0.22em] text-red-500">
-              SINAL INTERROMPIDO // DESCONECTADO
+              {gameMode === 'zombies'
+                ? 'SOBREVIVENTE ABATIDO · HORDA'
+                : 'SINAL INTERROMPIDO · DESCONECTADO'}
             </div>
-            <h2 className="mt-2 text-xl font-bold text-white tracking-tight">VOCÊ FOI DESCONECTADO</h2>
+            <h2 className="mt-2 text-xl font-bold text-white tracking-tight">
+              {gameMode === 'zombies' ? 'DOMINADO PELA HORDA' : 'VOCÊ FOI DESCONECTADO'}
+            </h2>
             <p className="mt-1.5 text-xs text-zinc-400">
-              Transmissão da câmera corporal encerrada após trauma fatal.
+              {gameMode === 'zombies'
+                ? `Você sobreviveu até a Onda ${telemetry.zombieWave ?? 1} e eliminou ${telemetry.zombieKills ?? 0} infectados.`
+                : 'Transmissão da câmera corporal encerrada após trauma fatal.'}
             </p>
             <button
               type="button"
@@ -306,7 +384,11 @@ export function BodycamHud({
               className="mt-5 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold tracking-wider cursor-pointer transition-colors"
             >
               <RotateCcw className="w-4 h-4" />
-              {gameMode === 'training' ? 'VOLTAR AO ESTANDE' : 'RECONECTAR À TRINCHEIRA'}
+              {gameMode === 'training'
+                ? 'VOLTAR AO ESTANDE'
+                : gameMode === 'zombies'
+                  ? 'ENFRENTAR HORDA NOVAMENTE'
+                  : 'RECONECTAR À TRINCHEIRA'}
             </button>
           </div>
         </div>

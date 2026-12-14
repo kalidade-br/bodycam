@@ -117,7 +117,6 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'weaponSecondary', label: 'Arma Secundária (Glock)' },
   { action: 'weaponTertiary', label: 'Rifle Sniper (M24)' },
   { action: 'weaponQuaternary', label: 'Espingarda Calibre 12 (Remington 870)' },
-  { action: 'weaponQuinary', label: 'Revólver .38 Special' },
 ];
 
 const GAMEPAD_MOVE_ITEMS: Array<{ action: GamepadAction; label: string; prompt: string }> = [
@@ -198,7 +197,7 @@ const TOUCH_BINDINGS: Array<{ keys: string; action: string }> = [
   { keys: 'Crouch / Prone', action: 'Agachar / Deitar & Rastejar' },
   { keys: '< LEAN >', action: 'Inclinar / Girar 90° Deitado' },
   { keys: 'LUZ / LASER', action: 'Trocar Lanterna / Laser' },
-  { keys: 'AK / GLOCK / SNIPER / 12GA / .38', action: 'Trocar Arma' },
+  { keys: 'AK / GLOCK / SNIPER / 12GA', action: 'Trocar Arma' },
   { keys: 'Reload', action: 'Recarregar' },
   { keys: 'Jump', action: 'Pular / Escalar' },
 ];
@@ -734,8 +733,8 @@ export function PauseOpticsOverlay({
     { keys: formatInputCode(kb.crouch), action: 'Agachar / Deslizar' },
     { keys: `${formatInputCode(kb.leanLeft)} / ${formatInputCode(kb.leanRight)}`, action: 'Inclinar Esq. / Dir.' },
     {
-      keys: `${formatInputCode(kb.weaponPrimary)} / ${formatInputCode(kb.weaponSecondary)} / ${formatInputCode(kb.weaponTertiary)} / ${formatInputCode(kb.weaponQuaternary)} / ${formatInputCode(kb.weaponQuinary)} / ${formatInputCode(kb.reload)}`,
-      action: 'AK-74 / Glock 19 / M24 Sniper / Remington 870 / .38 Special / Recarregar',
+      keys: `${formatInputCode(kb.weaponPrimary)} / ${formatInputCode(kb.weaponSecondary)} / ${formatInputCode(kb.weaponTertiary)} / ${formatInputCode(kb.weaponQuaternary)} / ${formatInputCode(kb.reload)}`,
+      action: 'AK-74 / Glock 19 / M24 Sniper / Remington 870 / Recarregar',
     },
     { keys: formatInputCode(kb.pressCheck), action: 'Mostrar Arma (Toque) / Ferrolho (Segurar)' },
     { keys: formatInputCode(kb.jump), action: 'Pular' },
@@ -776,9 +775,7 @@ export function PauseOpticsOverlay({
         ? 'M24 SNIPER'
         : optics.selectedWeapon === 'shotgun'
           ? 'REMINGTON 870'
-          : optics.selectedWeapon === 'revolver'
-            ? '.38 SPECIAL'
-            : 'GLOCK 19';
+          : 'GLOCK 19';
   const headingStr = String(Math.round(((telemetry.headingDeg % 360) + 360) % 360)).padStart(3, '0');
 
   return (
@@ -852,9 +849,7 @@ export function PauseOpticsOverlay({
                           ? 'sniper'
                           : optics.selectedWeapon === 'sniper'
                             ? 'shotgun'
-                            : optics.selectedWeapon === 'shotgun'
-                              ? 'revolver'
-                              : 'ak'
+                            : 'ak'
                     )
                   }
                   title="Trocar Arma"
@@ -899,7 +894,9 @@ export function PauseOpticsOverlay({
                     ? 'DEATHMATCH'
                     : gameMode === 'training'
                       ? 'ESTANDE DE TREINO'
-                      : `${telemetry.enemiesRemaining} HOSTIS`}
+                      : gameMode === 'zombies'
+                        ? `ONDA ${telemetry.zombieWave ?? 1} · ${telemetry.zombiesRemainingInWave ?? 0} ZUMBIS`
+                        : `${telemetry.enemiesRemaining} HOSTIS`}
                 </span>
               </div>
             </div>

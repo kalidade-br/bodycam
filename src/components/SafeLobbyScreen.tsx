@@ -9,6 +9,7 @@ import {
   LayoutGrid,
   LogIn,
   LogOut,
+  MapPin,
   Maximize,
   Minimize,
   Monitor,
@@ -16,6 +17,7 @@ import {
   Play,
   RotateCcw,
   Shield,
+  Skull,
   Sliders,
   Smartphone,
   Square,
@@ -45,6 +47,7 @@ import {
   getTargetGamepads,
   getWeaponProfile,
   LOBBY_BACKDROP_IMAGE_URL,
+  MAP_OPTIONS,
   resolvePublicAssetUrl,
   WEAPON_PROFILES,
   type ControlSettings,
@@ -52,6 +55,7 @@ import {
   type HudElementId,
   type KeyAction,
   type LightingPreset,
+  type MapId,
   type OpticsConfig,
   type ResolutionPreset,
   type ScreenDisplayMode,
@@ -71,6 +75,7 @@ interface SafeLobbyScreenProps {
   controls: ControlSettings;
   screenMode: ScreenDisplayMode;
   gameMode: GameMode;
+  selectedMap: MapId;
   trainingConfig: TrainingConfig;
   callsign: string;
   careerProfile: PlayerCareerProfile | null;
@@ -79,6 +84,7 @@ interface SafeLobbyScreenProps {
   authError: string | null;
   isHiddenByEditor?: boolean;
   onChangeGameMode: (mode: GameMode) => void;
+  onChangeMap: (mapId: MapId) => void;
   onChangeTrainingConfig: (next: TrainingConfig) => void;
   onChangeCallsign: (next: string) => void;
   onCommitCallsign: (next: string) => void;
@@ -99,7 +105,6 @@ const WEAPON_SLOT_META: Record<WeaponId, { slotIndex: string; slotLabel: string 
   glock: { slotIndex: '2', slotLabel: 'Secundária · Semiautomática' },
   sniper: { slotIndex: '3', slotLabel: 'Longo Alcance · Ferrolho' },
   shotgun: { slotIndex: '4', slotLabel: 'Curta Distância · Pump' },
-  revolver: { slotIndex: '5', slotLabel: 'Reserva · Tambor 6x' },
 };
 
 const RESOLUTION_OPTIONS: Array<{ id: ResolutionPreset; label: string }> = [
@@ -150,7 +155,6 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'weaponSecondary', label: 'Glock 19' },
   { action: 'weaponTertiary', label: 'M24 Sniper' },
   { action: 'weaponQuaternary', label: 'Remington 870 (12 GA)' },
-  { action: 'weaponQuinary', label: 'Revólver .38 Special' },
 ];
 
 const NAV_TABS: Array<{ id: LobbyTab; label: string; Icon: typeof Shield }> = [
@@ -165,6 +169,7 @@ export function SafeLobbyScreen({
   controls,
   screenMode,
   gameMode,
+  selectedMap,
   trainingConfig,
   callsign,
   careerProfile,
@@ -173,6 +178,7 @@ export function SafeLobbyScreen({
   authError,
   isHiddenByEditor = false,
   onChangeGameMode,
+  onChangeMap,
   onChangeTrainingConfig,
   onChangeCallsign,
   onCommitCallsign,
@@ -190,7 +196,7 @@ export function SafeLobbyScreen({
   const [activeTab, setActiveTab] = useState<LobbyTab>('loadout');
   const [listeningKeyAction, setListeningKeyAction] = useState<KeyAction | null>(null);
   const [padCount, setPadCount] = useState(0);
-  const [roomInfo, setRoomInfo] = useState<RoomStatusInfo | null>(null);
+  const [roomsList, setRoomsList] = useState<RoomStatusInfo[]>([]);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [leaderboard, setLeaderboard] = useState<PlayerCareerProfile[]>([]);
   const [leaderboardLoading, setLeaderboardLoading] = useState(false);
@@ -233,8 +239,8 @@ export function SafeLobbyScreen({
         const res = await fetch('/api/rooms');
         if (!res.ok) return;
         const data = (await res.json()) as { rooms?: RoomStatusInfo[] };
-        if (!cancelled && data.rooms && data.rooms.length > 0) {
-          setRoomInfo(data.rooms[0]);
+        if (!cancelled && data.rooms) {
+          setRoomsList(data.rooms);
         }
       } catch {
         // Ignore transient network poll error
@@ -247,6 +253,13 @@ export function SafeLobbyScreen({
       window.clearInterval(id);
     };
   }, []);
+
+  const roomInfo =
+    roomsList.find(
+      (r) => r.mapId === selectedMap || r.roomId === (selectedMap === 'favela' ? 'favela-1' : 'arena-1')
+    ) ??
+    roomsList[0] ??
+    null;
 
   const handleOpenLeaderboard = () => {
     setShowLeaderboard(true);
@@ -523,18 +536,18 @@ export function SafeLobbyScreen({
                     </div>
                   </div>
 
-                  {/* All 5 Weapons Side-Profile Selection Cards */}
+                  {/* All 4 Weapons Side-Profile Selection Cards */}
                   <div className="rounded-xl border border-white/12 bg-[#0c1017]/90 backdrop-blur-md p-3.5 shadow-2xl">
                     <div className="flex items-center justify-between mb-2.5">
                       <h3 className="text-xs font-semibold text-zinc-200">
                         Selecionar Arma Principal
                       </h3>
                       <span className="text-[11px] text-zinc-400">
-                        Teclas 1–5 alternam em combate
+                        Teclas 1–4 alternam em combate
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="grid grid-cols-2 gap-2">
                       {WEAPON_PROFILES.map((wp) => {
                         const active = optics.selectedWeapon === wp.id;
                         const meta = WEAPON_SLOT_META[wp.id];
@@ -599,7 +612,7 @@ export function SafeLobbyScreen({
                           </span>
                         )}
                       </div>
-                      <div className="grid grid-cols-3 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <button
                           type="button"
                           onClick={() => onChangeGameMode('normal')}
@@ -648,6 +661,30 @@ export function SafeLobbyScreen({
 
                         <button
                           type="button"
+                          onClick={() => onChangeGameMode('zombies')}
+                          className={`min-h-[54px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                            gameMode === 'zombies'
+                              ? 'bg-rose-500 text-white border-rose-400'
+                              : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold flex items-center gap-1 whitespace-nowrap">
+                            <Skull className="w-3.5 h-3.5 shrink-0" />
+                            Zumbis
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[10px] truncate ${
+                              gameMode === 'zombies'
+                                ? 'text-rose-100 font-medium'
+                                : 'text-zinc-400'
+                            }`}
+                          >
+                            Horda L4D
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => onChangeGameMode('multiplayer')}
                           className={`min-h-[54px] px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
                             gameMode === 'multiplayer'
@@ -670,6 +707,60 @@ export function SafeLobbyScreen({
                           </div>
                         </button>
                       </div>
+
+                      {gameMode !== 'training' && (
+                        <div className="pt-2.5 border-t border-white/10 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1.5">
+                              <MapPin className="w-3.5 h-3.5 text-amber-400" />
+                              Mapa da Partida
+                            </span>
+                            <span className="text-[10px] font-mono text-zinc-400">
+                              {selectedMap === 'favela' ? 'Favela · Becos & Lajes' : 'Trincheiras'}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            {MAP_OPTIONS.map((mp) => {
+                              const active = selectedMap === mp.id;
+                              return (
+                                <button
+                                  key={mp.id}
+                                  type="button"
+                                  onClick={() => onChangeMap(mp.id)}
+                                  className={`min-h-[46px] px-3 py-1.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
+                                      : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
+                                  }`}
+                                >
+                                  <div className="text-xs font-semibold truncate">{mp.name}</div>
+                                  <div
+                                    className={`text-[10px] truncate ${
+                                      active ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
+                                    }`}
+                                  >
+                                    {mp.subtitle}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {gameMode === 'zombies' && (
+                        <div className="pt-2.5 border-t border-white/10">
+                          <div className="p-2.5 rounded-lg bg-rose-950/35 border border-rose-500/30 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-rose-200">
+                              <span>Sobrevivência Left 4 Dead</span>
+                              <span className="font-mono text-[10px] text-rose-300">Ondas Infinitas</span>
+                            </div>
+                            <p className="text-[10px] text-zinc-300 leading-relaxed">
+                              Enfrente Caminhantes, Corredores velozes e Brutes blindados na névoa. Limpar uma onda cura +40 HP e reabastece todas as 4 armas.
+                            </p>
+                          </div>
+                        </div>
+                      )}
 
                       {gameMode === 'training' && (
                         <div className="pt-2.5 border-t border-white/10">
@@ -783,7 +874,7 @@ export function SafeLobbyScreen({
                           <div className="flex items-center justify-between pt-1 border-t border-white/10 text-[10px] text-zinc-400">
                             <span className="inline-flex items-center gap-1">
                               <Users className="w-3 h-3 text-emerald-400" />
-                              Arena-1 · 20 Kills / 5 min
+                              {selectedMap === 'favela' ? 'Favela-1' : 'Arena-1'} · 20 Kills / 5 min
                             </span>
                             <button
                               type="button"
@@ -890,20 +981,30 @@ export function SafeLobbyScreen({
                   <button
                     type="button"
                     onClick={onEnterCombat}
-                    className={`w-full min-h-[54px] px-5 py-3 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`w-full min-h-[54px] px-5 py-3 rounded-xl text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2.5 shadow-[0_12px_32px_rgba(0,0,0,0.65)] transition-colors cursor-pointer whitespace-nowrap ${
                       gameMode === 'multiplayer'
-                        ? 'bg-emerald-400 hover:bg-emerald-300'
+                        ? 'bg-emerald-400 hover:bg-emerald-300 text-zinc-950'
                         : gameMode === 'training'
-                          ? 'bg-sky-400 hover:bg-sky-300'
-                          : 'bg-amber-400 hover:bg-amber-300'
+                          ? 'bg-sky-400 hover:bg-sky-300 text-zinc-950'
+                          : gameMode === 'zombies'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-amber-400 hover:bg-amber-300 text-zinc-950'
                     }`}
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
-                      ? 'Entrar no Deathmatch Online'
+                      ? selectedMap === 'favela'
+                        ? 'Deathmatch na Favela'
+                        : 'Entrar no Deathmatch Online'
                       : gameMode === 'training'
                         ? 'Entrar no Treinamento'
-                        : 'Entrar em Combate (Solo)'}
+                        : gameMode === 'zombies'
+                          ? selectedMap === 'favela'
+                            ? 'Zumbis na Favela'
+                            : 'Sobreviver aos Zumbis'
+                          : selectedMap === 'favela'
+                            ? 'Entrar na Favela (Solo)'
+                            : 'Entrar em Combate (Solo)'}
                   </button>
                 </aside>
               </div>
@@ -1085,16 +1186,24 @@ export function SafeLobbyScreen({
                   <button
                     type="button"
                     onClick={onEnterCombat}
-                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
                       gameMode === 'multiplayer'
-                        ? 'bg-emerald-400 hover:bg-emerald-300'
-                        : 'bg-amber-400 hover:bg-amber-300'
+                        ? 'bg-emerald-400 hover:bg-emerald-300 text-zinc-950'
+                        : gameMode === 'training'
+                          ? 'bg-sky-400 hover:bg-sky-300 text-zinc-950'
+                          : gameMode === 'zombies'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-amber-400 hover:bg-amber-300 text-zinc-950'
                     }`}
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
                       ? 'Entrar no Deathmatch Online'
-                      : 'Entrar em Combate (Solo)'}
+                      : gameMode === 'training'
+                        ? 'Entrar no Treinamento'
+                        : gameMode === 'zombies'
+                          ? 'Sobreviver aos Zumbis'
+                          : 'Entrar em Combate (Solo)'}
                   </button>
                 </div>
               </div>
@@ -1339,16 +1448,24 @@ export function SafeLobbyScreen({
                   <button
                     type="button"
                     onClick={onEnterCombat}
-                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
                       gameMode === 'multiplayer'
-                        ? 'bg-emerald-400 hover:bg-emerald-300'
-                        : 'bg-amber-400 hover:bg-amber-300'
+                        ? 'bg-emerald-400 hover:bg-emerald-300 text-zinc-950'
+                        : gameMode === 'training'
+                          ? 'bg-sky-400 hover:bg-sky-300 text-zinc-950'
+                          : gameMode === 'zombies'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-amber-400 hover:bg-amber-300 text-zinc-950'
                     }`}
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
                       ? 'Entrar no Deathmatch Online'
-                      : 'Entrar em Combate (Solo)'}
+                      : gameMode === 'training'
+                        ? 'Entrar no Treinamento'
+                        : gameMode === 'zombies'
+                          ? 'Sobreviver aos Zumbis'
+                          : 'Entrar em Combate (Solo)'}
                   </button>
                 </div>
               </div>
@@ -1469,16 +1586,24 @@ export function SafeLobbyScreen({
                   <button
                     type="button"
                     onClick={onEnterCombat}
-                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-zinc-950 text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`min-h-[48px] px-6 py-2.5 rounded-xl text-sm font-bold tracking-wide inline-flex items-center justify-center gap-2 shadow-xl transition-colors cursor-pointer whitespace-nowrap ${
                       gameMode === 'multiplayer'
-                        ? 'bg-emerald-400 hover:bg-emerald-300'
-                        : 'bg-amber-400 hover:bg-amber-300'
+                        ? 'bg-emerald-400 hover:bg-emerald-300 text-zinc-950'
+                        : gameMode === 'training'
+                          ? 'bg-sky-400 hover:bg-sky-300 text-zinc-950'
+                          : gameMode === 'zombies'
+                            ? 'bg-rose-500 hover:bg-rose-400 text-white'
+                            : 'bg-amber-400 hover:bg-amber-300 text-zinc-950'
                     }`}
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
                       ? 'Entrar no Deathmatch Online'
-                      : 'Entrar em Combate (Solo)'}
+                      : gameMode === 'training'
+                        ? 'Entrar no Treinamento'
+                        : gameMode === 'zombies'
+                          ? 'Sobreviver aos Zumbis'
+                          : 'Entrar em Combate (Solo)'}
                   </button>
                 </div>
               </div>

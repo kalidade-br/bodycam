@@ -37,13 +37,16 @@ import {
   loadControlSettings,
   loadOpticsConfig,
   loadScreenMode,
+  loadSelectedMap,
   loadTrainingConfig,
   saveControlSettings,
   saveOpticsConfig,
   saveScreenMode,
+  saveSelectedMap,
   saveTrainingConfig,
   type BootLoadProgress,
   type ControlSettings,
+  type MapId,
   type OpticsConfig,
   type ScreenDisplayMode,
   type TabletScreenProjection,
@@ -148,7 +151,6 @@ const INITIAL_BOOT_PROGRESS: BootLoadProgress = {
     glock: 'loading',
     sniper: 'loading',
     shotgun: 'loading',
-    revolver: 'loading',
     tablet: 'loading',
     shaders: 'loading',
   },
@@ -167,7 +169,7 @@ const CALLSIGN_STORAGE_KEY = 'bodycam_callsign_v1';
 function loadInitialGameMode(): GameMode {
   try {
     const raw = window.localStorage.getItem(GAME_MODE_STORAGE_KEY);
-    if (raw === 'multiplayer' || raw === 'training' || raw === 'normal') {
+    if (raw === 'multiplayer' || raw === 'training' || raw === 'zombies' || raw === 'normal') {
       return raw;
     }
     return 'normal';
@@ -189,6 +191,7 @@ function loadInitialCallsign(): string {
 export default function App() {
   const [gamePhase, setGamePhase] = useState<'lobby' | 'combat'>('lobby');
   const [gameMode, setGameMode] = useState<GameMode>(() => loadInitialGameMode());
+  const [selectedMap, setSelectedMap] = useState<MapId>(() => loadSelectedMap());
   const [callsign, setCallsign] = useState<string>(() => loadInitialCallsign());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [careerProfile, setCareerProfile] = useState<PlayerCareerProfile | null>(null);
@@ -217,7 +220,9 @@ export default function App() {
     'connecting' | 'connected' | 'disconnected'
   >('disconnected');
   const [mpPingMs, setMpPingMs] = useState(0);
-  const [mpRoomId, setMpRoomId] = useState('arena-1');
+  const [mpRoomId, setMpRoomId] = useState(() =>
+    loadSelectedMap() === 'favela' ? 'favela-1' : 'arena-1'
+  );
   const [mpLocalPlayerId, setMpLocalPlayerId] = useState<string | null>(null);
   const [mpRemainingSec, setMpRemainingSec] = useState(300);
   const [mpKillLimit, setMpKillLimit] = useState(20);
@@ -383,6 +388,12 @@ export default function App() {
     } catch {
       // Ignore storage error
     }
+  }, []);
+
+  const handleChangeMap = useCallback((mapId: MapId) => {
+    setSelectedMap(mapId);
+    saveSelectedMap(mapId);
+    setMpRoomId(mapId === 'favela' ? 'favela-1' : 'arena-1');
   }, []);
 
   const handleChangeCallsign = useCallback((next: string) => {
@@ -588,8 +599,6 @@ export default function App() {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'sniper' }));
         } else if (e.code === controls.keyBindings.weaponQuaternary) {
           setOptics((prev) => ({ ...prev, selectedWeapon: 'shotgun' }));
-        } else if (e.code === controls.keyBindings.weaponQuinary) {
-          setOptics((prev) => ({ ...prev, selectedWeapon: 'revolver' }));
         } else if (e.code === controls.keyBindings.switchTacticalMode) {
           setOptics((prev) => ({
             ...prev,
@@ -623,7 +632,6 @@ export default function App() {
     controls.keyBindings.weaponSecondary,
     controls.keyBindings.weaponTertiary,
     controls.keyBindings.weaponQuaternary,
-    controls.keyBindings.weaponQuinary,
     controls.keyBindings.switchTacticalMode,
   ]);
 
@@ -682,10 +690,12 @@ export default function App() {
       return;
     }
 
+    const roomIdForMap = selectedMap === 'favela' ? 'favela-1' : 'arena-1';
     const client = new MultiplayerClient(
       {
         t: 'join',
-        roomId: 'arena-1',
+        roomId: roomIdForMap,
+        mapId: selectedMap,
         callsign: sanitizeCallsign(callsignRef.current, 'SWAT-OP'),
         uid: firebaseUserRef.current?.uid ?? null,
         photoURL: firebaseUserRef.current?.photoURL ?? null,
@@ -857,7 +867,7 @@ export default function App() {
         multiplayerClientRef.current = null;
       }
     };
-  }, [gamePhase, gameMode, bootProgress.ready, handleEnterView]);
+  }, [gamePhase, gameMode, selectedMap, bootProgress.ready, handleEnterView]);
 
   const handleEnterCombatFromLobby = useCallback(() => {
     autoEnterCombatRef.current = true;
@@ -923,9 +933,7 @@ export default function App() {
             ? 'sniper'
             : prev.selectedWeapon === 'sniper'
               ? 'shotgun'
-              : prev.selectedWeapon === 'shotgun'
-                ? 'revolver'
-                : 'ak',
+              : 'ak',
     }));
   }, []);
 
@@ -998,6 +1006,7 @@ export default function App() {
             controls={controls}
             screenMode={screenMode}
             gameMode={gameMode}
+            selectedMap={selectedMap}
             trainingConfig={trainingConfig}
             callsign={callsign}
             careerProfile={careerProfile}
@@ -1006,6 +1015,7 @@ export default function App() {
             authError={authError}
             isHiddenByEditor={isCustomizingHud}
             onChangeGameMode={handleChangeGameMode}
+            onChangeMap={handleChangeMap}
             onChangeTrainingConfig={setTrainingConfig}
             onChangeCallsign={handleChangeCallsign}
             onCommitCallsign={handleCommitCallsign}
@@ -1029,6 +1039,7 @@ export default function App() {
             isLocked={isLocked}
             isMenuOpen={isTabletMenuOpen}
             gameMode={gameMode}
+            mapId={selectedMap}
             trainingConfig={trainingConfig}
             trainingBridgeRef={trainingBridgeRef}
             multiplayerClientRef={multiplayerClientRef}

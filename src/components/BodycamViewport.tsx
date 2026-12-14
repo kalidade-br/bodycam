@@ -12,12 +12,14 @@ import {
   type SoldierAssetProgressSnapshot,
   type SoldierSystemHandle,
 } from '../engine/soldierSystem';
+import { buildFavelaWorld } from '../engine/favelaWorld';
 import { buildTrainingRangeWorld } from '../engine/trainingRangeWorld';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
 import {
   createDefaultTrainingConfig,
   type BootLoadProgress,
   type ControlSettings,
+  type MapId,
   type OpticsConfig,
   type PlayerHitZone,
   type ResolutionPreset,
@@ -99,6 +101,7 @@ interface BodycamViewportProps {
   isLocked: boolean;
   isMenuOpen: boolean;
   gameMode?: GameMode;
+  mapId?: MapId;
   trainingConfig?: TrainingConfig;
   trainingBridgeRef?: React.RefObject<TrainingViewportBridge | null>;
   multiplayerClientRef?: React.RefObject<MultiplayerClient | null>;
@@ -152,6 +155,7 @@ export function BodycamViewport({
   isLocked,
   isMenuOpen,
   gameMode = 'normal',
+  mapId = 'favela',
   trainingConfig,
   trainingBridgeRef,
   multiplayerClientRef,
@@ -177,6 +181,7 @@ export function BodycamViewport({
   const isLockedRef = useRef<boolean>(isLocked);
   const isMenuOpenRef = useRef<boolean>(isMenuOpen);
   const gameModeRef = useRef<GameMode>(gameMode);
+  const mapIdRef = useRef<MapId>(mapId);
   const trainingConfigRef = useRef<TrainingConfig>(trainingConfig ?? createDefaultTrainingConfig());
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
@@ -192,6 +197,7 @@ export function BodycamViewport({
   isLockedRef.current = isLocked;
   isMenuOpenRef.current = isMenuOpen;
   gameModeRef.current = gameMode;
+  mapIdRef.current = mapId;
   trainingConfigRef.current = trainingConfig ?? createDefaultTrainingConfig();
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
@@ -248,9 +254,19 @@ export function BodycamViewport({
 
     const isMp = gameModeRef.current === 'multiplayer';
     const isTraining = gameModeRef.current === 'training';
-    const world = isTraining ? buildTrainingRangeWorld(scene) : buildTrenchWorld(scene);
+    const isZombies = gameModeRef.current === 'zombies';
+    const isFavela = !isTraining && mapIdRef.current === 'favela';
+    const world = isTraining
+      ? buildTrainingRangeWorld(scene)
+      : isFavela
+        ? buildFavelaWorld(scene)
+        : buildTrenchWorld(scene);
+    if (!isTraining && 'setZombieMood' in world) {
+      world.setZombieMood(isZombies);
+    }
     const audio = new ProceduralAudio();
     audio.setEnabled(opticsRef.current.audioEnabled);
+    audio.setZombieAudioMode(isZombies);
 
     const controller = createPlayerController(
       scene,
@@ -282,14 +298,12 @@ export function BodycamViewport({
       glock: 'loading',
       sniper: 'loading',
       shotgun: 'loading',
-      revolver: 'loading',
       tablet: 'loading',
       enemiesProgress: 0,
       akProgress: 0,
       glockProgress: 0,
       sniperProgress: 0,
       shotgunProgress: 0,
-      revolverProgress: 0,
       tabletProgress: 0,
       actorsBuilt: false,
     };
@@ -302,20 +316,18 @@ export function BodycamViewport({
         soldierSnap.glock === 'error' ||
         soldierSnap.sniper === 'error' ||
         soldierSnap.shotgun === 'error' ||
-        soldierSnap.revolver === 'error' ||
         soldierSnap.tablet === 'error';
 
       const rawPercent =
-        (worldReady ? 7 : 2) +
-        (audioReady ? 5 : 2) +
+        (worldReady ? 6 : 2) +
+        (audioReady ? 4 : 1) +
         (physicsReady ? 6 : 1) +
-        (soldierSnap.enemies === 'ready' ? 12 : soldierSnap.enemiesProgress * 11) +
-        (soldierSnap.ak === 'ready' ? 12 : soldierSnap.akProgress * 11) +
-        (soldierSnap.glock === 'ready' ? 11 : soldierSnap.glockProgress * 10) +
-        (soldierSnap.sniper === 'ready' ? 10 : soldierSnap.sniperProgress * 9) +
-        (soldierSnap.shotgun === 'ready' ? 9 : soldierSnap.shotgunProgress * 8) +
-        (soldierSnap.revolver === 'ready' ? 10 : soldierSnap.revolverProgress * 9) +
-        (soldierSnap.tablet === 'ready' ? 8 : soldierSnap.tabletProgress * 7) +
+        (soldierSnap.enemies === 'ready' ? 14 : soldierSnap.enemiesProgress * 13) +
+        (soldierSnap.ak === 'ready' ? 14 : soldierSnap.akProgress * 13) +
+        (soldierSnap.glock === 'ready' ? 13 : soldierSnap.glockProgress * 12) +
+        (soldierSnap.sniper === 'ready' ? 12 : soldierSnap.sniperProgress * 11) +
+        (soldierSnap.shotgun === 'ready' ? 12 : soldierSnap.shotgunProgress * 11) +
+        (soldierSnap.tablet === 'ready' ? 9 : soldierSnap.tabletProgress * 8) +
         (shadersReady ? 10 : shaderWarmupStarted ? 5 : 0);
 
       const ready =
@@ -327,7 +339,6 @@ export function BodycamViewport({
         soldierSnap.glock === 'ready' &&
         soldierSnap.sniper === 'ready' &&
         soldierSnap.shotgun === 'ready' &&
-        soldierSnap.revolver === 'ready' &&
         soldierSnap.tablet === 'ready' &&
         soldierSnap.actorsBuilt &&
         shadersReady;
@@ -343,18 +354,19 @@ export function BodycamViewport({
       } else if (ready) {
         stageLabel = 'Todos os recursos prontos';
       } else if (!worldReady) {
-        stageLabel = 'Carregando terreno, trincheiras e iluminação...';
+        stageLabel = isFavela
+          ? 'Carregando mapa Favela 3D, barreiras e texturas...'
+          : 'Carregando terreno, trincheiras e iluminação...';
       } else if (soldierSnap.enemies !== 'ready') {
         stageLabel = 'Carregando soldados inimigos 3D...';
       } else if (
         soldierSnap.ak !== 'ready' ||
         soldierSnap.glock !== 'ready' ||
         soldierSnap.sniper !== 'ready' ||
-        soldierSnap.shotgun !== 'ready' ||
-        soldierSnap.revolver !== 'ready'
+        soldierSnap.shotgun !== 'ready'
       ) {
         stageLabel =
-          'Carregando armamentos 3D (AK-74, Glock 19, M24 Sniper, Remington 870 e .38 Special)...';
+          'Carregando armamentos 3D (AK-74, Glock 19, M24 Sniper e Remington 870)...';
       } else if (soldierSnap.tablet !== 'ready') {
         stageLabel = 'Carregando tablet tático 3D e interface...';
       } else if (!audioReady) {
@@ -378,7 +390,6 @@ export function BodycamViewport({
           glock: soldierSnap.glock,
           sniper: soldierSnap.sniper,
           shotgun: soldierSnap.shotgun,
-          revolver: soldierSnap.revolver,
           tablet: soldierSnap.tablet,
           shaders: shadersReady ? 'ready' : 'loading',
         },
@@ -398,7 +409,6 @@ export function BodycamViewport({
         soldierSnap.glock !== 'ready' ||
         soldierSnap.sniper !== 'ready' ||
         soldierSnap.shotgun !== 'ready' ||
-        soldierSnap.revolver !== 'ready' ||
         soldierSnap.tablet !== 'ready'
       ) {
         return;
@@ -442,6 +452,10 @@ export function BodycamViewport({
       {
         multiplayerMode: isMp,
         trainingMode: isTraining,
+        zombieMode: isZombies,
+        onZombieWaveResupply: (healHp) => {
+          controller.healPlayer(healHp);
+        },
         initialTrainingConfig: trainingConfigRef.current,
         onBenchWeaponPickup: (weaponId) => {
           onSelectWeaponRef.current?.(weaponId);
@@ -470,8 +484,31 @@ export function BodycamViewport({
     void world.whenReady().then(() => {
       if (effectDisposed) return;
       worldReady = true;
+      if (!isMp && !isTraining) {
+        controller.resetPosition();
+      }
       emitBootProgress();
       maybeStartShaderWarmup();
+
+      void createRagdollPhysicsManager(scene, world)
+        .then((mgr) => {
+          if (effectDisposed) {
+            mgr.dispose();
+            return;
+          }
+          ragdollPhysicsRef.current = mgr;
+          soldiers.setRagdollPhysics(mgr);
+          physicsReady = true;
+          emitBootProgress();
+          maybeStartShaderWarmup();
+        })
+        .catch((err) => {
+          console.error('[BodycamViewport] Havok physics init failed:', err);
+          if (effectDisposed) return;
+          physicsReady = true;
+          emitBootProgress();
+          maybeStartShaderWarmup();
+        });
     });
 
     void audio.whenSamplesPrefetched().then(() => {
@@ -480,26 +517,6 @@ export function BodycamViewport({
       emitBootProgress();
       maybeStartShaderWarmup();
     });
-
-    void createRagdollPhysicsManager(scene, world)
-      .then((mgr) => {
-        if (effectDisposed) {
-          mgr.dispose();
-          return;
-        }
-        ragdollPhysicsRef.current = mgr;
-        soldiers.setRagdollPhysics(mgr);
-        physicsReady = true;
-        emitBootProgress();
-        maybeStartShaderWarmup();
-      })
-      .catch((err) => {
-        console.error('[BodycamViewport] Havok physics init failed:', err);
-        if (effectDisposed) return;
-        physicsReady = true;
-        emitBootProgress();
-        maybeStartShaderWarmup();
-      });
 
     controller.setReloadHandler(() => soldiers.triggerReload());
     controller.setMagCheckHandler((holding) => soldiers.setMagCheckHeld(holding));

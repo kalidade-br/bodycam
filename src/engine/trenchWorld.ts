@@ -33,6 +33,7 @@ import {
   type GraphicsQuality,
   type LightingPreset,
   type ShadowQuality,
+  type WeaponId,
 } from '../types/bodycam';
 
 export interface ColliderBox {
@@ -148,9 +149,13 @@ export interface TrenchWorld {
   getPhysicsDynamicTreeDelta: () => PhysicsDynamicTreeDelta;
   resetDestructibles: () => void;
   applyLightingPreset: (preset: LightingPreset) => void;
+  setZombieMood: (enabled: boolean) => void;
   applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
   whenReady: () => Promise<void>;
   dispose: () => void;
+  getPlayerSpawn?: () => { x: number; z: number; yaw: number };
+  getNpcPatrolRoutes?: () => Array<{ weaponId: WeaponId; route: Array<[number, number]> }>;
+  getZombieSpawnCandidates?: () => Array<{ x: number; z: number }>;
 }
 
 interface TrenchSegment {
@@ -3555,6 +3560,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
 
   let currentLightingPreset: LightingPreset = 'overcast';
   let currentEnvBoost = 1.0;
+  let zombieMoodActive = false;
   const savedBumpTextures = new Map<PBRMaterial, BaseTexture | null>();
   staticWorldMats.forEach((m) => {
     savedBumpTextures.set(m, m.bumpTexture);
@@ -3566,13 +3572,34 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   const applyLightingPresetTracked = (preset: LightingPreset) => {
     currentLightingPreset = preset;
     applyLightingPreset(preset);
+    if (zombieMoodActive) {
+      if (preset === 'overcast') {
+        scene.clearColor = new Color4(0.15, 0.20, 0.18, 1.0);
+        scene.fogColor = new Color3(0.16, 0.21, 0.19);
+        scene.fogDensity = 0.036;
+        hemiLight.intensity = 0.36;
+        hemiLight.diffuse = new Color3(0.62, 0.72, 0.66);
+        sunLight.intensity = 1.05;
+        sunLight.diffuse = new Color3(0.76, 0.84, 0.76);
+      } else if (preset === 'dusk') {
+        scene.clearColor = new Color4(0.11, 0.13, 0.12, 1.0);
+        scene.fogColor = new Color3(0.12, 0.14, 0.13);
+        scene.fogDensity = 0.038;
+        hemiLight.intensity = 0.28;
+        sunLight.intensity = 0.95;
+      } else {
+        scene.clearColor = new Color4(0.007, 0.012, 0.012, 1.0);
+        scene.fogColor = new Color3(0.008, 0.014, 0.013);
+        scene.fogDensity = 0.048;
+      }
+    }
     if (appliedGraphicsQuality === 'performance') {
       scene.environmentIntensity = 0;
       bunkerLight.setEnabled(preset === 'night');
     } else if (preset === 'overcast') {
-      scene.environmentIntensity = 0.42 * currentEnvBoost;
+      scene.environmentIntensity = (zombieMoodActive ? 0.24 : 0.42) * currentEnvBoost;
     } else if (preset === 'dusk') {
-      scene.environmentIntensity = 0.28 * currentEnvBoost;
+      scene.environmentIntensity = (zombieMoodActive ? 0.18 : 0.28) * currentEnvBoost;
     }
   };
 
@@ -4874,6 +4901,11 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       bunkerLight.intensity = Math.max(0.5, baseBunkerIntensity * flicker);
     },
     applyLightingPreset: applyLightingPresetTracked,
+    setZombieMood(enabled: boolean) {
+      if (zombieMoodActive === enabled) return;
+      zombieMoodActive = enabled;
+      applyLightingPresetTracked(currentLightingPreset);
+    },
     applyGraphicsQuality,
     whenReady: () => mudReadyPromise,
     dispose() {

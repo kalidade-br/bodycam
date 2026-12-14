@@ -1,13 +1,24 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
-export type WeaponId = 'ak' | 'glock' | 'sniper' | 'shotgun' | 'revolver';
+export type MapId = 'trenches' | 'favela';
+
+export interface MapOption {
+  id: MapId;
+  name: string;
+  subtitle: string;
+}
+
+export const MAP_OPTIONS: MapOption[] = [
+  { id: 'trenches', name: 'Trincheiras', subtitle: 'Campo de Lama & Mata' },
+  { id: 'favela', name: 'Favela', subtitle: 'Viela & Laje Urbana' },
+];
+
+export type WeaponId = 'ak' | 'glock' | 'sniper' | 'shotgun';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
 
 export const TABLET_MODEL_URL = '/soldado/tablet.glb';
 export const TABLET_REMOTE_FALLBACK_URL = 'https://kalidade-br.github.io/bodycam/soldado/tablet.glb';
-export const REVOLVER_REMOTE_FALLBACK_URL =
-  'https://kalidade-br.github.io/bodycam/soldado/revolve_38_special.glb';
 
 export function resolvePublicAssetUrl(assetPath: string): string {
   const cleanRel = assetPath.replace(/^\/+/, '');
@@ -81,14 +92,6 @@ export const WEAPON_PROFILES: WeaponProfile[] = [
     url: '/soldado/shotgun.glb',
     imageUrl: '/src/assets/images/remington_shotgun_profile_1797087087704.jpg',
   },
-  {
-    id: 'revolver',
-    name: '.38 Special',
-    caliber: '.38 SPL',
-    roleLabel: 'Revólver Compacto',
-    url: '/soldado/revolve_38_special.glb',
-    imageUrl: '/src/assets/images/revolver_side_profile_1797087086781.jpg',
-  },
 ];
 
 export function getWeaponProfile(weaponId: WeaponId): WeaponProfile {
@@ -160,7 +163,6 @@ export interface BootLoadProgress {
     glock: AssetStageStatus;
     sniper: AssetStageStatus;
     shotgun: AssetStageStatus;
-    revolver: AssetStageStatus;
     tablet: AssetStageStatus;
     shaders: 'loading' | 'ready';
   };
@@ -241,6 +243,13 @@ export interface TelemetryState {
   trainingLastDamage?: number;
   trainingLastZone?: string | null;
   trainingMaxHp?: number;
+  zombieWave?: number;
+  zombiesRemainingInWave?: number;
+  zombieKills?: number;
+  zombieHordeActive?: boolean;
+  zombieIntermissionSec?: number;
+  zombieBossActive?: boolean;
+  zombieWaveBannerTimer?: number;
 }
 
 export interface LaserGlareState {
@@ -287,7 +296,6 @@ export type KeyAction =
   | 'weaponSecondary'
   | 'weaponTertiary'
   | 'weaponQuaternary'
-  | 'weaponQuinary'
   | 'fire'
   | 'aim';
 
@@ -406,7 +414,6 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     weaponSecondary: 'Digit2',
     weaponTertiary: 'Digit3',
     weaponQuaternary: 'Digit4',
-    weaponQuinary: 'Digit5',
     fire: 'Mouse0',
     aim: 'Mouse2',
   };
@@ -852,7 +859,7 @@ const VALID_GRAPHICS: readonly GraphicsQuality[] = [
 ];
 const VALID_SHADOWS: readonly ShadowQuality[] = ['off', 'low', 'high', 'ultra'];
 const VALID_LIGHTING: readonly LightingPreset[] = ['overcast', 'dusk', 'night'];
-const VALID_WEAPONS: readonly WeaponId[] = ['ak', 'glock', 'sniper', 'shotgun', 'revolver'];
+const VALID_WEAPONS: readonly WeaponId[] = ['ak', 'glock', 'sniper', 'shotgun'];
 const VALID_DEVICES: readonly TacticalDeviceMode[] = ['flashlight', 'laser'];
 
 function clampNum(val: unknown, fallback: number, min: number, max: number): number {
@@ -986,6 +993,28 @@ export function saveTrainingConfig(cfg: TrainingConfig): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(TRAINING_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+const SELECTED_MAP_STORAGE_KEY = 'bodycam_selected_map_v1';
+
+export function loadSelectedMap(): MapId {
+  if (typeof window === 'undefined') return 'favela';
+  try {
+    const raw = window.localStorage.getItem(SELECTED_MAP_STORAGE_KEY);
+    if (raw === 'trenches' || raw === 'favela') return raw;
+    return 'favela';
+  } catch {
+    return 'favela';
+  }
+}
+
+export function saveSelectedMap(mapId: MapId): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SELECTED_MAP_STORAGE_KEY, mapId);
   } catch {
     // Ignore storage quota errors
   }

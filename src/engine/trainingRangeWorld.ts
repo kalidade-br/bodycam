@@ -220,44 +220,65 @@ function createWoodTextures(scene: Scene): { albedo: DynamicTexture; bump: Dynam
 }
 
 function createSandyDirtTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
-  const size = 512;
+  const size = 1024;
   const albedo = new DynamicTexture('trainDirtAlb', size, scene, true);
   const bump = new DynamicTexture('trainDirtBmp', size, scene, true);
-  const ctxA = albedo.getContext();
-  const ctxB = bump.getContext();
+  const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(1733);
 
-  ctxA.fillStyle = '#c5ad8c';
+  // Warm natural sandy earth base ("terra de areia normal")
+  ctxA.fillStyle = '#c8aa7e';
   ctxA.fillRect(0, 0, size, size);
   ctxB.fillStyle = '#808080';
   ctxB.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 6500; i++) {
+  // Broad organic soil/sand tone variations
+  for (let i = 0; i < 420; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 0.8 + rand() * 5.2;
-    const delta = Math.floor((rand() - 0.5) * 42);
-    ctxA.fillStyle = `rgba(${clamp(194 + delta, 110, 235)},${clamp(170 + delta, 95, 215)},${clamp(136 + delta, 75, 185)},0.28)`;
+    const rx = 24 + rand() * 72;
+    const ry = 18 + rand() * 52;
+    const ang = rand() * Math.PI;
+    const warmShift = (rand() - 0.5) * 30;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(198 + warmShift), 145, 228)},${clamp(Math.round(168 + warmShift * 0.88), 120, 200)},${clamp(Math.round(124 + warmShift * 0.72), 85, 160)},0.16)`;
+    ctxA.beginPath();
+    ctxA.ellipse(x, y, rx, ry, ang, 0, Math.PI * 2);
+    ctxA.fill();
+  }
+
+  // Fine sand & dry earth speckles + micro-bump grain
+  for (let i = 0; i < 24000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.7 + rand() * 3.0;
+    const delta = Math.floor((rand() - 0.5) * 48);
+    ctxA.fillStyle = `rgba(${clamp(200 + delta, 128, 240)},${clamp(171 + delta, 105, 214)},${clamp(128 + delta, 76, 175)},0.30)`;
     ctxA.beginPath();
     ctxA.arc(x, y, r, 0, Math.PI * 2);
     ctxA.fill();
 
-    const bv = clamp(128 + delta * 1.4, 50, 215);
-    ctxB.fillStyle = `rgba(${Math.round(bv)},${Math.round(bv)},${Math.round(bv)},0.32)`;
+    const bv = clamp(128 + delta * 1.5, 45, 220);
+    ctxB.fillStyle = `rgba(${Math.round(bv)},${Math.round(bv)},${Math.round(bv)},0.34)`;
     ctxB.beginPath();
-    ctxB.arc(x, y, r * 0.8, 0, Math.PI * 2);
+    ctxB.arc(x, y, r * 0.85, 0, Math.PI * 2);
     ctxB.fill();
   }
 
-  // Subtle pebbles
-  for (let i = 0; i < 240; i++) {
+  // Natural small gravel & quartz sand flecks
+  for (let i = 0; i < 650; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 1.2 + rand() * 2.5;
-    ctxA.fillStyle = rand() > 0.5 ? 'rgba(130,115,96,0.45)' : 'rgba(225,212,190,0.40)';
+    const r = 1.0 + rand() * 2.4;
+    const light = rand() > 0.48;
+    ctxA.fillStyle = light ? 'rgba(232,214,182,0.46)' : 'rgba(132,108,80,0.44)';
     ctxA.beginPath();
     ctxA.arc(x, y, r, 0, Math.PI * 2);
     ctxA.fill();
+    ctxB.fillStyle = light ? 'rgba(182,182,182,0.45)' : 'rgba(84,84,84,0.45)';
+    ctxB.beginPath();
+    ctxB.arc(x, y, r * 0.9, 0, Math.PI * 2);
+    ctxB.fill();
   }
 
   albedo.update();
@@ -349,28 +370,46 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(5150);
 
+  // Vivid clear daytime blue sky gradient
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0.0, '#2a6dc8');
-  grad.addColorStop(0.38, '#5394df');
-  grad.addColorStop(0.68, '#8ec0ef');
-  grad.addColorStop(1.0, '#cadff2');
+  grad.addColorStop(0.0, '#1455c0');
+  grad.addColorStop(0.28, '#2c7be2');
+  grad.addColorStop(0.54, '#62abf4');
+  grad.addColorStop(0.80, '#a3d3fa');
+  grad.addColorStop(1.0, '#d8edfe');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Soft sunlit cumulus cloud bands
-  for (let c = 0; c < 42; c++) {
+  // Crisp, bright white cumulus clouds across the clear blue sky
+  for (let c = 0; c < 46; c++) {
     const cx = rand() * w;
-    const cy = h * (0.14 + rand() * 0.42);
-    const puffs = 5 + Math.floor(rand() * 7);
+    const cy = h * (0.14 + rand() * 0.34);
+    const puffs = 6 + Math.floor(rand() * 8);
+    // Subtle soft cool underside shadow first
     for (let p = 0; p < puffs; p++) {
-      const px = cx + (rand() - 0.5) * 140;
-      const py = cy + (rand() - 0.5) * 26;
-      const rx = 26 + rand() * 58;
-      const ry = 10 + rand() * 20;
-      const cg = ctx.createRadialGradient(px, py, rx * 0.15, px, py, rx);
-      cg.addColorStop(0, 'rgba(255,255,255,0.62)');
-      cg.addColorStop(0.55, 'rgba(242,248,255,0.28)');
-      cg.addColorStop(1, 'rgba(242,248,255,0)');
+      const px = cx + (rand() - 0.5) * 115;
+      const py = cy + 6 + rand() * 14;
+      const rx = 24 + rand() * 44;
+      const ry = 9 + rand() * 15;
+      const sg = ctx.createRadialGradient(px, py, rx * 0.12, px, py, rx);
+      sg.addColorStop(0, 'rgba(210,228,248,0.52)');
+      sg.addColorStop(0.65, 'rgba(218,234,252,0.22)');
+      sg.addColorStop(1, 'rgba(218,234,252,0)');
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Bright sunlit white cloud puffs
+    for (let p = 0; p < puffs; p++) {
+      const px = cx + (rand() - 0.5) * 110;
+      const py = cy + (rand() - 0.5) * 20;
+      const rx = 20 + rand() * 42;
+      const ry = 10 + rand() * 18;
+      const cg = ctx.createRadialGradient(px, py - ry * 0.18, rx * 0.12, px, py, rx);
+      cg.addColorStop(0, 'rgba(255,255,255,0.92)');
+      cg.addColorStop(0.55, 'rgba(250,253,255,0.56)');
+      cg.addColorStop(1, 'rgba(245,250,255,0)');
       ctx.fillStyle = cg;
       ctx.beginPath();
       ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
@@ -378,6 +417,25 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
     }
   }
 
+  tex.update();
+  return tex;
+}
+
+function createSunHaloTexture(scene: Scene): DynamicTexture {
+  const size = 256;
+  const tex = new DynamicTexture('trainSunHaloTex', size, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const half = size * 0.5;
+  ctx.clearRect(0, 0, size, size);
+  const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+  grad.addColorStop(0.0, 'rgba(255,254,242,1.0)');
+  grad.addColorStop(0.16, 'rgba(255,247,212,0.96)');
+  grad.addColorStop(0.32, 'rgba(255,232,165,0.58)');
+  grad.addColorStop(0.60, 'rgba(255,222,145,0.18)');
+  grad.addColorStop(1.0, 'rgba(255,220,145,0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+  tex.hasAlpha = true;
   tex.update();
   return tex;
 }
@@ -392,20 +450,20 @@ function createEnvCubemap(scene: Scene): RawCubeTexture {
       for (let x = 0; x < size; x++) {
         const idx = (y * size + x) * 4;
         if (f === 2) {
-          // +Y sky
-          data[idx] = 115;
-          data[idx + 1] = 165;
-          data[idx + 2] = 228;
+          // +Y clear sky blue
+          data[idx] = 92;
+          data[idx + 1] = 160;
+          data[idx + 2] = 238;
         } else if (f === 3) {
-          // -Y sandy ground bounce
-          data[idx] = 175;
-          data[idx + 1] = 152;
-          data[idx + 2] = 120;
+          // -Y warm sandy ground bounce
+          data[idx] = 196;
+          data[idx + 1] = 168;
+          data[idx + 2] = 126;
         } else {
           // Horizon gradient
-          const r = Math.round(170 * (1 - v) + 90 * v);
-          const g = Math.round(182 * (1 - v) + 148 * v);
-          const b = Math.round(178 * (1 - v) + 216 * v);
+          const r = Math.round(188 * (1 - v) + 84 * v);
+          const g = Math.round(212 * (1 - v) + 150 * v);
+          const b = Math.round(234 * (1 - v) + 232 * v);
           data[idx] = r;
           data[idx + 1] = g;
           data[idx + 2] = b;
@@ -450,8 +508,11 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   scene.environmentTexture = envCubeTex;
   scene.environmentIntensity = 0.72;
 
+  const toSunDayDir = new Vector3(0.46, 0.54, 0.70).normalize();
+  const toSunDuskDir = new Vector3(0.68, 0.24, 0.69).normalize();
+
   const hemiLight = new HemisphericLight('trainHemi', new Vector3(0.1, 1, -0.15), scene);
-  const sunLight = new DirectionalLight('trainSun', new Vector3(-0.62, -0.68, 0.39).normalize(), scene);
+  const sunLight = new DirectionalLight('trainSun', toSunDayDir.scale(-1), scene);
   sunLight.position = sunLight.direction.scale(-70);
   sunLight.shadowMinZ = 6;
   sunLight.shadowMaxZ = 140;
@@ -468,7 +529,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   };
 
-  // Sky dome
+  // Sky dome + visible Sun disc & atmospheric solar halo
   const skyTex = createSkyDomeTexture(scene);
   const skyDome = MeshBuilder.CreateSphere('trainSkyDome', { diameter: 220, segments: 24, sideOrientation: Mesh.BACKSIDE }, scene);
   const skyMat = new StandardMaterial('trainSkyMat', scene);
@@ -478,7 +539,40 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   skyDome.material = skyMat;
   skyDome.isPickable = false;
   skyDome.infiniteDistance = true;
-  disposableNodes.push(skyDome, skyMat, skyTex);
+  skyDome.alwaysSelectAsActiveMesh = true;
+
+  const sunHaloTex = createSunHaloTexture(scene);
+  const sunGlow = MeshBuilder.CreatePlane('trainSunGlow', { size: 30 }, scene);
+  const sunGlowMat = new StandardMaterial('trainSunGlowMat', scene);
+  sunGlowMat.disableLighting = true;
+  sunGlowMat.fogEnabled = false;
+  sunGlowMat.backFaceCulling = false;
+  sunGlowMat.diffuseTexture = sunHaloTex;
+  sunGlowMat.emissiveTexture = sunHaloTex;
+  sunGlowMat.opacityTexture = sunHaloTex;
+  sunGlowMat.useAlphaFromDiffuseTexture = true;
+  sunGlowMat.alphaMode = Constants.ALPHA_ADD;
+  sunGlow.material = sunGlowMat;
+  sunGlow.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  sunGlow.isPickable = false;
+  sunGlow.infiniteDistance = true;
+  sunGlow.alwaysSelectAsActiveMesh = true;
+  sunGlow.position.copyFrom(toSunDayDir.scale(98));
+
+  const sunDisc = MeshBuilder.CreateDisc('trainSunDisc', { radius: 3.1, tessellation: 32 }, scene);
+  const sunDiscMat = new StandardMaterial('trainSunDiscMat', scene);
+  sunDiscMat.disableLighting = true;
+  sunDiscMat.fogEnabled = false;
+  sunDiscMat.backFaceCulling = false;
+  sunDiscMat.emissiveColor = new Color3(1.0, 0.98, 0.88);
+  sunDisc.material = sunDiscMat;
+  sunDisc.billboardMode = Mesh.BILLBOARDMODE_ALL;
+  sunDisc.isPickable = false;
+  sunDisc.infiniteDistance = true;
+  sunDisc.alwaysSelectAsActiveMesh = true;
+  sunDisc.position.copyFrom(toSunDayDir.scale(96));
+
+  disposableNodes.push(skyDome, skyMat, skyTex, sunHaloTex, sunGlow, sunGlowMat, sunDisc, sunDiscMat);
 
   // Materials
   const concreteTex = createConcreteTextures(scene);
@@ -514,17 +608,18 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   const dirtTex = createSandyDirtTextures(scene);
   const dirtAlb = dirtTex.albedo;
-  dirtAlb.uScale = 22;
-  dirtAlb.vScale = 22;
+  dirtAlb.uScale = 32;
+  dirtAlb.vScale = 32;
   const dirtBmp = dirtTex.bump;
-  dirtBmp.uScale = 22;
-  dirtBmp.vScale = 22;
+  dirtBmp.uScale = 32;
+  dirtBmp.vScale = 32;
   const dirtMat = new PBRMaterial('trainDirtMat', scene);
   dirtMat.albedoTexture = dirtAlb;
   dirtMat.bumpTexture = dirtBmp;
-  dirtMat.bumpTexture.level = 0.55;
+  dirtMat.bumpTexture.level = 0.72;
   dirtMat.metallic = 0.0;
-  dirtMat.roughness = 0.95;
+  dirtMat.roughness = 0.94;
+  dirtMat.albedoColor = new Color3(1.0, 0.98, 0.94);
 
   const ammoBoxMat = new PBRMaterial('trainAmmoBoxMat', scene);
   ammoBoxMat.albedoColor = new Color3(0.11, 0.12, 0.11);
@@ -1063,47 +1158,39 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     return best;
   };
 
-  // Bench slots for all 5 weapons placed on top of the two concrete benches
+  // Bench slots for all 4 weapons placed on top of the two concrete benches
   const benchSlots: BenchWeaponSlot[] = [
     {
       weaponId: 'glock',
-      x: -3.92,
+      x: -3.55,
       y: BENCH_TOP_Y,
-      z: -8.72,
-      yaw: 0.35,
+      z: -8.74,
+      yaw: 0.30,
       label: 'Glock 19',
     },
     {
-      weaponId: 'revolver',
-      x: -2.75,
-      y: BENCH_TOP_Y,
-      z: -8.76,
-      yaw: -0.28,
-      label: '.357 Revólver',
-    },
-    {
       weaponId: 'ak',
-      x: 0.08,
+      x: -0.10,
       y: BENCH_TOP_Y,
       z: -8.62,
       yaw: 0.22,
-      label: 'AK-47',
+      label: 'AK-74',
     },
     {
       weaponId: 'shotgun',
-      x: 1.25,
+      x: 1.15,
       y: BENCH_TOP_Y,
-      z: -8.58,
+      z: -8.56,
       yaw: -0.18,
       label: 'Escopeta 12G',
     },
     {
       weaponId: 'sniper',
-      x: 2.28,
+      x: 2.35,
       y: BENCH_TOP_Y,
       z: -8.46,
       yaw: 0.14,
-      label: 'Sniper L96',
+      label: 'M24 Sniper',
     },
   ];
 
@@ -1130,37 +1217,51 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   const applyLightingPreset = (preset: LightingPreset) => {
     if (preset === 'overcast') {
-      // Bright sunny blue sky matching the firing range reference
+      // Clear vivid blue sky with white clouds, bright Sun & warm sandy dirt range
       skyDome.isVisible = true;
+      sunDisc.isVisible = true;
+      sunGlow.isVisible = true;
+      sunDisc.position.copyFrom(toSunDayDir.scale(96));
+      sunGlow.position.copyFrom(toSunDayDir.scale(98));
+      sunDiscMat.emissiveColor = new Color3(1.0, 0.98, 0.88);
+      sunGlowMat.emissiveColor = new Color3(1.0, 0.94, 0.78);
       skyMat.emissiveColor = new Color3(1, 1, 1);
-      scene.clearColor = new Color4(0.55, 0.74, 0.94, 1.0);
-      scene.fogColor = new Color3(0.75, 0.84, 0.94);
-      scene.fogDensity = 0.0045;
-      hemiLight.intensity = 0.74;
-      hemiLight.diffuse = new Color3(0.86, 0.92, 1.0);
-      hemiLight.groundColor = new Color3(0.46, 0.40, 0.32);
-      sunLight.intensity = 2.45;
-      sunLight.diffuse = new Color3(1.0, 0.97, 0.90);
-      sunLight.direction = new Vector3(-0.62, -0.68, 0.39).normalize();
-      scene.environmentIntensity = 0.72;
+      scene.clearColor = new Color4(0.46, 0.72, 0.96, 1.0);
+      scene.fogColor = new Color3(0.68, 0.84, 0.97);
+      scene.fogDensity = 0.0012;
+      hemiLight.intensity = 0.78;
+      hemiLight.diffuse = new Color3(0.84, 0.92, 1.0);
+      hemiLight.groundColor = new Color3(0.56, 0.46, 0.34);
+      sunLight.intensity = 2.65;
+      sunLight.diffuse = new Color3(1.0, 0.96, 0.86);
+      sunLight.direction = toSunDayDir.scale(-1);
+      scene.environmentIntensity = 0.76;
     } else if (preset === 'dusk') {
       skyDome.isVisible = true;
+      sunDisc.isVisible = true;
+      sunGlow.isVisible = true;
+      sunDisc.position.copyFrom(toSunDuskDir.scale(96));
+      sunGlow.position.copyFrom(toSunDuskDir.scale(98));
+      sunDiscMat.emissiveColor = new Color3(1.0, 0.64, 0.34);
+      sunGlowMat.emissiveColor = new Color3(1.0, 0.52, 0.24);
       skyMat.emissiveColor = new Color3(0.58, 0.44, 0.40);
       scene.clearColor = new Color4(0.32, 0.25, 0.24, 1.0);
       scene.fogColor = new Color3(0.36, 0.28, 0.25);
-      scene.fogDensity = 0.012;
+      scene.fogDensity = 0.008;
       hemiLight.intensity = 0.42;
       hemiLight.diffuse = new Color3(0.82, 0.62, 0.56);
-      hemiLight.groundColor = new Color3(0.18, 0.14, 0.12);
-      sunLight.intensity = 1.65;
+      hemiLight.groundColor = new Color3(0.24, 0.18, 0.14);
+      sunLight.intensity = 1.75;
       sunLight.diffuse = new Color3(1.0, 0.58, 0.32);
-      sunLight.direction = new Vector3(-0.78, -0.32, 0.52).normalize();
+      sunLight.direction = toSunDuskDir.scale(-1);
       scene.environmentIntensity = 0.34;
     } else {
       skyDome.isVisible = false;
+      sunDisc.isVisible = false;
+      sunGlow.isVisible = false;
       scene.clearColor = new Color4(0.012, 0.018, 0.032, 1.0);
       scene.fogColor = new Color3(0.014, 0.020, 0.036);
-      scene.fogDensity = 0.028;
+      scene.fogDensity = 0.024;
       hemiLight.intensity = 0.08;
       hemiLight.diffuse = new Color3(0.20, 0.28, 0.48);
       hemiLight.groundColor = new Color3(0.02, 0.02, 0.03);
@@ -1454,6 +1555,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       applyLightingPreset(preset);
       void currentLightingPreset;
     },
+    setZombieMood() {},
     applyGraphicsQuality,
     whenReady: () => Promise.resolve(),
     dispose() {

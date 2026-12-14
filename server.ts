@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { PlayerHitZone, TacticalDeviceMode, WeaponId } from './src/types/bodycam.ts';
+import type { MapId, PlayerHitZone, TacticalDeviceMode, WeaponId } from './src/types/bodycam.ts';
 import type {
   ClientPoseState,
   ClientToServerMessage,
@@ -22,6 +22,7 @@ import type {
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const DEFAULT_ROOM_ID = 'arena-1';
+const FAVELA_ROOM_ID = 'favela-1';
 const MAX_PLAYERS_PER_ROOM = 16;
 const KILL_LIMIT = 20;
 const MATCH_DURATION_SEC = 300;
@@ -45,12 +46,26 @@ const DM_SPAWNS: SpawnPoint[] = [
   { x: -8.5, y: -1.15, z: 24.0, yaw: 0.2 },
 ];
 
+const FAVELA_SPAWNS: SpawnPoint[] = [
+  { x: -24.25, y: 0.38, z: 8.25, yaw: 1.9 },
+  { x: -25.25, y: 0.36, z: -19.75, yaw: 0.81 },
+  { x: -27.75, y: 0.46, z: 0.25, yaw: 1.58 },
+  { x: -18.25, y: 0.37, z: -28.25, yaw: 0.58 },
+  { x: -14.75, y: 5.72, z: 15.75, yaw: 2.39 },
+  { x: -13.25, y: 5.96, z: -14.75, yaw: 0.73 },
+  { x: -4.75, y: 7.01, z: -6.75, yaw: 0.61 },
+  { x: -1.75, y: 10.33, z: 17.75, yaw: 3.04 },
+  { x: 7.25, y: 6.41, z: -28.75, yaw: -0.25 },
+  { x: 9.25, y: 16.4, z: -9.75, yaw: -0.76 },
+  { x: 9.75, y: 16.13, z: 12.25, yaw: -2.47 },
+  { x: 17.75, y: 15.64, z: -17.75, yaw: -0.79 },
+];
+
 const WEAPON_MAX_DAMAGE: Record<WeaponId, number> = {
   ak: 118,
   glock: 96,
   sniper: 160,
   shotgun: 115,
-  revolver: 132,
 };
 
 const WEAPON_MIN_INTERVAL_MS: Record<WeaponId, number> = {
@@ -58,7 +73,6 @@ const WEAPON_MIN_INTERVAL_MS: Record<WeaponId, number> = {
   glock: 55,
   sniper: 720,
   shotgun: 420,
-  revolver: 300,
 };
 
 interface PlayerSession {
@@ -84,6 +98,7 @@ interface PlayerSession {
 
 interface DeathmatchRoom {
   id: string;
+  mapId: MapId;
   matchId: string;
   phase: MatchPhase;
   killLimit: number;
@@ -104,14 +119,22 @@ function sanitizeCallsign(raw: unknown): string {
   return cleaned.length > 0 ? cleaned : `SWAT-${Math.floor(100 + Math.random() * 899)}`;
 }
 
-function sanitizeRoomId(raw: unknown): string {
-  if (typeof raw !== 'string') return DEFAULT_ROOM_ID;
+function sanitizeMapId(raw: unknown, roomId?: string): MapId {
+  if (raw === 'favela' || (typeof roomId === 'string' && roomId.startsWith('favela'))) {
+    return 'favela';
+  }
+  return 'trenches';
+}
+
+function sanitizeRoomId(raw: unknown, mapId: MapId): string {
+  const fallback = mapId === 'favela' ? FAVELA_ROOM_ID : DEFAULT_ROOM_ID;
+  if (typeof raw !== 'string') return fallback;
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').trim().slice(0, 24);
-  return cleaned.length > 0 ? cleaned : DEFAULT_ROOM_ID;
+  return cleaned.length > 0 ? cleaned : fallback;
 }
 
 function sanitizeWeapon(raw: unknown): WeaponId {
-  return raw === 'glock' || raw === 'sniper' || raw === 'shotgun' || raw === 'revolver' || raw === 'ak'
+  return raw === 'glock' || raw === 'sniper' || raw === 'shotgun' || raw === 'ak'
     ? raw
     : 'ak';
 }
@@ -170,12 +193,13 @@ function createInitialPose(
   };
 }
 
-function getOrCreateRoom(roomId: string): DeathmatchRoom {
+function getOrCreateRoom(roomId: string, mapId: MapId): DeathmatchRoom {
   let room = rooms.get(roomId);
   if (!room) {
     const now = Date.now();
     room = {
       id: roomId,
+      mapId,
       matchId: randomUUID(),
       phase: 'active',
       killLimit: KILL_LIMIT,
@@ -193,10 +217,11 @@ function getOrCreateRoom(roomId: string): DeathmatchRoom {
 }
 
 function pickBestSpawn(room: DeathmatchRoom, excludePlayerId?: string): SpawnPoint {
-  let best = DM_SPAWNS[Math.floor(Math.random() * DM_SPAWNS.length)];
+  const pool = room.mapId === 'favela' ? FAVELA_SPAWNS : DM_SPAWNS;
+  let best = pool[Math.floor(Math.random() * pool.length)];
   let bestMinDistSq = -1;
 
-  for (const sp of DM_SPAWNS) {
+  for (const sp of pool) {
     let minDistSq = Infinity;
     for (const p of room.players.values()) {
       if (p.id === excludePlayerId || !p.alive) continue;
@@ -206,7 +231,7 @@ function pickBestSpawn(room: DeathmatchRoom, excludePlayerId?: string): SpawnPoi
       if (dSq < minDistSq) minDistSq = dSq;
     }
     if (minDistSq === Infinity) {
-      return DM_SPAWNS[Math.floor(Math.random() * DM_SPAWNS.length)];
+      return pool[Math.floor(Math.random() * pool.length)];
     }
     // Add slight jitter so identical spawns don't tie deterministically
     const jittered = minDistSq + Math.random() * 4;
@@ -409,6 +434,7 @@ async function startServer() {
       const sb = buildScoreboard(room);
       activeRooms.push({
         roomId: room.id,
+        mapId: room.mapId,
         players: room.players.size,
         maxPlayers: MAX_PLAYERS_PER_ROOM,
         phase: room.phase,
@@ -418,9 +444,23 @@ async function startServer() {
         leaderKills: sb[0]?.kills ?? 0,
       });
     }
+    if (!rooms.has(FAVELA_ROOM_ID)) {
+      activeRooms.unshift({
+        roomId: FAVELA_ROOM_ID,
+        mapId: 'favela',
+        players: 0,
+        maxPlayers: MAX_PLAYERS_PER_ROOM,
+        phase: 'active',
+        remainingSec: MATCH_DURATION_SEC,
+        killLimit: KILL_LIMIT,
+        leaderCallsign: null,
+        leaderKills: 0,
+      });
+    }
     if (!rooms.has(DEFAULT_ROOM_ID)) {
       activeRooms.unshift({
         roomId: DEFAULT_ROOM_ID,
+        mapId: 'trenches',
         players: 0,
         maxPlayers: MAX_PLAYERS_PER_ROOM,
         phase: 'active',
@@ -471,8 +511,9 @@ async function startServer() {
 
       if (msg.t === 'join') {
         if (currentSession) return;
-        const roomId = sanitizeRoomId(msg.roomId);
-        const room = getOrCreateRoom(roomId);
+        const mapId = sanitizeMapId(msg.mapId, typeof msg.roomId === 'string' ? msg.roomId : undefined);
+        const roomId = sanitizeRoomId(msg.roomId, mapId);
+        const room = getOrCreateRoom(roomId, mapId);
         if (room.players.size >= MAX_PLAYERS_PER_ROOM) {
           ws.close(4001, 'Room full');
           return;
@@ -519,6 +560,7 @@ async function startServer() {
           playerId,
           lifeSeq: session.lifeSeq,
           roomId,
+          mapId: room.mapId,
           killLimit: room.killLimit,
           matchDurationSec: room.matchDurationSec,
           spawn,
@@ -576,7 +618,7 @@ async function startServer() {
         if (!s || typeof s !== 'object') return;
         const p = currentSession.pose;
         p.x = clampNum(s.x, -60, 60, p.x);
-        p.y = clampNum(s.y, -10, 20, p.y);
+        p.y = clampNum(s.y, -10, 32, p.y);
         p.z = clampNum(s.z, -60, 65, p.z);
         p.yaw = clampNum(s.yaw, -1000, 1000, p.yaw);
         p.pitch = clampNum(s.pitch, -1.65, 1.65, p.pitch);
@@ -632,7 +674,7 @@ async function startServer() {
             shooterId: currentSession.id,
             weaponId,
             ox: clampNum(msg.ox, -60, 60, currentSession.pose.x),
-            oy: clampNum(msg.oy, -10, 20, currentSession.pose.y + 1.4),
+            oy: clampNum(msg.oy, -10, 32, currentSession.pose.y + 1.4),
             oz: clampNum(msg.oz, -60, 65, currentSession.pose.z),
             dx: clampNum(msg.dx, -1, 1, 0),
             dy: clampNum(msg.dy, -1, 1, 0),
@@ -667,10 +709,10 @@ async function startServer() {
 
         const isHelmet = Boolean(msg.isHelmet && hitZone === 'head');
         const ox = clampNum(msg.ox, -60, 60, currentSession.pose.x);
-        const oy = clampNum(msg.oy, -10, 20, currentSession.pose.y + 1.4);
+        const oy = clampNum(msg.oy, -10, 32, currentSession.pose.y + 1.4);
         const oz = clampNum(msg.oz, -60, 65, currentSession.pose.z);
         const hx = clampNum(msg.hx, -60, 60, target.pose.x);
-        const hy = clampNum(msg.hy, -10, 20, target.pose.y + 1.1);
+        const hy = clampNum(msg.hy, -10, 32, target.pose.y + 1.1);
         const hz = clampNum(msg.hz, -60, 65, target.pose.z);
 
         broadcastRoom(room, {
