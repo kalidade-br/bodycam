@@ -494,6 +494,34 @@ interface SoldierInstance {
   };
 }
 
+interface VirtualNpcFlashlight {
+  position: Vector3;
+  direction: Vector3;
+  intensity: number;
+  range: number;
+  diffuse: Color3;
+  specular: Color3;
+  setEnabled: (enabled: boolean) => void;
+  dispose: () => void;
+}
+
+function createVirtualNpcFlashlight(x: number, y: number, z: number): VirtualNpcFlashlight {
+  return {
+    position: new Vector3(x, y, z),
+    direction: new Vector3(0, 0, -1),
+    intensity: 0,
+    range: 78,
+    diffuse: new Color3(0.96, 0.98, 1.0),
+    specular: new Color3(0.94, 0.97, 1.0),
+    setEnabled(enabled: boolean) {
+      if (!enabled) this.intensity = 0;
+    },
+    dispose() {
+      this.intensity = 0;
+    },
+  };
+}
+
 type NpcCombatStatus = 'active' | 'downed' | 'crawling' | 'dead';
 type HitZone = 'head' | 'torso' | 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg';
 
@@ -647,7 +675,7 @@ interface NpcSoldier {
   cachedThreatNpcIdx: number; // -2 none, -1 player, >=0 npcSoldiers index
   blurVisTimer: number;
   cachedBlurVisible: boolean;
-  flashlight: SpotLight;
+  flashlight: VirtualNpcFlashlight;
   flashlightLens: Mesh;
   forcedCrouch: boolean;
   bleedRate: number;
@@ -8173,14 +8201,58 @@ function createFirstPersonTabletRig(
   };
 }
 
+interface SharedHelmetCacheEntry {
+  tex: DynamicTexture;
+  mat: PBRMaterial;
+  vd: VertexData;
+}
+
+interface SharedBalaclavaMatEntry {
+  tex: DynamicTexture;
+  mat: PBRMaterial;
+}
+
+interface SharedBalaclavaGeoEntry {
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array;
+  bi: Float32Array;
+  bw: Float32Array;
+  indices: number[];
+}
+
+interface SharedSwatSkinEntry {
+  dynTex: DynamicTexture;
+  mat: PBRMaterial;
+  refined: boolean;
+}
+
+const _sharedAssetObjects = new WeakSet<object>();
+const _sharedHelmetCache = new WeakMap<Scene, SharedHelmetCacheEntry>();
+const _sharedBalaclavaMatCache = new WeakMap<Scene, SharedBalaclavaMatEntry>();
+const _sharedBalaclavaGeoCache = new WeakMap<object, SharedBalaclavaGeoEntry>();
+const _sharedObject8ArmsCache = new WeakMap<AssetContainer, { full: number[]; noArms: number[] }>();
+const _sharedSwatSkinCache = new WeakMap<Scene, Map<string, SharedSwatSkinEntry>>();
+const _sharedSwatDecodeCache = new WeakMap<Scene, Map<number, Promise<HTMLCanvasElement | null>>>();
+
 function buildWarHelmetMesh(
   tag: string,
   grimeBump: DynamicTexture | undefined,
   scene: Scene
 ): { mesh: Mesh; mat: PBRMaterial; tex: DynamicTexture } {
-  const texSize = 512;
+  const cached = _sharedHelmetCache.get(scene);
+  if (cached) {
+    const mesh = new Mesh(`warHelmet_${tag}`, scene);
+    cached.vd.applyToMesh(mesh, false);
+    mesh.material = cached.mat;
+    mesh.isPickable = false;
+    mesh.receiveShadows = true;
+    return { mesh, mat: cached.mat, tex: cached.tex };
+  }
+
+  const texSize = IS_MOBILE ? 256 : 512;
   const tex = new DynamicTexture(
-    `helmetTex_${tag}`,
+    `helmetTex_shared`,
     { width: texSize, height: texSize },
     scene,
     true,
@@ -8193,15 +8265,14 @@ function buildWarHelmetMesh(
   ctx.fillStyle = '#3b4331';
   ctx.fillRect(0, 0, texSize, texSize);
 
-  // Subtle matte olive-drab steel/kevlar stipple & battle edge scuffs (NO chin strap)
-  for (let i = 0; i < 3600; i++) {
+  const stippleCount = IS_MOBILE ? 1200 : 3000;
+  for (let i = 0; i < stippleCount; i++) {
     const px = Math.random() * texSize;
     const py = Math.random() * texSize;
     const shade = Math.random() > 0.5 ? 'rgba(84, 94, 70, 0.20)' : 'rgba(26, 30, 22, 0.22)';
     ctx.fillStyle = shade;
     ctx.fillRect(px, py, 2 + Math.random() * 4.5, 2 + Math.random() * 4);
   }
-  // Faint metallic wear along lower rim region (v near 0.72..0.84) & dark inner liner (v > 0.84)
   for (let i = 0; i < 84; i++) {
     ctx.fillStyle = 'rgba(144, 150, 140, 0.36)';
     ctx.fillRect(Math.random() * texSize, texSize * (0.68 + Math.random() * 0.14), 4 + Math.random() * 14, 2);
@@ -8211,7 +8282,7 @@ function buildWarHelmetMesh(
   tex.update(false);
   applyMaxAnisotropy(tex, scene);
 
-  const mat = new PBRMaterial(`helmetMat_${tag}`, scene);
+  const mat = new PBRMaterial(`helmetMat_shared`, scene);
   mat.albedoTexture = tex;
   mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHATEST;
   mat.alphaCutOff = 0.45;
@@ -8225,6 +8296,8 @@ function buildWarHelmetMesh(
   mat.environmentIntensity = 0.86;
   mat.directIntensity = 1.18;
   mat.maxSimultaneousLights = 10;
+  _sharedAssetObjects.add(tex);
+  _sharedAssetObjects.add(mat);
 
   // Classic combat steel/kevlar war helmet shell (outer dome + flared neck skirt + thick lip + inner liner)
   const radSegs = 28;
@@ -8309,6 +8382,13 @@ function buildWarHelmetMesh(
   vd.uvs = uvs;
   vd.indices = indices;
 
+  _sharedHelmetCache.set(scene, { tex, mat, vd });
+  scene.onDisposeObservable.addOnce(() => {
+    _sharedHelmetCache.delete(scene);
+    mat.dispose();
+    tex.dispose();
+  });
+
   const mesh = new Mesh(`warHelmet_${tag}`, scene);
   vd.applyToMesh(mesh, false);
   mesh.material = mat;
@@ -8325,6 +8405,22 @@ function buildBalaclavaFromHeadMesh(
   fabricBump: DynamicTexture | undefined,
   scene: Scene
 ): { mesh: Mesh; mat: PBRMaterial; tex: DynamicTexture } | null {
+  let geoEntry = headMesh.geometry ? _sharedBalaclavaGeoCache.get(headMesh.geometry) : undefined;
+  let newPos: Float32Array;
+  let newNorm: Float32Array;
+  let newUvs: Float32Array;
+  let biOut: Float32Array;
+  let bwOut: Float32Array;
+  let keptIndices: number[];
+
+  if (geoEntry) {
+    newPos = geoEntry.positions;
+    newNorm = geoEntry.normals;
+    newUvs = geoEntry.uvs;
+    biOut = geoEntry.bi;
+    bwOut = geoEntry.bw;
+    keptIndices = geoEntry.indices;
+  } else {
   const rawPos = headMesh.getVerticesData(VertexBuffer.PositionKind);
   const rawNorm = headMesh.getVerticesData(VertexBuffer.NormalKind);
   const rawInd = headMesh.getIndices();
@@ -8338,9 +8434,11 @@ function buildBalaclavaFromHeadMesh(
   const boneMats = skeleton.getTransformMatrices(headMesh);
   const nVerts = rawPos.length / 3;
 
-  const newPos = new Float32Array(rawPos.length);
-  const newNorm = rawNorm ? new Float32Array(rawNorm.length) : new Float32Array(rawPos.length);
-  const newUvs = new Float32Array(nVerts * 2);
+  newPos = new Float32Array(rawPos.length);
+  newNorm = rawNorm ? new Float32Array(rawNorm.length) : new Float32Array(rawPos.length);
+  newUvs = new Float32Array(nVerts * 2);
+  biOut = new Float32Array(bi);
+  bwOut = new Float32Array(bw);
   const worldPosArr: Vector3[] = new Array(nVerts);
 
   const bm0 = new Matrix();
@@ -8408,7 +8506,7 @@ function buildBalaclavaFromHeadMesh(
   }
 
   // Carve clean eye-slit opening directly over Object_9 eyes (|x| < 0.047, y: 1.635..1.674, z > 0.046)
-  const keptIndices: number[] = [];
+  keptIndices = [];
   for (let t = 0; t < rawInd.length; t += 3) {
     const ia = rawInd[t];
     const ib = rawInd[t + 1];
@@ -8423,60 +8521,85 @@ function buildBalaclavaFromHeadMesh(
     if (Math.abs(cx) < 0.047 && cy > 1.634 && cy < 1.674 && cz > 0.046) continue;
     keptIndices.push(ia, ib, ic);
   }
+  if (headMesh.geometry) {
+    geoEntry = {
+      positions: newPos,
+      normals: newNorm,
+      uvs: newUvs,
+      bi: biOut,
+      bw: bwOut,
+      indices: keptIndices,
+    };
+    _sharedBalaclavaGeoCache.set(headMesh.geometry, geoEntry);
+  }
+  }
 
-  const texSize = IS_MOBILE ? 256 : 512;
-  const tex = new DynamicTexture(
-    `balaclavaTex_${tag}`,
-    { width: texSize, height: texSize },
-    scene,
-    true,
-    Texture.TRILINEAR_SAMPLINGMODE,
-    undefined,
-    false
-  );
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#17181b';
-  ctx.fillRect(0, 0, texSize, texSize);
-  // Crisp ribbed wool knit vertical ribbing & tactical seam grain
-  const stepX = texSize === 512 ? 4 : 3;
-  const stepY = texSize === 512 ? 5 : 4;
-  for (let x = 0; x < texSize; x += stepX) {
-    ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
-    ctx.fillRect(x, 0, 1.5, texSize);
-  }
-  for (let y = 0; y < texSize; y += stepY) {
-    ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
-    ctx.fillRect(0, y, texSize, 1.5);
-  }
-  tex.update(false);
-  applyMaxAnisotropy(tex, scene);
+  let matEntry = _sharedBalaclavaMatCache.get(scene);
+  if (!matEntry) {
+    const texSize = IS_MOBILE ? 256 : 512;
+    const sharedTex = new DynamicTexture(
+      `balaclavaTex_shared`,
+      { width: texSize, height: texSize },
+      scene,
+      true,
+      Texture.TRILINEAR_SAMPLINGMODE,
+      undefined,
+      false
+    );
+    const ctx = sharedTex.getContext() as unknown as CanvasRenderingContext2D;
+    ctx.fillStyle = '#17181b';
+    ctx.fillRect(0, 0, texSize, texSize);
+    const stepX = texSize === 512 ? 4 : 3;
+    const stepY = texSize === 512 ? 5 : 4;
+    for (let x = 0; x < texSize; x += stepX) {
+      ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
+      ctx.fillRect(x, 0, 1.5, texSize);
+    }
+    for (let y = 0; y < texSize; y += stepY) {
+      ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
+      ctx.fillRect(0, y, texSize, 1.5);
+    }
+    sharedTex.update(false);
+    applyMaxAnisotropy(sharedTex, scene);
 
-  const mat = new PBRMaterial(`balaclavaMat_${tag}`, scene);
-  mat.albedoTexture = tex;
-  mat.roughness = 0.90;
-  mat.metallic = 0.02;
-  mat.backFaceCulling = false;
-  mat.forceDepthWrite = true;
-  if (fabricBump) {
-    mat.bumpTexture = fabricBump;
-    mat.bumpTexture.level = 0.58;
+    const sharedMat = new PBRMaterial(`balaclavaMat_shared`, scene);
+    sharedMat.albedoTexture = sharedTex;
+    sharedMat.roughness = 0.90;
+    sharedMat.metallic = 0.02;
+    sharedMat.backFaceCulling = false;
+    sharedMat.forceDepthWrite = true;
+    if (fabricBump) {
+      sharedMat.bumpTexture = fabricBump;
+      sharedMat.bumpTexture.level = 0.58;
+    }
+    if (!IS_MOBILE) {
+      sharedMat.sheen.isEnabled = true;
+      sharedMat.sheen.intensity = 0.22;
+      sharedMat.sheen.roughness = 0.78;
+      sharedMat.sheen.color = new Color3(0.28, 0.29, 0.31);
+    }
+    sharedMat.environmentIntensity = 0.78;
+    sharedMat.directIntensity = 1.16;
+    sharedMat.maxSimultaneousLights = 10;
+    _sharedAssetObjects.add(sharedTex);
+    _sharedAssetObjects.add(sharedMat);
+    matEntry = { tex: sharedTex, mat: sharedMat };
+    _sharedBalaclavaMatCache.set(scene, matEntry);
+    scene.onDisposeObservable.addOnce(() => {
+      _sharedBalaclavaMatCache.delete(scene);
+      sharedMat.dispose();
+      sharedTex.dispose();
+    });
   }
-  if (!IS_MOBILE) {
-    mat.sheen.isEnabled = true;
-    mat.sheen.intensity = 0.22;
-    mat.sheen.roughness = 0.78;
-    mat.sheen.color = new Color3(0.28, 0.29, 0.31);
-  }
-  mat.environmentIntensity = 0.78;
-  mat.directIntensity = 1.16;
-  mat.maxSimultaneousLights = 10;
+  const tex = matEntry.tex;
+  const mat = matEntry.mat;
 
   const mesh = new Mesh(`balaclava_${tag}`, scene);
   mesh.setVerticesData(VertexBuffer.PositionKind, newPos, false);
   mesh.setVerticesData(VertexBuffer.NormalKind, newNorm, false);
   mesh.setVerticesData(VertexBuffer.UVKind, newUvs, false);
-  mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, new Float32Array(bi), false, 4);
-  mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, new Float32Array(bw), false, 4);
+  mesh.setVerticesData(VertexBuffer.MatricesIndicesKind, biOut, false, 4);
+  mesh.setVerticesData(VertexBuffer.MatricesWeightsKind, bwOut, false, 4);
   mesh.setIndices(keptIndices);
 
   mesh.parent = headMesh.parent;
@@ -8553,97 +8676,103 @@ function createSoldierInstance(
   let object8FullIndices: number[] | undefined;
   let object8NoArmsIndices: number[] | undefined;
   if (object8Mesh && object8Mesh.skeleton) {
-    const skel = object8Mesh.skeleton;
-    const rawInd = object8Mesh.getIndices();
-    const pos8 = object8Mesh.getVerticesData(VertexBuffer.PositionKind);
-    const bi = object8Mesh.getVerticesData(VertexBuffer.MatricesIndicesKind);
-    const bw = object8Mesh.getVerticesData(VertexBuffer.MatricesWeightsKind);
-    if (rawInd && rawInd.length > 0 && pos8 && bi && bw) {
-      const leftUpperBones = new Set<number>();
-      const rightUpperBones = new Set<number>();
-      const leftForeBones = new Set<number>();
-      const rightForeBones = new Set<number>();
-      let lArmIdx = -1;
-      let lForeIdx = -1;
-      let rArmIdx = -1;
-      let rForeIdx = -1;
-      for (let b = 0; b < skel.bones.length; b++) {
-        const bName = skel.bones[b].name;
-        if (/LeftForeArm|LeftHand/i.test(bName)) {
-          leftForeBones.add(b);
-          if (lForeIdx < 0 && /LeftForeArm/i.test(bName)) lForeIdx = b;
-        } else if (/RightForeArm|RightHand/i.test(bName)) {
-          rightForeBones.add(b);
-          if (rForeIdx < 0 && /RightForeArm/i.test(bName)) rForeIdx = b;
-        } else if (/LeftArm/i.test(bName)) {
-          leftUpperBones.add(b);
-          if (lArmIdx < 0) lArmIdx = b;
-        } else if (/RightArm/i.test(bName)) {
-          rightUpperBones.add(b);
-          if (rArmIdx < 0) rArmIdx = b;
+    const cachedObj8 = _sharedObject8ArmsCache.get(container);
+    if (cachedObj8) {
+      object8FullIndices = cachedObj8.full;
+      object8NoArmsIndices = cachedObj8.noArms;
+    } else {
+      const skel = object8Mesh.skeleton;
+      const rawInd = object8Mesh.getIndices();
+      const pos8 = object8Mesh.getVerticesData(VertexBuffer.PositionKind);
+      const bi = object8Mesh.getVerticesData(VertexBuffer.MatricesIndicesKind);
+      const bw = object8Mesh.getVerticesData(VertexBuffer.MatricesWeightsKind);
+      if (rawInd && rawInd.length > 0 && pos8 && bi && bw) {
+        const leftUpperBones = new Set<number>();
+        const rightUpperBones = new Set<number>();
+        const leftForeBones = new Set<number>();
+        const rightForeBones = new Set<number>();
+        let lArmIdx = -1;
+        let lForeIdx = -1;
+        let rArmIdx = -1;
+        let rForeIdx = -1;
+        for (let b = 0; b < skel.bones.length; b++) {
+          const bName = skel.bones[b].name;
+          if (/LeftForeArm|LeftHand/i.test(bName)) {
+            leftForeBones.add(b);
+            if (lForeIdx < 0 && /LeftForeArm/i.test(bName)) lForeIdx = b;
+          } else if (/RightForeArm|RightHand/i.test(bName)) {
+            rightForeBones.add(b);
+            if (rForeIdx < 0 && /RightForeArm/i.test(bName)) rForeIdx = b;
+          } else if (/LeftArm/i.test(bName)) {
+            leftUpperBones.add(b);
+            if (lArmIdx < 0) lArmIdx = b;
+          } else if (/RightArm/i.test(bName)) {
+            rightUpperBones.add(b);
+            if (rArmIdx < 0) rArmIdx = b;
+          }
         }
-      }
-      if (lArmIdx >= 0 && lForeIdx >= 0 && rArmIdx >= 0 && rForeIdx >= 0) {
-        const invMat = new Matrix();
-        const getLocalBindPos = (idx: number) => {
-          skel.bones[idx].getInvertedAbsoluteTransform().invertToRef(invMat);
-          return Vector3.TransformCoordinates(Vector3.Zero(), invMat);
-        };
-        const lA = getLocalBindPos(lArmIdx);
-        const lF = getLocalBindPos(lForeIdx);
-        const rA = getLocalBindPos(rArmIdx);
-        const rF = getLocalBindPos(rForeIdx);
-        const lDir = lF.subtract(lA);
-        const rDir = rF.subtract(rA);
-        const lArmLen = Math.max(1e-4, lDir.length());
-        const rArmLen = Math.max(1e-4, rDir.length());
-        lDir.scaleInPlace(1 / lArmLen);
-        rDir.scaleInPlace(1 / rArmLen);
+        if (lArmIdx >= 0 && lForeIdx >= 0 && rArmIdx >= 0 && rForeIdx >= 0) {
+          const invMat = new Matrix();
+          const getLocalBindPos = (idx: number) => {
+            skel.bones[idx].getInvertedAbsoluteTransform().invertToRef(invMat);
+            return Vector3.TransformCoordinates(Vector3.Zero(), invMat);
+          };
+          const lA = getLocalBindPos(lArmIdx);
+          const lF = getLocalBindPos(lForeIdx);
+          const rA = getLocalBindPos(rArmIdx);
+          const rF = getLocalBindPos(rForeIdx);
+          const lDir = lF.subtract(lA);
+          const rDir = rF.subtract(rA);
+          const lArmLen = Math.max(1e-4, lDir.length());
+          const rArmLen = Math.max(1e-4, rDir.length());
+          lDir.scaleInPlace(1 / lArmLen);
+          rDir.scaleInPlace(1 / rArmLen);
 
-        const nVerts = bi.length / 4;
-        const vertArm = new Uint8Array(nVerts);
-        const cutFrac = 0.46;
-        for (let vi = 0; vi < nVerts; vi++) {
-          let lfw = 0;
-          let rfw = 0;
-          let luw = 0;
-          let ruw = 0;
-          for (let slot = 0; slot < 4; slot++) {
-            const bIdx = Math.max(0, Math.min(skel.bones.length - 1, bi[vi * 4 + slot]));
-            const w = bw[vi * 4 + slot];
-            if (leftForeBones.has(bIdx)) lfw += w;
-            else if (rightForeBones.has(bIdx)) rfw += w;
-            else if (leftUpperBones.has(bIdx)) luw += w;
-            else if (rightUpperBones.has(bIdx)) ruw += w;
+          const nVerts = bi.length / 4;
+          const vertArm = new Uint8Array(nVerts);
+          const cutFrac = 0.46;
+          for (let vi = 0; vi < nVerts; vi++) {
+            let lfw = 0;
+            let rfw = 0;
+            let luw = 0;
+            let ruw = 0;
+            for (let slot = 0; slot < 4; slot++) {
+              const bIdx = Math.max(0, Math.min(skel.bones.length - 1, bi[vi * 4 + slot]));
+              const w = bw[vi * 4 + slot];
+              if (leftForeBones.has(bIdx)) lfw += w;
+              else if (rightForeBones.has(bIdx)) rfw += w;
+              else if (leftUpperBones.has(bIdx)) luw += w;
+              else if (rightUpperBones.has(bIdx)) ruw += w;
+            }
+            if (lfw > 0.15 || rfw > 0.15) {
+              vertArm[vi] = 1;
+              continue;
+            }
+            const vx = pos8[vi * 3];
+            const vy = pos8[vi * 3 + 1];
+            const vz = pos8[vi * 3 + 2];
+            if (luw > 0.35) {
+              const along = (vx - lA.x) * lDir.x + (vy - lA.y) * lDir.y + (vz - lA.z) * lDir.z;
+              if (along > lArmLen * cutFrac) vertArm[vi] = 1;
+            }
+            if (ruw > 0.35) {
+              const along = (vx - rA.x) * rDir.x + (vy - rA.y) * rDir.y + (vz - rA.z) * rDir.z;
+              if (along > rArmLen * cutFrac) vertArm[vi] = 1;
+            }
           }
-          // Cut symmetrically past the SWAT deltoid/short-sleeve cuff (~46% down upper arm) so shoulders & armpits stay 100% solid
-          if (lfw > 0.15 || rfw > 0.15) {
-            vertArm[vi] = 1;
-            continue;
+          const kept: number[] = [];
+          for (let t = 0; t < rawInd.length; t += 3) {
+            const ia = rawInd[t];
+            const ib = rawInd[t + 1];
+            const ic = rawInd[t + 2];
+            if (vertArm[ia] || vertArm[ib] || vertArm[ic]) continue;
+            kept.push(ia, ib, ic);
           }
-          const vx = pos8[vi * 3];
-          const vy = pos8[vi * 3 + 1];
-          const vz = pos8[vi * 3 + 2];
-          if (luw > 0.35) {
-            const along = (vx - lA.x) * lDir.x + (vy - lA.y) * lDir.y + (vz - lA.z) * lDir.z;
-            if (along > lArmLen * cutFrac) vertArm[vi] = 1;
+          if (kept.length > 0 && kept.length < rawInd.length) {
+            object8FullIndices = Array.from(rawInd);
+            object8NoArmsIndices = kept;
+            _sharedObject8ArmsCache.set(container, { full: object8FullIndices, noArms: object8NoArmsIndices });
           }
-          if (ruw > 0.35) {
-            const along = (vx - rA.x) * rDir.x + (vy - rA.y) * rDir.y + (vz - rA.z) * rDir.z;
-            if (along > rArmLen * cutFrac) vertArm[vi] = 1;
-          }
-        }
-        const kept: number[] = [];
-        for (let t = 0; t < rawInd.length; t += 3) {
-          const ia = rawInd[t];
-          const ib = rawInd[t + 1];
-          const ic = rawInd[t + 2];
-          if (vertArm[ia] || vertArm[ib] || vertArm[ic]) continue;
-          kept.push(ia, ib, ic);
-        }
-        if (kept.length > 0 && kept.length < rawInd.length) {
-          object8FullIndices = Array.from(rawInd);
-          object8NoArmsIndices = kept;
         }
       }
     }
@@ -9130,13 +9259,13 @@ function createSoldierInstance(
       if (helmetMesh) world.removeShadowCaster(helmetMesh);
       helmetMesh?.dispose();
       helmetRoot?.dispose();
-      helmetMat?.dispose();
-      helmetTex?.dispose();
+      if (helmetMat && !_sharedAssetObjects.has(helmetMat)) helmetMat.dispose();
+      if (helmetTex && !_sharedAssetObjects.has(helmetTex)) helmetTex.dispose();
       headAttach?.dispose();
       if (balaclavaMesh) world.removeShadowCaster(balaclavaMesh);
       balaclavaMesh?.dispose();
-      balaclavaMat?.dispose();
-      balaclavaTex?.dispose();
+      if (balaclavaMat && !_sharedAssetObjects.has(balaclavaMat)) balaclavaMat.dispose();
+      if (balaclavaTex && !_sharedAssetObjects.has(balaclavaTex)) balaclavaTex.dispose();
       bloodStainMaterials.forEach((slot) => {
         slot.mat.dispose();
         slot.dynTex.dispose();
@@ -13098,14 +13227,7 @@ export function createSoldierSystem(
     applyZombieAppearance(inst, variant);
     inst.root.position.set(sx, sy, sz);
 
-    const npcFlashlight = new SpotLight(
-      `zFlash_${idx}_${vfxSeq++}`,
-      new Vector3(sx, sy + 1.25, sz),
-      new Vector3(0, 0, -1),
-      1.08,
-      3.9,
-      scene
-    );
+    const npcFlashlight = createVirtualNpcFlashlight(sx, sy + 1.25, sz);
     npcFlashlight.intensity = 0;
     npcFlashlight.setEnabled(false);
 
@@ -13546,6 +13668,26 @@ export function createSoldierSystem(
   muzzleLight.range = 14;
   muzzleLight.intensity = 0;
   let muzzleLightTimer = 0;
+
+  // Fixed pre-allocated SpotLight pool so adding/removing remote players or NPCs NEVER triggers scene-wide shader recompilation
+  const NPC_SPOT_POOL_SIZE = IS_MOBILE ? 2 : 4;
+  const npcSpotPool: SpotLight[] = [];
+  for (let i = 0; i < NPC_SPOT_POOL_SIZE; i++) {
+    const sl = new SpotLight(
+      `npcSpotPool_${i}`,
+      new Vector3(0, -100, 0),
+      new Vector3(0, -1, 0),
+      1.08,
+      3.9,
+      scene
+    );
+    sl.diffuse = new Color3(0.96, 0.98, 1.0);
+    sl.specular = new Color3(0.94, 0.97, 1.0);
+    sl.range = 78;
+    sl.intensity = 0;
+    npcSpotPool.push(sl);
+  }
+  const _activeSpotCandidates: Array<{ npc: NpcSoldier; distSq: number }> = [];
 
   // High-Power Red Tactical Laser Beam + Long-Range Dot + Specular Reflection Bounce
   const laserBeamMat = new StandardMaterial('tacLaserBeamMat', scene);
@@ -15114,6 +15256,39 @@ export function createSoldierSystem(
     if (existing) return existing;
 
     if (mesh === npc.instance.balaclavaMesh && npc.instance.balaclavaMat && npc.instance.balaclavaTex) {
+      if (_sharedAssetObjects.has(npc.instance.balaclavaTex)) {
+        const sharedTex = npc.instance.balaclavaTex;
+        const sz = sharedTex.getSize();
+        const texSize = sz.width || 256;
+        const uniqueTex = new DynamicTexture(
+          `balaclavaBloodTex_${vfxSeq++}`,
+          { width: texSize, height: texSize },
+          scene,
+          true,
+          Texture.TRILINEAR_SAMPLINGMODE,
+          undefined,
+          false
+        );
+        const uCtx = uniqueTex.getContext() as unknown as CanvasRenderingContext2D;
+        const srcCanvas = (sharedTex.getContext() as unknown as { canvas?: HTMLCanvasElement })?.canvas;
+        if (srcCanvas) {
+          uCtx.drawImage(srcCanvas, 0, 0, texSize, texSize);
+        } else {
+          uCtx.fillStyle = '#17181b';
+          uCtx.fillRect(0, 0, texSize, texSize);
+        }
+        uniqueTex.update(false);
+        applyMaxAnisotropy(uniqueTex, scene);
+        const uniqueMat = npc.instance.balaclavaMat.clone(`balaclavaBloodMat_${vfxSeq++}`);
+        if (uniqueMat.bumpTexture && uniqueMat.bumpTexture !== npc.instance.balaclavaMat.bumpTexture) {
+          uniqueMat.bumpTexture.dispose();
+        }
+        uniqueMat.bumpTexture = npc.instance.balaclavaMat.bumpTexture;
+        uniqueMat.albedoTexture = uniqueTex;
+        npc.instance.balaclavaTex = uniqueTex;
+        npc.instance.balaclavaMat = uniqueMat;
+        mesh.material = uniqueMat;
+      }
       const sz = npc.instance.balaclavaTex.getSize();
       const ctx = npc.instance.balaclavaTex.getContext() as unknown as CanvasRenderingContext2D;
       const slot: BloodStainSlot = {
@@ -17048,39 +17223,71 @@ export function createSoldierSystem(
 
   const applySwatSkinToSoldier = (
     inst: SoldierInstance,
-    outMats: PBRMaterial[],
-    outTextures: DynamicTexture[],
+    _outMats: PBRMaterial[],
+    _outTextures: DynamicTexture[],
     isStillValid?: () => boolean
   ) => {
-    const decodeSource = async (tex: Texture): Promise<HTMLCanvasElement | null> => {
-      const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
-      const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
-      if (buf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
-        try {
-          const bytes =
-            buf instanceof Uint8Array
-              ? new Uint8Array(buf)
-              : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
-          const canvas = document.createElement('canvas');
-          canvas.width = 512;
-          canvas.height = 512;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(bmp, 0, 0, 512, 512);
-          }
-          bmp.close();
-          return ctx ? canvas : null;
-        } catch {
-          return null;
-        }
+    const decodeSource = (tex: Texture): Promise<HTMLCanvasElement | null> => {
+      let decodeMap = _sharedSwatDecodeCache.get(scene);
+      if (!decodeMap) {
+        decodeMap = new Map();
+        _sharedSwatDecodeCache.set(scene, decodeMap);
+        scene.onDisposeObservable.addOnce(() => {
+          _sharedSwatDecodeCache.delete(scene);
+        });
       }
-      return null;
+      const existing = decodeMap.get(tex.uniqueId);
+      if (existing) return existing;
+
+      const promise = (async () => {
+        const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
+        const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
+        if (buf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+          try {
+            const bytes =
+              buf instanceof Uint8Array
+                ? new Uint8Array(buf)
+                : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+            const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+            const canvas = document.createElement('canvas');
+            canvas.width = IS_MOBILE ? 256 : 512;
+            canvas.height = IS_MOBILE ? 256 : 512;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+            }
+            bmp.close();
+            if (ctx) {
+              sourceTexCanvasCache.set(tex.uniqueId, canvas);
+              return canvas;
+            }
+            return null;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      })();
+      decodeMap.set(tex.uniqueId, promise);
+      return promise;
     };
+
+    let skinMap = _sharedSwatSkinCache.get(scene);
+    if (!skinMap) {
+      skinMap = new Map();
+      _sharedSwatSkinCache.set(scene, skinMap);
+      scene.onDisposeObservable.addOnce(() => {
+        skinMap?.forEach((entry) => {
+          entry.mat.dispose();
+          entry.dynTex.dispose();
+        });
+        _sharedSwatSkinCache.delete(scene);
+      });
+    }
 
     const pendingRefines: Array<{
       origTex: Texture;
-      dynTex: DynamicTexture;
+      entry: SharedSwatSkinEntry;
       role: 'jacket' | 'pants';
       invertY: boolean;
     }> = [];
@@ -17098,67 +17305,65 @@ export function createSoldierSystem(
       if (!(origMat instanceof PBRMaterial)) continue;
 
       const origTex = origMat.albedoTexture;
-      const invertY = origTex instanceof Texture ? Boolean(origTex.invertY) : false;
-      const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
-      // Paint tactical SWAT MultiCam-Black immediately (using cached decoded fabric folds when available)
-      const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, 'player');
-      const clonedMat = origMat.clone(`swatMat_${role}_${vfxSeq++}`);
-      clonedMat.maxSimultaneousLights = 10;
-      if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
-      clonedMat.bumpTexture = origMat.bumpTexture;
-      if (clonedMat.metallicTexture && clonedMat.metallicTexture !== origMat.metallicTexture) clonedMat.metallicTexture.dispose();
-      clonedMat.metallicTexture = origMat.metallicTexture;
-      if (clonedMat.ambientTexture && clonedMat.ambientTexture !== origMat.ambientTexture) clonedMat.ambientTexture.dispose();
-      clonedMat.ambientTexture = origMat.ambientTexture;
-      if (clonedMat.emissiveTexture && clonedMat.emissiveTexture !== origMat.emissiveTexture) clonedMat.emissiveTexture.dispose();
-      clonedMat.emissiveTexture = origMat.emissiveTexture;
-      if (clonedMat.opacityTexture && clonedMat.opacityTexture !== origMat.opacityTexture) clonedMat.opacityTexture.dispose();
-      clonedMat.opacityTexture = origMat.opacityTexture;
-      if (clonedMat.albedoTexture && clonedMat.albedoTexture !== origMat.albedoTexture) {
-        clonedMat.albedoTexture.dispose();
-      }
-      clonedMat.albedoTexture = swatTex;
-      clonedMat.albedoColor = Color3.White();
-      clonedMat.roughness = role === 'pants' ? 0.72 : 0.70;
-      clonedMat.metallic = 0.08;
-      clonedMat.environmentIntensity = 0.68;
-      clonedMat.directIntensity = 1.24;
-      if (!IS_MOBILE) {
-        clonedMat.sheen.isEnabled = true;
-        clonedMat.sheen.intensity = 0.22;
-        clonedMat.sheen.roughness = 0.66;
-        clonedMat.sheen.color = new Color3(0.30, 0.33, 0.38);
-      }
-      m.material = clonedMat;
-      outTextures.push(swatTex);
-      outMats.push(clonedMat);
+      const origTexKey = origTex ? origTex.uniqueId : -1;
+      const cacheKey = `${role}:${origTexKey}`;
+      let entry = skinMap.get(cacheKey);
 
-      if (!cachedSrc && origTex instanceof Texture) {
-        pendingRefines.push({ origTex, dynTex: swatTex, role, invertY });
+      if (!entry) {
+        const invertY = origTex instanceof Texture ? Boolean(origTex.invertY) : false;
+        const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
+        const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, 'player');
+        const clonedMat = origMat.clone(`swatMat_shared_${role}_${origTexKey}`);
+        clonedMat.maxSimultaneousLights = 10;
+        if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
+        clonedMat.bumpTexture = origMat.bumpTexture;
+        if (clonedMat.metallicTexture && clonedMat.metallicTexture !== origMat.metallicTexture) clonedMat.metallicTexture.dispose();
+        clonedMat.metallicTexture = origMat.metallicTexture;
+        if (clonedMat.ambientTexture && clonedMat.ambientTexture !== origMat.ambientTexture) clonedMat.ambientTexture.dispose();
+        clonedMat.ambientTexture = origMat.ambientTexture;
+        if (clonedMat.emissiveTexture && clonedMat.emissiveTexture !== origMat.emissiveTexture) clonedMat.emissiveTexture.dispose();
+        clonedMat.emissiveTexture = origMat.emissiveTexture;
+        if (clonedMat.opacityTexture && clonedMat.opacityTexture !== origMat.opacityTexture) clonedMat.opacityTexture.dispose();
+        clonedMat.opacityTexture = origMat.opacityTexture;
+        if (clonedMat.albedoTexture && clonedMat.albedoTexture !== origMat.albedoTexture) {
+          clonedMat.albedoTexture.dispose();
+        }
+        clonedMat.albedoTexture = swatTex;
+        clonedMat.albedoColor = Color3.White();
+        clonedMat.roughness = role === 'pants' ? 0.72 : 0.70;
+        clonedMat.metallic = 0.08;
+        clonedMat.environmentIntensity = 0.68;
+        clonedMat.directIntensity = 1.24;
+        if (!IS_MOBILE) {
+          clonedMat.sheen.isEnabled = true;
+          clonedMat.sheen.intensity = 0.22;
+          clonedMat.sheen.roughness = 0.66;
+          clonedMat.sheen.color = new Color3(0.30, 0.33, 0.38);
+        }
+        _sharedAssetObjects.add(swatTex);
+        _sharedAssetObjects.add(clonedMat);
+        entry = { dynTex: swatTex, mat: clonedMat, refined: Boolean(cachedSrc) };
+        skinMap.set(cacheKey, entry);
+
+        if (!cachedSrc && origTex instanceof Texture) {
+          pendingRefines.push({ origTex, entry, role, invertY });
+        }
       }
+
+      m.material = entry.mat;
     }
 
     if (pendingRefines.length > 0) {
       void (async () => {
-        const decodedCache = new Map<number, HTMLCanvasElement | null>();
         for (let i = 0; i < pendingRefines.length; i++) {
           if (disposed || (isStillValid && !isStillValid())) return;
           const item = pendingRefines[i];
-          let srcCanvas: HTMLCanvasElement | null = null;
-          if (sourceTexCanvasCache.has(item.origTex.uniqueId)) {
-            srcCanvas = sourceTexCanvasCache.get(item.origTex.uniqueId) ?? null;
-          } else if (decodedCache.has(item.origTex.uniqueId)) {
-            srcCanvas = decodedCache.get(item.origTex.uniqueId) ?? null;
-          } else {
-            srcCanvas = await decodeSource(item.origTex);
-            decodedCache.set(item.origTex.uniqueId, srcCanvas);
-            if (srcCanvas) {
-              sourceTexCanvasCache.set(item.origTex.uniqueId, srcCanvas);
-            }
-          }
-          if (disposed || (isStillValid && !isStillValid())) return;
+          if (item.entry.refined) continue;
+          const srcCanvas = await decodeSource(item.origTex);
+          if (disposed || item.entry.refined) continue;
           if (srcCanvas) {
-            paintSwatCamoOnDynamicTexture(item.dynTex, srcCanvas, item.role, item.invertY, scene, 'player');
+            paintSwatCamoOnDynamicTexture(item.entry.dynTex, srcCanvas, item.role, item.invertY, scene, 'player');
+            item.entry.refined = true;
           }
         }
       })();
@@ -17168,6 +17373,7 @@ export function createSoldierSystem(
   const resetNpcBloodStains = (npc: NpcSoldier) => {
     npc.instance.bloodStainMaterials.forEach((slot, mesh) => {
       if (mesh === npc.instance.balaclavaMesh && npc.instance.balaclavaTex) {
+        if (_sharedAssetObjects.has(npc.instance.balaclavaTex)) return;
         const bTex = npc.instance.balaclavaTex;
         const sz = bTex.getSize();
         const texSize = sz.width || 256;
@@ -17654,18 +17860,7 @@ export function createSoldierSystem(
     }
     inst.root.position.set(rp.x, spawnY, rp.z);
 
-    const npcFlashlight = new SpotLight(
-      `remoteFlash_${rp.id}_${vfxSeq++}`,
-      new Vector3(rp.x, spawnY + 1.25, rp.z),
-      new Vector3(0, 0, -1),
-      1.08,
-      3.9,
-      scene
-    );
-    npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
-    npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
-    npcFlashlight.range = 78;
-    npcFlashlight.intensity = 0;
+    const npcFlashlight = createVirtualNpcFlashlight(rp.x, spawnY + 1.25, rp.z);
 
     const flashlightLens = MeshBuilder.CreatePlane(
       `remoteFlashLens_${rp.id}_${vfxSeq++}`,
@@ -17856,32 +18051,40 @@ export function createSoldierSystem(
     return npc;
   };
 
+  const _wantedRemoteIds = new Set<string>();
+  const _remoteNpcMap = new Map<string, NpcSoldier>();
+
   const applyRemoteSyncList = (players: RemotePlayerSnapshot[], localPlayerId: string | null) => {
     latestRemoteSnapshots = players;
     latestLocalPlayerId = localPlayerId;
     if (disposed || loadState !== 'ready' || !enemyContainer) return;
 
-    const wantedIds = new Set<string>();
+    _wantedRemoteIds.clear();
     for (let i = 0; i < players.length; i++) {
       if (players[i].id !== localPlayerId) {
-        wantedIds.add(players[i].id);
+        _wantedRemoteIds.add(players[i].id);
       }
     }
 
+    _remoteNpcMap.clear();
     for (let i = npcSoldiers.length - 1; i >= 0; i--) {
       const n = npcSoldiers[i];
-      if (n.isRemotePlayer && (!n.remoteId || !wantedIds.has(n.remoteId))) {
+      if (!n.isRemotePlayer) continue;
+      if (!n.remoteId || !_wantedRemoteIds.has(n.remoteId)) {
         disposeNpcVisuals(n);
         npcSoldiers.splice(i, 1);
+      } else {
+        _remoteNpcMap.set(n.remoteId, n);
       }
     }
 
     for (let i = 0; i < players.length; i++) {
       const rp = players[i];
       if (rp.id === localPlayerId) continue;
-      let npc = npcSoldiers.find((n) => n.isRemotePlayer && n.remoteId === rp.id);
+      let npc = _remoteNpcMap.get(rp.id);
       if (!npc) {
         npc = spawnRemoteSwatPlayer(rp) ?? undefined;
+        if (npc) _remoteNpcMap.set(rp.id, npc);
         continue;
       }
       if (rp.alive && npc.status !== 'active') {
@@ -18039,18 +18242,7 @@ export function createSoldierSystem(
           );
           inst.root.position.set(st.x, sy, st.z);
 
-          const npcFlashlight = new SpotLight(
-            `trainFlash_${idx}`,
-            new Vector3(st.x, sy + 1.25, st.z),
-            new Vector3(0, 0, -1),
-            1.08,
-            3.9,
-            scene
-          );
-          npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
-          npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
-          npcFlashlight.range = 78;
-          npcFlashlight.intensity = 0;
+          const npcFlashlight = createVirtualNpcFlashlight(st.x, sy + 1.25, st.z);
 
           const flashlightLens = MeshBuilder.CreatePlane(
             `trainFlashLens_${idx}`,
@@ -18235,18 +18427,7 @@ export function createSoldierSystem(
       }
       inst.root.position.set(sx, sy, sz);
 
-      const npcFlashlight = new SpotLight(
-        `npcFlash_${idx}`,
-        new Vector3(sx, sy + 1.25, sz),
-        new Vector3(0, 0, -1),
-        1.08,
-        3.9,
-        scene
-      );
-      npcFlashlight.diffuse = new Color3(0.96, 0.98, 1.0);
-      npcFlashlight.specular = new Color3(0.94, 0.97, 1.0);
-      npcFlashlight.range = 78;
-      npcFlashlight.intensity = 0;
+      const npcFlashlight = createVirtualNpcFlashlight(sx, sy + 1.25, sz);
 
       const flashlightLens = MeshBuilder.CreatePlane(
         `npcFlashLens_${idx}`,
@@ -27796,6 +27977,32 @@ export function createSoldierSystem(
         nearbyBenchWeapon = null;
       }
 
+      // Assign fixed pre-allocated SpotLight pool to the closest active NPC/remote flashlights
+      _activeSpotCandidates.length = 0;
+      for (let i = 0; i < npcSoldiers.length; i++) {
+        const cand = npcSoldiers[i];
+        if (cand.flashlight.intensity > 0.5) {
+          const dx = cand.flashlight.position.x - camPos.x;
+          const dy = cand.flashlight.position.y - camPos.y;
+          const dz = cand.flashlight.position.z - camPos.z;
+          _activeSpotCandidates.push({ npc: cand, distSq: dx * dx + dy * dy + dz * dz });
+        }
+      }
+      if (_activeSpotCandidates.length > npcSpotPool.length) {
+        _activeSpotCandidates.sort((a, b) => a.distSq - b.distSq);
+      }
+      for (let i = 0; i < npcSpotPool.length; i++) {
+        const sl = npcSpotPool[i];
+        if (i < _activeSpotCandidates.length) {
+          const src = _activeSpotCandidates[i].npc.flashlight;
+          sl.position.copyFrom(src.position);
+          sl.direction.copyFrom(src.direction);
+          sl.intensity = src.intensity;
+        } else if (sl.intensity !== 0) {
+          sl.intensity = 0;
+        }
+      }
+
       return blurBoxes;
     },
     dispose() {
@@ -27811,6 +28018,10 @@ export function createSoldierSystem(
         autoRetryTimer = null;
       }
       clearVfx();
+      for (let i = 0; i < npcSpotPool.length; i++) {
+        npcSpotPool[i].dispose();
+      }
+      npcSpotPool.length = 0;
       muzzleLight.dispose();
       laserDotLight.dispose();
       laserBeamMesh.dispose();

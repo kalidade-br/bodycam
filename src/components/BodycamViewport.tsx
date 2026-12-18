@@ -543,7 +543,16 @@ export function BodycamViewport({
     }
 
     let mpPoseSendTimer = 0;
+    let mpPoseHeartbeatTimer = 0;
     let lastMpPoseKey = '';
+    let lastMpPoseX = Number.NaN;
+    let lastMpPoseY = Number.NaN;
+    let lastMpPoseZ = Number.NaN;
+    let lastMpPoseYaw = Number.NaN;
+    let lastMpPosePitch = Number.NaN;
+    let lastMpPoseLean = Number.NaN;
+    const round2 = (v: number) => Math.round(v * 100) / 100;
+    const round3 = (v: number) => Math.round(v * 1000) / 1000;
 
     if (multiplayerBridgeRef) {
       multiplayerBridgeRef.current = {
@@ -699,31 +708,74 @@ export function BodycamViewport({
 
       if (isMp && multiplayerClientRef?.current?.localPlayerId && !bodyState.isDead) {
         mpPoseSendTimer += dt;
-        const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${bodyState.isCrouching ? 1 : 0}|${bodyState.isProne ? 1 : 0}|${bodyState.isSliding ? 1 : 0}|${bodyState.flashlightOn ? 1 : 0}|${combatTelemetry.isReloading ? 1 : 0}|${combatTelemetry.isInspectingWeapon ? 1 : 0}|${combatTelemetry.isMagCheckBusy ? 1 : 0}|${combatTelemetry.isSlidePullBusy ? 1 : 0}|${bodyState.isAiming ? 1 : 0}`;
-        if (mpPoseSendTimer >= 0.032 || discreteKey !== lastMpPoseKey) {
+        mpPoseHeartbeatTimer += dt;
+        const rx = round3(bodyState.x);
+        const ry = round3(bodyState.y);
+        const rz = round3(bodyState.z);
+        const ryaw = round3(bodyState.yaw);
+        const rpitch = round3(bodyState.pitch);
+        const rlean = round2(bodyState.leanValue);
+        const reloadFracRaw = combatTelemetry.isReloading
+          ? combatTelemetry.reloadFrac ?? 0
+          : combatTelemetry.isMagCheckBusy
+            ? combatTelemetry.magCheckFrac ?? 0
+            : 0;
+        const discreteBits =
+          (bodyState.isCrouching ? 1 : 0) |
+          (bodyState.isProne ? 2 : 0) |
+          (bodyState.isSliding ? 4 : 0) |
+          (bodyState.flashlightOn ? 8 : 0) |
+          (combatTelemetry.isReloading ? 16 : 0) |
+          (combatTelemetry.isInspectingWeapon ? 32 : 0) |
+          (combatTelemetry.isMagCheckBusy ? 64 : 0) |
+          (combatTelemetry.isSlidePullBusy ? 128 : 0) |
+          (bodyState.isAiming ? 256 : 0) |
+          (bodyState.isAirborne ? 512 : 0) |
+          (bodyState.isCrawling ? 1024 : 0);
+        const discreteKey = `${currentOptics.selectedWeapon}|${currentOptics.tacticalDevice}|${discreteBits}`;
+        const discreteChanged = discreteKey !== lastMpPoseKey;
+        const moved =
+          rx !== lastMpPoseX ||
+          ry !== lastMpPoseY ||
+          rz !== lastMpPoseZ ||
+          ryaw !== lastMpPoseYaw ||
+          rpitch !== lastMpPosePitch ||
+          rlean !== lastMpPoseLean;
+        const shouldSend =
+          discreteChanged ||
+          (mpPoseSendTimer >= 0.04 && moved) ||
+          mpPoseHeartbeatTimer >= 0.25;
+        if (shouldSend) {
           mpPoseSendTimer = 0;
+          mpPoseHeartbeatTimer = 0;
           lastMpPoseKey = discreteKey;
+          lastMpPoseX = rx;
+          lastMpPoseY = ry;
+          lastMpPoseZ = rz;
+          lastMpPoseYaw = ryaw;
+          lastMpPosePitch = rpitch;
+          lastMpPoseLean = rlean;
           multiplayerClientRef.current.sendPoseState({
-            x: bodyState.x,
-            y: bodyState.y,
-            z: bodyState.z,
-            yaw: bodyState.yaw,
-            pitch: bodyState.pitch,
-            freeAimYaw: bodyState.freeAimYaw,
-            freeAimPitch: bodyState.freeAimPitch,
-            fwdSpeed: bodyState.fwdSpeed,
-            strafeSpeed: bodyState.strafeSpeed,
-            speedMs: bodyState.speedMs,
-            stridePhase: bodyState.stridePhase,
-            crawlDirFwd: bodyState.crawlDirFwd,
-            crawlDirStrafe: bodyState.crawlDirStrafe,
+            x: rx,
+            y: ry,
+            z: rz,
+            yaw: ryaw,
+            pitch: rpitch,
+            freeAimYaw: round3(bodyState.freeAimYaw),
+            freeAimPitch: round3(bodyState.freeAimPitch),
+            fwdSpeed: round2(bodyState.fwdSpeed),
+            strafeSpeed: round2(bodyState.strafeSpeed),
+            speedMs: round2(bodyState.speedMs),
+            stridePhase: round2(bodyState.stridePhase),
+            crawlDirFwd: round2(bodyState.crawlDirFwd),
+            crawlDirStrafe: round2(bodyState.crawlDirStrafe),
             isCrouching: bodyState.isCrouching,
             isProne: bodyState.isProne,
             isCrawling: bodyState.isCrawling,
-            proneBlend: bodyState.proneBlend,
+            proneBlend: round2(bodyState.proneBlend),
             isSliding: bodyState.isSliding,
             isAirborne: bodyState.isAirborne,
-            leanValue: bodyState.leanValue,
+            leanValue: rlean,
             isAiming: bodyState.isAiming,
             flashlightOn: bodyState.flashlightOn,
             weaponId: currentOptics.selectedWeapon,
@@ -732,12 +784,8 @@ export function BodycamViewport({
             isInspecting: Boolean(combatTelemetry.isInspectingWeapon),
             isMagChecking: Boolean(combatTelemetry.isMagCheckBusy),
             isSlidePulling: Boolean(combatTelemetry.isSlidePullBusy),
-            reloadFrac: combatTelemetry.isReloading
-              ? combatTelemetry.reloadFrac ?? 0
-              : combatTelemetry.isMagCheckBusy
-                ? combatTelemetry.magCheckFrac ?? 0
-                : 0,
-            slidePullFrac: combatTelemetry.slidePullFrac ?? 0,
+            reloadFrac: round2(reloadFracRaw),
+            slidePullFrac: round2(combatTelemetry.slidePullFrac ?? 0),
           });
         }
       }

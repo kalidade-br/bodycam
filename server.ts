@@ -28,7 +28,7 @@ const MATCH_DURATION_SEC = 300;
 const INTERMISSION_SEC = 10;
 const RESPAWN_DELAY_MS = 3800;
 const SPAWN_PROTECT_MS = 1800;
-const SNAPSHOT_INTERVAL_MS = 33; // ~30 Hz low-latency state relay
+const SNAPSHOT_INTERVAL_MS = 40; // ~25 Hz low-latency state relay with reduced JSON/CPU overhead
 
 const DM_SPAWNS: SpawnPoint[] = [
   { x: -7.6, y: -1.15, z: -18.0, yaw: Math.PI * 0.5 },
@@ -217,7 +217,11 @@ function pickBestSpawn(room: DeathmatchRoom, excludePlayerId?: string): SpawnPoi
   return best;
 }
 
+const r2 = (v: number): number => Math.round(v * 100) / 100;
+const r3 = (v: number): number => Math.round(v * 1000) / 1000;
+
 function toRemoteSnapshot(p: PlayerSession): RemotePlayerSnapshot {
+  const s = p.pose;
   return {
     id: p.id,
     uid: p.uid,
@@ -231,7 +235,36 @@ function toRemoteSnapshot(p: PlayerSession): RemotePlayerSnapshot {
     headshots: p.headshots,
     pingMs: p.pingMs,
     spawnProtectUntil: p.spawnProtectUntil,
-    ...p.pose,
+    x: r3(s.x),
+    y: r3(s.y),
+    z: r3(s.z),
+    yaw: r3(s.yaw),
+    pitch: r3(s.pitch),
+    freeAimYaw: r3(s.freeAimYaw),
+    freeAimPitch: r3(s.freeAimPitch),
+    fwdSpeed: r2(s.fwdSpeed),
+    strafeSpeed: r2(s.strafeSpeed),
+    speedMs: r2(s.speedMs),
+    stridePhase: r2(s.stridePhase),
+    crawlDirFwd: r2(s.crawlDirFwd),
+    crawlDirStrafe: r2(s.crawlDirStrafe),
+    isCrouching: s.isCrouching,
+    isProne: s.isProne,
+    isCrawling: s.isCrawling,
+    proneBlend: r2(s.proneBlend),
+    isSliding: s.isSliding,
+    isAirborne: s.isAirborne,
+    leanValue: r2(s.leanValue),
+    isAiming: s.isAiming,
+    flashlightOn: s.flashlightOn,
+    weaponId: s.weaponId,
+    tacticalDevice: s.tacticalDevice,
+    isReloading: s.isReloading,
+    isInspecting: s.isInspecting,
+    isMagChecking: s.isMagChecking,
+    isSlidePulling: s.isSlidePulling,
+    reloadFrac: r2(s.reloadFrac ?? 0),
+    slidePullFrac: r2(s.slidePullFrac ?? 0),
   };
 }
 
@@ -266,13 +299,20 @@ function sendJson(ws: WebSocket, msg: ServerToClientMessage): void {
   }
 }
 
-function broadcastRoom(room: DeathmatchRoom, msg: ServerToClientMessage, exceptId?: string): void {
+const SNAP_BACKPRESSURE_LIMIT_BYTES = 64 * 1024;
+
+function broadcastRoom(
+  room: DeathmatchRoom,
+  msg: ServerToClientMessage,
+  exceptId?: string,
+  skipIfCongested = false
+): void {
   const encoded = JSON.stringify(msg);
   for (const p of room.players.values()) {
     if (exceptId && p.id === exceptId) continue;
-    if (p.ws.readyState === WebSocket.OPEN) {
-      p.ws.send(encoded);
-    }
+    if (p.ws.readyState !== WebSocket.OPEN) continue;
+    if (skipIfCongested && p.ws.bufferedAmount > SNAP_BACKPRESSURE_LIMIT_BYTES) continue;
+    p.ws.send(encoded);
   }
 }
 
@@ -761,30 +801,36 @@ async function startServer() {
     });
   });
 
-  // Authoritative 30Hz snapshot loop + match timer enforcement
+  // Authoritative 25Hz snapshot loop + match timer enforcement
   setInterval(() => {
     const now = Date.now();
     for (const room of rooms.values()) {
       if (room.players.size === 0) continue;
 
-      if (room.phase === 'active') {
-        const remainingSec = getRemainingSec(room, now);
-        if (remainingSec <= 0) {
-          endMatch(room, 'time_limit');
-          continue;
-        }
+      const remainingSec = getRemainingSec(room, now);
+      if (room.phase === 'active' && remainingSec <= 0) {
+        endMatch(room, 'time_limit');
+        continue;
       }
 
-      if (room.dirty || now % 200 < SNAPSHOT_INTERVAL_MS) {
+      if (room.dirty || now % 240 < SNAPSHOT_INTERVAL_MS) {
         room.dirty = false;
-        const players = Array.from(room.players.values()).map(toRemoteSnapshot);
-        broadcastRoom(room, {
-          t: 'snap',
-          ts: now,
-          remainingSec: getRemainingSec(room, now),
-          phase: room.phase,
-          players,
-        });
+        const players: RemotePlayerSnapshot[] = [];
+        for (const p of room.players.values()) {
+          players.push(toRemoteSnapshot(p));
+        }
+        broadcastRoom(
+          room,
+          {
+            t: 'snap',
+            ts: now,
+            remainingSec,
+            phase: room.phase,
+            players,
+          },
+          undefined,
+          true
+        );
       }
     }
   }, SNAPSHOT_INTERVAL_MS);
