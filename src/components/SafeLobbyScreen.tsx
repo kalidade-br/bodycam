@@ -9,7 +9,6 @@ import {
   LayoutGrid,
   LogIn,
   LogOut,
-  MapPin,
   Maximize,
   Minimize,
   Monitor,
@@ -47,7 +46,6 @@ import {
   getTargetGamepads,
   getWeaponProfile,
   LOBBY_BACKDROP_IMAGE_URL,
-  MAP_OPTIONS,
   resolvePublicAssetUrl,
   WEAPON_PROFILES,
   type ControlSettings,
@@ -55,7 +53,6 @@ import {
   type HudElementId,
   type KeyAction,
   type LightingPreset,
-  type MapId,
   type OpticsConfig,
   type ResolutionPreset,
   type ScreenDisplayMode,
@@ -75,7 +72,6 @@ interface SafeLobbyScreenProps {
   controls: ControlSettings;
   screenMode: ScreenDisplayMode;
   gameMode: GameMode;
-  selectedMap: MapId;
   trainingConfig: TrainingConfig;
   callsign: string;
   careerProfile: PlayerCareerProfile | null;
@@ -84,7 +80,6 @@ interface SafeLobbyScreenProps {
   authError: string | null;
   isHiddenByEditor?: boolean;
   onChangeGameMode: (mode: GameMode) => void;
-  onChangeMap: (mapId: MapId) => void;
   onChangeTrainingConfig: (next: TrainingConfig) => void;
   onChangeCallsign: (next: string) => void;
   onCommitCallsign: (next: string) => void;
@@ -169,7 +164,6 @@ export function SafeLobbyScreen({
   controls,
   screenMode,
   gameMode,
-  selectedMap,
   trainingConfig,
   callsign,
   careerProfile,
@@ -178,7 +172,6 @@ export function SafeLobbyScreen({
   authError,
   isHiddenByEditor = false,
   onChangeGameMode,
-  onChangeMap,
   onChangeTrainingConfig,
   onChangeCallsign,
   onCommitCallsign,
@@ -254,12 +247,7 @@ export function SafeLobbyScreen({
     };
   }, []);
 
-  const roomInfo =
-    roomsList.find(
-      (r) => r.mapId === selectedMap || r.roomId === (selectedMap === 'favela' ? 'favela-1' : 'arena-1')
-    ) ??
-    roomsList[0] ??
-    null;
+  const roomInfo = roomsList[0] ?? null;
 
   const handleOpenLeaderboard = () => {
     setShowLeaderboard(true);
@@ -708,46 +696,6 @@ export function SafeLobbyScreen({
                         </button>
                       </div>
 
-                      {gameMode !== 'training' && (
-                        <div className="pt-2.5 border-t border-white/10 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[11px] font-semibold text-zinc-200 inline-flex items-center gap-1.5">
-                              <MapPin className="w-3.5 h-3.5 text-amber-400" />
-                              Mapa da Partida
-                            </span>
-                            <span className="text-[10px] font-mono text-zinc-400">
-                              {selectedMap === 'favela' ? 'Favela · Becos & Lajes' : 'Trincheiras'}
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            {MAP_OPTIONS.map((mp) => {
-                              const active = selectedMap === mp.id;
-                              return (
-                                <button
-                                  key={mp.id}
-                                  type="button"
-                                  onClick={() => onChangeMap(mp.id)}
-                                  className={`min-h-[46px] px-3 py-1.5 rounded-lg border text-left transition-colors cursor-pointer ${
-                                    active
-                                      ? 'bg-amber-400 text-zinc-950 border-amber-300'
-                                      : 'bg-white/5 text-zinc-200 border-white/10 hover:bg-white/10'
-                                  }`}
-                                >
-                                  <div className="text-xs font-semibold truncate">{mp.name}</div>
-                                  <div
-                                    className={`text-[10px] truncate ${
-                                      active ? 'text-zinc-900/80 font-medium' : 'text-zinc-400'
-                                    }`}
-                                  >
-                                    {mp.subtitle}
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
                       {gameMode === 'zombies' && (
                         <div className="pt-2.5 border-t border-white/10">
                           <div className="p-2.5 rounded-lg bg-rose-950/35 border border-rose-500/30 space-y-1">
@@ -874,7 +822,7 @@ export function SafeLobbyScreen({
                           <div className="flex items-center justify-between pt-1 border-t border-white/10 text-[10px] text-zinc-400">
                             <span className="inline-flex items-center gap-1">
                               <Users className="w-3 h-3 text-emerald-400" />
-                              {selectedMap === 'favela' ? 'Favela-1' : 'Arena-1'} · 20 Kills / 5 min
+                              Arena-1 · 20 Kills / 5 min
                             </span>
                             <button
                               type="button"
@@ -993,18 +941,12 @@ export function SafeLobbyScreen({
                   >
                     <Play className="w-4 h-4 fill-current" />
                     {gameMode === 'multiplayer'
-                      ? selectedMap === 'favela'
-                        ? 'Deathmatch na Favela'
-                        : 'Entrar no Deathmatch Online'
+                      ? 'Entrar no Deathmatch Online'
                       : gameMode === 'training'
                         ? 'Entrar no Treinamento'
                         : gameMode === 'zombies'
-                          ? selectedMap === 'favela'
-                            ? 'Zumbis na Favela'
-                            : 'Sobreviver aos Zumbis'
-                          : selectedMap === 'favela'
-                            ? 'Entrar na Favela (Solo)'
-                            : 'Entrar em Combate (Solo)'}
+                          ? 'Sobreviver aos Zumbis'
+                          : 'Entrar em Combate (Solo)'}
                   </button>
                 </aside>
               </div>

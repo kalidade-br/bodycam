@@ -153,9 +153,6 @@ export interface TrenchWorld {
   applyGraphicsQuality: (graphicsQuality: GraphicsQuality, shadowQuality: ShadowQuality) => void;
   whenReady: () => Promise<void>;
   dispose: () => void;
-  getPlayerSpawn?: () => { x: number; z: number; yaw: number };
-  getNpcPatrolRoutes?: () => Array<{ weaponId: WeaponId; route: Array<[number, number]> }>;
-  getZombieSpawnCandidates?: () => Array<{ x: number; z: number }>;
 }
 
 interface TrenchSegment {

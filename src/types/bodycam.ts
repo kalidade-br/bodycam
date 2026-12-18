@@ -1,18 +1,5 @@
 export type LightingPreset = 'overcast' | 'dusk' | 'night';
 
-export type MapId = 'trenches' | 'favela';
-
-export interface MapOption {
-  id: MapId;
-  name: string;
-  subtitle: string;
-}
-
-export const MAP_OPTIONS: MapOption[] = [
-  { id: 'trenches', name: 'Trincheiras', subtitle: 'Campo de Lama & Mata' },
-  { id: 'favela', name: 'Favela', subtitle: 'Viela & Laje Urbana' },
-];
-
 export type WeaponId = 'ak' | 'glock' | 'sniper' | 'shotgun';
 
 export const ENEMY_MODEL_URL = '/soldado/2.glb';
@@ -993,28 +980,6 @@ export function saveTrainingConfig(cfg: TrainingConfig): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(TRAINING_CONFIG_STORAGE_KEY, JSON.stringify(cfg));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-const SELECTED_MAP_STORAGE_KEY = 'bodycam_selected_map_v1';
-
-export function loadSelectedMap(): MapId {
-  if (typeof window === 'undefined') return 'favela';
-  try {
-    const raw = window.localStorage.getItem(SELECTED_MAP_STORAGE_KEY);
-    if (raw === 'trenches' || raw === 'favela') return raw;
-    return 'favela';
-  } catch {
-    return 'favela';
-  }
-}
-
-export function saveSelectedMap(mapId: MapId): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SELECTED_MAP_STORAGE_KEY, mapId);
   } catch {
     // Ignore storage quota errors
   }

@@ -1,4 +1,4 @@
-import type { MapId, PlayerHitZone, TacticalDeviceMode, WeaponId } from './bodycam';
+import type { PlayerHitZone, TacticalDeviceMode, WeaponId } from './bodycam';
 
 export type GameMode = 'normal' | 'multiplayer' | 'training' | 'zombies';
 export type MatchPhase = 'active' | 'ended';
@@ -106,7 +106,6 @@ export interface SpawnPoint {
 
 export interface RoomStatusInfo {
   roomId: string;
-  mapId?: MapId;
   players: number;
   maxPlayers: number;
   phase: MatchPhase;
@@ -120,7 +119,6 @@ export type ClientToServerMessage =
   | {
       t: 'join';
       roomId?: string;
-      mapId?: MapId;
       callsign: string;
       uid?: string | null;
       photoURL?: string | null;
@@ -174,7 +172,6 @@ export type ServerToClientMessage =
       playerId: string;
       lifeSeq?: number;
       roomId: string;
-      mapId?: MapId;
       killLimit: number;
       matchDurationSec: number;
       spawn: SpawnPoint;

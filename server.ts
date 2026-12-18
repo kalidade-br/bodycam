@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { MapId, PlayerHitZone, TacticalDeviceMode, WeaponId } from './src/types/bodycam.ts';
+import type { PlayerHitZone, TacticalDeviceMode, WeaponId } from './src/types/bodycam.ts';
 import type {
   ClientPoseState,
   ClientToServerMessage,
@@ -22,7 +22,6 @@ import type {
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const DEFAULT_ROOM_ID = 'arena-1';
-const FAVELA_ROOM_ID = 'favela-1';
 const MAX_PLAYERS_PER_ROOM = 16;
 const KILL_LIMIT = 20;
 const MATCH_DURATION_SEC = 300;
@@ -44,21 +43,6 @@ const DM_SPAWNS: SpawnPoint[] = [
   { x: 14.0, y: -1.15, z: 39.5, yaw: -2.8 },
   { x: 1.0, y: -1.15, z: 14.0, yaw: Math.PI },
   { x: -8.5, y: -1.15, z: 24.0, yaw: 0.2 },
-];
-
-const FAVELA_SPAWNS: SpawnPoint[] = [
-  { x: -24.25, y: 0.38, z: 8.25, yaw: 1.9 },
-  { x: -25.25, y: 0.36, z: -19.75, yaw: 0.81 },
-  { x: -27.75, y: 0.46, z: 0.25, yaw: 1.58 },
-  { x: -18.25, y: 0.37, z: -28.25, yaw: 0.58 },
-  { x: -14.75, y: 5.72, z: 15.75, yaw: 2.39 },
-  { x: -13.25, y: 5.96, z: -14.75, yaw: 0.73 },
-  { x: -4.75, y: 7.01, z: -6.75, yaw: 0.61 },
-  { x: -1.75, y: 10.33, z: 17.75, yaw: 3.04 },
-  { x: 7.25, y: 6.41, z: -28.75, yaw: -0.25 },
-  { x: 9.25, y: 16.4, z: -9.75, yaw: -0.76 },
-  { x: 9.75, y: 16.13, z: 12.25, yaw: -2.47 },
-  { x: 17.75, y: 15.64, z: -17.75, yaw: -0.79 },
 ];
 
 const WEAPON_MAX_DAMAGE: Record<WeaponId, number> = {
@@ -98,7 +82,6 @@ interface PlayerSession {
 
 interface DeathmatchRoom {
   id: string;
-  mapId: MapId;
   matchId: string;
   phase: MatchPhase;
   killLimit: number;
@@ -119,18 +102,10 @@ function sanitizeCallsign(raw: unknown): string {
   return cleaned.length > 0 ? cleaned : `SWAT-${Math.floor(100 + Math.random() * 899)}`;
 }
 
-function sanitizeMapId(raw: unknown, roomId?: string): MapId {
-  if (raw === 'favela' || (typeof roomId === 'string' && roomId.startsWith('favela'))) {
-    return 'favela';
-  }
-  return 'trenches';
-}
-
-function sanitizeRoomId(raw: unknown, mapId: MapId): string {
-  const fallback = mapId === 'favela' ? FAVELA_ROOM_ID : DEFAULT_ROOM_ID;
-  if (typeof raw !== 'string') return fallback;
+function sanitizeRoomId(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_ROOM_ID;
   const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '').trim().slice(0, 24);
-  return cleaned.length > 0 ? cleaned : fallback;
+  return cleaned.length > 0 ? cleaned : DEFAULT_ROOM_ID;
 }
 
 function sanitizeWeapon(raw: unknown): WeaponId {
@@ -193,13 +168,12 @@ function createInitialPose(
   };
 }
 
-function getOrCreateRoom(roomId: string, mapId: MapId): DeathmatchRoom {
+function getOrCreateRoom(roomId: string): DeathmatchRoom {
   let room = rooms.get(roomId);
   if (!room) {
     const now = Date.now();
     room = {
       id: roomId,
-      mapId,
       matchId: randomUUID(),
       phase: 'active',
       killLimit: KILL_LIMIT,
@@ -217,7 +191,7 @@ function getOrCreateRoom(roomId: string, mapId: MapId): DeathmatchRoom {
 }
 
 function pickBestSpawn(room: DeathmatchRoom, excludePlayerId?: string): SpawnPoint {
-  const pool = room.mapId === 'favela' ? FAVELA_SPAWNS : DM_SPAWNS;
+  const pool = DM_SPAWNS;
   let best = pool[Math.floor(Math.random() * pool.length)];
   let bestMinDistSq = -1;
 
@@ -434,7 +408,6 @@ async function startServer() {
       const sb = buildScoreboard(room);
       activeRooms.push({
         roomId: room.id,
-        mapId: room.mapId,
         players: room.players.size,
         maxPlayers: MAX_PLAYERS_PER_ROOM,
         phase: room.phase,
@@ -444,23 +417,9 @@ async function startServer() {
         leaderKills: sb[0]?.kills ?? 0,
       });
     }
-    if (!rooms.has(FAVELA_ROOM_ID)) {
-      activeRooms.unshift({
-        roomId: FAVELA_ROOM_ID,
-        mapId: 'favela',
-        players: 0,
-        maxPlayers: MAX_PLAYERS_PER_ROOM,
-        phase: 'active',
-        remainingSec: MATCH_DURATION_SEC,
-        killLimit: KILL_LIMIT,
-        leaderCallsign: null,
-        leaderKills: 0,
-      });
-    }
     if (!rooms.has(DEFAULT_ROOM_ID)) {
       activeRooms.unshift({
         roomId: DEFAULT_ROOM_ID,
-        mapId: 'trenches',
         players: 0,
         maxPlayers: MAX_PLAYERS_PER_ROOM,
         phase: 'active',
@@ -511,9 +470,8 @@ async function startServer() {
 
       if (msg.t === 'join') {
         if (currentSession) return;
-        const mapId = sanitizeMapId(msg.mapId, typeof msg.roomId === 'string' ? msg.roomId : undefined);
-        const roomId = sanitizeRoomId(msg.roomId, mapId);
-        const room = getOrCreateRoom(roomId, mapId);
+        const roomId = sanitizeRoomId(msg.roomId);
+        const room = getOrCreateRoom(roomId);
         if (room.players.size >= MAX_PLAYERS_PER_ROOM) {
           ws.close(4001, 'Room full');
           return;
@@ -560,7 +518,6 @@ async function startServer() {
           playerId,
           lifeSeq: session.lifeSeq,
           roomId,
-          mapId: room.mapId,
           killLimit: room.killLimit,
           matchDurationSec: room.matchDurationSec,
           spawn,

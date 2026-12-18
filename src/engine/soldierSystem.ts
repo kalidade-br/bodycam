@@ -324,6 +324,8 @@ interface RiggedJoints {
   rightToe?: TransformNode;
   rightToeRest?: Quaternion;
   rightToeCurl?: AxisCalibration;
+  leftToeEnd?: TransformNode;
+  rightToeEnd?: TransformNode;
   leftIK?: HandIKNodes;
   rightIK?: HandIKNodes;
 }
@@ -714,6 +716,46 @@ interface NpcSoldier {
   zombieLungeTimer?: number;
   zombieGroanTimer?: number;
   zombieCountedDead?: boolean;
+  // Bodycam FFA tactical AI state (Solo mode only)
+  respawnTimer?: number;
+  aiTactic?: 'patrol' | 'strafe' | 'take_cover' | 'peek_fire' | 'flank' | 'prone_hold' | 'reload_cover';
+  aiTacticTimer?: number;
+  aiStrafeDir?: number;
+  aiStrafeTimer?: number;
+  aiGoalX?: number;
+  aiGoalZ?: number;
+  aiHasGoal?: boolean;
+  aiCoverSide?: number;
+  aiPeekOut?: boolean;
+  aiPeekTimer?: number;
+  aiLeanTarget?: number;
+  aiLeanValue?: number;
+  aiProne?: boolean;
+  aiProneBlend?: number;
+  aiProneTimer?: number;
+  aiAimErrX?: number;
+  aiAimErrY?: number;
+  aiAimErrZ?: number;
+  aiAimErrTimer?: number;
+  aiShotSkill?: number;
+  aiFwdSpeed?: number;
+  aiStrafeSpeed?: number;
+  aiMoveSpeed?: number;
+  aiNoLosTime?: number;
+  aiCoverPeekX?: number;
+  aiCoverPeekZ?: number;
+  aiCoverWallNX?: number;
+  aiCoverWallNZ?: number;
+  aiCoverLow?: boolean;
+  aiCoverAge?: number;
+  aiDetourDir?: number;
+  aiDetourTimer?: number;
+  aiStuckCheckTimer?: number;
+  aiStuckRefX?: number;
+  aiStuckRefZ?: number;
+  aiStuckCount?: number;
+  aiSuppressBot?: boolean;
+  aiJiggleTimer?: number;
 }
 
 interface InstancedMeshPool {
@@ -1131,6 +1173,9 @@ const _aiBestThreat = new Vector3();
 const _aiSuppressTarget = new Vector3();
 const _aiClearanceDir = new Vector3();
 const _aiMuzzleOrigin = new Vector3();
+const _aiCoverOrigin = new Vector3();
+const _aiCoverTgt = new Vector3();
+const _aiCoverDir = new Vector3();
 const _npcReloadRollQ = new Quaternion();
 const _npcStepOrigin = new Vector3();
 const _npcStepDir = new Vector3();
@@ -1270,6 +1315,7 @@ const _wepSlopeQ = new Quaternion();
 const _wepLocalQ = new Quaternion();
 
 const _npcHandCollQuery: ColliderBox[] = [];
+const _aiCoverCollQuery: ColliderBox[] = [];
 const _npcFloorCollQuery: ColliderBox[] = [];
 const _npcMoveCollQuery: ColliderBox[] = [];
 const _npcConformCollQuery: ColliderBox[] = [];
@@ -8759,6 +8805,8 @@ function createSoldierInstance(
   const rightFoot = findNodeByRegex(allTransformNodes, /RightFoot/i);
   const leftToe = findNodeByRegex(allTransformNodes, /LeftToeBase/i);
   const rightToe = findNodeByRegex(allTransformNodes, /RightToeBase/i);
+  const leftToeEnd = findNodeByRegex(allTransformNodes, /LeftToe_End/i);
+  const rightToeEnd = findNodeByRegex(allTransformNodes, /RightToe_End/i);
 
   const isRigged = Boolean(hips && leftUpLeg && rightUpLeg);
 
@@ -8920,6 +8968,12 @@ function createSoldierInstance(
       joints.rightToe = rightToe;
       joints.rightToeRest = captureRestQuaternion(rightToe);
       joints.rightToeCurl = calibratePureWorldAxis(rightToe, Vector3.Right());
+    }
+    if (leftToeEnd) {
+      joints.leftToeEnd = leftToeEnd;
+    }
+    if (rightToeEnd) {
+      joints.rightToeEnd = rightToeEnd;
     }
   }
 
@@ -9418,8 +9472,16 @@ function animateSoldierPose(
     !isAirborne && !isSliding && speedMs > 0.25
       ? Math.abs(Math.sin(stridePhase)) * 0.042 * moveFactor
       : 0;
-  // Positive downward drop along spine/leg axis (matched to knee buckle so feet stay grounded, never levitating!)
-  const crouchDropM = 0.46 * cb * (1 - sb) + 0.56 * sb;
+  // Tactical one-knee-down kneeling stance (left foot planted forward, right knee on ground, right toes tucked).
+  // Smoothly blends into a compact crouch-walk stride while moving so the knee isn't dragged across the floor.
+  const kneelStillWeight =
+    status === 'active'
+      ? Math.max(0, Math.min(1, 1 - Math.max(0, speedMs - 0.18) / 1.15))
+      : 1;
+  const crouchActive = cb * (1 - sb);
+  const kneelW = crouchActive * kneelStillWeight;
+  const crouchWalkW = crouchActive * (1 - kneelStillWeight);
+  const crouchDropM = 0.488 * kneelW + 0.44 * crouchWalkW + 0.56 * sb;
   const wasFromCrawling = wasAlreadyGrounded && startHipDrop > 0.50;
   const deadHipDropTarget =
     wasFromCrawling
@@ -9505,7 +9567,7 @@ function animateSoldierPose(
       : 0;
   // AAOS Thoracolumbar Spine ROM clamps: flexion 0..72 deg (1.26), extension 0..-24 deg (-0.42), lateral +-32 deg (0.56), twist +-40 deg (0.70)
   const rawSpineFwd =
-    ((sprintLean + zombieHunch + cb * 0.26) * (1 - sb) -
+    ((sprintLean + zombieHunch + cb * (0.13 * kneelStillWeight + 0.24 * (1 - kneelStillWeight))) * (1 - sb) -
       0.24 * sb +
       aimPitch * 0.65 +
       flinchBack) *
@@ -9699,9 +9761,19 @@ function animateSoldierPose(
 
   const airThigh = isAirborne ? 0.35 : 0;
   const airKnee = isAirborne ? 0.65 : 0;
-  // Full tactical deep crouch (thighs ~67 deg forward, knees ~119 deg bent so feet remain flat on floor)
-  const crouchThigh = 1.18 * cb * (1 - sb);
-  const crouchKnee = 2.08 * cb * (1 - sb);
+  // Tactical one-knee-down kneeling pose (calibrated via 3D FK on 2.glb rest stance):
+  // Left leg (front): thigh forward (~102°), shin angled slightly forward (+6°), sole flush on ground.
+  // Right leg (support): thigh straight down-back (-11.5°), knee pad on ground (~7cm), gentle +15.5° shin slope,
+  // heel raised, ball of boot & flat curled toes anchored cleanly on ground.
+  const crouchThighL = 1.78 * kneelW + 1.18 * crouchWalkW;
+  const crouchKneeL = 1.58 * kneelW + 2.08 * crouchWalkW;
+  const crouchThighR = -0.20 * kneelW + 1.18 * crouchWalkW;
+  const crouchKneeR = 1.54 * kneelW + 2.08 * crouchWalkW;
+  const kneelOutL = 0.04 * kneelW;
+  const kneelOutR = 0.01 * kneelW;
+  const kneelFootL = 0.16 * kneelW;
+  const kneelFootR = -0.55 * kneelW;
+  const kneelToeR = -1.15 * kneelW;
   const slideThighL = 1.15 * sb;
   const slideKneeL = 0.30 * sb;
   const slideThighR = 0.32 * sb;
@@ -9898,7 +9970,7 @@ function animateSoldierPose(
           : deadThighOutL * legCollapseCurve
         : status === 'downed'
           ? 0.15 * db
-          : strafeLegOutL * (1 - db);
+          : (strafeLegOutL * (1 - kneelW) + kneelOutL) * (1 - db);
   const thighOutR =
     status === 'crawling'
       ? crawlOutR
@@ -9908,7 +9980,7 @@ function animateSoldierPose(
           : deadThighOutR * legCollapseCurve
         : status === 'downed'
           ? 0.15 * db
-          : strafeLegOutR * (1 - db);
+          : (strafeLegOutR * (1 - kneelW) + kneelOutR) * (1 - db);
   const thighTwistL =
     status === 'crawling'
       ? crawlTwistL
@@ -9929,10 +10001,11 @@ function animateSoldierPose(
         : 0.20 * db;
 
   // AAOS Lower-Limb ROM clamps: Hip flex -25..+115 deg, abd/add -16..+42 deg, twist +-42 deg; Knee hinge 0..+133 deg (no hyperextension); Ankle 0..+45 deg
+  const kneelSwingScale = (1 - sb) * (1 - kneelW);
   const rawHipFwdL =
-    (swing * (1 - sb) + crouchThigh + slideThighL + airThigh) * (1 - db) + downThighL * db;
+    (swing * kneelSwingScale + crouchThighL + slideThighL + airThigh) * (1 - db) + downThighL * db;
   const rawHipFwdR =
-    (-swing * (1 - sb) + crouchThigh + slideThighR + airThigh * 0.7) * (1 - db) + downThighR * db;
+    (-swing * kneelSwingScale + crouchThighR + slideThighR + airThigh * 0.7) * (1 - db) + downThighR * db;
   applyJointRotation(
     j.leftUpLeg,
     j.leftUpLegRest,
@@ -9949,9 +10022,9 @@ function animateSoldierPose(
   );
 
   const rawKneeL =
-    (kneeSwingL * (1 - sb) + crouchKnee + slideKneeL + airKnee) * (1 - db) + downKneeL * db;
+    (kneeSwingL * kneelSwingScale + crouchKneeL + slideKneeL + airKnee) * (1 - db) + downKneeL * db;
   const rawKneeR =
-    (kneeSwingR * (1 - sb) + crouchKnee + slideKneeR + airKnee * 1.2) * (1 - db) + downKneeR * db;
+    (kneeSwingR * kneelSwingScale + crouchKneeR + slideKneeR + airKnee * 1.2) * (1 - db) + downKneeR * db;
   const minDeadKnee = isDown ? 0.08 : 0.0;
   applyJointRotation(j.leftLeg, j.leftLegRest, {
     cal: j.leftLegBend,
@@ -9962,7 +10035,7 @@ function animateSoldierPose(
     angle: Math.max(minDeadKnee, Math.min(2.32, rawKneeR)),
   });
 
-  // Relaxed limp ankle plantar-flexion (AAOS 0..50 deg) & toe drop when dead/crawling/downed
+  // Relaxed limp ankle plantar-flexion (AAOS 0..50 deg) when dead/crawling/downed, or tucked kneel boot when active crouching
   const footAngleL =
     status === 'crawling'
       ? (hurtLeft ? 0.18 : 0.10) * db
@@ -9970,7 +10043,7 @@ function animateSoldierPose(
         ? Math.max(0, Math.min(0.78, deadFootDropL * legCollapseCurve + Math.abs(limbImpL) * 0.25))
         : status === 'downed'
           ? Math.max(0, Math.min(0.78, (0.34 + agonyKickL * 0.8) * db))
-          : 0;
+          : kneelFootL * (1 - db);
   const footAngleR =
     status === 'crawling'
       ? (hurtLeft ? 0.10 : 0.18) * db
@@ -9978,7 +10051,9 @@ function animateSoldierPose(
         ? Math.max(0, Math.min(0.78, deadFootDropR * legCollapseCurve + Math.abs(limbImpR) * 0.25))
         : status === 'downed'
           ? Math.max(0, Math.min(0.78, (0.34 + agonyKickR * 0.8) * db))
-          : 0;
+          : kneelFootR * (1 - db);
+  const toeAngleL = status === 'active' ? 0 : footAngleL * 0.45;
+  const toeAngleR = status === 'active' ? kneelToeR * (1 - db) : footAngleR * 0.45;
   if (j.leftFoot && j.leftFootRest) {
     applyJointRotation(j.leftFoot, j.leftFootRest, { cal: j.leftFootDrop, angle: footAngleL });
   }
@@ -9986,10 +10061,10 @@ function animateSoldierPose(
     applyJointRotation(j.rightFoot, j.rightFootRest, { cal: j.rightFootDrop, angle: footAngleR });
   }
   if (j.leftToe && j.leftToeRest) {
-    applyJointRotation(j.leftToe, j.leftToeRest, { cal: j.leftToeCurl, angle: footAngleL * 0.45 });
+    applyJointRotation(j.leftToe, j.leftToeRest, { cal: j.leftToeCurl, angle: toeAngleL });
   }
   if (j.rightToe && j.rightToeRest) {
-    applyJointRotation(j.rightToe, j.rightToeRest, { cal: j.rightToeCurl, angle: footAngleR * 0.45 });
+    applyJointRotation(j.rightToe, j.rightToeRest, { cal: j.rightToeCurl, angle: toeAngleR });
   }
 
   // Arms/wrists/hands: intact crawling/downed/dead arms are solved on mud/chest by solveDeadRagdollArms; severed stumps droop cleanly
@@ -11820,8 +11895,12 @@ function posePlayerFullBody(
   );
 
   // 2. Pelvis (hips) translation + yaw/roll rotation synced with crawl pushes
+  const kneelStillWeight = Math.max(0, Math.min(1, 1 - Math.max(0, playerState.speedMs - 0.18) / 1.15));
+  const crouchActive = cb * (1 - sb);
+  const kneelW = crouchActive * kneelStillWeight;
+  const crouchWalkW = crouchActive * (1 - kneelStillWeight);
   const upHipDrop =
-    (Math.abs(sinP) * 0.036 * upMove + 0.46 * cb * (1 - sb) + 0.56 * sb) * uprightWeight;
+    (Math.abs(sinP) * 0.036 * upMove + 0.488 * kneelW + 0.44 * crouchWalkW + 0.56 * sb) * uprightWeight;
   const proneHipDrop = (0.018 + 0.024 * crawlAct) * pb;
   const totalHipDropM = upHipDrop + proneHipDrop;
   const hipLatM = -sinP * 0.034 * crawlAct;
@@ -11855,7 +11934,9 @@ function posePlayerFullBody(
 
   // 3. Thoracic & lumbar spine: chest propped when stationary prone, counter-rotating & flexing during crawl
   const breathe = Math.sin(elapsedSec * (1.65 + playerState.exertion * 1.4)) * 0.022;
-  const upSpineFwd = (0.08 * upMove + 0.24 * cb * (1 - sb) - 0.22 * sb) * uprightWeight;
+  const upSpineFwd =
+    (0.08 * upMove + cb * (0.13 * kneelStillWeight + 0.24 * (1 - kneelStillWeight)) * (1 - sb) - 0.22 * sb) *
+    uprightWeight;
   const proneSpineFwd = (-0.21 * idleProne - (0.08 + Math.abs(sinP) * 0.05) * crawlAct) * pb;
   const spineFwd = Math.max(-0.42, Math.min(1.10, upSpineFwd + proneSpineFwd + breathe));
   const spineSide = Math.max(
@@ -11958,10 +12039,24 @@ function posePlayerFullBody(
   const upSwing = Math.sin(phase) * 0.54 * upMove;
   const upKneeL = Math.max(0, -cosP) * 0.78 * upMove;
   const upKneeR = Math.max(0, cosP) * 0.78 * upMove;
-  const upThighL = (upSwing * (1 - sb) + 1.18 * cb * (1 - sb) + 1.15 * sb + airThigh) * uprightWeight;
-  const upThighR = (-upSwing * (1 - sb) + 1.18 * cb * (1 - sb) + 0.32 * sb + airThigh * 0.7) * uprightWeight;
-  const upBendL = (upKneeL * (1 - sb) + 2.08 * cb * (1 - sb) + 0.30 * sb + airKnee) * uprightWeight;
-  const upBendR = (upKneeR * (1 - sb) + 2.08 * cb * (1 - sb) + 1.62 * sb + airKnee * 1.1) * uprightWeight;
+  const kneelSwingScale = (1 - sb) * (1 - kneelW);
+  const upThighL =
+    (upSwing * kneelSwingScale + 1.78 * kneelW + 1.18 * crouchWalkW + 1.15 * sb + airThigh) *
+    uprightWeight;
+  const upThighR =
+    (-upSwing * kneelSwingScale - 0.20 * kneelW + 1.18 * crouchWalkW + 0.32 * sb + airThigh * 0.7) *
+    uprightWeight;
+  const upBendL =
+    (upKneeL * kneelSwingScale + 1.58 * kneelW + 2.08 * crouchWalkW + 0.30 * sb + airKnee) *
+    uprightWeight;
+  const upBendR =
+    (upKneeR * kneelSwingScale + 1.54 * kneelW + 2.08 * crouchWalkW + 1.62 * sb + airKnee * 1.1) *
+    uprightWeight;
+  const upKneelOutL = 0.04 * kneelW * uprightWeight;
+  const upKneelOutR = 0.01 * kneelW * uprightWeight;
+  const upKneelFootL = 0.16 * kneelW * uprightWeight;
+  const upKneelFootR = -0.55 * kneelW * uprightWeight;
+  const upKneelToeR = -1.15 * kneelW * uprightWeight;
 
   // Contralateral leg phases: Left leg drives opposite Left arm (phase + PI), Right leg matches (phase)
   const computeCrawlLeg = (legPhase: number, isLeftLeg: boolean) => {
@@ -12007,14 +12102,26 @@ function posePlayerFullBody(
     j.leftUpLeg,
     j.leftUpLegRest,
     { cal: j.leftUpLegFwd, angle: Math.max(-0.40, Math.min(2.02, upThighL + legL.fwd * pb)) },
-    { cal: j.leftUpLegOut, angle: Math.max(-0.20, Math.min(0.76, 0.08 * uprightWeight + legL.out * pb)) },
+    {
+      cal: j.leftUpLegOut,
+      angle: Math.max(
+        -0.20,
+        Math.min(0.76, 0.08 * uprightWeight * (1 - kneelW) + upKneelOutL + legL.out * pb)
+      ),
+    },
     { cal: j.leftUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legL.twist * pb)) }
   );
   applyJointRotation(
     j.rightUpLeg,
     j.rightUpLegRest,
     { cal: j.rightUpLegFwd, angle: Math.max(-0.40, Math.min(2.02, upThighR + legR.fwd * pb)) },
-    { cal: j.rightUpLegOut, angle: Math.max(-0.20, Math.min(0.76, 0.08 * uprightWeight + legR.out * pb)) },
+    {
+      cal: j.rightUpLegOut,
+      angle: Math.max(
+        -0.20,
+        Math.min(0.76, 0.08 * uprightWeight * (1 - kneelW) + upKneelOutR + legR.out * pb)
+      ),
+    },
     { cal: j.rightUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legR.twist * pb)) }
   );
 
@@ -12030,25 +12137,25 @@ function posePlayerFullBody(
   if (j.leftFoot && j.leftFootRest) {
     applyJointRotation(j.leftFoot, j.leftFootRest, {
       cal: j.leftFootDrop,
-      angle: Math.max(-0.26, Math.min(0.75, legL.foot * pb)),
+      angle: Math.max(-1.10, Math.min(0.75, upKneelFootL + legL.foot * pb)),
     });
   }
   if (j.rightFoot && j.rightFootRest) {
     applyJointRotation(j.rightFoot, j.rightFootRest, {
       cal: j.rightFootDrop,
-      angle: Math.max(-0.26, Math.min(0.75, legR.foot * pb)),
+      angle: Math.max(-1.10, Math.min(0.75, upKneelFootR + legR.foot * pb)),
     });
   }
   if (j.leftToe && j.leftToeRest) {
     applyJointRotation(j.leftToe, j.leftToeRest, {
       cal: j.leftToeCurl,
-      angle: Math.max(0, Math.min(0.65, legL.toe * pb)),
+      angle: Math.max(-1.25, Math.min(0.65, legL.toe * pb)),
     });
   }
   if (j.rightToe && j.rightToeRest) {
     applyJointRotation(j.rightToe, j.rightToeRest, {
       cal: j.rightToeCurl,
-      angle: Math.max(0, Math.min(0.65, legR.toe * pb)),
+      angle: Math.max(-1.25, Math.min(0.65, upKneelToeR + legR.toe * pb)),
     });
   }
 
@@ -12297,6 +12404,57 @@ function rayIntersectSegmentSphere(
   return null;
 }
 
+function rayIntersectSegmentCapsule(
+  origin: Vector3,
+  dir: Vector3,
+  segA: Vector3,
+  segB: Vector3,
+  radius: number,
+  maxDist: number
+): number | null {
+  let bestT = maxDist;
+  let found = false;
+
+  const tA = rayIntersectSegmentSphere(origin, dir, segA, radius, bestT);
+  if (tA !== null && tA < bestT) {
+    bestT = tA;
+    found = true;
+  }
+  const tB = rayIntersectSegmentSphere(origin, dir, segB, radius, bestT);
+  if (tB !== null && tB < bestT) {
+    bestT = tB;
+    found = true;
+  }
+
+  const ba = segB.subtract(segA);
+  const baba = Vector3.Dot(ba, ba);
+  if (baba > 1e-6) {
+    const oa = origin.subtract(segA);
+    const bard = Vector3.Dot(ba, dir);
+    const baoa = Vector3.Dot(ba, oa);
+    const rdoa = Vector3.Dot(dir, oa);
+    const oaoa = Vector3.Dot(oa, oa);
+    const a = baba - bard * bard;
+    const b = baba * rdoa - baoa * bard;
+    const c = baba * oaoa - baoa * baoa - radius * radius * baba;
+    if (a > 1e-6) {
+      const disc = b * b - a * c;
+      if (disc >= 0) {
+        const t = (-b - Math.sqrt(disc)) / a;
+        if (t > 0.08 && t < bestT) {
+          const y = baoa + t * bard;
+          if (y >= 0 && y <= baba) {
+            bestT = t;
+            found = true;
+          }
+        }
+      }
+    }
+  }
+
+  return found ? bestT : null;
+}
+
 export function createSoldierSystem(
   scene: Scene,
   world: TrenchWorld,
@@ -12348,6 +12506,428 @@ export function createSoldierSystem(
 
   const isTrainingMode = Boolean(callbacks?.trainingMode);
   const isZombieMode = Boolean(callbacks?.zombieMode);
+  const isFfaSoloMode = !callbacks?.multiplayerMode && !isTrainingMode && !isZombieMode;
+
+  const isFfaBotNpc = (npc: NpcSoldier): boolean =>
+    isFfaSoloMode && !npc.isRemotePlayer && !npc.isTrainingBot && !npc.isZombie;
+
+  const FFA_SPAWN_ROUTES: Array<Array<[number, number]>> = [
+    PATROL_ENEMY_WEST,
+    PATROL_ENEMY_EAST,
+    PATROL_ENEMY_RUINS,
+    PATROL_ENEMY_TUNNEL,
+    PATROL_ENEMY_FRONTLINE_WEST,
+    PATROL_ENEMY_FRONTLINE_EAST,
+    PATROL_ENEMY_CONTESTED_WEST,
+    PATROL_ENEMY_CONTESTED_CENTER,
+    PATROL_ENEMY_CONTESTED_EAST,
+    PATROL_ENEMY_PYLON,
+    PATROL_ENEMY_CRATERS,
+    PATROL_ENEMY_REAR_EAST,
+  ];
+
+  const alertNearbyFfaBots = (shooter: NpcSoldier, radius = 29) => {
+    if (!isFfaSoloMode) return;
+    const r2 = radius * radius;
+    for (let k = 0; k < npcSoldiers.length; k++) {
+      const listener = npcSoldiers[k];
+      if (listener === shooter || listener.status !== 'active' || !isFfaBotNpc(listener)) continue;
+      const dx = shooter.x - listener.x;
+      const dz = shooter.z - listener.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 > r2) continue;
+      listener.alertTimer = Math.max(listener.alertTimer, 11.5 + Math.random() * 5.0);
+      // Only overwrite threat hint if listener isn't currently locked onto a closer visible enemy
+      if (listener.cachedThreatNpcIdx === -2) {
+        const curThreatDistSq =
+          (listener.lastThreatX - listener.x) ** 2 + (listener.lastThreatZ - listener.z) ** 2;
+        if (listener.alertTimer < 2.0 || d2 < curThreatDistSq * 0.9 || !listener.knowsPlayerPos) {
+          listener.lastThreatX = shooter.x;
+          listener.lastThreatY = shooter.y + 1.25;
+          listener.lastThreatZ = shooter.z;
+          listener.knowsPlayerPos = false;
+        }
+      }
+    }
+  };
+
+  const findTacticalCoverSpot = (
+    npc: NpcSoldier,
+    threatX: number,
+    threatZ: number
+  ): {
+    x: number;
+    z: number;
+    peekX: number;
+    peekZ: number;
+    wallNX: number;
+    wallNZ: number;
+    isLowCover: boolean;
+    sideSign: number;
+  } | null => {
+    const searchR = 11.5;
+    world.queryCollidersInAABB(
+      npc.x - searchR,
+      npc.x + searchR,
+      npc.z - searchR,
+      npc.z + searchR,
+      _aiCoverCollQuery
+    );
+    if (_aiCoverCollQuery.length === 0) return null;
+
+    const threatY = world.getGroundHeight(threatX, threatZ) + 1.38;
+    let bestScore = -1e9;
+    let bestX = npc.x;
+    let bestZ = npc.z;
+    let bestPeekX = npc.x;
+    let bestPeekZ = npc.z;
+    let bestWallNX = 0;
+    let bestWallNZ = 1;
+    let bestLow = false;
+    let bestSide = Math.random() < 0.5 ? -1 : 1;
+
+    const testLosBlocked = (
+      ax: number,
+      ay: number,
+      az: number,
+      bx: number,
+      by: number,
+      bz: number,
+      endPad = 0.35
+    ): boolean => {
+      _aiCoverOrigin.set(ax, ay, az);
+      _aiCoverTgt.set(bx, by, bz);
+      _aiCoverTgt.subtractToRef(_aiCoverOrigin, _aiCoverDir);
+      const rayLen = _aiCoverDir.length();
+      if (rayLen <= endPad + 0.15) return false;
+      _aiCoverDir.scaleInPlace(1 / rayLen);
+      return world.raycast(_aiCoverOrigin, _aiCoverDir, rayLen - endPad) !== null;
+    };
+
+    const maxCheck = Math.min(_aiCoverCollQuery.length, 32);
+    for (let bi = 0; bi < maxCheck; bi++) {
+      const box = _aiCoverCollQuery[bi];
+      const h = box.maxY - box.minY;
+      // Ignore flat curbs and unreachable roofs
+      if (h < 0.72 || h > 6.5) continue;
+      const bw = box.maxX - box.minX;
+      const bd = box.maxZ - box.minZ;
+      if (bw < 0.48 && bd < 0.48) continue;
+      if (box.minY > npc.y + 1.25 || box.maxY < npc.y + 0.65) continue;
+
+      const cx = (box.minX + box.maxX) * 0.5;
+      const cz = (box.minZ + box.maxZ) * 0.5;
+      const toBoxFromThreatX = cx - threatX;
+      const toBoxFromThreatZ = cz - threatZ;
+      const threatToBoxLen = Math.hypot(toBoxFromThreatX, toBoxFromThreatZ);
+      if (threatToBoxLen < 2.6) continue;
+
+      // Pick the actual cardinal face normal pointing AWAY from threat for crisp wall alignment
+      const absDx = Math.abs(toBoxFromThreatX) / Math.max(0.25, bw);
+      const absDz = Math.abs(toBoxFromThreatZ) / Math.max(0.25, bd);
+      let wallNX = 0;
+      let wallNZ = 0;
+      let faceHalfDepth = 0;
+      let faceHalfWidth = 0;
+      if (absDx >= absDz) {
+        wallNX = toBoxFromThreatX >= 0 ? 1 : -1;
+        faceHalfDepth = bw * 0.5;
+        faceHalfWidth = bd * 0.5;
+      } else {
+        wallNZ = toBoxFromThreatZ >= 0 ? 1 : -1;
+        faceHalfDepth = bd * 0.5;
+        faceHalfWidth = bw * 0.5;
+      }
+      // Tangent perpendicular to wall normal
+      const tanX = -wallNZ;
+      const tanZ = wallNX;
+      const isLow = h < 1.55;
+      const standOff = faceHalfDepth + NPC_RADIUS + 0.42;
+
+      // Test BOTH sides (+1 and -1) of this cover face to find a real peek corner
+      const edgeOffset = Math.max(0.32, Math.min(faceHalfWidth - 0.16, 1.85));
+      const peekOutOffset = Math.max(0.95, Math.min(faceHalfWidth + NPC_RADIUS + 0.42, 3.2));
+      const startSide = ((bi + Math.round(npc.phaseOffset)) & 1) === 0 ? 1 : -1;
+
+      for (let si = 0; si < 2; si++) {
+        const sideSign = si === 0 ? startSide : -startSide;
+        // Hide tucked behind the cover near its edge
+        const candHideX = cx + wallNX * standOff + tanX * (edgeOffset * sideSign);
+        const candHideZ = cz + wallNZ * standOff + tanZ * (edgeOffset * sideSign);
+        const moveDist = Math.hypot(candHideX - npc.x, candHideZ - npc.z);
+        if (moveDist > 12.0 || moveDist < 0.35) continue;
+
+        const candY = world.getGroundHeight(candHideX, candHideZ);
+        if (Math.abs(candY - npc.y) > 2.0) continue;
+
+        const resHide = resolveNpcWorldCollision(
+          world,
+          candHideX,
+          candHideZ,
+          candHideX,
+          candHideZ,
+          candY,
+          NPC_RADIUS,
+          NPC_HEIGHT
+        );
+        if (Math.hypot(resHide.x - candHideX, resHide.z - candHideZ) > 0.38) continue;
+
+        // Avoid crowding another live bot on the same cover edge
+        let crowded = false;
+        for (let oi = 0; oi < npcSoldiers.length; oi++) {
+          const other = npcSoldiers[oi];
+          if (other === npc || other.status !== 'active') continue;
+          if (Math.hypot(other.x - resHide.x, other.z - resHide.z) < 1.35) {
+            crowded = true;
+            break;
+          }
+        }
+        if (crowded) continue;
+
+        // Verify the bot has a reasonably clear approach path (don't pick cover trapped behind a closed wall)
+        if (moveDist > 1.8 && testLosBlocked(npc.x, npc.y + 0.92, npc.z, resHide.x, candY + 0.92, resHide.z, 0.45)) {
+          continue;
+        }
+
+        // Verify hide spot ACTUALLY blocks threat LOS
+        const hideEyeY = candY + (isLow ? 0.72 : 1.18);
+        if (!testLosBlocked(threatX, threatY, threatZ, resHide.x, hideEyeY, resHide.z, 0.35)) {
+          continue;
+        }
+
+        // Compute real peek point around the edge (or over low cover if too wide)
+        let peekX = resHide.x;
+        let peekZ = resHide.z;
+        let hasCleanPeek = false;
+
+        const sidePeekRawX = cx + wallNX * (standOff + 0.08) + tanX * (peekOutOffset * sideSign);
+        const sidePeekRawZ = cz + wallNZ * (standOff + 0.08) + tanZ * (peekOutOffset * sideSign);
+        const sidePeekY = world.getGroundHeight(sidePeekRawX, sidePeekRawZ);
+        if (Math.abs(sidePeekY - candY) <= 1.2) {
+          const resPeek = resolveNpcWorldCollision(
+            world,
+            resHide.x,
+            resHide.z,
+            sidePeekRawX,
+            sidePeekRawZ,
+            candY,
+            NPC_RADIUS,
+            NPC_HEIGHT
+          );
+          if (Math.hypot(resPeek.x - sidePeekRawX, resPeek.z - sidePeekRawZ) < 0.42) {
+            // Lean 0.34m outward from the peek stance to simulate leaning around the corner
+            const leanEyeX = resPeek.x + tanX * (0.34 * sideSign);
+            const leanEyeZ = resPeek.z + tanZ * (0.34 * sideSign);
+            const peekEyeY = sidePeekY + (isLow ? 1.08 : 1.42);
+            if (!testLosBlocked(leanEyeX, peekEyeY, leanEyeZ, threatX, threatY, threatZ, 0.42)) {
+              peekX = resPeek.x;
+              peekZ = resPeek.z;
+              hasCleanPeek = true;
+            }
+          }
+        }
+
+        // For low cover, popping straight up behind the hide spot also grants a clean firing angle!
+        if (!hasCleanPeek && isLow) {
+          if (!testLosBlocked(resHide.x, candY + 1.48, resHide.z, threatX, threatY, threatZ, 0.42)) {
+            peekX = resHide.x;
+            peekZ = resHide.z;
+            hasCleanPeek = true;
+          }
+        }
+
+        if (!hasCleanPeek) continue;
+
+        const distFromThreat = Math.hypot(resHide.x - threatX, resHide.z - threatZ);
+        const idealRangeBonus = distFromThreat >= 5.5 && distFromThreat <= 24 ? 3.2 : distFromThreat < 3.5 ? -2.5 : 0.0;
+        const crouchCoverBonus = isLow ? 1.3 : 1.9;
+        const sidePeekBonus = peekX !== resHide.x || peekZ !== resHide.z ? 0.9 : 0.2;
+        const score =
+          idealRangeBonus + crouchCoverBonus + sidePeekBonus - moveDist * 0.52 + Math.random() * 0.55;
+        if (score > bestScore) {
+          bestScore = score;
+          bestX = resHide.x;
+          bestZ = resHide.z;
+          bestPeekX = peekX;
+          bestPeekZ = peekZ;
+          bestWallNX = wallNX;
+          bestWallNZ = wallNZ;
+          bestLow = isLow;
+          bestSide = sideSign;
+        }
+      }
+    }
+
+    if (bestScore <= -1e8) return null;
+    return {
+      x: bestX,
+      z: bestZ,
+      peekX: bestPeekX,
+      peekZ: bestPeekZ,
+      wallNX: bestWallNX,
+      wallNZ: bestWallNZ,
+      isLowCover: bestLow,
+      sideSign: bestSide,
+    };
+  };
+
+  const _steerAngles = [0, 0.56, -0.56, 1.12, -1.12, 1.72, -1.72];
+
+  const isNavDirClear = (
+    npc: NpcSoldier,
+    dirX: number,
+    dirZ: number,
+    probeDist: number
+  ): boolean => {
+    const hY = npc.y + (npc.crouching || npc.aiProne ? 0.58 : 0.85);
+    _aiCoverOrigin.set(npc.x, hY, npc.z);
+    _aiCoverDir.set(dirX, 0, dirZ);
+    const hit = world.raycast(_aiCoverOrigin, _aiCoverDir, probeDist);
+    if (hit !== null) return false;
+    // Also check shin-height ray so bots don't snag on low crates/sandbags
+    _aiCoverOrigin.set(npc.x, npc.y + 0.42, npc.z);
+    if (world.raycast(_aiCoverOrigin, _aiCoverDir, probeDist * 0.92) !== null) return false;
+    // Check terrain step/wall height slightly ahead
+    const gAhead = getNpcFloorY(
+      world,
+      npc.x + dirX * probeDist * 0.78,
+      npc.z + dirZ * probeDist * 0.78,
+      npc.y,
+      NPC_RADIUS * 0.5
+    );
+    if (gAhead - npc.y > 0.36) return false;
+    return true;
+  };
+
+  const steerAroundObstacles = (
+    npc: NpcSoldier,
+    desX: number,
+    desZ: number,
+    probeDist = 1.45
+  ): { x: number; z: number } => {
+    const baseAngle = Math.atan2(desX, desZ);
+    const prefDir = (npc.aiDetourTimer ?? 0) > 0 ? (npc.aiDetourDir ?? 1) : 0;
+
+    // Fast path: straight ahead clear and no forced detour
+    if (prefDir === 0 && isNavDirClear(npc, desX, desZ, probeDist)) {
+      return { x: desX, z: desZ };
+    }
+
+    let bestScore = -1e9;
+    let bestX = desX;
+    let bestZ = desZ;
+    let bestSign = prefDir !== 0 ? prefDir : 1;
+    let foundClear = false;
+
+    for (let ai = 0; ai < _steerAngles.length; ai++) {
+      const angOff = _steerAngles[ai];
+      const ang = baseAngle + angOff;
+      const sx = Math.sin(ang);
+      const sz = Math.cos(ang);
+      if (!isNavDirClear(npc, sx, sz, probeDist)) continue;
+      foundClear = true;
+      const align = Math.cos(angOff);
+      const sgn = angOff === 0 ? 0 : angOff > 0 ? 1 : -1;
+      const hysteresis = prefDir !== 0 && sgn === prefDir ? 0.55 : 0;
+      const score = align + hysteresis;
+      if (score > bestScore) {
+        bestScore = score;
+        bestX = sx;
+        bestZ = sz;
+        if (sgn !== 0) bestSign = sgn;
+      }
+    }
+
+    if (foundClear) {
+      if (bestX !== desX || bestZ !== desZ) {
+        npc.aiDetourDir = bestSign;
+        npc.aiDetourTimer = Math.max(npc.aiDetourTimer ?? 0, 0.45);
+      }
+      return { x: bestX, z: bestZ };
+    }
+
+    // All forward whiskers blocked -> reverse/pivot sideways
+    const flip = -(npc.aiDetourDir ?? 1);
+    npc.aiDetourDir = flip;
+    npc.aiDetourTimer = 0.8;
+    const revAng = baseAngle + flip * 2.35;
+    return { x: Math.sin(revAng), z: Math.cos(revAng) };
+  };
+
+  const findClearEscapeDir = (npc: NpcSoldier): { x: number; z: number } => {
+    const startAng = Math.random() * Math.PI * 2;
+    let bestX = Math.sin(startAng);
+    let bestZ = Math.cos(startAng);
+    let bestClearDist = -1;
+    for (let k = 0; k < 8; k++) {
+      const a = startAng + (k * Math.PI) / 4;
+      const dx = Math.sin(a);
+      const dz = Math.cos(a);
+      _aiCoverOrigin.set(npc.x, npc.y + 0.65, npc.z);
+      _aiCoverDir.set(dx, 0, dz);
+      const hit = world.raycast(_aiCoverOrigin, _aiCoverDir, 4.0);
+      const d = hit === null ? 4.0 : hit;
+      if (d > bestClearDist) {
+        bestClearDist = d;
+        bestX = dx;
+        bestZ = dz;
+      }
+    }
+    return { x: bestX, z: bestZ };
+  };
+
+  const detectWallLeanHint = (npc: NpcSoldier): number => {
+    const rX = Math.cos(npc.yaw);
+    const rZ = -Math.sin(npc.yaw);
+    const hY = npc.y + (npc.crouching ? 0.92 : 1.24);
+    _aiCoverOrigin.set(npc.x, hY, npc.z);
+    _aiCoverDir.set(rX, 0, rZ);
+    const hitRight = world.raycast(_aiCoverOrigin, _aiCoverDir, 0.92);
+    _aiCoverDir.set(-rX, 0, -rZ);
+    const hitLeft = world.raycast(_aiCoverOrigin, _aiCoverDir, 0.92);
+    if (hitLeft !== null && hitRight === null) return 0.84;
+    if (hitRight !== null && hitLeft === null) return -0.84;
+    return 0;
+  };
+
+  const pickFfaRespawnPoint = (
+    npc: NpcSoldier,
+    playerState: PlayerBodyState
+  ): { x: number; z: number; yaw: number; route: Array<[number, number]> } => {
+    let bestScore = -1e9;
+    let bestX = npc.waypoints[0][0];
+    let bestZ = npc.waypoints[0][1];
+    let bestRoute = npc.waypoints;
+
+    for (let ri = 0; ri < FFA_SPAWN_ROUTES.length; ri++) {
+      const route = FFA_SPAWN_ROUTES[ri];
+      for (let wi = 0; wi < Math.min(route.length, 2); wi++) {
+        const [wx, wz] = route[wi];
+        const px = wx + (Math.random() - 0.5) * 1.1;
+        const pz = wz + (Math.random() - 0.5) * 1.1;
+        const py = world.getGroundHeight(px, pz);
+        const resolved = resolveNpcWorldCollision(world, px, pz, px, pz, py, NPC_RADIUS, NPC_HEIGHT);
+
+        let minEnemyDist = Math.hypot(resolved.x - playerState.x, resolved.z - playerState.z);
+        for (let oi = 0; oi < npcSoldiers.length; oi++) {
+          const other = npcSoldiers[oi];
+          if (other === npc || other.status !== 'active') continue;
+          const d = Math.hypot(resolved.x - other.x, resolved.z - other.z);
+          if (d < minEnemyDist) minEnemyDist = d;
+        }
+        const score = Math.min(minEnemyDist, 28) + Math.random() * 6.5;
+        if (score > bestScore) {
+          bestScore = score;
+          bestX = resolved.x;
+          bestZ = resolved.z;
+          bestRoute = route;
+        }
+      }
+    }
+
+    const yawToCenter = Math.atan2(-bestX, 14 - bestZ) + (Math.random() - 0.5) * 0.8;
+    return { x: bestX, z: bestZ, yaw: yawToCenter, route: bestRoute };
+  };
   let zombieWave = 1;
   let zombiesRemainingToSpawn = 0;
   let zombiePendingBrutes = 0;
@@ -12435,27 +13015,6 @@ export function createSoldierSystem(
   const pickZombieSpawnPos = (): { x: number; z: number } => {
     const px = playerStateRefForSpawn ? playerStateRefForSpawn.x : 0;
     const pz = playerStateRefForSpawn ? playerStateRefForSpawn.z : -12;
-    const mapCandidates = world.getZombieSpawnCandidates?.();
-    if (mapCandidates && mapCandidates.length > 0) {
-      const valid = mapCandidates.filter((c) => {
-        const d = Math.hypot(c.x - px, c.z - pz);
-        return d >= 14.5 && d <= 36;
-      });
-      if (valid.length > 0) {
-        return valid[Math.floor(Math.random() * valid.length)];
-      }
-      // Fallback: pick farthest walkable street node
-      let best = mapCandidates[0];
-      let bestD = -1;
-      for (const c of mapCandidates) {
-        const d = Math.hypot(c.x - px, c.z - pz);
-        if (d > bestD) {
-          bestD = d;
-          best = c;
-        }
-      }
-      return best;
-    }
     for (let attempt = 0; attempt < 12; attempt++) {
       const ang = Math.random() * Math.PI * 2;
       const dist = 19 + Math.random() * 14;
@@ -16970,6 +17529,54 @@ export function createSoldierSystem(
     npc.remoteIsSlidePulling = false;
     npc.remoteReloadFrac = 0;
     npc.remoteSlidePullFrac = 0;
+    npc.respawnTimer = 0;
+    npc.aiTactic = 'patrol';
+    npc.aiTacticTimer = 0;
+    npc.aiStrafeDir = Math.random() < 0.5 ? -1 : 1;
+    npc.aiStrafeTimer = 0.6 + Math.random() * 0.8;
+    npc.aiGoalX = x;
+    npc.aiGoalZ = z;
+    npc.aiHasGoal = false;
+    npc.aiCoverSide = Math.random() < 0.5 ? -1 : 1;
+    npc.aiPeekOut = false;
+    npc.aiPeekTimer = 0;
+    npc.aiLeanTarget = 0;
+    npc.aiLeanValue = 0;
+    npc.aiProne = false;
+    npc.aiProneBlend = 0;
+    npc.aiProneTimer = 0;
+    npc.aiAimErrX = 0;
+    npc.aiAimErrY = 0;
+    npc.aiAimErrZ = 0;
+    npc.aiAimErrTimer = 0;
+    npc.aiFwdSpeed = 0;
+    npc.aiStrafeSpeed = 0;
+    npc.aiMoveSpeed = 0;
+    npc.aiNoLosTime = 0;
+    npc.aiCoverPeekX = x;
+    npc.aiCoverPeekZ = z;
+    npc.aiCoverWallNX = 0;
+    npc.aiCoverWallNZ = 1;
+    npc.aiCoverLow = false;
+    npc.aiCoverAge = 0;
+    npc.aiDetourDir = Math.random() < 0.5 ? -1 : 1;
+    npc.aiDetourTimer = 0;
+    npc.aiStuckCheckTimer = 0;
+    npc.aiStuckRefX = x;
+    npc.aiStuckRefZ = z;
+    npc.aiStuckCount = 0;
+    npc.aiSuppressBot = false;
+    npc.aiJiggleTimer = 0;
+    npc.cachedThreatNpcIdx = -2;
+    npc.knowsPlayerPos = false;
+    npc.sightExposure = 0;
+    npc.alertTimer = 0;
+    npc.suppressTimer = 0;
+    npc.suspicionLookTimer = 0;
+    npc.ammo = weaponId === 'ak' ? 30 : 17;
+    npc.maxAmmo = weaponId === 'ak' ? 30 : 17;
+    npc.burstRemaining = 0;
+    npc.fireCooldown = 0.55 + Math.random() * 0.45;
 
     resetNpcBloodStains(npc);
     resetSoldierInstancePoseOnRespawn(npc.instance, x, sy, z, yaw);
@@ -17591,27 +18198,24 @@ export function createSoldierSystem(
       return;
     }
 
-    const mapRoutes = world.getNpcPatrolRoutes?.();
     const spawns: Array<{
       weaponId: WeaponId;
       route: Array<[number, number]>;
       forcedCrouch?: boolean;
-    }> = mapRoutes && mapRoutes.length > 0
-      ? mapRoutes
-      : [
-          { weaponId: 'ak', route: PATROL_ENEMY_WEST },
-          { weaponId: 'glock', route: PATROL_ENEMY_EAST },
-          { weaponId: 'glock', route: PATROL_ENEMY_RUINS },
-          { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL },
-          { weaponId: 'glock', route: PATROL_ENEMY_FRONTLINE_WEST },
-          { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_EAST },
-          { weaponId: 'ak', route: PATROL_ENEMY_CONTESTED_WEST },
-          { weaponId: 'glock', route: PATROL_ENEMY_CONTESTED_CENTER },
-          { weaponId: 'glock', route: PATROL_ENEMY_CONTESTED_EAST },
-          { weaponId: 'ak', route: PATROL_ENEMY_PYLON },
-          { weaponId: 'ak', route: PATROL_ENEMY_CRATERS },
-          { weaponId: 'ak', route: PATROL_ENEMY_REAR_EAST },
-        ];
+    }> = [
+      { weaponId: 'ak', route: PATROL_ENEMY_WEST },
+      { weaponId: 'glock', route: PATROL_ENEMY_EAST },
+      { weaponId: 'glock', route: PATROL_ENEMY_RUINS },
+      { weaponId: 'glock', route: PATROL_ENEMY_TUNNEL },
+      { weaponId: 'glock', route: PATROL_ENEMY_FRONTLINE_WEST },
+      { weaponId: 'ak', route: PATROL_ENEMY_FRONTLINE_EAST },
+      { weaponId: 'ak', route: PATROL_ENEMY_CONTESTED_WEST },
+      { weaponId: 'glock', route: PATROL_ENEMY_CONTESTED_CENTER },
+      { weaponId: 'glock', route: PATROL_ENEMY_CONTESTED_EAST },
+      { weaponId: 'ak', route: PATROL_ENEMY_PYLON },
+      { weaponId: 'ak', route: PATROL_ENEMY_CRATERS },
+      { weaponId: 'ak', route: PATROL_ENEMY_REAR_EAST },
+    ];
 
     spawns.forEach((spec, idx) => {
       const [sx, sz] = spec.route[0];
@@ -17772,6 +18376,45 @@ export function createSoldierSystem(
         moveVelX: 0,
         moveVelY: 0,
         moveVelZ: 0,
+        respawnTimer: 0,
+        aiTactic: 'patrol',
+        aiTacticTimer: 0,
+        aiStrafeDir: idx % 2 === 0 ? 1 : -1,
+        aiStrafeTimer: 0.7 + (idx % 3) * 0.25,
+        aiGoalX: sx,
+        aiGoalZ: sz,
+        aiHasGoal: false,
+        aiCoverSide: idx % 2 === 0 ? -1 : 1,
+        aiPeekOut: false,
+        aiPeekTimer: 0,
+        aiLeanTarget: 0,
+        aiLeanValue: 0,
+        aiProne: false,
+        aiProneBlend: 0,
+        aiProneTimer: 0,
+        aiAimErrX: 0,
+        aiAimErrY: 0,
+        aiAimErrZ: 0,
+        aiAimErrTimer: 0,
+        aiShotSkill: 0.72 + ((idx * 17) % 10) * 0.036,
+        aiFwdSpeed: 0,
+        aiStrafeSpeed: 0,
+        aiMoveSpeed: 0,
+        aiNoLosTime: 0,
+        aiCoverPeekX: sx,
+        aiCoverPeekZ: sz,
+        aiCoverWallNX: 0,
+        aiCoverWallNZ: 1,
+        aiCoverLow: false,
+        aiCoverAge: 0,
+        aiDetourDir: idx % 2 === 0 ? 1 : -1,
+        aiDetourTimer: 0,
+        aiStuckCheckTimer: 0,
+        aiStuckRefX: sx,
+        aiStuckRefZ: sz,
+        aiStuckCount: 0,
+        aiSuppressBot: false,
+        aiJiggleTimer: 0,
       };
       ensureRemoteFpRig(npc, spec.weaponId, true);
       if (world.getTunnelDarkness(sx, sz, sy) > 0.35) {
@@ -19042,6 +19685,7 @@ export function createSoldierSystem(
           let upperChestCenter: Vector3;
           let waistCenter: Vector3;
           const limbSpheres: Array<{ center: Vector3; radius: number; zone: HitZone; dmg: number }> = [];
+          const limbCapsules: Array<{ a: Vector3; b: Vector3; radius: number; zone: HitZone; dmg: number }> = [];
 
           if (j.head && j.spine && j.hips) {
             j.head.computeWorldMatrix(true);
@@ -19064,30 +19708,91 @@ export function createSoldierSystem(
             waistCenter = Vector3.Lerp(pPos, sPos, 0.48);
 
             const limbDmg = isSniper ? 68 : isAk ? 30 : isShotgun ? 19 : 24;
-            if (npc.severedParts.leftLeg !== 'full' && j.leftUpLeg && j.leftLeg) {
-              j.leftUpLeg.computeWorldMatrix(true);
-              j.leftLeg.computeWorldMatrix(true);
-              const lUp = j.leftUpLeg.absolutePosition;
-              const lKn = j.leftLeg.absolutePosition;
-              const lDir = lKn.subtract(lUp);
-              const lNorm = lDir.lengthSquared() > 1e-4 ? lDir.normalize() : Vector3.Down();
-              limbSpheres.push({ center: Vector3.Lerp(lUp, lKn, 0.48), radius: 0.14, zone: 'leftLeg', dmg: limbDmg });
-              if (npc.severedParts.leftLeg === 'none') {
-                limbSpheres.push({ center: lKn.add(lNorm.scale(0.20)), radius: 0.12, zone: 'leftLeg', dmg: limbDmg });
+            const pushFullLegCapsules = (
+              severedState: 'none' | 'shin' | 'full',
+              zone: 'leftLeg' | 'rightLeg',
+              upNode: TransformNode | undefined,
+              kneeNode: TransformNode | undefined,
+              footNode: TransformNode | undefined,
+              toeNode: TransformNode | undefined,
+              toeEndNode: TransformNode | undefined
+            ) => {
+              if (severedState === 'full' || !upNode || !kneeNode) return;
+              upNode.computeWorldMatrix(true);
+              kneeNode.computeWorldMatrix(true);
+              const upPos = upNode.absolutePosition;
+              const knPos = kneeNode.absolutePosition;
+              // Continuous thigh + knee capsule
+              limbCapsules.push({ a: upPos, b: knPos, radius: 0.14, zone, dmg: limbDmg });
+              if (severedState !== 'none') return;
+
+              if (footNode) {
+                footNode.computeWorldMatrix(true);
+                const ftPos = footNode.absolutePosition;
+                // Continuous bent shin + ankle capsule following real bone angle in every stance
+                limbCapsules.push({ a: knPos, b: ftPos, radius: 0.115, zone, dmg: limbDmg });
+
+                if (toeNode) {
+                  toeNode.computeWorldMatrix(true);
+                  const toePos = toeNode.absolutePosition;
+                  // Heel / arch / ball of boot capsule
+                  limbCapsules.push({ a: ftPos, b: toePos, radius: 0.105, zone, dmg: limbDmg });
+                  let toeTipPos: Vector3;
+                  if (toeEndNode) {
+                    toeEndNode.computeWorldMatrix(true);
+                    toeTipPos = toeEndNode.absolutePosition;
+                  } else {
+                    const fToT = toePos.subtract(ftPos);
+                    const fToTLen = fToT.length();
+                    const toeFwd =
+                      fToTLen > 1e-4
+                        ? fToT.scale(1 / fToTLen)
+                        : new Vector3(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
+                    toeTipPos = toePos.add(toeFwd.scale(0.095));
+                  }
+                  // Toe box / tip-of-toes capsule (raised radius so low floor-grazing shots hit before terrain)
+                  limbCapsules.push({ a: toePos, b: toeTipPos, radius: 0.095, zone, dmg: limbDmg });
+                } else {
+                  const fwd = new Vector3(Math.sin(npc.yaw), 0, Math.cos(npc.yaw));
+                  limbCapsules.push({
+                    a: ftPos,
+                    b: ftPos.add(fwd.scale(0.23)),
+                    radius: 0.105,
+                    zone,
+                    dmg: limbDmg,
+                  });
+                }
+              } else {
+                const lDir = knPos.subtract(upPos);
+                const lNorm = lDir.lengthSquared() > 1e-4 ? lDir.normalize() : Vector3.Down();
+                limbCapsules.push({
+                  a: knPos,
+                  b: knPos.add(lNorm.scale(0.42)),
+                  radius: 0.12,
+                  zone,
+                  dmg: limbDmg,
+                });
               }
-            }
-            if (npc.severedParts.rightLeg !== 'full' && j.rightUpLeg && j.rightLeg) {
-              j.rightUpLeg.computeWorldMatrix(true);
-              j.rightLeg.computeWorldMatrix(true);
-              const rUp = j.rightUpLeg.absolutePosition;
-              const rKn = j.rightLeg.absolutePosition;
-              const rDir = rKn.subtract(rUp);
-              const rNorm = rDir.lengthSquared() > 1e-4 ? rDir.normalize() : Vector3.Down();
-              limbSpheres.push({ center: Vector3.Lerp(rUp, rKn, 0.48), radius: 0.14, zone: 'rightLeg', dmg: limbDmg });
-              if (npc.severedParts.rightLeg === 'none') {
-                limbSpheres.push({ center: rKn.add(rNorm.scale(0.20)), radius: 0.12, zone: 'rightLeg', dmg: limbDmg });
-              }
-            }
+            };
+
+            pushFullLegCapsules(
+              npc.severedParts.leftLeg,
+              'leftLeg',
+              j.leftUpLeg,
+              j.leftLeg,
+              j.leftFoot,
+              j.leftToe,
+              j.leftToeEnd
+            );
+            pushFullLegCapsules(
+              npc.severedParts.rightLeg,
+              'rightLeg',
+              j.rightUpLeg,
+              j.rightLeg,
+              j.rightFoot,
+              j.rightToe,
+              j.rightToeEnd
+            );
             if (npc.severedParts.leftArm !== 'full' && j.leftArm && j.leftForeArm) {
               j.leftArm.computeWorldMatrix(true);
               j.leftForeArm.computeWorldMatrix(true);
@@ -19137,9 +19842,10 @@ export function createSoldierSystem(
             }
             upperChestCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 1.18 : 0.26), npc.z);
             waistCenter = new Vector3(npc.x, npc.y + (fallbackUp ? 0.85 : 0.20), npc.z);
-            limbSpheres.push({
-              center: new Vector3(npc.x, npc.y + (fallbackUp ? 0.42 : 0.16), npc.z),
-              radius: 0.20,
+            limbCapsules.push({
+              a: new Vector3(npc.x, npc.y + (fallbackUp ? 0.78 : 0.22), npc.z),
+              b: new Vector3(npc.x, npc.y + 0.04, npc.z),
+              radius: 0.22,
               zone: 'leftLeg',
               dmg: isSniper ? 64 : isAk ? 28 : isShotgun ? 18 : 22,
             });
@@ -19201,6 +19907,16 @@ export function createSoldierSystem(
               bestOrganZone = 'none';
               bestIsHelmet = false;
               bestDmg = ls.dmg;
+            }
+          }
+          for (const lc of limbCapsules) {
+            const cCapT = rayIntersectSegmentCapsule(segOrigin, curDir, lc.a, lc.b, lc.radius, closestDist);
+            if (cCapT !== null && (bestNpcT === null || cCapT < bestNpcT)) {
+              bestNpcT = cCapT;
+              bestZone = lc.zone;
+              bestOrganZone = 'none';
+              bestIsHelmet = false;
+              bestDmg = lc.dmg;
             }
           }
 
@@ -19440,10 +20156,18 @@ export function createSoldierSystem(
     const isAk = shooter.weaponId === 'ak';
     shooter.recoilKick = 1.0;
 
-    const eyeH = (shooter.remoteProneBlend ?? 0) > 0.5 ? 0.36 : shooter.crouching ? 1.02 : 1.44;
+    const isProneShooter = (shooter.remoteProneBlend ?? 0) > 0.5;
+    const eyeH = isProneShooter ? 0.36 : shooter.crouching ? 1.02 : 1.44;
     const fwdX = Math.sin(shooter.yaw);
     const fwdZ = Math.cos(shooter.yaw);
-    const muzzlePos = new Vector3(shooter.x + fwdX * 0.45, shooter.y + eyeH - 0.12, shooter.z + fwdZ * 0.45);
+    const leanLatShooter = (shooter.remoteLeanValue ?? 0) * (isProneShooter ? 0.55 : 0.34);
+    const sRightX = Math.cos(shooter.yaw);
+    const sRightZ = -Math.sin(shooter.yaw);
+    const muzzlePos = new Vector3(
+      shooter.x + fwdX * 0.45 + sRightX * leanLatShooter,
+      shooter.y + eyeH - 0.12,
+      shooter.z + fwdZ * 0.45 + sRightZ * leanLatShooter
+    );
     if (shooter.remoteFpRig && shooter.status === 'active') {
       shooter.remoteFpRig.playAnim('fire', false, 1.0);
       const tmpFwd = new Vector3();
@@ -19486,11 +20210,65 @@ export function createSoldierSystem(
       );
     }
 
+    if (isFfaBotNpc(shooter)) {
+      alertNearbyFfaBots(shooter, isAk ? 30 : 24);
+    }
+
     let adjustedTarget = targetPos;
     const nightAimPenalty = nightModeActive && !playerState.flashlightOn ? 1.48 : nightModeActive ? 1.18 : 1.0;
-    let spread = (isAk ? 0.058 : 0.068) * nightAimPenalty;
+    const shooterSkill = isFfaBotNpc(shooter) ? (shooter.aiShotSkill ?? 0.88) : 1.0;
+    const shooterSpeed = shooter.aiMoveSpeed ?? 0;
+    const isShooterProne = (shooter.remoteProneBlend ?? 0) > 0.5;
+    const stanceSpreadMul = isShooterProne ? 0.68 : shooter.crouching ? 0.82 : 1.0;
+    const moveSpreadMul = 1.0 + Math.min(0.85, shooterSpeed * 0.24);
+    const flinchSpreadMul = shooter.flinchTimer > 0 ? 1.65 : 1.0;
+    const skillSpreadMul = Math.max(0.88, Math.min(1.55, 1.18 / Math.max(0.65, shooterSkill)));
+    const ffaImperfectMul = isFfaBotNpc(shooter)
+      ? stanceSpreadMul * moveSpreadMul * flinchSpreadMul * skillSpreadMul
+      : 1.0;
 
-    if (aimMode === 'scare_los') {
+    let spread = (isAk ? 0.058 : 0.068) * nightAimPenalty * ffaImperfectMul;
+
+    if (isFfaBotNpc(shooter) && aimMode !== 'suppress_memory') {
+      const distFlat = Math.max(1.0, Math.hypot(targetPos.x - muzzlePos.x, targetPos.z - muzzlePos.z));
+      const rangeErrScale = Math.min(1.75, 0.72 + distFlat / 26);
+      // Human drifting aim offset + occasional wider miss bursts (realistic, never laser aimbot)
+      const errX = (shooter.aiAimErrX ?? 0) * rangeErrScale;
+      const errY = (shooter.aiAimErrY ?? 0) * rangeErrScale;
+      const errZ = (shooter.aiAimErrZ ?? 0) * rangeErrScale;
+      if (aimMode === 'scare_los') {
+        // ~68% of shots against player intentionally graze nearby / miss realistically
+        if (Math.random() < 0.68) {
+          const toTgtX = targetPos.x - muzzlePos.x;
+          const toTgtZ = targetPos.z - muzzlePos.z;
+          const flatLen = Math.max(0.2, Math.hypot(toTgtX, toTgtZ));
+          const perpX = toTgtZ / flatLen;
+          const perpZ = -toTgtX / flatLen;
+          const sideSign = Math.random() < 0.5 ? -1 : 1;
+          const sideOffset = sideSign * (0.42 + Math.random() * 0.92);
+          const upOffset = -0.05 + Math.random() * 0.56;
+          adjustedTarget = new Vector3(
+            targetPos.x + perpX * sideOffset + errX * 0.45,
+            targetPos.y + upOffset + errY * 0.35,
+            targetPos.z + perpZ * sideOffset + errZ * 0.45
+          );
+          spread *= 0.65;
+        } else {
+          adjustedTarget = new Vector3(targetPos.x + errX, targetPos.y + errY, targetPos.z + errZ);
+          spread *= 1.18;
+        }
+      } else {
+        // Bot-vs-bot FFA: realistic imperfect tracking & occasional off-target bursts
+        const wildBurst = Math.random() < 0.38;
+        const jMul = wildBurst ? 1.85 : 0.75;
+        adjustedTarget = new Vector3(
+          targetPos.x + errX * jMul + (wildBurst ? (Math.random() - 0.5) * 0.95 : 0),
+          targetPos.y + errY * 0.7 + (wildBurst ? (Math.random() - 0.5) * 0.45 : 0),
+          targetPos.z + errZ * jMul + (wildBurst ? (Math.random() - 0.5) * 0.95 : 0)
+        );
+        spread *= wildBurst ? 1.45 : 1.05;
+      }
+    } else if (aimMode === 'scare_los') {
       // ~72% of direct-sight shots intentionally graze near the player's head/cover to scare & suppress
       if (Math.random() < 0.72) {
         const toTgtX = targetPos.x - muzzlePos.x;
@@ -19574,17 +20352,65 @@ export function createSoldierSystem(
       let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
 
       let hitNpc: NpcSoldier | null = null;
+      let hitNpcZone: HitZone = 'torso';
       const npcDmg = isAk ? 24 : 18;
       for (const other of npcSoldiers) {
         if (other.status === 'dead' || hitNpcSet.has(other)) continue;
         const isDown = other.status !== 'active';
-        const chest = isDown
-          ? new Vector3(other.x, other.y + 0.18, other.z)
-          : new Vector3(other.x, other.y + 1.15 - (other.crouching ? 0.29 : 0), other.z);
-        const t = rayIntersectSegmentSphere(segOrigin, curDir, chest, 0.30, closestDist);
-        if (t !== null) {
-          closestDist = t;
-          hitNpc = other;
+        const otherProne = (other.remoteProneBlend ?? 0) > 0.5;
+        const otherLeanLat = (other.remoteLeanValue ?? 0) * (otherProne ? 0.65 : 0.36);
+        const oRightX = Math.cos(other.yaw);
+        const oRightZ = -Math.sin(other.yaw);
+        if (isDown || otherProne) {
+          const bodyPt = new Vector3(
+            other.x + oRightX * otherLeanLat * 0.35,
+            other.y + (isDown ? 0.18 : 0.28),
+            other.z + oRightZ * otherLeanLat * 0.35
+          );
+          const tBody = rayIntersectSegmentSphere(segOrigin, curDir, bodyPt, isDown ? 0.30 : 0.27, closestDist);
+          if (tBody !== null) {
+            closestDist = tBody;
+            hitNpc = other;
+            hitNpcZone = 'torso';
+          }
+          if (!isDown) {
+            const headPt = new Vector3(
+              other.x + oRightX * otherLeanLat * 0.7 + Math.sin(other.yaw) * 0.48,
+              other.y + 0.36,
+              other.z + oRightZ * otherLeanLat * 0.7 + Math.cos(other.yaw) * 0.48
+            );
+            const tHead = rayIntersectSegmentSphere(segOrigin, curDir, headPt, 0.19, closestDist);
+            if (tHead !== null) {
+              closestDist = tHead;
+              hitNpc = other;
+              hitNpcZone = 'head';
+            }
+          }
+        } else {
+          const chestY = other.y + 1.15 - (other.crouching ? 0.29 : 0);
+          const chest = new Vector3(
+            other.x + oRightX * otherLeanLat * 0.45,
+            chestY,
+            other.z + oRightZ * otherLeanLat * 0.45
+          );
+          const tChest = rayIntersectSegmentSphere(segOrigin, curDir, chest, 0.30, closestDist);
+          if (tChest !== null) {
+            closestDist = tChest;
+            hitNpc = other;
+            hitNpcZone = 'torso';
+          }
+          const headY = other.y + (other.crouching ? 1.04 : 1.54);
+          const head = new Vector3(
+            other.x + oRightX * otherLeanLat * 0.85,
+            headY,
+            other.z + oRightZ * otherLeanLat * 0.85
+          );
+          const tHead = rayIntersectSegmentSphere(segOrigin, curDir, head, 0.20, closestDist);
+          if (tHead !== null) {
+            closestDist = tHead;
+            hitNpc = other;
+            hitNpcZone = 'head';
+          }
         }
       }
 
@@ -19763,7 +20589,8 @@ export function createSoldierSystem(
 
       if (hitNpc) {
         hitNpcSet.add(hitNpc);
-        applyBulletDamageToNpc(hitNpc, 'torso', Math.max(5, Math.round(npcDmg * dmgMul)), impactPoint, shooter.x, shooter.z, false);
+        const zoneDmg = hitNpcZone === 'head' ? Math.round(npcDmg * 2.1) : npcDmg;
+        applyBulletDamageToNpc(hitNpc, hitNpcZone, Math.max(5, Math.round(zoneDmg * dmgMul)), impactPoint, shooter.x, shooter.z, false);
         if (penPower > 0.23) {
           penPower -= 0.20;
           dmgMul *= 0.55;
@@ -23370,6 +24197,26 @@ export function createSoldierSystem(
               applyTrainingStanceToNpc(npc);
               npc.trainingRespawnTimer = 0;
             }
+          } else if (isFfaBotNpc(npc)) {
+            npc.aiProne = false;
+            npc.aiProneBlend = 0;
+            npc.aiLeanTarget = 0;
+            npc.aiLeanValue = 0;
+            npc.aiMoveSpeed = 0;
+            if (npc.status === 'dead') {
+              if ((npc.respawnTimer ?? 0) <= 0) {
+                npc.respawnTimer = 3.8 + Math.random() * 2.4;
+              } else {
+                npc.respawnTimer = (npc.respawnTimer ?? 0) - clampedDt;
+                if (npc.respawnTimer <= 0) {
+                  const sp = pickFfaRespawnPoint(npc, playerState);
+                  const nextWep: WeaponId = Math.random() < 0.56 ? 'ak' : 'glock';
+                  npc.waypoints = sp.route;
+                  npc.waypointIdx = 1 % sp.route.length;
+                  resetNpcOnRespawn(npc, sp.x, world.getGroundHeight(sp.x, sp.z), sp.z, sp.yaw, nextWep);
+                }
+              }
+            }
           }
         } else {
           if (npc.reloadTimer > 0) {
@@ -23936,19 +24783,37 @@ export function createSoldierSystem(
           }
         } else {
           // Active combat & patrol AI (Staggered LOS raycasts + scratch vectors for zero-GC mobile performance)
+          const isFfaBot = isFfaBotNpc(npc);
           let threatPos: Vector3 | null = null;
-          const npcEye = _aiEye.set(npc.x, npc.y + (npc.crouching ? 1.05 : 1.48), npc.z);
+          const curProneBlend = isFfaBot ? (npc.aiProneBlend ?? 0) : 0;
+          const eyeH = curProneBlend > 0.5 ? 0.36 : npc.crouching ? 1.05 : 1.48;
+          const npcEye = _aiEye.set(npc.x, npc.y + eyeH, npc.z);
           npc.losCheckTimer -= clampedDt;
+
+          if (isFfaBot) {
+            // Update drifting human aim imperfection timer
+            npc.aiAimErrTimer = (npc.aiAimErrTimer ?? 0) - clampedDt;
+            if ((npc.aiAimErrTimer ?? 0) <= 0) {
+              npc.aiAimErrTimer = 0.28 + Math.random() * 0.42;
+              const skill = npc.aiShotSkill ?? 0.88;
+              const baseErr = Math.max(0.18, (1.18 - skill) * 1.15);
+              npc.aiAimErrX = (Math.random() - 0.5) * 2 * baseErr;
+              npc.aiAimErrY = (Math.random() - 0.5) * 1.1 * baseErr;
+              npc.aiAimErrZ = (Math.random() - 0.5) * 2 * baseErr;
+            }
+            npc.aiTacticTimer = Math.max(0, (npc.aiTacticTimer ?? 0) - clampedDt);
+            npc.aiStrafeTimer = Math.max(0, (npc.aiStrafeTimer ?? 0) - clampedDt);
+            npc.aiPeekTimer = Math.max(0, (npc.aiPeekTimer ?? 0) - clampedDt);
+            npc.aiProneTimer = Math.max(0, (npc.aiProneTimer ?? 0) - clampedDt);
+          }
 
           const isInDarkArea = nightModeActive || inDarkTunnel;
           const fogDens = scene.fogDensity ?? 0.0225;
           const playerShotRecent = playerGunshotRevealTimer > 0;
           let maxVisDist: number;
           if (playerShotRecent) {
-            // Gunfire flash/sound cuts through the mist so enemies can pinpoint the shooter at long range
             maxVisDist = inDarkTunnel ? 14 : nightModeActive ? 26 : 38;
           } else {
-            // In mist/fog, friend-or-foe identification drops sharply with distance & crouching unless flashlight is on
             const fogBaseDist = inDarkTunnel
               ? 4.2
               : nightModeActive
@@ -23979,9 +24844,10 @@ export function createSoldierSystem(
             playerState.y + (playerState.isProne ? 0.38 : playerState.isCrouching ? 0.90 : 1.46);
 
           if (npc.losCheckTimer <= 0) {
-            const stepDt = 0.14;
-            npc.losCheckTimer = 0.13 + Math.random() * 0.04;
-            const wasTrackingPlayer = npc.cachedThreatNpcIdx === -1;
+            const stepDt = 0.15;
+            npc.losCheckTimer = isFfaBot ? 0.15 + Math.random() * 0.06 : 0.13 + Math.random() * 0.04;
+            const prevThreatIdx = npc.cachedThreatNpcIdx;
+            const wasTrackingPlayer = prevThreatIdx === -1;
             npc.cachedThreatNpcIdx = -2;
 
             const hasLineOfSight = (target: Vector3): boolean => {
@@ -23994,6 +24860,12 @@ export function createSoldierSystem(
             };
 
             let spottedThisTick = false;
+            let bestTargetScore = 1e9;
+            let bestIdx = -2;
+            let bestX = 0;
+            let bestY = 0;
+            let bestZ = 0;
+
             if (!playerState.isDead) {
               _aiTgt.set(pTargetX, pSightY, pTargetZ);
               const d = Vector3.Distance(npcEye, _aiTgt);
@@ -24004,7 +24876,6 @@ export function createSoldierSystem(
                 toHoriz > 0.05
                   ? (Math.sin(npc.yaw) * toDx + Math.cos(npc.yaw) * toDz) / toHoriz
                   : 1;
-              // Human vision cone: ~130 deg when patrolling, ~164 deg when alert; NEVER sees behind back!
               const minFovDot =
                 npc.alertTimer > 0 || wasTrackingPlayer ? 0.14 : 0.42;
               const loudRearBump =
@@ -24035,22 +24906,19 @@ export function createSoldierSystem(
                 npc.sightExposure = Math.min(1, npc.sightExposure + exposureRate * stepDt);
 
                 if (npc.sightExposure >= 1.0) {
-                  _aiBestThreat.copyFrom(_aiTgt);
-                  threatPos = _aiBestThreat;
-                  npc.cachedThreatNpcIdx = -1;
-                  npc.lastThreatX = pTargetX;
-                  npc.lastThreatY = pAimY;
-                  npc.lastThreatZ = pTargetZ;
+                  bestTargetScore = d * (wasTrackingPlayer ? 0.82 : 1.0);
+                  bestIdx = -1;
+                  bestX = pTargetX;
+                  bestY = pAimY;
+                  bestZ = pTargetZ;
                   npc.knowsPlayerPos = true;
                   npc.suspicionLookTimer = 0;
                   npc.suppressTimer = 4.6 + Math.random() * 2.8;
                   npc.alertTimer = Math.max(npc.alertTimer, 16.5 + Math.random() * 5.5);
                   if (prevExp < 1.0 && !wasTrackingPlayer) {
-                    // Brief human trigger-confirmation reaction beat upon first positive ID
-                    npc.fireCooldown = Math.max(npc.fireCooldown, 0.24 + Math.random() * 0.22);
+                    npc.fireCooldown = Math.max(npc.fireCooldown, 0.24 + Math.random() * 0.24);
                   }
                 } else if (npc.sightExposure >= 0.40) {
-                  // Unsure silhouette in the mist -> peer/turn toward movement before identifying friend or foe
                   npc.lastThreatX = pTargetX;
                   npc.lastThreatY = pAimY;
                   npc.lastThreatZ = pTargetZ;
@@ -24061,8 +24929,66 @@ export function createSoldierSystem(
             if (!spottedThisTick) {
               npc.sightExposure = Math.max(0, npc.sightExposure - stepDt * 0.45);
             }
+
+            // Free-For-All ("todo mundo contra"): scan EVERY other active bot too
+            if (isFfaBot) {
+              const botVisDist = inDarkTunnel ? 11.5 : nightModeActive ? 20.0 : 34.0;
+              for (let k = 0; k < npcSoldiers.length; k++) {
+                if (k === i) continue;
+                const other = npcSoldiers[k];
+                if (other.status !== 'active' || !isFfaBotNpc(other)) continue;
+                const dx = other.x - npc.x;
+                const dz = other.z - npc.z;
+                const horiz = Math.hypot(dx, dz);
+                if (horiz > botVisDist || horiz < 0.35) continue;
+                // Ignore very distant idle bots slightly unless already tracking or close
+                const facingDot =
+                  (Math.sin(npc.yaw) * dx + Math.cos(npc.yaw) * dz) / horiz;
+                const isSameTarget = prevThreatIdx === k;
+                const minBotDot = npc.alertTimer > 0 || isSameTarget ? -0.15 : 0.25;
+                if (facingDot < minBotDot && horiz > 5.5) continue;
+
+                const oProne = (other.aiProneBlend ?? 0) > 0.5;
+                const oSightY = other.y + (oProne ? 0.34 : other.crouching ? 0.85 : 1.32);
+                const effVis = botVisDist * (oProne ? 0.62 : other.crouching ? 0.82 : 1.0);
+                if (horiz > effVis) continue;
+
+                const score = horiz * (isSameTarget ? 0.78 : 1.0);
+                if (score >= bestTargetScore) continue;
+
+                _aiTgt.set(other.x, oSightY, other.z);
+                if (hasLineOfSight(_aiTgt)) {
+                  bestTargetScore = score;
+                  bestIdx = k;
+                  bestX = other.x;
+                  bestY = other.y + (oProne ? 0.32 : other.crouching ? 0.88 : 1.32);
+                  bestZ = other.z;
+                }
+              }
+            }
+
+            if (bestIdx !== -2) {
+              _aiBestThreat.set(bestX, bestY, bestZ);
+              threatPos = _aiBestThreat;
+              npc.cachedThreatNpcIdx = bestIdx;
+              npc.lastThreatX = bestX;
+              npc.lastThreatY = bestY;
+              npc.lastThreatZ = bestZ;
+              if (bestIdx >= 0) {
+                npc.knowsPlayerPos = false;
+                npc.aiSuppressBot = true;
+                npc.alertTimer = Math.max(npc.alertTimer, 14.0 + Math.random() * 4.0);
+                npc.suppressTimer = Math.max(npc.suppressTimer, 3.6 + Math.random() * 2.2);
+                if (prevThreatIdx !== bestIdx) {
+                  npc.fireCooldown = Math.max(npc.fireCooldown, 0.22 + Math.random() * 0.28);
+                }
+              } else {
+                npc.aiSuppressBot = false;
+              }
+              npc.aiNoLosTime = 0;
+            }
           } else if (npc.cachedThreatNpcIdx === -1 && !playerState.isDead) {
-            _aiBestThreat.set(pTargetX, pSightY, pTargetZ);
+            _aiBestThreat.set(pTargetX, pAimY, pTargetZ);
             if (Vector3.Distance(npcEye, _aiBestThreat) < maxVisDist + 2.5) {
               threatPos = _aiBestThreat;
             } else {
@@ -24071,11 +24997,24 @@ export function createSoldierSystem(
           } else if (npc.cachedThreatNpcIdx >= 0 && npc.cachedThreatNpcIdx < npcSoldiers.length) {
             const other = npcSoldiers[npc.cachedThreatNpcIdx];
             if (other.status === 'active') {
-              _aiBestThreat.set(other.x, other.y + (other.crouching ? 0.85 : 1.28), other.z);
-              if (Vector3.Distance(npcEye, _aiBestThreat) < 46) threatPos = _aiBestThreat;
+              const oProne = (other.aiProneBlend ?? 0) > 0.5;
+              _aiBestThreat.set(
+                other.x,
+                other.y + (oProne ? 0.32 : other.crouching ? 0.88 : 1.32),
+                other.z
+              );
+              if (Vector3.Distance(npcEye, _aiBestThreat) < 42) {
+                threatPos = _aiBestThreat;
+              } else {
+                npc.cachedThreatNpcIdx = -2;
+              }
             } else {
               npc.cachedThreatNpcIdx = -2;
             }
+          }
+
+          if (isFfaBot && !threatPos) {
+            npc.aiNoLosTime = (npc.aiNoLosTime ?? 0) + clampedDt;
           }
 
           const triggerNpcReload = (forceCover: boolean) => {
@@ -24088,6 +25027,12 @@ export function createSoldierSystem(
             if (forceCover && !npc.forcedCrouch) {
               npc.crouching = true;
               npc.coverTimer = npc.reloadDuration + 0.35;
+              if (isFfaBot) {
+                npc.aiTactic = 'reload_cover';
+                npc.aiTacticTimer = npc.reloadDuration + 0.4;
+                npc.aiPeekOut = false;
+                npc.aiLeanTarget = 0;
+              }
             }
             const rdx = playerState.x - npc.x;
             const rdy =
@@ -24116,8 +25061,17 @@ export function createSoldierSystem(
           const getMuzzleObstacleDist = (aimTarget: Vector3): { hitDist: number | null; targetDist: number } => {
             const fwdX = Math.sin(npc.yaw);
             const fwdZ = Math.cos(npc.yaw);
-            const eyeH = npc.crouching ? 1.02 : 1.44;
-            _aiMuzzleOrigin.set(npc.x + fwdX * 0.45, npc.y + eyeH - 0.12, npc.z + fwdZ * 0.45);
+            const rX = Math.cos(npc.yaw);
+            const rZ = -Math.sin(npc.yaw);
+            const proneNow = (isFfaBot ? (npc.aiProneBlend ?? 0) : 0) > 0.5;
+            const leanNow = isFfaBot ? (npc.aiLeanValue ?? 0) : 0;
+            const leanLat = leanNow * (proneNow ? 0.55 : 0.34);
+            const muzzleH = proneNow ? 0.36 : npc.crouching ? 1.02 : 1.44;
+            _aiMuzzleOrigin.set(
+              npc.x + fwdX * 0.45 + rX * leanLat,
+              npc.y + muzzleH - 0.12,
+              npc.z + fwdZ * 0.45 + rZ * leanLat
+            );
             aimTarget.subtractToRef(_aiMuzzleOrigin, _aiClearanceDir);
             const targetDist = _aiClearanceDir.length();
             if (targetDist <= 0.35) return { hitDist: null, targetDist };
@@ -24125,6 +25079,10 @@ export function createSoldierSystem(
             const hitDist = world.raycast(_aiMuzzleOrigin, _aiClearanceDir, targetDist);
             return { hitDist, targetDist };
           };
+
+          let desiredMoveX = 0;
+          let desiredMoveZ = 0;
+          let desiredMoveSpeed = 0;
 
           if (threatPos) {
             const dx = threatPos.x - npc.x;
@@ -24134,68 +25092,364 @@ export function createSoldierSystem(
             let diff = targetYaw - npc.yaw;
             while (diff > Math.PI) diff -= Math.PI * 2;
             while (diff < -Math.PI) diff += Math.PI * 2;
-            npc.yaw += diff * (1 - Math.exp(-9 * clampedDt));
+            npc.yaw += diff * (1 - Math.exp(-(isFfaBot ? 10.5 : 9) * clampedDt));
 
             const dy = threatPos.y - npcEye.y;
             const targetPitch = Math.max(-0.45, Math.min(0.45, -Math.atan2(dy, flatDist)));
             npc.aimPitch += (targetPitch - npc.aimPitch) * (1 - Math.exp(-8 * clampedDt));
 
-            npc.coverTimer -= clampedDt;
-            if (npc.coverTimer <= 0 && npc.reloadTimer <= 0) {
-              npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
-              npc.coverTimer = npc.crouching ? 1.15 + Math.random() * 0.9 : 1.55 + Math.random() * 1.1;
-            }
+            if (isFfaBot) {
+              // Bodycam warlike smart tactical state machine during live gunfight
+              const lowHp = npc.hp < 48;
+              const isReloading = npc.reloadTimer > 0;
+              const toThreatDirX = dx / flatDist;
+              const toThreatDirZ = dz / flatDist;
+              const rightDirX = toThreatDirZ;
+              const rightDirZ = -toThreatDirX;
 
-            if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
-              triggerNpcReload(true);
-            } else if (
-              npc.reloadTimer <= 0 &&
-              Math.abs(diff) < 0.35 &&
-              npc.fireCooldown <= 0 &&
-              !npc.weaponDropState &&
-              npc.severedParts.leftArm === 'none' &&
-              npc.severedParts.rightArm === 'none'
-            ) {
-              const { hitDist, targetDist } = getMuzzleObstacleDist(threatPos);
-              if (hitDist !== null && hitDist < targetDist - 0.65) {
-                // Barrel is blocked by sandbag or wall -> stand up to clear cover, or hold fire until LOS refreshes
-                if (npc.crouching && !npc.forcedCrouch && hitDist < 2.4) {
-                  npc.crouching = false;
-                  npc.coverTimer = 1.45;
-                  npc.fireCooldown = 0.22;
+              npc.aiDetourTimer = Math.max(0, (npc.aiDetourTimer ?? 0) - clampedDt);
+              npc.aiJiggleTimer = Math.max(0, (npc.aiJiggleTimer ?? 0) - clampedDt);
+
+              const assignCover = (cov: {
+                x: number;
+                z: number;
+                peekX: number;
+                peekZ: number;
+                wallNX: number;
+                wallNZ: number;
+                isLowCover: boolean;
+                sideSign: number;
+              }) => {
+                npc.aiGoalX = cov.x;
+                npc.aiGoalZ = cov.z;
+                npc.aiCoverPeekX = cov.peekX;
+                npc.aiCoverPeekZ = cov.peekZ;
+                npc.aiCoverWallNX = cov.wallNX;
+                npc.aiCoverWallNZ = cov.wallNZ;
+                npc.aiCoverLow = cov.isLowCover;
+                npc.aiCoverAge = 0;
+                npc.aiHasGoal = true;
+                npc.aiCoverSide = cov.sideSign;
+                npc.aiTactic = 'take_cover';
+                npc.aiTacticTimer = 3.2 + Math.random() * 1.6;
+                npc.aiProne = false;
+              };
+
+              if (isReloading) {
+                npc.aiTactic = 'reload_cover';
+              } else if ((npc.aiTacticTimer ?? 0) <= 0 || npc.aiTactic === 'patrol' || npc.aiTactic === 'flank') {
+                const roll = Math.random();
+                if ((lowHp || npc.flinchTimer > 0.08) && roll < 0.65) {
+                  const cov = findTacticalCoverSpot(npc, threatPos.x, threatPos.z);
+                  if (cov) {
+                    assignCover(cov);
+                  } else if (flatDist > 4.2) {
+                    npc.aiTactic = 'prone_hold';
+                    npc.aiProne = true;
+                    npc.aiProneTimer = 2.6 + Math.random() * 2.2;
+                    npc.aiTacticTimer = npc.aiProneTimer;
+                  } else {
+                    npc.aiTactic = 'strafe';
+                    npc.aiProne = false;
+                    npc.aiTacticTimer = 1.6 + Math.random() * 1.4;
+                  }
+                } else if (roll < 0.52 && flatDist > 4.2) {
+                  // Actively grab real verified cover & jiggle-peek/lean around corners ("guerra mesmo")
+                  const cov = findTacticalCoverSpot(npc, threatPos.x, threatPos.z);
+                  if (cov) {
+                    assignCover(cov);
+                  } else {
+                    npc.aiTactic = 'strafe';
+                    npc.aiProne = false;
+                    npc.aiTacticTimer = 2.0 + Math.random() * 1.6;
+                  }
+                } else if (roll < 0.66 && flatDist > 6.5 && flatDist < 28) {
+                  npc.aiTactic = 'prone_hold';
+                  npc.aiProne = true;
+                  npc.aiProneTimer = 2.2 + Math.random() * 2.6;
+                  npc.aiTacticTimer = npc.aiProneTimer;
+                  npc.aiLeanTarget = (Math.random() < 0.5 ? -1 : 1) * (Math.random() < 0.5 ? 0.62 : 0);
                 } else {
-                  npc.burstRemaining = 0;
-                  npc.fireCooldown = 0.18;
-                  npc.cachedThreatNpcIdx = -2;
+                  npc.aiTactic = 'strafe';
+                  npc.aiProne = false;
+                  npc.aiTacticTimer = 2.0 + Math.random() * 1.8;
+                  npc.crouching = Math.random() < 0.34;
+                }
+              }
+
+              // Stand up immediately if enemy rushes close while prone
+              if (npc.aiProne && flatDist < 4.0) {
+                npc.aiProne = false;
+                npc.aiTactic = 'strafe';
+                npc.aiTacticTimer = 1.8;
+              }
+
+              let allowShoot = true;
+              if (npc.aiTactic === 'reload_cover') {
+                npc.crouching = !npc.aiProne;
+                npc.aiLeanTarget = 0;
+                if (npc.aiHasGoal) {
+                  const gx = (npc.aiGoalX ?? npc.x) - npc.x;
+                  const gz = (npc.aiGoalZ ?? npc.z) - npc.z;
+                  const gd = Math.hypot(gx, gz);
+                  if (gd > 0.38) {
+                    desiredMoveX = gx / gd;
+                    desiredMoveZ = gz / gd;
+                    desiredMoveSpeed = npc.aiProne ? 0.85 : 2.35;
+                  }
+                } else {
+                  const sd = npc.aiStrafeDir ?? 1;
+                  desiredMoveX = -toThreatDirX * 0.52 + rightDirX * sd * 0.85;
+                  desiredMoveZ = -toThreatDirZ * 0.52 + rightDirZ * sd * 0.85;
+                  desiredMoveSpeed = npc.aiProne ? 0.65 : 1.95;
+                }
+                allowShoot = false;
+              } else if (npc.aiTactic === 'take_cover' && npc.aiHasGoal) {
+                npc.aiProne = false;
+                const gx = (npc.aiGoalX ?? npc.x) - npc.x;
+                const gz = (npc.aiGoalZ ?? npc.z) - npc.z;
+                const gd = Math.hypot(gx, gz);
+                if (gd > 0.50) {
+                  desiredMoveX = gx / gd;
+                  desiredMoveZ = gz / gd;
+                  desiredMoveSpeed = lowHp ? 4.05 : 3.55;
+                  npc.crouching = gd < 1.5;
+                  npc.aiLeanTarget = (npc.aiCoverSide ?? 1) * 0.28;
+                } else {
+                  if (lowHp && Math.random() < 0.35) {
+                    npc.aiTactic = 'prone_hold';
+                    npc.aiProne = true;
+                    npc.aiProneTimer = 2.4 + Math.random() * 1.8;
+                    npc.aiTacticTimer = npc.aiProneTimer;
+                  } else {
+                    npc.aiTactic = 'peek_fire';
+                    npc.aiTacticTimer = 5.4 + Math.random() * 2.4;
+                    npc.aiCoverAge = 0;
+                    npc.aiPeekOut = false;
+                    npc.aiPeekTimer = 0.42 + Math.random() * 0.45;
+                    npc.crouching = true;
+                  }
+                }
+              } else if (npc.aiTactic === 'peek_fire' && npc.aiHasGoal) {
+                npc.aiProne = false;
+                npc.aiCoverAge = (npc.aiCoverAge ?? 0) + clampedDt;
+                const hideX = npc.aiGoalX ?? npc.x;
+                const hideZ = npc.aiGoalZ ?? npc.z;
+                const peekX = npc.aiCoverPeekX ?? hideX;
+                const peekZ = npc.aiCoverPeekZ ?? hideZ;
+                const isSideCornerPeek = Math.hypot(peekX - hideX, peekZ - hideZ) > 0.28;
+                const isLowCover = Boolean(npc.aiCoverLow);
+
+                // Check if cover is compromised (enemy flanked behind cover normal!) or stale -> relocate!
+                const wnx = npc.aiCoverWallNX ?? 0;
+                const wnz = npc.aiCoverWallNZ ?? 1;
+                const threatBehindDot = wnx * toThreatDirX + wnz * toThreatDirZ;
+                if (threatBehindDot > 0.45 || (npc.aiCoverAge ?? 0) > 6.5) {
+                  const freshCov = findTacticalCoverSpot(npc, threatPos.x, threatPos.z);
+                  if (freshCov) {
+                    assignCover(freshCov);
+                  } else {
+                    npc.aiHasGoal = false;
+                    npc.aiTactic = 'strafe';
+                    npc.aiTacticTimer = 2.2 + Math.random() * 1.4;
+                  }
+                  allowShoot = false;
+                } else {
+                  // Jiggle-peek cadence behind cover like a real player!
+                  if ((npc.aiPeekTimer ?? 0) <= 0) {
+                    npc.aiPeekOut = !npc.aiPeekOut;
+                    if (npc.aiPeekOut) {
+                      // Reload tactically instead of peeking empty
+                      if (npc.ammo <= Math.floor(npc.maxAmmo * 0.24)) {
+                        triggerNpcReload(true);
+                        npc.aiPeekOut = false;
+                        allowShoot = false;
+                      } else {
+                        npc.aiPeekTimer = 0.72 + Math.random() * 0.75;
+                        const leanSign = npc.aiCoverSide ?? 1;
+                        npc.aiLeanTarget = isSideCornerPeek
+                          ? leanSign * (0.86 + Math.random() * 0.14)
+                          : (Math.random() < 0.5 ? -1 : 1) * 0.42;
+                      }
+                    } else {
+                      npc.aiPeekTimer = 0.52 + Math.random() * 0.72;
+                      npc.aiLeanTarget = 0;
+                    }
+                  }
+
+                  if (npc.aiPeekOut) {
+                    if (isLowCover && !isSideCornerPeek) {
+                      // Stand/pop up over sandbag/crate to fire, then kneel back down!
+                      npc.crouching = false;
+                    } else {
+                      npc.crouching = isLowCover ? Math.random() < 0.35 : Math.random() < 0.25;
+                    }
+                    const pdx = peekX - npc.x;
+                    const pdz = peekZ - npc.z;
+                    const pd = Math.hypot(pdx, pdz);
+                    if (pd > 0.14) {
+                      desiredMoveX = pdx / pd;
+                      desiredMoveZ = pdz / pd;
+                      desiredMoveSpeed = Math.min(2.6, Math.max(0.95, pd * 3.8));
+                    }
+                    allowShoot = true;
+                  } else {
+                    // Duck into one-knee crouch tucked behind cover
+                    npc.crouching = true;
+                    const hx = hideX - npc.x;
+                    const hz = hideZ - npc.z;
+                    const hd = Math.hypot(hx, hz);
+                    if (hd > 0.14) {
+                      desiredMoveX = hx / hd;
+                      desiredMoveZ = hz / hd;
+                      desiredMoveSpeed = Math.min(2.7, Math.max(1.0, hd * 4.0));
+                    }
+                    allowShoot = false;
+                  }
+                }
+              } else if (npc.aiTactic === 'prone_hold') {
+                npc.aiProne = true;
+                npc.crouching = false;
+                desiredMoveSpeed = 0;
+                allowShoot = true;
+                if ((npc.aiProneTimer ?? 0) <= 0) {
+                  npc.aiProne = false;
+                  npc.aiTactic = 'strafe';
+                  npc.aiTacticTimer = 2.0 + Math.random() * 1.4;
                 }
               } else {
-                if (npc.burstRemaining <= 0) {
-                  npc.burstRemaining =
-                    npc.weaponId === 'ak'
-                      ? 3 + Math.floor(Math.random() * 4)
-                      : 3 + Math.floor(Math.random() * 3);
+                // Smart Bodycam A/D strafe juke + automatic corner lean near walls
+                npc.aiProne = false;
+                if ((npc.aiStrafeTimer ?? 0) <= 0) {
+                  npc.aiStrafeDir = -(npc.aiStrafeDir ?? 1);
+                  npc.aiStrafeTimer = 0.50 + Math.random() * 0.80;
+                  if (Math.random() < 0.32) npc.crouching = !npc.crouching;
                 }
-                fireNpcBullet(npc, threatPos, playerState, npc.cachedThreatNpcIdx === -1 ? 'scare_los' : 'normal');
-                npc.ammo = Math.max(0, npc.ammo - 1);
-                npc.burstRemaining -= 1;
-                if (npc.ammo <= 0) {
-                  triggerNpcReload(true);
+                const wallLean = detectWallLeanHint(npc);
+                npc.aiLeanTarget =
+                  wallLean !== 0
+                    ? wallLean
+                    : (npc.aiStrafeDir ?? 1) * (Math.random() < 0.65 ? 0.56 : 0.0);
+
+                const sd = npc.aiStrafeDir ?? 1;
+                const pushBias = flatDist > 16 ? 0.45 : flatDist < 5.5 ? -0.48 : 0.0;
+                const mvX = rightDirX * sd + toThreatDirX * pushBias;
+                const mvZ = rightDirZ * sd + toThreatDirZ * pushBias;
+                const mvLen = Math.max(0.01, Math.hypot(mvX, mvZ));
+                desiredMoveX = mvX / mvLen;
+                desiredMoveZ = mvZ / mvLen;
+                desiredMoveSpeed = npc.crouching ? 1.65 : 2.55;
+                allowShoot = true;
+              }
+
+              if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
+                triggerNpcReload(true);
+              } else if (
+                allowShoot &&
+                npc.reloadTimer <= 0 &&
+                Math.abs(diff) < 0.38 &&
+                npc.fireCooldown <= 0 &&
+                !npc.weaponDropState &&
+                npc.severedParts.leftArm === 'none' &&
+                npc.severedParts.rightArm === 'none'
+              ) {
+                const { hitDist, targetDist } = getMuzzleObstacleDist(threatPos);
+                if (hitDist !== null && hitDist < targetDist - 0.65) {
+                  if (npc.crouching && !npc.forcedCrouch && hitDist < 2.6) {
+                    npc.crouching = false;
+                    npc.fireCooldown = 0.20;
+                  } else if (npc.aiTactic === 'peek_fire') {
+                    // Barrel blocked from this peek point -> step out slightly further or swap cover!
+                    const freshCov = findTacticalCoverSpot(npc, threatPos.x, threatPos.z);
+                    if (freshCov) {
+                      assignCover(freshCov);
+                    } else {
+                      npc.aiHasGoal = false;
+                      npc.aiTactic = 'strafe';
+                      npc.aiTacticTimer = 1.8;
+                    }
+                    npc.fireCooldown = 0.22;
+                  } else {
+                    npc.burstRemaining = 0;
+                    npc.fireCooldown = 0.18;
+                  }
                 } else {
-                  npc.fireCooldown =
-                    npc.burstRemaining > 0
-                      ? npc.weaponId === 'ak'
-                        ? 0.10 + Math.random() * 0.05
-                        : 0.15 + Math.random() * 0.06
-                      : 0.95 + Math.random() * 1.25;
+                  if (npc.burstRemaining <= 0) {
+                    npc.burstRemaining =
+                      npc.weaponId === 'ak'
+                        ? 2 + Math.floor(Math.random() * 4)
+                        : 2 + Math.floor(Math.random() * 3);
+                  }
+                  const fireMode =
+                    npc.cachedThreatNpcIdx === -1 ? 'scare_los' : 'normal';
+                  fireNpcBullet(npc, threatPos, playerState, fireMode);
+                  npc.ammo = Math.max(0, npc.ammo - 1);
+                  npc.burstRemaining -= 1;
+                  if (npc.ammo <= 0) {
+                    triggerNpcReload(true);
+                  } else {
+                    npc.fireCooldown =
+                      npc.burstRemaining > 0
+                        ? npc.weaponId === 'ak'
+                          ? 0.11 + Math.random() * 0.06
+                          : 0.17 + Math.random() * 0.07
+                        : 0.80 + Math.random() * 1.10;
+                  }
+                }
+              }
+            } else {
+              // Original non-FFA combat behavior (unchanged for safety)
+              npc.coverTimer -= clampedDt;
+              if (npc.coverTimer <= 0 && npc.reloadTimer <= 0) {
+                npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
+                npc.coverTimer = npc.crouching ? 1.15 + Math.random() * 0.9 : 1.55 + Math.random() * 1.1;
+              }
+
+              if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
+                triggerNpcReload(true);
+              } else if (
+                npc.reloadTimer <= 0 &&
+                Math.abs(diff) < 0.35 &&
+                npc.fireCooldown <= 0 &&
+                !npc.weaponDropState &&
+                npc.severedParts.leftArm === 'none' &&
+                npc.severedParts.rightArm === 'none'
+              ) {
+                const { hitDist, targetDist } = getMuzzleObstacleDist(threatPos);
+                if (hitDist !== null && hitDist < targetDist - 0.65) {
+                  if (npc.crouching && !npc.forcedCrouch && hitDist < 2.4) {
+                    npc.crouching = false;
+                    npc.coverTimer = 1.45;
+                    npc.fireCooldown = 0.22;
+                  } else {
+                    npc.burstRemaining = 0;
+                    npc.fireCooldown = 0.18;
+                    npc.cachedThreatNpcIdx = -2;
+                  }
+                } else {
+                  if (npc.burstRemaining <= 0) {
+                    npc.burstRemaining =
+                      npc.weaponId === 'ak'
+                        ? 3 + Math.floor(Math.random() * 4)
+                        : 3 + Math.floor(Math.random() * 3);
+                  }
+                  fireNpcBullet(npc, threatPos, playerState, npc.cachedThreatNpcIdx === -1 ? 'scare_los' : 'normal');
+                  npc.ammo = Math.max(0, npc.ammo - 1);
+                  npc.burstRemaining -= 1;
+                  if (npc.ammo <= 0) {
+                    triggerNpcReload(true);
+                  } else {
+                    npc.fireCooldown =
+                      npc.burstRemaining > 0
+                        ? npc.weaponId === 'ak'
+                          ? 0.10 + Math.random() * 0.05
+                          : 0.15 + Math.random() * 0.06
+                        : 0.95 + Math.random() * 1.25;
+                  }
                 }
               }
             }
           } else if (npc.alertTimer > 0) {
-            npc.coverTimer -= clampedDt;
-            if (npc.coverTimer <= 0 && npc.reloadTimer <= 0) {
-              npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
-              npc.coverTimer = npc.crouching ? 1.6 + Math.random() * 1.4 : 1.1 + Math.random() * 1.0;
-            }
             const dx = npc.lastThreatX - npc.x;
             const dz = npc.lastThreatZ - npc.z;
             const flatDist = Math.hypot(dx, dz);
@@ -24207,7 +25461,57 @@ export function createSoldierSystem(
               while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
               npc.yaw += yawDiff * (1 - Math.exp(-6.5 * clampedDt));
             }
-            if (npc.knowsPlayerPos && !playerState.isDead && flatDist > 2.2 && flatDist < 50) {
+
+            if (isFfaBot) {
+              // Smart alert behavior: flank last-known position while leaning around walls
+              npc.aiDetourTimer = Math.max(0, (npc.aiDetourTimer ?? 0) - clampedDt);
+              if (npc.reloadTimer <= 0 && npc.ammo <= Math.floor(npc.maxAmmo * 0.38)) {
+                triggerNpcReload(true);
+              }
+              if ((npc.aiNoLosTime ?? 0) > 1.25 && npc.reloadTimer <= 0 && flatDist > 2.2) {
+                if ((npc.aiTacticTimer ?? 0) <= 0 || npc.aiTactic !== 'flank') {
+                  npc.aiProne = false;
+                  npc.aiTactic = 'flank';
+                  npc.aiTacticTimer = 2.6 + Math.random() * 2.0;
+                  npc.aiStrafeDir = Math.random() < 0.5 ? -1 : 1;
+                  npc.crouching = Math.random() < 0.25;
+                }
+                const dirX = dx / Math.max(0.1, flatDist);
+                const dirZ = dz / Math.max(0.1, flatDist);
+                const perpX = dirZ * (npc.aiStrafeDir ?? 1);
+                const perpZ = -dirX * (npc.aiStrafeDir ?? 1);
+                const flX = dirX * 0.72 + perpX * 0.68;
+                const flZ = dirZ * 0.72 + perpZ * 0.68;
+                const flLen = Math.max(0.01, Math.hypot(flX, flZ));
+                desiredMoveX = flX / flLen;
+                desiredMoveZ = flZ / flLen;
+                desiredMoveSpeed = npc.crouching ? 1.85 : 2.8;
+                const wallLean = detectWallLeanHint(npc);
+                npc.aiLeanTarget = wallLean !== 0 ? wallLean : (npc.aiStrafeDir ?? 1) * 0.42;
+              } else if (npc.aiProne && (npc.aiProneTimer ?? 0) > 0) {
+                desiredMoveSpeed = 0;
+              } else {
+                npc.aiProne = false;
+                npc.aiLeanTarget = detectWallLeanHint(npc);
+                npc.coverTimer -= clampedDt;
+                if (npc.coverTimer <= 0 && npc.reloadTimer <= 0) {
+                  npc.crouching = !npc.crouching;
+                  npc.coverTimer = npc.crouching ? 1.4 + Math.random() * 1.1 : 1.1 + Math.random() * 0.9;
+                }
+              }
+            } else {
+              npc.coverTimer -= clampedDt;
+              if (npc.coverTimer <= 0 && npc.reloadTimer <= 0) {
+                npc.crouching = npc.forcedCrouch ? true : !npc.crouching;
+                npc.coverTimer = npc.crouching ? 1.6 + Math.random() * 1.4 : 1.1 + Math.random() * 1.0;
+              }
+            }
+
+            if (
+              ((npc.knowsPlayerPos && !playerState.isDead) || (isFfaBot && npc.aiSuppressBot)) &&
+              flatDist > 2.2 &&
+              flatDist < 50
+            ) {
               _aiSuppressTarget.set(npc.lastThreatX, npc.lastThreatY + 0.24, npc.lastThreatZ);
               const dy = _aiSuppressTarget.y - npcEye.y;
               const targetPitch = Math.max(-0.45, Math.min(0.45, -Math.atan2(dy, Math.max(0.2, flatDist))));
@@ -24216,7 +25520,6 @@ export function createSoldierSystem(
               if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
                 triggerNpcReload(true);
               } else if (npc.suppressTimer > 0) {
-                // Active war suppression on the player's last-seen cover, stopping if an intermediate wall blocks fire
                 if (
                   npc.reloadTimer <= 0 &&
                   Math.abs(yawDiff) < 0.30 &&
@@ -24258,17 +25561,20 @@ export function createSoldierSystem(
                     }
                   }
                 }
-              } else {
-                // Suppressive bursts ended -> hold angle in cover (overwatch), tactical reload if low, wait for player to peek
-                if (npc.reloadTimer <= 0 && npc.ammo <= Math.floor(npc.maxAmmo * 0.35)) {
-                  triggerNpcReload(true);
-                }
+              } else if (npc.reloadTimer <= 0 && npc.ammo <= Math.floor(npc.maxAmmo * 0.35)) {
+                triggerNpcReload(true);
               }
             } else {
               npc.aimPitch *= 1 - Math.exp(-5 * clampedDt);
             }
             headScan = Math.sin(elapsedSec * 1.9 + npc.phaseOffset) * 0.34;
           } else {
+            if (isFfaBot) {
+              npc.aiProne = false;
+              npc.aiLeanTarget = 0;
+              npc.aiTactic = 'patrol';
+              npc.aiHasGoal = false;
+            }
             if (npc.reloadTimer <= 0 && npc.ammo <= Math.floor(npc.maxAmmo * 0.45)) {
               triggerNpcReload(false);
             }
@@ -24276,7 +25582,6 @@ export function createSoldierSystem(
             const distToPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
 
             if (npc.suspicionLookTimer > 0) {
-              // Pause patrol and turn slowly to squint at unconfirmed silhouette in fog without opening fire yet
               const sdx = npc.lastThreatX - npc.x;
               const sdz = npc.lastThreatZ - npc.z;
               if (Math.hypot(sdx, sdz) > 0.4) {
@@ -24299,38 +25604,200 @@ export function createSoldierSystem(
               const dz = tz - npc.z;
               const dist = Math.hypot(dx, dz);
 
-              if (dist < 0.38) {
+              if (dist < 0.45) {
                 npc.waypointIdx = (npc.waypointIdx + 1) % npc.waypoints.length;
-                npc.pauseTimer = 1.5 + Math.random() * 1.4;
-                npc.crouching = npc.forcedCrouch ? true : Math.random() > 0.42;
+                if (isFfaBot && Math.random() < 0.25) {
+                  // Occasionally roam to a new sector route to keep the arena dynamic
+                  const nextRoute = FFA_SPAWN_ROUTES[Math.floor(Math.random() * FFA_SPAWN_ROUTES.length)];
+                  npc.waypoints = nextRoute;
+                  npc.waypointIdx = 0;
+                }
+                npc.pauseTimer = isFfaBot ? 0.45 + Math.random() * 0.85 : 1.5 + Math.random() * 1.4;
+                npc.crouching = npc.forcedCrouch ? true : Math.random() > (isFfaBot ? 0.72 : 0.42);
               } else {
-                npcSpeed = npc.forcedCrouch ? 1.18 : npc.team === 'enemy' ? 1.85 : 1.72;
-                const step = Math.min(dist, npcSpeed * clampedDt);
-                const rawNextX = npc.x + (dx / dist) * step;
-                const rawNextZ = npc.z + (dz / dist) * step;
+                const baseSpeed = npc.forcedCrouch ? 1.18 : isFfaBot ? 2.75 : npc.team === 'enemy' ? 1.85 : 1.72;
+                if (isFfaBot) {
+                  // Route through obstacle-avoidance steering + anti-stuck watchdog!
+                  desiredMoveX = dx / dist;
+                  desiredMoveZ = dz / dist;
+                  desiredMoveSpeed = baseSpeed;
+                } else {
+                  npcSpeed = baseSpeed;
+                  const step = Math.min(dist, npcSpeed * clampedDt);
+                  const rawNextX = npc.x + (dx / dist) * step;
+                  const rawNextZ = npc.z + (dz / dist) * step;
 
-                const worldResolved = resolveNpcWorldCollision(
-                  world,
-                  npc.x,
-                  npc.z,
-                  rawNextX,
-                  rawNextZ,
-                  npc.y,
-                  NPC_RADIUS,
-                  npc.forcedCrouch ? 1.05 : NPC_HEIGHT
-                );
-                npc.x = worldResolved.x;
-                npc.z = worldResolved.z;
+                  const worldResolved = resolveNpcWorldCollision(
+                    world,
+                    npc.x,
+                    npc.z,
+                    rawNextX,
+                    rawNextZ,
+                    npc.y,
+                    NPC_RADIUS,
+                    npc.forcedCrouch ? 1.05 : NPC_HEIGHT
+                  );
+                  npc.x = worldResolved.x;
+                  npc.z = worldResolved.z;
 
-                const targetYaw = Math.atan2(dx, dz);
-                let diff = targetYaw - npc.yaw;
-                while (diff > Math.PI) diff -= Math.PI * 2;
-                while (diff < -Math.PI) diff += Math.PI * 2;
-                npc.yaw += diff * (1 - Math.exp(-8 * clampedDt));
+                  const targetYaw = Math.atan2(dx, dz);
+                  let diff = targetYaw - npc.yaw;
+                  while (diff > Math.PI) diff -= Math.PI * 2;
+                  while (diff < -Math.PI) diff += Math.PI * 2;
+                  npc.yaw += diff * (1 - Math.exp(-8 * clampedDt));
 
-                npc.stridePhase += npcSpeed * 2.55 * clampedDt;
+                  npc.stridePhase += npcSpeed * 2.55 * clampedDt;
+                }
               }
             }
+          }
+
+          // Execute obstacle-avoided tactical movement + 3-level anti-stuck watchdog for FFA bots
+          if (isFfaBot) {
+            npc.aiDetourTimer = Math.max(0, (npc.aiDetourTimer ?? 0) - clampedDt);
+            let moveDirX = desiredMoveX;
+            let moveDirZ = desiredMoveZ;
+            if (desiredMoveSpeed > 0.05) {
+              const probeLen = npc.aiTactic === 'peek_fire' ? 0.85 : 1.48;
+              const steered =
+                npc.aiTactic === 'peek_fire'
+                  ? { x: desiredMoveX, z: desiredMoveZ }
+                  : steerAroundObstacles(npc, desiredMoveX, desiredMoveZ, probeLen);
+              moveDirX = steered.x;
+              moveDirZ = steered.z;
+
+              const step = desiredMoveSpeed * clampedDt;
+              const rawX = npc.x + steered.x * step;
+              const rawZ = npc.z + steered.z * step;
+              const beforeX = npc.x;
+              const beforeZ = npc.z;
+              const resolved = resolveNpcWorldCollision(
+                world,
+                npc.x,
+                npc.z,
+                rawX,
+                rawZ,
+                npc.y,
+                NPC_RADIUS,
+                npc.crouching || npc.aiProne ? 1.05 : NPC_HEIGHT
+              );
+              npc.x = resolved.x;
+              npc.z = resolved.z;
+              const actualMoved = Math.hypot(npc.x - beforeX, npc.z - beforeZ);
+              const actualSpeed = clampedDt > 1e-4 ? actualMoved / clampedDt : 0;
+              npcSpeed = actualSpeed;
+              npc.stridePhase += actualSpeed * 2.55 * clampedDt;
+
+              // If patrolling/flanking, smoothly turn body toward the actual steered movement vector
+              if (!threatPos && (npc.aiTactic === 'patrol' || npc.aiTactic === 'flank') && actualSpeed > 0.3) {
+                const steerYaw = Math.atan2(steered.x, steered.z);
+                let yDiff = steerYaw - npc.yaw;
+                while (yDiff > Math.PI) yDiff -= Math.PI * 2;
+                while (yDiff < -Math.PI) yDiff += Math.PI * 2;
+                npc.yaw += yDiff * (1 - Math.exp(-8.5 * clampedDt));
+              }
+
+              // Flip strafe instantly if touching a wall during gunfight
+              if (actualMoved < step * 0.25 && npc.aiTactic === 'strafe') {
+                npc.aiStrafeDir = -(npc.aiStrafeDir ?? 1);
+                npc.aiStrafeTimer = 0.65;
+              }
+
+              // 3-Level Anti-Stuck Watchdog (only active when bot genuinely wants to move > 0.35 m/s)
+              if (desiredMoveSpeed > 0.35 && npc.aiTactic !== 'peek_fire') {
+                npc.aiStuckCheckTimer = (npc.aiStuckCheckTimer ?? 0) + clampedDt;
+                if ((npc.aiStuckCheckTimer ?? 0) >= 0.42) {
+                  const refX = npc.aiStuckRefX ?? npc.x;
+                  const refZ = npc.aiStuckRefZ ?? npc.z;
+                  const netDist = Math.hypot(npc.x - refX, npc.z - refZ);
+                  npc.aiStuckRefX = npc.x;
+                  npc.aiStuckRefZ = npc.z;
+                  npc.aiStuckCheckTimer = 0;
+
+                  if (netDist < 0.22) {
+                    const cnt = (npc.aiStuckCount ?? 0) + 1;
+                    npc.aiStuckCount = cnt;
+                    // Level 1: force sticky opposite detour angle
+                    npc.aiDetourDir = -(npc.aiDetourDir ?? 1);
+                    npc.aiDetourTimer = 0.95;
+
+                    if (cnt >= 2) {
+                      // Level 2: abandon blocked cover/waypoint and redirect to an open sector
+                      npc.aiHasGoal = false;
+                      if (npc.aiTactic === 'take_cover' || npc.aiTactic === 'reload_cover') {
+                        npc.aiTactic = 'strafe';
+                        npc.aiTacticTimer = 1.6;
+                      } else if (npc.aiTactic === 'patrol') {
+                        npc.waypointIdx = (npc.waypointIdx + 1) % npc.waypoints.length;
+                        if (cnt >= 3) {
+                          const escRoute =
+                            FFA_SPAWN_ROUTES[Math.floor(Math.random() * FFA_SPAWN_ROUTES.length)];
+                          npc.waypoints = escRoute;
+                          npc.waypointIdx = 0;
+                        }
+                      }
+                    }
+
+                    if (cnt >= 3) {
+                      // Level 3: physically slide out toward clearest 360° raycast vector so bot can never stay wedged
+                      const esc = findClearEscapeDir(npc);
+                      const nudged = resolveNpcWorldCollision(
+                        world,
+                        npc.x,
+                        npc.z,
+                        npc.x + esc.x * 0.72,
+                        npc.z + esc.z * 0.72,
+                        npc.y,
+                        NPC_RADIUS,
+                        NPC_HEIGHT
+                      );
+                      npc.x = nudged.x;
+                      npc.z = nudged.z;
+                      npc.aiStuckCount = 0;
+                    }
+                  } else {
+                    npc.aiStuckCount = 0;
+                  }
+                }
+              } else {
+                npc.aiStuckCheckTimer = 0;
+                npc.aiStuckRefX = npc.x;
+                npc.aiStuckRefZ = npc.z;
+                npc.aiStuckCount = 0;
+              }
+            } else {
+              npc.aiStuckCheckTimer = 0;
+              npc.aiStuckRefX = npc.x;
+              npc.aiStuckRefZ = npc.z;
+              npc.aiStuckCount = 0;
+            }
+
+            const targetProne = npc.aiProne ? 1 : 0;
+            const prevPb = npc.aiProneBlend ?? 0;
+            const pbRate = targetProne > prevPb ? 3.8 : 4.2;
+            const nextPb = prevPb + (targetProne - prevPb) * (1 - Math.exp(-pbRate * clampedDt));
+            npc.aiProneBlend = nextPb < 0.01 && targetProne === 0 ? 0 : nextPb > 0.99 && targetProne === 1 ? 1 : nextPb;
+
+            const targetLean = npc.aiLeanTarget ?? 0;
+            const prevLean = npc.aiLeanValue ?? 0;
+            npc.aiLeanValue = prevLean + (targetLean - prevLean) * (1 - Math.exp(-9.5 * clampedDt));
+
+            const fX = Math.sin(npc.yaw);
+            const fZ = Math.cos(npc.yaw);
+            const rX = Math.cos(npc.yaw);
+            const rZ = -Math.sin(npc.yaw);
+            const vx = desiredMoveSpeed > 0.05 ? moveDirX * npcSpeed : 0;
+            const vz = desiredMoveSpeed > 0.05 ? moveDirZ * npcSpeed : 0;
+            npc.aiFwdSpeed = vx * fX + vz * fZ;
+            npc.aiStrafeSpeed = vx * rX + vz * rZ;
+            npc.aiMoveSpeed = npcSpeed;
+
+            // Mirror into remote* fields so weapon mount height, muzzle pos, lean & prone rendering stay in sync
+            npc.remoteProneBlend = npc.aiProneBlend;
+            npc.remoteIsProne = Boolean(npc.aiProne);
+            npc.remoteLeanValue = npc.aiLeanValue;
+            npc.remoteFwdSpeed = npc.aiFwdSpeed;
+            npc.remoteStrafeSpeed = npc.aiStrafeSpeed;
           }
 
           // Enforce player & inter-NPC spacing AND re-clamp against world walls for all active NPCs
@@ -24435,9 +25902,10 @@ export function createSoldierSystem(
 
         if (!npc.settledDead && !npc.ragdoll) {
           const flinchStrength = npc.flinchTimer > 0 ? npc.flinchTimer / 0.34 : 0;
+          const isFfaBotPose = isFfaBotNpc(npc);
           const remoteProneB =
-            npc.isRemotePlayer || npc.isTrainingBot ? (npc.remoteProneBlend ?? 0) : 0;
-          if ((npc.isRemotePlayer || npc.isTrainingBot) && npc.status === 'active' && remoteProneB > 0.04) {
+            npc.isRemotePlayer || npc.isTrainingBot || isFfaBotPose ? (npc.remoteProneBlend ?? 0) : 0;
+          if ((npc.isRemotePlayer || npc.isTrainingBot || isFfaBotPose) && npc.status === 'active' && remoteProneB > 0.04) {
             const remoteBodyProxy: PlayerBodyState = {
               x: npc.x,
               y: npc.y,
@@ -24490,7 +25958,7 @@ export function createSoldierSystem(
               npc.crouching,
               Boolean(npc.isRemotePlayer && npc.remoteIsSliding),
               Boolean(npc.isRemotePlayer && npc.remoteIsAirborne),
-              npc.isRemotePlayer ? (npc.remoteLeanValue ?? 0) : 0,
+              npc.isRemotePlayer || isFfaBotPose ? (npc.remoteLeanValue ?? 0) : 0,
               elapsedSec,
               headScan,
               npc.aimPitch,
@@ -24519,9 +25987,9 @@ export function createSoldierSystem(
                 limbOffR: npc.hitLimbOffR,
                 agonyIntensity: Math.max(0.24, Math.min(1, npc.hp / 22)),
                 deathStartCrouchBlend: npc.deathStartCrouchBlend,
-                fwdSpeed: npc.isRemotePlayer ? npc.remoteFwdSpeed : undefined,
-                strafeSpeed: npc.isRemotePlayer ? npc.remoteStrafeSpeed : undefined,
-                aimBlend: npc.isRemotePlayer ? (npc.remoteAimBlend ?? 0) : 0,
+                fwdSpeed: npc.isRemotePlayer || isFfaBotPose ? npc.remoteFwdSpeed : undefined,
+                strafeSpeed: npc.isRemotePlayer || isFfaBotPose ? npc.remoteStrafeSpeed : undefined,
+                aimBlend: npc.isRemotePlayer ? (npc.remoteAimBlend ?? 0) : isFfaBotPose ? 0.65 : 0,
                 isZombie: npc.isZombie,
                 zombieVariant: npc.zombieVariant,
                 zombieLunge: npc.zombieLungeTimer,
@@ -24530,7 +25998,7 @@ export function createSoldierSystem(
           }
 
           // Enforce floor & wall collision across live skeleton bones when fallback kinematics run
-          if (!(npc.status === 'active' && (npc.isRemotePlayer || (npc.isTrainingBot && remoteProneB > 0.04)))) {
+          if (!(npc.status === 'active' && (npc.isRemotePlayer || ((npc.isTrainingBot || isFfaBotPose) && remoteProneB > 0.04)))) {
             conformNpcToTerrainAndWalls(npc, world);
           }
           if (npc.status === 'dead' || npc.status === 'downed' || npc.status === 'crawling') {
@@ -25299,7 +26767,7 @@ export function createSoldierSystem(
             const isGlockOnly = held.weaponId === 'glock';
 
             const remoteProneB =
-              npc.isRemotePlayer || npc.isTrainingBot
+              npc.isRemotePlayer || npc.isTrainingBot || isFfaBotNpc(npc)
                 ? Math.max(0, Math.min(1, npc.remoteProneBlend ?? 0))
                 : 0;
             const isAdsRemote = Boolean(npc.isRemotePlayer && npc.remoteIsAiming && remoteProneB < 0.3);
@@ -25363,7 +26831,7 @@ export function createSoldierSystem(
               reloadEnv * 0.028 -
               inspBlend * 0.045 -
               spBlend * 0.02 +
-              (npc.isRemotePlayer ? (npc.remoteLeanValue ?? 0) * 0.18 : 0);
+              (npc.isRemotePlayer || isFfaBotNpc(npc) ? (npc.remoteLeanValue ?? 0) * 0.18 : 0);
             const fwdOff =
               (isRifle ? 0.22 : 0.32) -
               recoilZ -

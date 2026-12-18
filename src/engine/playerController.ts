@@ -191,10 +191,9 @@ export function createPlayerController(
     typeof (world as { getTrainingSpawn?: () => { x: number; z: number; yaw: number } }).getTrainingSpawn === 'function'
       ? (world as { getTrainingSpawn: () => { x: number; z: number; yaw: number } }).getTrainingSpawn()
       : null;
-  const worldSpawn = !trainingSpawn ? world.getPlayerSpawn?.() ?? null : null;
-  const defaultSpawnX = trainingSpawn ? trainingSpawn.x : worldSpawn ? worldSpawn.x : SAFE_SPAWN_X;
-  const defaultSpawnZ = trainingSpawn ? trainingSpawn.z : worldSpawn ? worldSpawn.z : SAFE_SPAWN_Z;
-  const defaultSpawnYaw = trainingSpawn ? trainingSpawn.yaw : worldSpawn ? worldSpawn.yaw : SAFE_SPAWN_YAW;
+  const defaultSpawnX = trainingSpawn ? trainingSpawn.x : SAFE_SPAWN_X;
+  const defaultSpawnZ = trainingSpawn ? trainingSpawn.z : SAFE_SPAWN_Z;
+  const defaultSpawnYaw = trainingSpawn ? trainingSpawn.yaw : SAFE_SPAWN_YAW;
   const spawnY = world.getGroundHeight(defaultSpawnX, defaultSpawnZ);
   const camera = new UniversalCamera(
     'bodycamRig',

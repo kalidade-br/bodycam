@@ -12,14 +12,12 @@ import {
   type SoldierAssetProgressSnapshot,
   type SoldierSystemHandle,
 } from '../engine/soldierSystem';
-import { buildFavelaWorld } from '../engine/favelaWorld';
 import { buildTrainingRangeWorld } from '../engine/trainingRangeWorld';
 import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
 import {
   createDefaultTrainingConfig,
   type BootLoadProgress,
   type ControlSettings,
-  type MapId,
   type OpticsConfig,
   type PlayerHitZone,
   type ResolutionPreset,
@@ -101,7 +99,6 @@ interface BodycamViewportProps {
   isLocked: boolean;
   isMenuOpen: boolean;
   gameMode?: GameMode;
-  mapId?: MapId;
   trainingConfig?: TrainingConfig;
   trainingBridgeRef?: React.RefObject<TrainingViewportBridge | null>;
   multiplayerClientRef?: React.RefObject<MultiplayerClient | null>;
@@ -155,7 +152,6 @@ export function BodycamViewport({
   isLocked,
   isMenuOpen,
   gameMode = 'normal',
-  mapId = 'favela',
   trainingConfig,
   trainingBridgeRef,
   multiplayerClientRef,
@@ -181,7 +177,6 @@ export function BodycamViewport({
   const isLockedRef = useRef<boolean>(isLocked);
   const isMenuOpenRef = useRef<boolean>(isMenuOpen);
   const gameModeRef = useRef<GameMode>(gameMode);
-  const mapIdRef = useRef<MapId>(mapId);
   const trainingConfigRef = useRef<TrainingConfig>(trainingConfig ?? createDefaultTrainingConfig());
   const onLockChangeRef = useRef(onLockChange);
   const onTelemetryRef = useRef(onTelemetry);
@@ -197,7 +192,6 @@ export function BodycamViewport({
   isLockedRef.current = isLocked;
   isMenuOpenRef.current = isMenuOpen;
   gameModeRef.current = gameMode;
-  mapIdRef.current = mapId;
   trainingConfigRef.current = trainingConfig ?? createDefaultTrainingConfig();
   onLockChangeRef.current = onLockChange;
   onTelemetryRef.current = onTelemetry;
@@ -255,12 +249,7 @@ export function BodycamViewport({
     const isMp = gameModeRef.current === 'multiplayer';
     const isTraining = gameModeRef.current === 'training';
     const isZombies = gameModeRef.current === 'zombies';
-    const isFavela = !isTraining && mapIdRef.current === 'favela';
-    const world = isTraining
-      ? buildTrainingRangeWorld(scene)
-      : isFavela
-        ? buildFavelaWorld(scene)
-        : buildTrenchWorld(scene);
+    const world = isTraining ? buildTrainingRangeWorld(scene) : buildTrenchWorld(scene);
     if (!isTraining && 'setZombieMood' in world) {
       world.setZombieMood(isZombies);
     }
@@ -354,9 +343,7 @@ export function BodycamViewport({
       } else if (ready) {
         stageLabel = 'Todos os recursos prontos';
       } else if (!worldReady) {
-        stageLabel = isFavela
-          ? 'Carregando mapa Favela 3D, barreiras e texturas...'
-          : 'Carregando terreno, trincheiras e iluminação...';
+        stageLabel = 'Carregando terreno, trincheiras e iluminação...';
       } else if (soldierSnap.enemies !== 'ready') {
         stageLabel = 'Carregando soldados inimigos 3D...';
       } else if (
