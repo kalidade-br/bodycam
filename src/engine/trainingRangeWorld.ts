@@ -17,6 +17,7 @@ import {
   Texture,
   TransformNode,
   Vector3,
+  VertexBuffer,
   VertexData,
 } from '@babylonjs/core';
 import type {
@@ -67,8 +68,6 @@ const TERRAIN_HALF = 48;
 const CELL_SIZE = 0.5;
 const GRID_RES = Math.round((TERRAIN_HALF * 2) / CELL_SIZE); // 192
 
-const RANGE_HALF_W = 12.2;
-const BAY_MIN_Z = -14.5;
 const BAY_END_Z = -7.2;
 const BERM_START_Z = 33.2;
 const BERM_CREST_Z = 40.8;
@@ -92,133 +91,417 @@ function makeSeededRand(seed: number): () => number {
   };
 }
 
-function createConcreteTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
-  const size = 512;
-  const albedo = new DynamicTexture('trainConcreteAlb', size, scene, true);
-  const bump = new DynamicTexture('trainConcreteBmp', size, scene, true);
-  const ctxA = albedo.getContext();
-  const ctxB = bump.getContext();
+/** Draw a circle/ellipse seamlessly wrapping across texture borders so tiling shows zero seams. */
+function fillWrappedEllipse(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  x: number,
+  y: number,
+  rx: number,
+  ry: number,
+  ang: number
+) {
+  for (let ox = -1; ox <= 1; ox++) {
+    const cx = x + ox * size;
+    if (cx + rx * 1.4 < 0 || cx - rx * 1.4 > size) continue;
+    for (let oy = -1; oy <= 1; oy++) {
+      const cy = y + oy * size;
+      if (cy + ry * 1.4 < 0 || cy - ry * 1.4 > size) continue;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, ang, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+/**
+ * Recompute per-face box UVs in world meters so textures NEVER stretch on tall posts,
+ * long perimeter walls, narrow rafters, or thick concrete tables.
+ */
+function applyBoxWorldUVs(
+  mesh: Mesh,
+  w: number,
+  h: number,
+  d: number,
+  tileU: number,
+  tileV: number,
+  rotateVerticalGrain = false
+) {
+  const uvs = mesh.getVerticesData(VertexBuffer.UVKind);
+  const norms = mesh.getVerticesData(VertexBuffer.NormalKind);
+  const pos = mesh.getVerticesData(VertexBuffer.PositionKind);
+  if (!uvs || !norms || !pos) return;
+
+  const out = new Float32Array(uvs.length);
+  const hw = w * 0.5;
+  const hh = h * 0.5;
+  const hd = d * 0.5;
+
+  for (let i = 0; i < pos.length / 3; i++) {
+    const x = pos[i * 3];
+    const y = pos[i * 3 + 1];
+    const z = pos[i * 3 + 2];
+    const nx = Math.abs(norms[i * 3]);
+    const ny = Math.abs(norms[i * 3 + 1]);
+    const nz = Math.abs(norms[i * 3 + 2]);
+
+    let u: number;
+    let v: number;
+    if (ny >= nx && ny >= nz) {
+      // Top / bottom faces
+      u = (x + hw) / tileU;
+      v = (z + hd) / tileV;
+    } else if (nx >= nz) {
+      // Left / right (±X) faces
+      u = (z + hd) / tileU;
+      v = (y + hh) / tileV;
+    } else {
+      // Front / back (±Z) faces
+      u = (x + hw) / tileU;
+      v = (y + hh) / tileV;
+    }
+
+    if (rotateVerticalGrain) {
+      // Rotate 90° so wood plank grain runs lengthwise up tall vertical posts
+      out[i * 2] = v;
+      out[i * 2 + 1] = u;
+    } else {
+      out[i * 2] = u;
+      out[i * 2 + 1] = v;
+    }
+  }
+  mesh.setVerticesData(VertexBuffer.UVKind, out);
+}
+
+function finalizeTiledTex(tex: DynamicTexture, anisotropy = 8) {
+  tex.update(true);
+  tex.wrapU = Texture.WRAP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  tex.anisotropicFilteringLevel = anisotropy;
+}
+
+/** Weathered cast-concrete panel walls (formwork seams, tie-rod dimples, rain streaks, base grit). */
+function createConcreteWallTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const size = 1024;
+  const albedo = new DynamicTexture('trainConcreteWallAlb', size, scene, true);
+  const bump = new DynamicTexture('trainConcreteWallBmp', size, scene, true);
+  const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(4021);
 
-  ctxA.fillStyle = '#97948e';
+  ctxA.fillStyle = '#a29e96';
   ctxA.fillRect(0, 0, size, size);
   ctxB.fillStyle = '#808080';
   ctxB.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 4200; i++) {
+  // Subtle vertical panel tonal variation (2x2 poured concrete panels per tile)
+  const panelW = size / 2;
+  const panelH = size / 2;
+  for (let py = 0; py < 2; py++) {
+    for (let px = 0; px < 2; px++) {
+      const shade = Math.round((rand() - 0.5) * 14);
+      ctxA.fillStyle = `rgb(${160 + shade},${156 + shade},${148 + shade})`;
+      ctxA.fillRect(px * panelW, py * panelH, panelW, panelH);
+    }
+  }
+
+  // Broad mineral mottling & cement clouding (seamless wrapped)
+  for (let i = 0; i < 650; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 1 + rand() * 8;
-    const shade = 124 + Math.floor(rand() * 52);
-    const tint = Math.floor((rand() - 0.5) * 10);
-    ctxA.fillStyle = `rgba(${shade + tint},${shade},${shade - tint},0.22)`;
-    ctxA.beginPath();
-    ctxA.arc(x, y, r, 0, Math.PI * 2);
-    ctxA.fill();
+    const rx = 18 + rand() * 68;
+    const ry = 14 + rand() * 54;
+    const d = (rand() - 0.5) * 34;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(158 + d), 112, 206)},${clamp(Math.round(154 + d), 108, 202)},${clamp(Math.round(145 + d), 100, 194)},0.11)`;
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, rand() * Math.PI);
 
-    const b = 100 + Math.floor(rand() * 64);
-    ctxB.fillStyle = `rgba(${b},${b},${b},0.28)`;
-    ctxB.beginPath();
-    ctxB.arc(x, y, r * 0.85, 0, Math.PI * 2);
-    ctxB.fill();
+    const bd = clamp(Math.round(128 + d * 1.4), 70, 195);
+    ctxB.fillStyle = `rgba(${bd},${bd},${bd},0.14)`;
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.8, ry * 0.8, rand() * Math.PI);
   }
 
-  // Subtle formwork seam lines + stains
-  ctxA.strokeStyle = 'rgba(72,70,66,0.42)';
-  ctxA.lineWidth = 2;
-  ctxB.strokeStyle = 'rgba(40,40,40,0.5)';
-  ctxB.lineWidth = 2;
-  for (let gx = 128; gx < size; gx += 128) {
+  // Subtle vertical rain & weathering streaks
+  for (let i = 0; i < 85; i++) {
+    const sx = rand() * size;
+    const sy = rand() * size * 0.7;
+    const sh = 90 + rand() * 260;
+    const sw = 3 + rand() * 14;
+    const sg = ctxA.createLinearGradient(0, sy, 0, sy + sh);
+    const dark = rand() > 0.25;
+    sg.addColorStop(0, dark ? 'rgba(66,62,56,0.16)' : 'rgba(205,200,190,0.11)');
+    sg.addColorStop(1, 'rgba(66,62,56,0)');
+    ctxA.fillStyle = sg;
+    ctxA.fillRect(sx, sy, sw, sh);
+  }
+
+  // Fine sand-aggregate concrete pitting
+  for (let i = 0; i < 16000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.8 + rand() * 2.2;
+    const v = 112 + Math.floor(rand() * 88);
+    ctxA.fillStyle = `rgba(${v + 2},${v},${v - 4},0.22)`;
+    ctxA.fillRect(x, y, r, r);
+
+    const bv = 78 + Math.floor(rand() * 102);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.32)`;
+    ctxB.fillRect(x, y, r, r);
+  }
+
+  // Formwork panel joints & crisp recessed bevel
+  const drawSeam = (isVert: boolean, pos: number) => {
+    if (isVert) {
+      ctxA.fillStyle = 'rgba(54,51,46,0.58)';
+      ctxA.fillRect(pos - 2, 0, 4, size);
+      ctxA.fillStyle = 'rgba(206,202,194,0.28)';
+      ctxA.fillRect(pos + 2, 0, 2, size);
+      ctxB.fillStyle = '#262626';
+      ctxB.fillRect(pos - 3, 0, 6, size);
+    } else {
+      ctxA.fillStyle = 'rgba(54,51,46,0.58)';
+      ctxA.fillRect(0, pos - 2, size, 4);
+      ctxA.fillStyle = 'rgba(206,202,194,0.28)';
+      ctxA.fillRect(0, pos + 2, size, 2);
+      ctxB.fillStyle = '#262626';
+      ctxB.fillRect(0, pos - 3, size, 6);
+    }
+  };
+  drawSeam(true, 0);
+  drawSeam(true, panelW);
+  drawSeam(false, 0);
+  drawSeam(false, panelH);
+
+  // Tie-rod dimples (2x2 per panel)
+  for (let py = 0; py < 2; py++) {
+    for (let px = 0; px < 2; px++) {
+      const bx = px * panelW;
+      const by = py * panelH;
+      const holes = [
+        [bx + panelW * 0.22, by + panelH * 0.25],
+        [bx + panelW * 0.78, by + panelH * 0.25],
+        [bx + panelW * 0.22, by + panelH * 0.75],
+        [bx + panelW * 0.78, by + panelH * 0.75],
+      ];
+      holes.forEach(([hx, hy]) => {
+        ctxA.fillStyle = 'rgba(56,52,48,0.68)';
+        ctxA.beginPath();
+        ctxA.arc(hx, hy, 7, 0, Math.PI * 2);
+        ctxA.fill();
+        ctxA.fillStyle = 'rgba(42,38,34,0.85)';
+        ctxA.beginPath();
+        ctxA.arc(hx, hy, 4, 0, Math.PI * 2);
+        ctxA.fill();
+
+        ctxB.fillStyle = '#202020';
+        ctxB.beginPath();
+        ctxB.arc(hx, hy, 7, 0, Math.PI * 2);
+        ctxB.fill();
+      });
+    }
+  }
+
+  // Subtle hairline weathering cracks
+  ctxA.strokeStyle = 'rgba(58,54,48,0.34)';
+  ctxB.strokeStyle = 'rgba(48,48,48,0.45)';
+  ctxA.lineWidth = 1.2;
+  ctxB.lineWidth = 1.5;
+  for (let c = 0; c < 18; c++) {
+    let cx = rand() * size;
+    let cy = rand() * size;
     ctxA.beginPath();
-    ctxA.moveTo(gx, 0);
-    ctxA.lineTo(gx, size);
-    ctxA.stroke();
     ctxB.beginPath();
-    ctxB.moveTo(gx, 0);
-    ctxB.lineTo(gx, size);
+    ctxA.moveTo(cx, cy);
+    ctxB.moveTo(cx, cy);
+    const segs = 4 + Math.floor(rand() * 5);
+    for (let s = 0; s < segs; s++) {
+      cx += (rand() - 0.5) * 38;
+      cy += rand() * 34;
+      ctxA.lineTo(cx, cy);
+      ctxB.lineTo(cx, cy);
+    }
+    ctxA.stroke();
     ctxB.stroke();
   }
-  for (let gy = 128; gy < size; gy += 128) {
-    ctxA.beginPath();
-    ctxA.moveTo(0, gy);
-    ctxA.lineTo(size, gy);
-    ctxA.stroke();
-    ctxB.beginPath();
-    ctxB.moveTo(0, gy);
-    ctxB.lineTo(size, gy);
-    ctxB.stroke();
-  }
 
-  albedo.update();
-  bump.update();
-  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
-  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
-  bump.wrapU = Texture.WRAP_ADDRESSMODE;
-  bump.wrapV = Texture.WRAP_ADDRESSMODE;
+  // Soft warm dust/sand splash near bottom edge of concrete wall (v=0 maps to bottom in world UV)
+  const dustGrad = ctxA.createLinearGradient(0, size, 0, size * 0.78);
+  dustGrad.addColorStop(0, 'rgba(156,130,96,0.34)');
+  dustGrad.addColorStop(1, 'rgba(156,130,96,0)');
+  ctxA.fillStyle = dustGrad;
+  ctxA.fillRect(0, size * 0.78, size, size * 0.22);
+
+  finalizeTiledTex(albedo, 8);
+  finalizeTiledTex(bump, 8);
   return { albedo, bump };
 }
 
-function createWoodTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+/** Smooth weathered cast concrete for shooting bay slab & benches (no giant wall panel seams). */
+function createConcreteSlabTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
   const size = 512;
+  const albedo = new DynamicTexture('trainSlabAlb', size, scene, true);
+  const bump = new DynamicTexture('trainSlabBmp', size, scene, true);
+  const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
+  const rand = makeSeededRand(6113);
+
+  ctxA.fillStyle = '#8b8882';
+  ctxA.fillRect(0, 0, size, size);
+  ctxB.fillStyle = '#808080';
+  ctxB.fillRect(0, 0, size, size);
+
+  // Troweled concrete patches + subtle dark oil/wear spots
+  for (let i = 0; i < 340; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rx = 14 + rand() * 52;
+    const ry = 10 + rand() * 44;
+    const d = (rand() - 0.5) * 34;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(138 + d), 92, 184)},${clamp(Math.round(135 + d), 90, 180)},${clamp(Math.round(128 + d), 84, 172)},0.14)`;
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, rand() * Math.PI);
+
+    const bv = clamp(Math.round(128 + d * 1.2), 75, 185);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.16)`;
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.75, ry * 0.75, rand() * Math.PI);
+  }
+
+  // Fine dusty grit & pores
+  for (let i = 0; i < 9500; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.7 + rand() * 2.0;
+    const v = 96 + Math.floor(rand() * 88);
+    ctxA.fillStyle = `rgba(${v + 2},${v},${v - 4},0.22)`;
+    ctxA.fillRect(x, y, r, r);
+
+    const bv = 72 + Math.floor(rand() * 112);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.34)`;
+    ctxB.fillRect(x, y, r, r);
+  }
+
+  // Faint sandy boot dust speckles
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    ctxA.fillStyle = 'rgba(182,158,122,0.16)';
+    fillWrappedEllipse(ctxA, size, x, y, 2 + rand() * 7, 1.5 + rand() * 5, rand() * Math.PI);
+  }
+
+  finalizeTiledTex(albedo, 8);
+  finalizeTiledTex(bump, 8);
+  return { albedo, bump };
+}
+
+/** Sun-weathered rough-sawn lumber planks with wood grain, knots, seams, and nails. */
+function createWoodTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const size = 1024;
   const albedo = new DynamicTexture('trainWoodAlb', size, scene, true);
   const bump = new DynamicTexture('trainWoodBmp', size, scene, true);
   const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
   const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(8819);
 
-  ctxA.fillStyle = '#8b7152';
+  ctxA.fillStyle = '#9b7b56';
   ctxA.fillRect(0, 0, size, size);
   ctxB.fillStyle = '#808080';
   ctxB.fillRect(0, 0, size, size);
 
-  const plankH = 64;
+  const plankH = 128; // 8 horizontal boards per tile
   for (let py = 0; py < size; py += plankH) {
-    const tone = (rand() - 0.5) * 26;
-    ctxA.fillStyle = `rgb(${Math.round(140 + tone)},${Math.round(115 + tone * 0.85)},${Math.round(86 + tone * 0.65)})`;
-    ctxA.fillRect(0, py, size, plankH - 2);
+    const tone = (rand() - 0.5) * 34;
+    const warm = (rand() - 0.5) * 14;
+    const br = clamp(Math.round(156 + tone + warm), 98, 200);
+    const bg = clamp(Math.round(124 + tone * 0.85), 78, 168);
+    const bb = clamp(Math.round(88 + tone * 0.68 - warm * 0.35), 54, 132);
+    ctxA.fillStyle = `rgb(${br},${bg},${bb})`;
+    ctxA.fillRect(0, py, size, plankH);
 
-    for (let g = 0; g < 90; g++) {
-      const gy = py + rand() * (plankH - 3);
-      const dark = rand() > 0.45;
-      ctxA.strokeStyle = dark ? 'rgba(65,48,32,0.22)' : 'rgba(195,172,140,0.16)';
-      ctxA.lineWidth = 1 + rand() * 1.5;
+    // Subtle lengthwise board darkening gradient
+    const boardGrad = ctxA.createLinearGradient(0, py, 0, py + plankH);
+    boardGrad.addColorStop(0, 'rgba(42,30,18,0.18)');
+    boardGrad.addColorStop(0.12, 'rgba(0,0,0,0)');
+    boardGrad.addColorStop(0.86, 'rgba(0,0,0,0)');
+    boardGrad.addColorStop(1, 'rgba(42,30,18,0.22)');
+    ctxA.fillStyle = boardGrad;
+    ctxA.fillRect(0, py, size, plankH);
+
+    // Flowing organic wood-grain fibers
+    for (let g = 0; g < 150; g++) {
+      const gy = py + 2 + rand() * (plankH - 6);
+      const dark = rand() > 0.38;
+      ctxA.strokeStyle = dark ? 'rgba(62,43,26,0.24)' : 'rgba(218,194,162,0.15)';
+      ctxA.lineWidth = 0.8 + rand() * 2.1;
+      const amp = (rand() - 0.5) * 9;
       ctxA.beginPath();
       ctxA.moveTo(0, gy);
-      ctxA.bezierCurveTo(
-        size * 0.33,
-        gy + (rand() - 0.5) * 6,
-        size * 0.66,
-        gy + (rand() - 0.5) * 6,
-        size,
-        gy + (rand() - 0.5) * 3
-      );
+      ctxA.bezierCurveTo(size * 0.33, gy + amp, size * 0.66, gy - amp * 0.6, size, gy);
       ctxA.stroke();
 
-      const bg = dark ? 96 : 152;
-      ctxB.strokeStyle = `rgba(${bg},${bg},${bg},0.35)`;
-      ctxB.lineWidth = 1 + rand() * 1.4;
+      const bv = dark ? 86 : 162;
+      ctxB.strokeStyle = `rgba(${bv},${bv},${bv},0.34)`;
+      ctxB.lineWidth = 0.9 + rand() * 1.8;
       ctxB.beginPath();
       ctxB.moveTo(0, gy);
-      ctxB.lineTo(size, gy);
+      ctxB.bezierCurveTo(size * 0.33, gy + amp, size * 0.66, gy - amp * 0.6, size, gy);
       ctxB.stroke();
     }
 
-    // Plank gap seam
-    ctxA.fillStyle = '#3a2d20';
-    ctxA.fillRect(0, py + plankH - 3, size, 3);
-    ctxB.fillStyle = '#242424';
-    ctxB.fillRect(0, py + plankH - 3, size, 3);
+    // 1–2 realistic wood knots per plank
+    const knots = 1 + (rand() > 0.45 ? 1 : 0);
+    for (let k = 0; k < knots; k++) {
+      const kx = 80 + rand() * (size - 160);
+      const ky = py + 26 + rand() * (plankH - 52);
+      const krx = 12 + rand() * 18;
+      const kry = 6 + rand() * 9;
+      ctxA.fillStyle = 'rgba(58,38,22,0.62)';
+      ctxA.beginPath();
+      ctxA.ellipse(kx, ky, krx, kry, (rand() - 0.5) * 0.25, 0, Math.PI * 2);
+      ctxA.fill();
+      ctxA.strokeStyle = 'rgba(42,28,16,0.42)';
+      ctxA.lineWidth = 2;
+      ctxA.beginPath();
+      ctxA.ellipse(kx, ky, krx * 1.35, kry * 1.4, 0, 0, Math.PI * 2);
+      ctxA.stroke();
+
+      ctxB.fillStyle = '#383838';
+      ctxB.beginPath();
+      ctxB.ellipse(kx, ky, krx, kry, 0, 0, Math.PI * 2);
+      ctxB.fill();
+    }
+
+    // Plank gap seam + bevel shadow
+    ctxA.fillStyle = '#2d2014';
+    ctxA.fillRect(0, py + plankH - 5, size, 5);
+    ctxA.fillStyle = 'rgba(218,192,158,0.18)';
+    ctxA.fillRect(0, py + 1, size, 2);
+    ctxB.fillStyle = '#181818';
+    ctxB.fillRect(0, py + plankH - 6, size, 6);
+
+    // Subtle vertical end-butt joint + nail heads
+    const bx = Math.floor((rand() * 0.72 + 0.14) * size);
+    ctxA.fillStyle = 'rgba(38,26,16,0.72)';
+    ctxA.fillRect(bx, py, 3, plankH);
+    ctxB.fillStyle = '#222222';
+    ctxB.fillRect(bx, py, 4, plankH);
+    [bx - 14, bx + 16].forEach((nx) => {
+      [py + plankH * 0.28, py + plankH * 0.72].forEach((ny) => {
+        ctxA.fillStyle = '#2a221d';
+        ctxA.beginPath();
+        ctxA.arc(nx, ny, 3.6, 0, Math.PI * 2);
+        ctxA.fill();
+        ctxB.fillStyle = '#303030';
+        ctxB.beginPath();
+        ctxB.arc(nx, ny, 3.6, 0, Math.PI * 2);
+        ctxB.fill();
+      });
+    });
   }
 
-  albedo.update();
-  bump.update();
-  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
-  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
-  bump.wrapU = Texture.WRAP_ADDRESSMODE;
-  bump.wrapV = Texture.WRAP_ADDRESSMODE;
+  finalizeTiledTex(albedo, 8);
+  finalizeTiledTex(bump, 8);
   return { albedo, bump };
 }
 
+/** Seamless high-detail packed sandy earth texture (zero visible tile seams!). */
 function createSandyDirtTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
   const size = 1024;
   const albedo = new DynamicTexture('trainDirtAlb', size, scene, true);
@@ -227,100 +510,170 @@ function createSandyDirtTextures(scene: Scene): { albedo: DynamicTexture; bump: 
   const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(1733);
 
-  // Warm natural sandy earth base ("terra de areia normal")
-  ctxA.fillStyle = '#c8aa7e';
+  // Warm compacted natural sandy soil ("terra de areia normal")
+  ctxA.fillStyle = '#bfa27a';
   ctxA.fillRect(0, 0, size, size);
   ctxB.fillStyle = '#808080';
   ctxB.fillRect(0, 0, size, size);
 
-  // Broad organic soil/sand tone variations
+  // Seamless broad soil/sand patches
   for (let i = 0; i < 420; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const rx = 24 + rand() * 72;
-    const ry = 18 + rand() * 52;
+    const rx = 28 + rand() * 88;
+    const ry = 20 + rand() * 64;
     const ang = rand() * Math.PI;
-    const warmShift = (rand() - 0.5) * 30;
-    ctxA.fillStyle = `rgba(${clamp(Math.round(198 + warmShift), 145, 228)},${clamp(Math.round(168 + warmShift * 0.88), 120, 200)},${clamp(Math.round(124 + warmShift * 0.72), 85, 160)},0.16)`;
-    ctxA.beginPath();
-    ctxA.ellipse(x, y, rx, ry, ang, 0, Math.PI * 2);
-    ctxA.fill();
+    const warmShift = (rand() - 0.5) * 32;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(188 + warmShift), 134, 224)},${clamp(Math.round(160 + warmShift * 0.88), 112, 194)},${clamp(Math.round(120 + warmShift * 0.72), 82, 154)},0.15)`;
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, ang);
+
+    const bv = clamp(Math.round(128 + warmShift * 1.15), 76, 184);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.16)`;
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.85, ry * 0.85, ang);
   }
 
-  // Fine sand & dry earth speckles + micro-bump grain
-  for (let i = 0; i < 24000; i++) {
+  // Subtle compacted dust scuffs & pebble beds
+  for (let i = 0; i < 180; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 0.7 + rand() * 3.0;
-    const delta = Math.floor((rand() - 0.5) * 48);
-    ctxA.fillStyle = `rgba(${clamp(200 + delta, 128, 240)},${clamp(171 + delta, 105, 214)},${clamp(128 + delta, 76, 175)},0.30)`;
-    ctxA.beginPath();
-    ctxA.arc(x, y, r, 0, Math.PI * 2);
-    ctxA.fill();
+    const rx = 14 + rand() * 44;
+    const ry = 6 + rand() * 14;
+    const dark = rand() > 0.4;
+    ctxA.fillStyle = dark ? 'rgba(130,108,82,0.16)' : 'rgba(218,196,162,0.14)';
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, rand() * Math.PI);
+  }
 
-    const bv = clamp(128 + delta * 1.5, 45, 220);
+  // Crisp fine sand grain + packed earth micro-relief
+  for (let i = 0; i < 28000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.8 + rand() * 2.4;
+    const delta = Math.floor((rand() - 0.5) * 52);
+    ctxA.fillStyle = `rgba(${clamp(192 + delta, 120, 238)},${clamp(164 + delta, 98, 210)},${clamp(124 + delta, 72, 170)},0.29)`;
+    ctxA.fillRect(x, y, r, r);
+
+    const bv = clamp(128 + delta * 1.65, 38, 224);
     ctxB.fillStyle = `rgba(${Math.round(bv)},${Math.round(bv)},${Math.round(bv)},0.34)`;
-    ctxB.beginPath();
-    ctxB.arc(x, y, r * 0.85, 0, Math.PI * 2);
-    ctxB.fill();
+    ctxB.fillRect(x, y, r, r);
   }
 
-  // Natural small gravel & quartz sand flecks
-  for (let i = 0; i < 650; i++) {
+  // Scattered small gravel stones & light quartz flecks (wrapped)
+  for (let i = 0; i < 950; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 1.0 + rand() * 2.4;
-    const light = rand() > 0.48;
-    ctxA.fillStyle = light ? 'rgba(232,214,182,0.46)' : 'rgba(132,108,80,0.44)';
-    ctxA.beginPath();
-    ctxA.arc(x, y, r, 0, Math.PI * 2);
-    ctxA.fill();
-    ctxB.fillStyle = light ? 'rgba(182,182,182,0.45)' : 'rgba(84,84,84,0.45)';
-    ctxB.beginPath();
-    ctxB.arc(x, y, r * 0.9, 0, Math.PI * 2);
-    ctxB.fill();
+    const rx = 1.4 + rand() * 3.4;
+    const ry = rx * (0.65 + rand() * 0.4);
+    const ang = rand() * Math.PI;
+    const light = rand() > 0.46;
+    ctxA.fillStyle = light ? 'rgba(226,208,176,0.52)' : 'rgba(116,96,72,0.48)';
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, ang);
+    ctxB.fillStyle = light ? 'rgba(202,202,202,0.55)' : 'rgba(66,66,66,0.52)';
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.9, ry * 0.9, ang);
   }
 
-  albedo.update();
-  bump.update();
-  albedo.wrapU = Texture.WRAP_ADDRESSMODE;
-  albedo.wrapV = Texture.WRAP_ADDRESSMODE;
-  bump.wrapU = Texture.WRAP_ADDRESSMODE;
-  bump.wrapV = Texture.WRAP_ADDRESSMODE;
+  finalizeTiledTex(albedo, 8);
+  finalizeTiledTex(bump, 8);
   return { albedo, bump };
 }
 
-function createSilhouetteTargetTexture(scene: Scene): DynamicTexture {
+function createFoliageTexture(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const size = 512;
+  const albedo = new DynamicTexture('trainFoliageAlb', size, scene, true);
+  const bump = new DynamicTexture('trainFoliageBmp', size, scene, true);
+  const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
+  const rand = makeSeededRand(3347);
+
+  ctxA.fillStyle = '#334621';
+  ctxA.fillRect(0, 0, size, size);
+  ctxB.fillStyle = '#606060';
+  ctxB.fillRect(0, 0, size, size);
+
+  for (let i = 0; i < 1800; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const rx = 6 + rand() * 14;
+    const ry = 3 + rand() * 8;
+    const ang = rand() * Math.PI;
+    const sun = rand();
+    const r = Math.round(42 + sun * 58);
+    const g = Math.round(62 + sun * 72);
+    const b = Math.round(24 + sun * 28);
+    ctxA.fillStyle = `rgb(${r},${g},${b})`;
+    fillWrappedEllipse(ctxA, size, x, y, rx, ry, ang);
+
+    const bv = Math.round(70 + sun * 150);
+    ctxB.fillStyle = `rgb(${bv},${bv},${bv})`;
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.9, ry * 0.9, ang);
+  }
+
+  finalizeTiledTex(albedo, 4);
+  finalizeTiledTex(bump, 4);
+  return { albedo, bump };
+}
+
+function createAmmoBoxTexture(scene: Scene): DynamicTexture {
+  const w = 256;
+  const h = 192;
+  const tex = new DynamicTexture('trainAmmoBoxTex', { width: w, height: h }, scene, true);
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const rand = makeSeededRand(7411);
+
+  ctx.fillStyle = '#252b21';
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 1200; i++) {
+    const v = Math.floor((rand() - 0.5) * 18);
+    ctx.fillStyle = `rgba(${38 + v},${44 + v},${34 + v},0.25)`;
+    ctx.fillRect(rand() * w, rand() * h, 2 + rand() * 4, 2 + rand() * 3);
+  }
+  ctx.strokeStyle = 'rgba(130,136,120,0.28)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(8, 8, w - 16, h - 16);
+  ctx.fillStyle = 'rgba(220,204,132,0.72)';
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('5.56 MM', w * 0.5, h * 0.48);
+  ctx.font = 'bold 14px monospace';
+  ctx.fillText('BALL M855', w * 0.5, h * 0.64);
+  tex.update(true);
+  tex.anisotropicFilteringLevel = 4;
+  return tex;
+}
+
+function createSilhouetteTargetTexture(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
   const w = 512;
   const h = 768;
-  const tex = new DynamicTexture('trainSilhouetteTex', { width: w, height: h }, scene, true);
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  const albedo = new DynamicTexture('trainSilhouetteTex', { width: w, height: h }, scene, true);
+  const bump = new DynamicTexture('trainSilhouetteBmp', { width: w, height: h }, scene, true);
+  const ctx = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
 
-  // Off-white / cream paperboard
-  ctx.fillStyle = '#d4d0c5';
+  // Off-white heavy target cardstock paper
+  ctx.fillStyle = '#d7d2c6';
   ctx.fillRect(0, 0, w, h);
+  ctxB.fillStyle = '#808080';
+  ctxB.fillRect(0, 0, w, h);
 
-  // Outer scoring margin & subtle paper noise
   const rand = makeSeededRand(9921);
-  for (let i = 0; i < 1600; i++) {
+  for (let i = 0; i < 3600; i++) {
     const x = rand() * w;
     const y = rand() * h;
-    ctx.fillStyle = rand() > 0.5 ? 'rgba(0,0,0,0.03)' : 'rgba(255,255,255,0.04)';
-    ctx.fillRect(x, y, 3, 3);
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(0,0,0,0.035)' : 'rgba(255,255,255,0.04)';
+    ctx.fillRect(x, y, 2 + rand() * 3, 2 + rand() * 3);
+    const bv = 114 + Math.floor(rand() * 28);
+    ctxB.fillStyle = `rgb(${bv},${bv},${bv})`;
+    ctxB.fillRect(x, y, 3, 3);
   }
   ctx.strokeStyle = '#6f6c64';
   ctx.lineWidth = 4;
   ctx.strokeRect(12, 12, w - 24, h - 24);
 
-  // Dark charcoal anatomical silhouette (head + neck + shoulders + torso)
-  ctx.fillStyle = '#2c2f31';
-  // Head oval
+  // Dark charcoal anatomical silhouette
+  ctx.fillStyle = '#26292c';
   ctx.beginPath();
   ctx.ellipse(w * 0.5, h * 0.145, w * 0.115, h * 0.088, 0, 0, Math.PI * 2);
   ctx.fill();
-  // Neck
   ctx.fillRect(w * 0.435, h * 0.21, w * 0.13, h * 0.06);
-  // Shoulders + Upper/Lower Torso
   ctx.beginPath();
   ctx.moveTo(w * 0.12, h * 0.34);
   ctx.quadraticCurveTo(w * 0.14, h * 0.255, w * 0.435, h * 0.25);
@@ -331,24 +684,21 @@ function createSilhouetteTargetTexture(scene: Scene): DynamicTexture {
   ctx.closePath();
   ctx.fill();
 
-  // Inner silhouette contour + concentric bullseye rings centered on chest
   const cx = w * 0.5;
   const cy = h * 0.50;
   const radii = [165, 132, 100, 70, 42, 18];
-  ctx.strokeStyle = '#c8c4b8';
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#cbc7bb';
+  ctx.lineWidth = 2.2;
   radii.forEach((rad) => {
     ctx.beginPath();
     ctx.arc(cx, cy, rad, 0, Math.PI * 2);
     ctx.stroke();
   });
 
-  // Head scoring circle
   ctx.beginPath();
   ctx.arc(w * 0.5, h * 0.142, 24, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Ring numbers
   ctx.fillStyle = '#dad6ca';
   ctx.font = 'bold 18px sans-serif';
   ctx.textAlign = 'center';
@@ -359,8 +709,18 @@ function createSilhouetteTargetTexture(scene: Scene): DynamicTexture {
   ctx.fillText('10', cx, cy - 55);
   ctx.fillText('X', cx, cy);
 
-  tex.update();
-  return tex;
+  // Subtle corner masking-tape strips holding target paper to wood frame
+  ctx.fillStyle = 'rgba(202,188,150,0.68)';
+  ctx.fillRect(6, 18, 28, 12);
+  ctx.fillRect(w - 34, 18, 28, 12);
+  ctx.fillRect(6, h - 30, 28, 12);
+  ctx.fillRect(w - 34, h - 30, 28, 12);
+
+  albedo.update(true);
+  bump.update(true);
+  albedo.anisotropicFilteringLevel = 8;
+  bump.anisotropicFilteringLevel = 4;
+  return { albedo, bump };
 }
 
 function createSkyDomeTexture(scene: Scene): DynamicTexture {
@@ -370,7 +730,6 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(5150);
 
-  // Vivid clear daytime blue sky gradient
   const grad = ctx.createLinearGradient(0, 0, 0, h);
   grad.addColorStop(0.0, '#1455c0');
   grad.addColorStop(0.28, '#2c7be2');
@@ -380,12 +739,10 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Crisp, bright white cumulus clouds across the clear blue sky
   for (let c = 0; c < 46; c++) {
     const cx = rand() * w;
     const cy = h * (0.14 + rand() * 0.34);
     const puffs = 6 + Math.floor(rand() * 8);
-    // Subtle soft cool underside shadow first
     for (let p = 0; p < puffs; p++) {
       const px = cx + (rand() - 0.5) * 115;
       const py = cy + 6 + rand() * 14;
@@ -400,7 +757,6 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
       ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Bright sunlit white cloud puffs
     for (let p = 0; p < puffs; p++) {
       const px = cx + (rand() - 0.5) * 110;
       const py = cy + (rand() - 0.5) * 20;
@@ -450,17 +806,14 @@ function createEnvCubemap(scene: Scene): RawCubeTexture {
       for (let x = 0; x < size; x++) {
         const idx = (y * size + x) * 4;
         if (f === 2) {
-          // +Y clear sky blue
           data[idx] = 92;
           data[idx + 1] = 160;
           data[idx + 2] = 238;
         } else if (f === 3) {
-          // -Y warm sandy ground bounce
           data[idx] = 196;
           data[idx + 1] = 168;
           data[idx + 2] = 126;
         } else {
-          // Horizon gradient
           const r = Math.round(188 * (1 - v) + 84 * v);
           const g = Math.round(212 * (1 - v) + 150 * v);
           const b = Math.round(234 * (1 - v) + 232 * v);
@@ -473,7 +826,16 @@ function createEnvCubemap(scene: Scene): RawCubeTexture {
     }
     faces.push(data);
   }
-  return new RawCubeTexture(scene, faces, size, Constants.TEXTUREFORMAT_RGBA, Constants.TEXTURETYPE_UNSIGNED_BYTE, false, false, Texture.BILINEAR_SAMPLINGMODE);
+  return new RawCubeTexture(
+    scene,
+    faces,
+    size,
+    Constants.TEXTUREFORMAT_RGBA,
+    Constants.TEXTURETYPE_UNSIGNED_BYTE,
+    false,
+    false,
+    Texture.BILINEAR_SAMPLINGMODE
+  );
 }
 
 interface TaggedBoxCollider {
@@ -529,9 +891,13 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   };
 
-  // Sky dome + visible Sun disc & atmospheric solar halo
+  // Clear blue sky dome + crisp white clouds + bright Sun disc & halo
   const skyTex = createSkyDomeTexture(scene);
-  const skyDome = MeshBuilder.CreateSphere('trainSkyDome', { diameter: 220, segments: 24, sideOrientation: Mesh.BACKSIDE }, scene);
+  const skyDome = MeshBuilder.CreateSphere(
+    'trainSkyDome',
+    { diameter: 220, segments: 24, sideOrientation: Mesh.BACKSIDE },
+    scene
+  );
   const skyMat = new StandardMaterial('trainSkyMat', scene);
   skyMat.disableLighting = true;
   skyMat.emissiveTexture = skyTex;
@@ -574,57 +940,57 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   disposableNodes.push(skyDome, skyMat, skyTex, sunHaloTex, sunGlow, sunGlowMat, sunDisc, sunDiscMat);
 
-  // Materials
-  const concreteTex = createConcreteTextures(scene);
-  const concreteMat = new PBRMaterial('trainConcreteMat', scene);
-  concreteMat.albedoTexture = concreteTex.albedo;
-  concreteMat.bumpTexture = concreteTex.bump;
-  concreteMat.bumpTexture.level = 0.65;
-  concreteMat.metallic = 0.04;
-  concreteMat.roughness = 0.88;
-  concreteMat.albedoColor = new Color3(0.95, 0.94, 0.92);
+  // High-detail PBR materials with matched albedo & bump scales (zero broken DynamicTexture clones!)
+  const concreteWallTex = createConcreteWallTextures(scene);
+  const concreteWallMat = new PBRMaterial('trainConcreteWallMat', scene);
+  concreteWallMat.albedoTexture = concreteWallTex.albedo;
+  concreteWallMat.bumpTexture = concreteWallTex.bump;
+  concreteWallMat.bumpTexture.level = 0.85;
+  concreteWallMat.metallic = 0.03;
+  concreteWallMat.roughness = 0.89;
+  concreteWallMat.albedoColor = new Color3(0.96, 0.95, 0.93);
 
-  const concreteFloorMat = concreteMat.clone('trainConcreteFloorMat');
-  const floorAlb = concreteTex.albedo.clone() as DynamicTexture;
-  floorAlb.uScale = 5;
-  floorAlb.vScale = 3;
-  concreteFloorMat.albedoTexture = floorAlb;
-  concreteFloorMat.roughness = 0.92;
-
-  const concreteWallMat = concreteMat.clone('trainConcreteWallMat');
-  const wallAlb = concreteTex.albedo.clone() as DynamicTexture;
-  wallAlb.uScale = 14;
-  wallAlb.vScale = 2.2;
-  concreteWallMat.albedoTexture = wallAlb;
+  const concreteSlabTex = createConcreteSlabTextures(scene);
+  const concreteSlabMat = new PBRMaterial('trainConcreteSlabMat', scene);
+  concreteSlabMat.albedoTexture = concreteSlabTex.albedo;
+  concreteSlabMat.bumpTexture = concreteSlabTex.bump;
+  concreteSlabMat.bumpTexture.level = 0.78;
+  concreteSlabMat.metallic = 0.02;
+  concreteSlabMat.roughness = 0.91;
+  concreteSlabMat.albedoColor = new Color3(0.95, 0.94, 0.92);
 
   const woodTex = createWoodTextures(scene);
   const woodMat = new PBRMaterial('trainWoodMat', scene);
   woodMat.albedoTexture = woodTex.albedo;
   woodMat.bumpTexture = woodTex.bump;
-  woodMat.bumpTexture.level = 0.72;
-  woodMat.metallic = 0.02;
-  woodMat.roughness = 0.86;
-  woodMat.albedoColor = new Color3(0.94, 0.89, 0.83);
+  woodMat.bumpTexture.level = 0.92;
+  woodMat.metallic = 0.01;
+  woodMat.roughness = 0.87;
+  woodMat.albedoColor = new Color3(0.96, 0.91, 0.84);
 
   const dirtTex = createSandyDirtTextures(scene);
-  const dirtAlb = dirtTex.albedo;
-  dirtAlb.uScale = 32;
-  dirtAlb.vScale = 32;
-  const dirtBmp = dirtTex.bump;
-  dirtBmp.uScale = 32;
-  dirtBmp.vScale = 32;
+  dirtTex.albedo.uScale = 14;
+  dirtTex.albedo.vScale = 14;
+  dirtTex.bump.uScale = 14;
+  dirtTex.bump.vScale = 14;
   const dirtMat = new PBRMaterial('trainDirtMat', scene);
-  dirtMat.albedoTexture = dirtAlb;
-  dirtMat.bumpTexture = dirtBmp;
-  dirtMat.bumpTexture.level = 0.72;
+  dirtMat.albedoTexture = dirtTex.albedo;
+  dirtMat.bumpTexture = dirtTex.bump;
+  dirtMat.bumpTexture.level = 0.90;
   dirtMat.metallic = 0.0;
-  dirtMat.roughness = 0.94;
+  dirtMat.roughness = 0.96;
   dirtMat.albedoColor = new Color3(1.0, 0.98, 0.94);
 
+  const ammoBoxTex = createAmmoBoxTexture(scene);
   const ammoBoxMat = new PBRMaterial('trainAmmoBoxMat', scene);
-  ammoBoxMat.albedoColor = new Color3(0.11, 0.12, 0.11);
-  ammoBoxMat.metallic = 0.45;
-  ammoBoxMat.roughness = 0.52;
+  ammoBoxMat.albedoTexture = ammoBoxTex;
+  ammoBoxMat.metallic = 0.42;
+  ammoBoxMat.roughness = 0.54;
+
+  const spareMagMat = new PBRMaterial('trainSpareMagMat', scene);
+  spareMagMat.albedoColor = new Color3(0.12, 0.12, 0.13);
+  spareMagMat.metallic = 0.62;
+  spareMagMat.roughness = 0.42;
 
   const brassMat = new PBRMaterial('trainBrassMat', scene);
   brassMat.albedoColor = new Color3(0.84, 0.68, 0.28);
@@ -636,43 +1002,55 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   copperTipMat.metallic = 0.75;
   copperTipMat.roughness = 0.32;
 
+  const foliageTex = createFoliageTexture(scene);
+  foliageTex.albedo.uScale = 2.4;
+  foliageTex.albedo.vScale = 2.4;
+  foliageTex.bump.uScale = 2.4;
+  foliageTex.bump.vScale = 2.4;
   const foliageMat = new PBRMaterial('trainFoliageMat', scene);
-  foliageMat.albedoColor = new Color3(0.28, 0.40, 0.17);
+  foliageMat.albedoTexture = foliageTex.albedo;
+  foliageMat.bumpTexture = foliageTex.bump;
+  foliageMat.bumpTexture.level = 0.72;
   foliageMat.metallic = 0.0;
-  foliageMat.roughness = 0.86;
+  foliageMat.roughness = 0.88;
 
   const trunkMat = new PBRMaterial('trainTrunkMat', scene);
-  trunkMat.albedoColor = new Color3(0.32, 0.24, 0.18);
+  trunkMat.albedoTexture = woodTex.albedo;
+  trunkMat.bumpTexture = woodTex.bump;
+  trunkMat.albedoColor = new Color3(0.42, 0.34, 0.26);
   trunkMat.metallic = 0.0;
-  trunkMat.roughness = 0.92;
+  trunkMat.roughness = 0.94;
 
   const bulletHoleMat = new StandardMaterial('trainHoleMat', scene);
   bulletHoleMat.diffuseColor = new Color3(0.06, 0.06, 0.06);
   bulletHoleMat.specularColor = new Color3(0, 0, 0);
 
   disposableNodes.push(
-    concreteTex.albedo,
-    concreteTex.bump,
-    floorAlb,
-    wallAlb,
-    concreteMat,
-    concreteFloorMat,
+    concreteWallTex.albedo,
+    concreteWallTex.bump,
     concreteWallMat,
+    concreteSlabTex.albedo,
+    concreteSlabTex.bump,
+    concreteSlabMat,
     woodTex.albedo,
     woodTex.bump,
     woodMat,
     dirtTex.albedo,
     dirtTex.bump,
     dirtMat,
+    ammoBoxTex,
     ammoBoxMat,
+    spareMagMat,
     brassMat,
     copperTipMat,
+    foliageTex.albedo,
+    foliageTex.bump,
     foliageMat,
     trunkMat,
     bulletHoleMat
   );
 
-  // Ground height function: flat compacted yard + sloped earth backstop berm at back
+  // Ground height function: flat compacted sandy yard + sloped earth backstop berm
   const computeGroundHeight = (x: number, z: number): number => {
     if (z >= BERM_START_Z) {
       const slope = smoothstep(BERM_START_Z, BERM_CREST_Z, z);
@@ -684,14 +1062,14 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     if (z <= BAY_END_Z) {
       return 0;
     }
-    // Subtle organic yard compaction ripples
     return Math.sin(x * 0.35 + z * 0.27) * 0.015 + Math.cos(x * 0.82 - z * 0.65) * 0.008;
   };
 
-  // Build terrain mesh + physics heightfield
+  // Build terrain mesh with organic vertex-color tinting (packed center lanes, wall dust, grassy berm slope)
   const heights = new Float32Array((GRID_RES + 1) * (GRID_RES + 1));
   const positions: number[] = [];
   const uvs: number[] = [];
+  const colors: number[] = [];
   const indices: number[] = [];
 
   for (let iz = 0; iz <= GRID_RES; iz++) {
@@ -702,6 +1080,42 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       heights[iz * (GRID_RES + 1) + ix] = wy;
       positions.push(wx, wy, wz);
       uvs.push((wx + TERRAIN_HALF) / (TERRAIN_HALF * 2), (wz + TERRAIN_HALF) / (TERRAIN_HALF * 2));
+
+      // Natural tonal variation breaks up any repetition & matches the reference sandy earth range
+      const n1 = Math.sin(wx * 0.23 + wz * 0.19) * 0.5 + 0.5;
+      const n2 = Math.cos(wx * 0.61 - wz * 0.53) * 0.5 + 0.5;
+      let r = 0.96 + (n1 - 0.5) * 0.12 + (n2 - 0.5) * 0.06;
+      let g = 0.94 + (n1 - 0.5) * 0.11 + (n2 - 0.5) * 0.06;
+      let b = 0.89 + (n1 - 0.5) * 0.09 + (n2 - 0.5) * 0.05;
+
+      // Slightly darker compacted dust trail down the middle shooting lanes
+      if (wz > -7.2 && wz < 32.0) {
+        const laneWear = Math.exp(-((wx - 0.6) * (wx - 0.6)) / 24.0) * 0.07;
+        r -= laneWear;
+        g -= laneWear * 1.05;
+        b -= laneWear * 1.1;
+      }
+
+      // Soft ambient occlusion darkening along the left & right concrete walls
+      const wallDist = Math.max(0, 12.2 - Math.abs(wx));
+      if (wallDist < 2.2) {
+        const ao = (1 - wallDist / 2.2) * 0.18;
+        r *= 1 - ao;
+        g *= 1 - ao * 0.95;
+        b *= 1 - ao;
+      }
+
+      // Berm slope transitions from sandy soil into earthy dry grass / scrub near the crest
+      if (wz > BERM_START_Z - 1.2) {
+        const bt = smoothstep(BERM_START_Z - 1.2, BERM_CREST_Z - 0.5, wz);
+        const tuft = 0.65 + 0.35 * Math.sin(wx * 1.15 + wz * 0.95);
+        const grassAmt = bt * tuft * 0.52;
+        r = r * (1 - grassAmt) + 0.64 * grassAmt;
+        g = g * (1 - grassAmt) + 0.63 * grassAmt;
+        b = b * (1 - grassAmt) + 0.44 * grassAmt;
+      }
+
+      colors.push(clamp(r, 0.4, 1.0), clamp(g, 0.4, 1.0), clamp(b, 0.4, 1.0), 1.0);
     }
   }
   for (let iz = 0; iz < GRID_RES; iz++) {
@@ -718,12 +1132,14 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   const vData = new VertexData();
   vData.positions = positions;
   vData.uvs = uvs;
+  vData.colors = colors;
   vData.indices = indices;
   const normals: number[] = [];
   VertexData.ComputeNormals(positions, indices, normals);
   vData.normals = normals;
   vData.applyToMesh(terrainMesh);
   terrainMesh.material = dirtMat;
+  terrainMesh.useVertexColors = true;
   terrainMesh.receiveShadows = true;
   terrainMesh.isPickable = false;
   disposableNodes.push(terrainMesh);
@@ -743,6 +1159,22 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     return (h00 * (1 - tx) + h10 * tx) * (1 - tz) + (h01 * (1 - tx) + h11 * tx) * tz;
   };
 
+  /**
+   * Adds an invisible thick movement barrier to `colliders` ONLY (NOT `taggedBoxes`),
+   * so players/bots CANNOT jump, climb, or clip out of the training range while bullets
+   * still hit the real concrete walls, dirt berm, wooden fence, and sky cleanly.
+   */
+  const addInvisibleBoundary = (
+    minX: number,
+    maxX: number,
+    minY: number,
+    maxY: number,
+    minZ: number,
+    maxZ: number
+  ) => {
+    colliders.push({ minX, maxX, minY, maxY, minZ, maxZ });
+  };
+
   const addBox = (
     name: string,
     cx: number,
@@ -753,9 +1185,27 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     d: number,
     mat: PBRMaterial,
     surface: DebrisSurfaceKind,
-    opts?: { collide?: boolean; shadow?: boolean; rotY?: number; rotX?: number; rotZ?: number }
+    opts?: {
+      collide?: boolean;
+      shadow?: boolean;
+      rotY?: number;
+      rotX?: number;
+      rotZ?: number;
+      uvTile?: [number, number];
+      verticalGrain?: boolean;
+    }
   ): Mesh => {
     const mesh = MeshBuilder.CreateBox(name, { width: w, height: h, depth: d }, scene);
+    if (opts?.uvTile) {
+      applyBoxWorldUVs(mesh, w, h, d, opts.uvTile[0], opts.uvTile[1], opts.verticalGrain);
+    } else if (mat === concreteWallMat) {
+      applyBoxWorldUVs(mesh, w, h, d, 4.6, 4.6, false);
+    } else if (mat === concreteSlabMat) {
+      applyBoxWorldUVs(mesh, w, h, d, 2.8, 2.8, false);
+    } else if (mat === woodMat) {
+      applyBoxWorldUVs(mesh, w, h, d, 2.0, 1.45, Boolean(opts?.verticalGrain));
+    }
+
     mesh.position.set(cx, cy, cz);
     if (opts?.rotX || opts?.rotY || opts?.rotZ) {
       mesh.rotation.set(opts.rotX ?? 0, opts.rotY ?? 0, opts.rotZ ?? 0);
@@ -784,63 +1234,101 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     return mesh;
   };
 
-  // Covered Shooting Bay Concrete Floor Pad (z = -14.5..-7.0)
-  addBox('bayFloorSlab', 0, -0.04, -10.75, 25.0, 0.10, 7.6, concreteFloorMat, 'concrete', {
+  // Covered Shooting Bay Concrete Floor Pad (raised slightly above y=0 to prevent Z-fighting)
+  addBox('bayFloorSlab', 0, -0.032, -10.75, 25.0, 0.10, 7.6, concreteSlabMat, 'concrete', {
     collide: false,
     shadow: false,
+    uvTile: [3.4, 3.4],
   });
 
-  // Left & Right Concrete Perimeter Walls (tall weathered cast concrete)
-  addBox('leftConcreteWall', -12.45, 2.30, 14.8, 0.55, 4.75, 60.0, concreteWallMat, 'concrete');
-  addBox('rightConcreteWall', 12.45, 2.30, 14.8, 0.55, 4.75, 60.0, concreteWallMat, 'concrete');
-  // Rear bay concrete boundary wall behind spawn
-  addBox('rearConcreteWall', 0, 2.15, -14.65, 25.4, 4.45, 0.5, concreteWallMat, 'concrete');
+  // Left, Right & Rear Concrete Perimeter Walls (crisp world-scaled poured concrete panels)
+  addBox('leftConcreteWall', -12.45, 2.30, 14.8, 0.55, 4.75, 60.0, concreteWallMat, 'concrete', {
+    uvTile: [5.0, 4.75],
+  });
+  addBox('rightConcreteWall', 12.45, 2.30, 14.8, 0.55, 4.75, 60.0, concreteWallMat, 'concrete', {
+    uvTile: [5.0, 4.75],
+  });
+  addBox('rearConcreteWall', 0, 2.15, -14.65, 25.4, 4.45, 0.5, concreteWallMat, 'concrete', {
+    uvTile: [5.0, 4.45],
+  });
 
-  // Covered Firing Bay Timber Roof & Support Posts (matching foreground roof + rafters + posts)
-  addBox('bayRoofDeck', 0, 3.38, -10.85, 24.8, 0.16, 7.4, woodMat, 'wood');
-  // Longitudinal rafters
+  // Thick Invisible Escape-Proof Containment Barriers (blocks jumping/climbing/corner-clipping EVERYWHERE!)
+  // Left wall full-height barrier (y = -4..24)
+  addInvisibleBoundary(-18.0, -12.02, -4.0, 24.0, -20.0, 48.0);
+  // Right wall full-height barrier
+  addInvisibleBoundary(12.02, 18.0, -4.0, 24.0, -20.0, 48.0);
+  // Rear wall behind firing bay full-height barrier
+  addInvisibleBoundary(-18.0, 18.0, -4.0, 24.0, -20.0, -13.95);
+  // Backstop berm containment barrier: stops player at foot of berm so they can NEVER climb up or jump the fence
+  addInvisibleBoundary(-18.0, 18.0, -4.0, 24.0, 33.4, 48.0);
+  // Invisible ceiling cap over the entire playable range so no super-jump/exploit can leave the map
+  addInvisibleBoundary(-18.0, 18.0, 5.2, 14.0, -20.0, 48.0);
+
+  // Covered Firing Bay Timber Roof & Support Posts (proper vertical grain on upright posts!)
+  addBox('bayRoofDeck', 0, 3.38, -10.85, 24.8, 0.16, 7.4, woodMat, 'wood', {
+    uvTile: [2.4, 1.8],
+  });
   for (let rx = -10.5; rx <= 10.5; rx += 3.0) {
-    addBox(`bayRafter_${rx}`, rx, 3.16, -10.85, 0.16, 0.28, 7.3, woodMat, 'wood');
+    addBox(`bayRafter_${rx}`, rx, 3.16, -10.85, 0.16, 0.28, 7.3, woodMat, 'wood', {
+      uvTile: [2.2, 0.9],
+    });
   }
-  // Cross header beams
-  addBox('bayHeaderFront', 0, 2.98, -7.55, 24.6, 0.24, 0.22, woodMat, 'wood');
-  addBox('bayHeaderMid', 0, 3.02, -10.8, 24.6, 0.22, 0.20, woodMat, 'wood');
-  addBox('bayHeaderRear', 0, 3.02, -14.15, 24.6, 0.22, 0.20, woodMat, 'wood');
-  // Vertical square wooden posts
+  addBox('bayHeaderFront', 0, 2.98, -7.55, 24.6, 0.24, 0.22, woodMat, 'wood', {
+    uvTile: [2.4, 0.85],
+  });
+  addBox('bayHeaderMid', 0, 3.02, -10.8, 24.6, 0.22, 0.20, woodMat, 'wood', {
+    uvTile: [2.4, 0.85],
+  });
+  addBox('bayHeaderRear', 0, 3.02, -14.15, 24.6, 0.22, 0.20, woodMat, 'wood', {
+    uvTile: [2.4, 0.85],
+  });
   const postXs = [-11.3, -4.3, 4.3, 11.3];
   postXs.forEach((px, idx) => {
-    addBox(`bayPostFront_${idx}`, px, 1.48, -7.55, 0.22, 2.98, 0.22, woodMat, 'wood');
-    addBox(`bayPostRear_${idx}`, px, 1.48, -14.1, 0.22, 2.98, 0.22, woodMat, 'wood');
+    addBox(`bayPostFront_${idx}`, px, 1.48, -7.55, 0.22, 2.98, 0.22, woodMat, 'wood', {
+      uvTile: [2.2, 1.2],
+      verticalGrain: true,
+    });
+    addBox(`bayPostRear_${idx}`, px, 1.48, -14.1, 0.22, 2.98, 0.22, woodMat, 'wood', {
+      uvTile: [2.2, 1.2],
+      verticalGrain: true,
+    });
   });
 
-  // Two Concrete Shooting Tables (Mesas) under the Firing Bay
-  // Left concrete bench (Glock + Revolver)
+  // Two Smooth Cast-Concrete Shooting Tables (Mesas) under the Firing Bay
   const BENCH_TOP_Y = 0.92;
-  addBox('leftBenchTop', -3.35, 0.85, -8.75, 2.55, 0.14, 1.08, concreteMat, 'concrete');
-  addBox('leftBenchLegL', -4.25, 0.39, -8.75, 0.34, 0.78, 0.86, concreteMat, 'concrete');
-  addBox('leftBenchLegR', -2.45, 0.39, -8.75, 0.34, 0.78, 0.86, concreteMat, 'concrete');
+  addBox('leftBenchTop', -3.35, 0.85, -8.75, 2.55, 0.14, 1.08, concreteSlabMat, 'concrete', {
+    uvTile: [2.2, 2.2],
+  });
+  addBox('leftBenchLegL', -4.25, 0.39, -8.75, 0.34, 0.78, 0.86, concreteSlabMat, 'concrete', {
+    uvTile: [2.0, 2.0],
+  });
+  addBox('leftBenchLegR', -2.45, 0.39, -8.75, 0.34, 0.78, 0.86, concreteSlabMat, 'concrete', {
+    uvTile: [2.0, 2.0],
+  });
 
-  // Right/Main concrete bench (AK + Shotgun + Sniper + Ammo Box + Rounds + Mag)
-  addBox('mainBenchTop', 1.45, 0.85, -8.65, 3.95, 0.14, 1.12, concreteMat, 'concrete');
-  addBox('mainBenchLegL', 0.12, 0.39, -8.65, 0.36, 0.78, 0.88, concreteMat, 'concrete');
-  addBox('mainBenchLegR', 2.82, 0.39, -8.65, 0.36, 0.78, 0.88, concreteMat, 'concrete');
+  addBox('mainBenchTop', 1.45, 0.85, -8.65, 3.95, 0.14, 1.12, concreteSlabMat, 'concrete', {
+    uvTile: [2.4, 2.4],
+  });
+  addBox('mainBenchLegL', 0.12, 0.39, -8.65, 0.36, 0.78, 0.88, concreteSlabMat, 'concrete', {
+    uvTile: [2.0, 2.0],
+  });
+  addBox('mainBenchLegR', 2.82, 0.39, -8.65, 0.36, 0.78, 0.88, concreteSlabMat, 'concrete', {
+    uvTile: [2.0, 2.0],
+  });
 
-  // Decorative props on right concrete bench matching the reference image
-  // Ammo box
+  // Props on right concrete bench matching the reference image
   addBox('benchAmmoBox', 2.96, BENCH_TOP_Y + 0.11, -8.98, 0.34, 0.22, 0.20, ammoBoxMat, 'metal', {
     collide: false,
     rotY: -0.18,
   });
-  addBox('benchAmmoBoxLatch', 2.96, BENCH_TOP_Y + 0.225, -8.98, 0.36, 0.03, 0.21, ammoBoxMat, 'metal', {
+  addBox('benchAmmoBoxLatch', 2.96, BENCH_TOP_Y + 0.225, -8.98, 0.36, 0.03, 0.21, spareMagMat, 'metal', {
     collide: false,
     rotY: -0.18,
   });
-  // Spare rifle magazine lying flat on table
-  addBox('benchSpareMag', 3.24, BENCH_TOP_Y + 0.02, -8.42, 0.08, 0.035, 0.22, ammoBoxMat, 'metal', {
+  addBox('benchSpareMag', 3.24, BENCH_TOP_Y + 0.02, -8.42, 0.08, 0.035, 0.22, spareMagMat, 'metal', {
     collide: false,
     rotY: 0.42,
   });
-  // Four standing brass cartridges next to ammo box
   for (let c = 0; c < 4; c++) {
     const cx = 3.22 + c * 0.045;
     const cz = -8.78 + (c % 2) * 0.03;
@@ -868,43 +1356,55 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     disposableNodes.push(tip);
   }
 
-  // Left-side wooden plank stall structures & stacked wooden ramp/steps (x = -12..-6.5, z = -3..+8.5)
-  addBox('leftWoodBenchBack', -8.8, 0.56, -5.8, 6.2, 1.12, 0.35, woodMat, 'wood');
-  addBox('leftWoodStallWall1', -9.4, 1.25, 1.2, 5.4, 2.5, 0.20, woodMat, 'wood');
-  addBox('leftWoodStallWall2', -9.4, 1.25, 6.2, 5.4, 2.5, 0.20, woodMat, 'wood');
-  addBox('leftWoodStallFront', -6.8, 0.92, 3.7, 0.20, 1.84, 5.1, woodMat, 'wood');
-  addBox('leftWoodStallDivider', -9.5, 1.25, 3.7, 0.20, 2.5, 4.9, woodMat, 'wood');
-  // Stacked wooden steps inside stall
+  // Left-side wooden plank stall structures & stacked wooden steps
+  addBox('leftWoodBenchBack', -8.8, 0.56, -5.8, 6.2, 1.12, 0.35, woodMat, 'wood', { uvTile: [2.2, 1.4] });
+  addBox('leftWoodStallWall1', -9.4, 1.25, 1.2, 5.4, 2.5, 0.20, woodMat, 'wood', { uvTile: [2.2, 1.5] });
+  addBox('leftWoodStallWall2', -9.4, 1.25, 6.2, 5.4, 2.5, 0.20, woodMat, 'wood', { uvTile: [2.2, 1.5] });
+  addBox('leftWoodStallFront', -6.8, 0.92, 3.7, 0.20, 1.84, 5.1, woodMat, 'wood', { uvTile: [2.2, 1.5] });
+  addBox('leftWoodStallDivider', -9.5, 1.25, 3.7, 0.20, 2.5, 4.9, woodMat, 'wood', { uvTile: [2.2, 1.5] });
   for (let s = 0; s < 4; s++) {
-    addBox(`leftWoodStep_${s}`, -8.35, 0.18 + s * 0.32, 3.6 + s * 0.42, 1.9, 0.34, 0.55, woodMat, 'wood');
+    addBox(`leftWoodStep_${s}`, -8.35, 0.18 + s * 0.32, 3.6 + s * 0.42, 1.9, 0.34, 0.55, woodMat, 'wood', {
+      uvTile: [1.8, 1.2],
+    });
   }
 
-  // Right-side low wooden plank wainscoting + leaning planks (matching image right foreground/midground)
-  addBox('rightWoodWainscotNear', 12.02, 0.95, -2.5, 0.18, 1.9, 10.5, woodMat, 'wood');
-  addBox('rightWoodWainscotMid', 12.02, 0.95, 10.2, 0.18, 1.9, 14.5, woodMat, 'wood');
+  // Right-side low wooden plank wainscoting + leaning planks
+  addBox('rightWoodWainscotNear', 12.02, 0.95, -2.5, 0.18, 1.9, 10.5, woodMat, 'wood', { uvTile: [2.4, 1.5] });
+  addBox('rightWoodWainscotMid', 12.02, 0.95, 10.2, 0.18, 1.9, 14.5, woodMat, 'wood', { uvTile: [2.4, 1.5] });
   for (let b = 0; b < 5; b++) {
-    addBox(`rightWoodPost_${b}`, 11.88, 1.05, -5.5 + b * 5.2, 0.22, 2.1, 0.22, woodMat, 'wood');
+    addBox(`rightWoodPost_${b}`, 11.88, 1.05, -5.5 + b * 5.2, 0.22, 2.1, 0.22, woodMat, 'wood', {
+      uvTile: [2.2, 1.1],
+      verticalGrain: true,
+    });
   }
-  // Two leaning planks against right concrete wall
   addBox('rightLeanPlank1', 11.96, 1.05, 15.2, 0.08, 2.1, 0.42, woodMat, 'wood', {
     collide: false,
     rotZ: 0.16,
+    uvTile: [2.0, 1.1],
+    verticalGrain: true,
   });
   addBox('rightLeanPlank2', 11.94, 1.02, 15.68, 0.08, 2.04, 0.42, woodMat, 'wood', {
     collide: false,
     rotZ: 0.18,
+    uvTile: [2.0, 1.1],
+    verticalGrain: true,
   });
 
   // Horizontal wooden fence along the top of the backstop dirt berm
   const fenceY = BERM_HEIGHT + 0.68;
   for (let p = 0; p < 3; p++) {
-    addBox(`bermFenceRail_${p}`, 0, BERM_HEIGHT + 0.32 + p * 0.42, BERM_CREST_Z + 0.45, 25.2, 0.24, 0.10, woodMat, 'wood');
+    addBox(`bermFenceRail_${p}`, 0, BERM_HEIGHT + 0.32 + p * 0.42, BERM_CREST_Z + 0.45, 25.2, 0.24, 0.10, woodMat, 'wood', {
+      uvTile: [2.6, 0.85],
+    });
   }
   for (let fx = -11.8; fx <= 11.9; fx += 3.35) {
-    addBox(`bermFencePost_${fx}`, fx, fenceY, BERM_CREST_Z + 0.35, 0.22, 1.55, 0.22, woodMat, 'wood');
+    addBox(`bermFencePost_${fx}`, fx, fenceY, BERM_CREST_Z + 0.35, 0.22, 1.55, 0.22, woodMat, 'wood', {
+      uvTile: [1.8, 1.0],
+      verticalGrain: true,
+    });
   }
 
-  // Green trees behind the left concrete perimeter wall (visible above the wall under the blue sky)
+  // Textured trees behind left concrete wall under the clear blue sky
   const treeDefs = [
     { x: -16.5, z: 3.5, h: 8.8, r: 2.9 },
     { x: -19.2, z: 8.2, h: 10.2, r: 3.4 },
@@ -925,18 +1425,18 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     trunk.freezeWorldMatrix();
     disposableNodes.push(trunk);
 
-    for (let c = 0; c < 3; c++) {
+    for (let c = 0; c < 4; c++) {
       const crown = MeshBuilder.CreateSphere(
         `bgTreeCrown_${idx}_${c}`,
-        { diameter: td.r * (1.85 - c * 0.22), segments: 7 },
+        { diameter: td.r * (1.82 - c * 0.19), segments: 8 },
         scene
       );
       crown.position.set(
-        td.x + (c === 1 ? -0.9 : c === 2 ? 0.95 : 0),
-        td.h * 0.68 + c * 0.85,
-        td.z + (c === 1 ? 0.6 : c === 2 ? -0.5 : 0)
+        td.x + (c === 1 ? -1.05 : c === 2 ? 1.0 : c === 3 ? -0.35 : 0.15),
+        td.h * 0.66 + c * 0.72,
+        td.z + (c === 1 ? 0.65 : c === 2 ? -0.55 : c === 3 ? -0.75 : 0.1)
       );
-      crown.scaling.set(1.15, 0.88, 1.15);
+      crown.scaling.set(1.18, 0.84, 1.12);
       crown.material = foliageMat;
       crown.isPickable = false;
       crown.freezeWorldMatrix();
@@ -945,13 +1445,15 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   });
 
-  // Silhouette Target Plates (Placas de Treino) downrange
+  // Silhouette Target Plates (Placas de Treino) downrange with paper grain bump
   const plateTex = createSilhouetteTargetTexture(scene);
   const plateMat = new PBRMaterial('trainPlateMat', scene);
-  plateMat.albedoTexture = plateTex;
-  plateMat.metallic = 0.02;
-  plateMat.roughness = 0.82;
-  disposableNodes.push(plateTex, plateMat);
+  plateMat.albedoTexture = plateTex.albedo;
+  plateMat.bumpTexture = plateTex.bump;
+  plateMat.bumpTexture.level = 0.28;
+  plateMat.metallic = 0.01;
+  plateMat.roughness = 0.88;
+  disposableNodes.push(plateTex.albedo, plateTex.bump, plateMat);
 
   const plateDefs = [
     { x: 1.15, z: 11.8, yaw: -0.05 },
@@ -973,7 +1475,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     standGroup.position.set(pd.x, gy, pd.z);
     standGroup.rotation.y = pd.yaw;
 
-    // Wooden base feet
     const footL = MeshBuilder.CreateBox(`plateFootL_${index}`, { width: 0.10, height: 0.07, depth: 0.72 }, scene);
     footL.position.set(-0.36, 0.035, 0);
     footL.parent = standGroup;
@@ -995,6 +1496,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     crossBar.isPickable = false;
 
     const postL = MeshBuilder.CreateBox(`platePostL_${index}`, { width: 0.07, height: 1.56, depth: 0.07 }, scene);
+    applyBoxWorldUVs(postL, 0.07, 1.56, 0.07, 1.8, 1.0, true);
     postL.position.set(-0.36, 0.80, 0.04);
     postL.parent = standGroup;
     postL.material = woodMat;
@@ -1002,6 +1504,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     registerShadowCaster(postL);
 
     const postR = MeshBuilder.CreateBox(`platePostR_${index}`, { width: 0.07, height: 1.56, depth: 0.07 }, scene);
+    applyBoxWorldUVs(postR, 0.07, 1.56, 0.07, 1.8, 1.0, true);
     postR.position.set(0.36, 0.80, 0.04);
     postR.parent = standGroup;
     postR.material = woodMat;
@@ -1067,7 +1570,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     const p = plates[plateIndex];
     if (!p) return;
     p.wobbleVel += 3.8;
-    // Cap hole decals per plate so memory stays light
     if (p.holeMarkers.length >= 28) {
       const oldest = p.holeMarkers.shift();
       oldest?.dispose();
@@ -1079,7 +1581,11 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     const ly = clamp(localWorldDelta.y, -p.height * 0.46, p.height * 0.46);
     const clampedX = clamp(lx, -p.width * 0.46, p.width * 0.46);
 
-    const hole = MeshBuilder.CreateDisc(`plateHole_${plateIndex}_${p.holeMarkers.length}`, { radius: 0.015, tessellation: 8 }, scene);
+    const hole = MeshBuilder.CreateDisc(
+      `plateHole_${plateIndex}_${p.holeMarkers.length}`,
+      { radius: 0.015, tessellation: 8 },
+      scene
+    );
     hole.parent = p.boardMesh;
     hole.position.set(clampedX, ly, -0.025);
     hole.rotation.y = Math.PI;
@@ -1095,7 +1601,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
     for (let i = 0; i < plates.length; i++) {
       const p = plates[i];
-      // Transform ray into plate local space centered at board center
       const cx = p.x;
       const cy = p.centerY;
       const cz = p.z;
@@ -1119,9 +1624,8 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       const hy = oy + dir.y * t;
       if (Math.abs(hx) > p.width * 0.5 || Math.abs(hy) > p.height * 0.5) continue;
 
-      // Classify anatomical zone on silhouette
-      const normY = (p.height * 0.5 - hy) / p.height; // 0 top, 1 bottom
-      const normX = hx / (p.width * 0.5); // -1..1
+      const normY = (p.height * 0.5 - hy) / p.height;
+      const normX = hx / (p.width * 0.5);
       let zone: PlateHitResult['zone'] = 'edge';
       let damageMultiplier = 0.7;
 
@@ -1160,64 +1664,38 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   // Bench slots for all 4 weapons placed on top of the two concrete benches
   const benchSlots: BenchWeaponSlot[] = [
-    {
-      weaponId: 'glock',
-      x: -3.55,
-      y: BENCH_TOP_Y,
-      z: -8.74,
-      yaw: 0.30,
-      label: 'Glock 19',
-    },
-    {
-      weaponId: 'ak',
-      x: -0.10,
-      y: BENCH_TOP_Y,
-      z: -8.62,
-      yaw: 0.22,
-      label: 'AK-74',
-    },
-    {
-      weaponId: 'shotgun',
-      x: 1.15,
-      y: BENCH_TOP_Y,
-      z: -8.56,
-      yaw: -0.18,
-      label: 'Escopeta 12G',
-    },
-    {
-      weaponId: 'sniper',
-      x: 2.35,
-      y: BENCH_TOP_Y,
-      z: -8.46,
-      yaw: 0.14,
-      label: 'M24 Sniper',
-    },
+    { weaponId: 'glock', x: -3.55, y: BENCH_TOP_Y, z: -8.74, yaw: 0.30, label: 'Glock 19' },
+    { weaponId: 'ak', x: -0.10, y: BENCH_TOP_Y, z: -8.62, yaw: 0.22, label: 'AK-74' },
+    { weaponId: 'shotgun', x: 1.15, y: BENCH_TOP_Y, z: -8.56, yaw: -0.18, label: 'Escopeta 12G' },
+    { weaponId: 'sniper', x: 2.35, y: BENCH_TOP_Y, z: -8.46, yaw: 0.14, label: 'M24 Sniper' },
   ];
 
-  // Static world materials & lighting setup
+  // Static world materials & per-material natural bump preservation
   const staticWorldMats: PBRMaterial[] = [
-    concreteMat,
-    concreteFloorMat,
     concreteWallMat,
+    concreteSlabMat,
     woodMat,
     dirtMat,
     ammoBoxMat,
+    spareMagMat,
     brassMat,
     copperTipMat,
     foliageMat,
     trunkMat,
     plateMat,
   ];
-  const savedBumpTextures = new Map<PBRMaterial, BaseTexture | null>();
+  const savedBumpTextures = new Map<PBRMaterial, { tex: BaseTexture | null; level: number }>();
   staticWorldMats.forEach((m) => {
-    savedBumpTextures.set(m, m.bumpTexture);
+    savedBumpTextures.set(m, {
+      tex: m.bumpTexture,
+      level: m.bumpTexture ? m.bumpTexture.level : 0.72,
+    });
   });
 
   scene.fogMode = Scene.FOGMODE_EXP2;
 
   const applyLightingPreset = (preset: LightingPreset) => {
     if (preset === 'overcast') {
-      // Clear vivid blue sky with white clouds, bright Sun & warm sandy dirt range
       skyDome.isVisible = true;
       sunDisc.isVisible = true;
       sunGlow.isVisible = true;
@@ -1285,12 +1763,13 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       const isPerf = graphicsQuality === 'performance';
       const bumpScale = isPerf ? 0 : graphicsQuality === 'low' ? 0.45 : 1.0;
       staticWorldMats.forEach((m) => {
-        const saved = savedBumpTextures.get(m) ?? null;
+        const saved = savedBumpTextures.get(m);
+        if (!saved) return;
         if (bumpScale <= 0) {
           m.bumpTexture = null;
         } else {
-          m.bumpTexture = saved;
-          if (saved) saved.level = bumpScale * 0.72;
+          m.bumpTexture = saved.tex;
+          if (saved.tex) saved.tex.level = saved.level * bumpScale;
         }
       });
     }
@@ -1312,7 +1791,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   };
 
-  // Raycast helpers against colliders + ground heightfield
+  // Raycast helpers against real physical boxes (`taggedBoxes`) + ground heightfield
   const raycastBox = (
     origin: Vector3,
     dir: Vector3,
@@ -1325,7 +1804,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     let hitAxis = -1;
     let hitSign = 0;
 
-    // X
     if (Math.abs(dir.x) < 1e-6) {
       if (origin.x < box.minX || origin.x > box.maxX) return null;
     } else {
@@ -1348,7 +1826,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       if (tmin > tmax) return null;
     }
 
-    // Y
     if (Math.abs(dir.y) < 1e-6) {
       if (origin.y < box.minY || origin.y > box.maxY) return null;
     } else {
@@ -1371,7 +1848,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       if (tmin > tmax) return null;
     }
 
-    // Z
     if (Math.abs(dir.z) < 1e-6) {
       if (origin.z < box.minZ || origin.z > box.maxZ) return null;
     } else {
@@ -1423,7 +1899,6 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       }
     }
 
-    // Step ray against terrain heightfield
     const step = 0.25;
     let prevT = 0;
     let prevDiff = origin.y - getGroundHeight(origin.x, origin.z);
