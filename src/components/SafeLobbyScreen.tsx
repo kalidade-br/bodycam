@@ -143,6 +143,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'leanLeft', label: 'Inclinar Esq.' },
   { action: 'leanRight', label: 'Inclinar Dir.' },
   { action: 'reload', label: 'Recarregar' },
+  { action: 'grenade', label: 'Granada' },
   { action: 'pressCheck', label: 'Mostrar Arma / Ferrolho' },
   { action: 'flashlight', label: 'Lanterna / Laser' },
   { action: 'switchTacticalMode', label: 'Trocar Acessório' },

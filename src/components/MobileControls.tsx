@@ -2,6 +2,7 @@ import {
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUp,
+  Bomb,
   ChevronLeft,
   ChevronRight,
   ChevronsDown,
@@ -47,6 +48,7 @@ interface MobileControlsProps {
   isTraining?: boolean;
   nearbyBenchWeapon?: WeaponId | null;
   playerCount?: number;
+  grenadeCount?: number;
   hudLayout?: HudLayoutConfig;
   onToggleWeapon: () => void;
   onToggleTacticalDevice: () => void;
@@ -118,6 +120,7 @@ export const MobileControls = memo(function MobileControls({
   isTraining = false,
   nearbyBenchWeapon = null,
   playerCount = 0,
+  grenadeCount = 0,
   hudLayout = DEFAULT_LAYOUT,
   onToggleWeapon,
   onToggleTacticalDevice,
@@ -706,6 +709,27 @@ export const MobileControls = memo(function MobileControls({
       >
         <Crosshair className="w-5 h-5" />
         <span className="text-[10px] font-mono font-semibold tracking-tight">AIM</span>
+      </button>
+
+      {/* FRAG GRENADE */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          controllerRef.current?.triggerGrenade();
+        }}
+        aria-label="Jogar Granada de Fragmentação"
+        className={`pointer-events-auto fixed bottom-[204px] sm:bottom-[216px] right-5 sm:right-8 z-20 min-w-[54px] min-h-[50px] px-2 rounded-2xl border flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-transform cursor-pointer touch-none ${
+          grenadeCount > 0
+            ? 'bg-lime-950/75 border-lime-400/75 text-lime-200'
+            : 'bg-black/55 border-white/15 text-zinc-500'
+        }`}
+      >
+        <div className="flex items-center gap-1">
+          <Bomb className="w-4 h-4" />
+          <span className="text-[11px] font-mono font-bold tabular-nums">{grenadeCount}</span>
+        </div>
+        <span className="text-[8px] font-mono font-semibold tracking-wider">FRAG</span>
       </button>
 
       {/* FIRE (Supports simultaneous drag-to-aim camera tracking for 2-finger play) */}

@@ -56,6 +56,8 @@ export interface CombatStatsSnapshot {
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
+  grenades?: number;
+  isThrowingGrenade?: boolean;
   nearbyBenchWeapon?: WeaponId | null;
   trainingHits?: number;
   trainingHeadshots?: number;
@@ -148,6 +150,9 @@ export interface PlayerControllerHandle {
   setWeaponSwitchHandler: (handler: (() => void) | null) => void;
   setPauseHandler: (handler: (() => void) | null) => void;
   setInteractHandler: (handler: (() => boolean) | null) => void;
+  setGrenadeHandler: (handler: (() => boolean) | null) => void;
+  triggerGrenade: () => boolean;
+  applyExplosionImpulse: (blastX: number, blastY: number, blastZ: number, damage: number, shakePower: number) => void;
   setPlayerHealthConfig: (mode: TrainingHealthMode, customHp: number) => void;
   setSlidePullHandlers: (handlers: SlidePullHandlers | null) => void;
   setControlSettings: (settings: ControlSettings) => void;
@@ -211,6 +216,7 @@ export function createPlayerController(
   let weaponSwitchHandler: (() => void) | null = null;
   let pauseHandler: (() => void) | null = null;
   let interactHandler: (() => boolean) | null = null;
+  let grenadeHandler: (() => boolean) | null = null;
   let slidePullHandlers: SlidePullHandlers | null = null;
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
   let currentTacticalDevice = initialOptics.tacticalDevice;
@@ -627,6 +633,9 @@ export function createPlayerController(
       doProneToggle();
     } else if (code === kb.reload) {
       beginReloadHoldInput();
+    } else if (code === kb.grenade) {
+      slidePullHandlers?.setInspect?.(false);
+      grenadeHandler?.();
     } else if (code === kb.flashlight) {
       flashlightOn = !flashlightOn;
       flashlight.intensity = flashlightOn && currentTacticalDevice !== 'laser' ? 42 : 0;
@@ -1075,6 +1084,43 @@ export function createPlayerController(
     },
     setInteractHandler(handler: (() => boolean) | null) {
       interactHandler = handler;
+    },
+    setGrenadeHandler(handler: (() => boolean) | null) {
+      grenadeHandler = handler;
+    },
+    triggerGrenade(): boolean {
+      if (isDead) return false;
+      slidePullHandlers?.setInspect?.(false);
+      return grenadeHandler ? grenadeHandler() : false;
+    },
+    applyExplosionImpulse(blastX: number, blastY: number, blastZ: number, damage: number, shakePower: number) {
+      if (isDead) return;
+      const pwr = Math.max(0, Math.min(1, shakePower));
+      suppression = Math.min(1, suppression + pwr * 0.92);
+      impactBlur = Math.min(1, impactBlur + pwr * 0.72);
+      recoilVelPitch -= pwr * 0.42;
+      recoilVelYaw += (Math.random() - 0.5) * pwr * 0.55;
+      recoilVelRoll += (Math.random() - 0.5) * pwr * 0.48;
+      // Subtle radial pressure push
+      const dx = pos.x - blastX;
+      const dz = pos.z - blastZ;
+      const d = Math.max(0.4, Math.hypot(dx, dz));
+      vel.x += (dx / d) * pwr * 4.8;
+      vel.z += (dz / d) * pwr * 4.8;
+      if (d < 6.5 && pos.y >= blastY - 1.5) {
+        vel.y = Math.max(vel.y, pwr * 2.2);
+      }
+      if (damage > 0 && playerHealthMode !== 'infinite') {
+        playerHp = Math.max(0, playerHp - damage);
+        damageFlash = Math.min(1, damageFlash + Math.min(0.95, damage / 65));
+        if (playerHp <= 0) {
+          isDead = true;
+          deathElapsed = 0;
+          deathImpactPlayed = false;
+          deathHeartbeatStage = 0;
+          deathStartCamY = camMountY;
+        }
+      }
     },
     setPlayerHealthConfig(mode: TrainingHealthMode, customHp: number) {
       playerHealthMode = mode;
@@ -2798,6 +2844,8 @@ export function createPlayerController(
           friendlyFireTimer: combatStats.friendlyFireTimer,
           enemiesRemaining: combatStats.enemiesRemaining,
           alliesRemaining: combatStats.alliesRemaining,
+          grenades: combatStats.grenades ?? 0,
+          isThrowingGrenade: Boolean(combatStats.isThrowingGrenade),
           nearbyBenchWeapon: combatStats.nearbyBenchWeapon ?? null,
           trainingHits: combatStats.trainingHits ?? 0,
           trainingHeadshots: combatStats.trainingHeadshots ?? 0,

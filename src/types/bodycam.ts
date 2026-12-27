@@ -224,6 +224,8 @@ export interface TelemetryState {
   friendlyFireTimer: number;
   enemiesRemaining: number;
   alliesRemaining: number;
+  grenades?: number;
+  isThrowingGrenade?: boolean;
   nearbyBenchWeapon?: WeaponId | null;
   trainingHits?: number;
   trainingHeadshots?: number;
@@ -277,6 +279,7 @@ export type KeyAction =
   | 'leanRight'
   | 'reload'
   | 'pressCheck'
+  | 'grenade'
   | 'flashlight'
   | 'switchTacticalMode'
   | 'weaponPrimary'
@@ -394,7 +397,8 @@ export function createDefaultKeyBindings(): KeyBindingsConfig {
     leanLeft: 'KeyQ',
     leanRight: 'KeyE',
     reload: 'KeyR',
-    pressCheck: 'KeyG',
+    pressCheck: 'KeyV',
+    grenade: 'KeyG',
     flashlight: 'KeyF',
     switchTacticalMode: 'KeyL',
     weaponPrimary: 'Digit1',
@@ -720,9 +724,17 @@ export function loadControlSettings(): ControlSettings {
       mergedSens.gamepadInvertY = gamepadDirections.lookY.invert;
     }
 
+    const mergedKeyBindings = { ...defaults.keyBindings, ...(parsed.keyBindings ?? {}) };
+    if (!parsed.keyBindings || !('grenade' in parsed.keyBindings)) {
+      if (mergedKeyBindings.pressCheck === 'KeyG') {
+        mergedKeyBindings.pressCheck = 'KeyV';
+      }
+      mergedKeyBindings.grenade = 'KeyG';
+    }
+
     return {
       sensitivity: mergedSens,
-      keyBindings: { ...defaults.keyBindings, ...(parsed.keyBindings ?? {}) },
+      keyBindings: mergedKeyBindings,
       gamepadBindings,
       gamepadDirections,
       gamepadEnabled: typeof parsed.gamepadEnabled === 'boolean' ? parsed.gamepadEnabled : true,

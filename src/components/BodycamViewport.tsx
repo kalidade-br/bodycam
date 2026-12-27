@@ -2,6 +2,7 @@ import { Engine, Scene, SceneInstrumentation, Vector3 } from '@babylonjs/core';
 import { useEffect, useRef } from 'react';
 import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess, type BodycamPostProcessHandle } from '../engine/bodycamShader';
+import { createGrenadeSystem, type GrenadeSystemHandle } from '../engine/grenadeSystem';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
 import {
   createRagdollPhysicsManager,
@@ -206,6 +207,7 @@ export function BodycamViewport({
   const worldRef = useRef<TrenchWorld | null>(null);
   const audioRef = useRef<ProceduralAudio | null>(null);
   const soldiersRef = useRef<SoldierSystemHandle | null>(null);
+  const grenadeSystemRef = useRef<GrenadeSystemHandle | null>(null);
   const ragdollPhysicsRef = useRef<RagdollPhysicsManager | null>(null);
   const postProcessRef = useRef<BodycamPostProcessHandle | null>(null);
   const wasPointerLockedRef = useRef(false);
@@ -520,6 +522,16 @@ export function BodycamViewport({
     controller.setWeaponSwitchHandler(() => onToggleWeaponRef.current());
     controller.setPauseHandler(() => onOpenMenuRef.current());
     controller.setInteractHandler(() => soldiers.pickupNearbyBenchWeapon());
+    const grenadeSystem: GrenadeSystemHandle = createGrenadeSystem(scene, world, audio, {
+      onEnemyGrenadeAlert: (gx, gy, gz, radiusM) =>
+        soldiers.alertBotsToGrenade(gx, gy, gz, radiusM),
+      onExplode: (bx, by, bz, radiusM, maxDamage) =>
+        soldiers.applyGrenadeExplosion(bx, by, bz, radiusM, maxDamage),
+      onPlayerBlast: (bx, by, bz, damage, shakePower) =>
+        controller.applyExplosionImpulse(bx, by, bz, damage, shakePower),
+    });
+    grenadeSystemRef.current = grenadeSystem;
+    controller.setGrenadeHandler(() => grenadeSystem.tryThrowGrenade());
     controller.setSlidePullHandlers({
       tryBeginAtPoint: soldiers.tryBeginGlockSlidePullAtScreenPoint,
       startKeyHold: soldiers.beginGlockSlidePullKeyHold,
@@ -688,7 +700,11 @@ export function BodycamViewport({
 
       const currentOptics = opticsRef.current;
 
-      const combatTelemetry = soldiers.getCombatTelemetry();
+      const combatTelemetry = {
+        ...soldiers.getCombatTelemetry(),
+        grenades: grenadeSystem.getGrenadeCount(),
+        isThrowingGrenade: grenadeSystem.isThrowing(),
+      };
       const dynObstacles = soldiers.getDynamicObstacles();
       controller.setDynamicObstacles(dynObstacles);
       controller.setCombatStats(combatTelemetry);
@@ -763,6 +779,7 @@ export function BodycamViewport({
         () => controller.consumeBufferedShotTap(),
         currentOptics.lensDistortion
       );
+      grenadeSystem.update(dt, controller.camera, bodyState);
 
       if (isMp && multiplayerClientRef?.current?.localPlayerId && !bodyState.isDead) {
         mpPoseSendTimer += dt;
@@ -968,9 +985,12 @@ export function BodycamViewport({
       window.removeEventListener('resize', onResize);
       engine.stopRenderLoop();
       soldiers.dispose();
+      grenadeSystem.dispose();
+      grenadeSystemRef.current = null;
       ragdollPhysicsRef.current?.dispose();
       ragdollPhysicsRef.current = null;
       postProcess.dispose();
+      controller.setGrenadeHandler(null);
       controller.setInteractHandler(null);
       controller.setSlidePullHandlers(null);
       controller.dispose();
@@ -1057,6 +1077,7 @@ export function BodycamViewport({
     lastResetSignalRef.current = resetSignal;
     controllerRef.current?.resetPosition();
     worldRef.current?.resetDestructibles();
+    grenadeSystemRef.current?.reset();
     if (gameModeRef.current === 'training') {
       soldiersRef.current?.resetTrainingRange();
     } else {

@@ -110,6 +110,7 @@ const KEY_ACTION_ITEMS: Array<{ action: KeyAction; label: string }> = [
   { action: 'leanLeft', label: 'Inclinar Esquerda' },
   { action: 'leanRight', label: 'Inclinar Direita' },
   { action: 'reload', label: 'Recarregar Arma' },
+  { action: 'grenade', label: 'Granada de Explosão (Pino)' },
   { action: 'pressCheck', label: 'Mostrar Arma / Puxar Ferrolho (Glock)' },
   { action: 'flashlight', label: 'Ligar Lanterna / Laser' },
   { action: 'switchTacticalMode', label: 'Trocar Lanterna / Laser' },

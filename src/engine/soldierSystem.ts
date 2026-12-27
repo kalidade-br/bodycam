@@ -955,6 +955,8 @@ export interface SoldierSystemHandle {
     weaponId: WeaponId
   ) => void;
   getDynamicObstacles: () => DynamicObstacle[];
+  alertBotsToGrenade: (gx: number, gy: number, gz: number, radiusM: number) => boolean;
+  applyGrenadeExplosion: (bx: number, by: number, bz: number, radiusM: number, maxDamage: number) => void;
   getCombatTelemetry: () => CombatStatsSnapshot;
   update: (
     dt: number,
@@ -12620,6 +12622,9 @@ export function createSoldierSystem(
   const _ragPelvisTmp = new Vector3();
   const _ragImpulseTmp = new Vector3();
   const _ragLocomotionTmp = new Vector3();
+  const activeGrenadeHazard = { x: 0, y: 0, z: 0, radius: 0, timer: 0 };
+  let activeShoutingNpc: NpcSoldier | null = null;
+  let activeShoutTimer = 0;
 
   let weaponMount: TransformNode | null = null;
   let playerWeapon: FirstPersonWeaponRig | null = null;
@@ -21381,6 +21386,100 @@ export function createSoldierSystem(
       dynamicObstaclesCache.length = count;
       return dynamicObstaclesCache;
     },
+    alertBotsToGrenade(gx: number, gy: number, gz: number, radiusM: number): boolean {
+      let closestNpc: NpcSoldier | null = null;
+      let closestDist = radiusM;
+      for (let i = 0; i < npcSoldiers.length; i++) {
+        const n = npcSoldiers[i];
+        if (n.status !== 'active' || n.isRemotePlayer || n.isZombie) continue;
+        const d = Math.hypot(n.x - gx, n.z - gz);
+        if (d < closestDist) {
+          closestDist = d;
+          closestNpc = n;
+        }
+      }
+      if (!closestNpc) return false;
+
+      // Alert nearby bots so they break cover and sprint away from the blast zone!
+      activeGrenadeHazard.x = gx;
+      activeGrenadeHazard.y = gy;
+      activeGrenadeHazard.z = gz;
+      activeGrenadeHazard.radius = Math.max(radiusM, 10.5);
+      activeGrenadeHazard.timer = 3.2;
+
+      const camPos = lastActiveCamera ? lastActiveCamera.position : null;
+      const shoutPos = { x: closestNpc.x, y: closestNpc.y + 1.58, z: closestNpc.z };
+      const distToCam = camPos
+        ? Math.hypot(shoutPos.x - camPos.x, shoutPos.y - camPos.y, shoutPos.z - camPos.z)
+        : closestDist;
+      const occluded =
+        camPos !== null && distToCam > 1.2
+          ? world.raycast(
+              camPos,
+              new Vector3(
+                (shoutPos.x - camPos.x) / distToCam,
+                (shoutPos.y - camPos.y) / distToCam,
+                (shoutPos.z - camPos.z) / distToCam
+              ),
+              distToCam - 0.35
+            ) !== null
+          : false;
+      activeShoutingNpc = closestNpc;
+      activeShoutTimer = 2.6;
+      audio.playGrenadeCallout(shoutPos, distToCam, occluded);
+      return true;
+    },
+    applyGrenadeExplosion(bx: number, by: number, bz: number, radiusM: number, maxDamage: number): void {
+      if (activeGrenadeHazard.timer > 0 && Math.hypot(bx - activeGrenadeHazard.x, bz - activeGrenadeHazard.z) < 6.0) {
+        activeGrenadeHazard.timer = 0;
+      }
+      const blastOrigin = new Vector3(bx, by + 0.35, bz);
+      for (let i = 0; i < npcSoldiers.length; i++) {
+        const npc = npcSoldiers[i];
+        if (npc.isRemotePlayer) continue;
+        const dx = npc.x - bx;
+        const dy = (npc.y + 0.9) - by;
+        const dz = npc.z - bz;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist > radiusM) continue;
+
+        const dirX = dist > 0.01 ? dx / dist : 1;
+        const dirY = dist > 0.01 ? dy / dist : 0.4;
+        const dirZ = dist > 0.01 ? dz / dist : 0;
+        const occluded =
+          dist > 1.1 &&
+          world.raycast(blastOrigin, new Vector3(dirX, dirY, dirZ), dist - 0.45) !== null;
+
+        const falloff = Math.pow(Math.max(0, 1 - dist / radiusM), 1.35);
+        const damage = Math.round(falloff * maxDamage * (occluded ? 0.42 : 1.0));
+        const impactPt = new Vector3(npc.x, npc.y + 0.95, npc.z);
+        const launchDir = new Vector3(dirX, Math.max(0.42, dirY + 0.55), dirZ).normalize();
+
+        if (damage > 0) {
+          applyBulletDamageToNpc(
+            npc,
+            'torso',
+            damage,
+            impactPt,
+            bx,
+            bz,
+            true,
+            'chest',
+            launchDir
+          );
+        }
+
+        // Extra radial explosive Havok ragdoll launch!
+        if (npc.ragdoll) {
+          const force = Math.max(120, falloff * 520 * (occluded ? 0.45 : 1.0));
+          npc.ragdoll.applyImpulse(
+            'chest',
+            impactPt,
+            new Vector3(launchDir.x * force, Math.max(140, launchDir.y * force * 0.95), launchDir.z * force)
+          );
+        }
+      }
+    },
     getCombatTelemetry(): CombatStatsSnapshot {
       let enemiesRemaining = 0;
       for (const n of npcSoldiers) {
@@ -21460,6 +21559,33 @@ export function createSoldierSystem(
       lastActiveCamera = camera;
       lastActiveLensDistortion = lensDistortion;
       const clampedDt = Math.max(0.0005, Math.min(Number.isFinite(dt) ? dt : 0.016, 0.05));
+      if (activeGrenadeHazard.timer > 0) {
+        activeGrenadeHazard.timer = Math.max(0, activeGrenadeHazard.timer - clampedDt);
+      }
+      if (activeShoutTimer > 0 && activeShoutingNpc) {
+        activeShoutTimer = Math.max(0, activeShoutTimer - clampedDt);
+        const sPos = {
+          x: activeShoutingNpc.x,
+          y: activeShoutingNpc.y + (activeShoutingNpc.status === 'active' ? 1.58 : 0.45),
+          z: activeShoutingNpc.z,
+        };
+        const dxS = sPos.x - camera.position.x;
+        const dyS = sPos.y - camera.position.y;
+        const dzS = sPos.z - camera.position.z;
+        const distS = Math.hypot(dxS, dyS, dzS);
+        const occlS =
+          distS > 1.2
+            ? world.raycast(
+                camera.position,
+                new Vector3(dxS / distS, dyS / distS, dzS / distS),
+                distS - 0.35
+              ) !== null
+            : false;
+        audio.updateGrenadeCallout(sPos, distS, occlS);
+        if (activeShoutTimer <= 0) {
+          activeShoutingNpc = null;
+        }
+      }
       const vmSteps = clampedDt > 0.02 ? 4 : 2;
       const vmSubDt = clampedDt / vmSteps;
       // Preserve up to ~1 frame of sub-frame fire interval carryover during full-auto AK bursts, clamp at 0 when idle
@@ -25366,7 +25492,23 @@ export function createSoldierSystem(
               }
 
               let allowShoot = true;
-              if (npc.aiTactic === 'reload_cover') {
+              const distToGrenade =
+                activeGrenadeHazard.timer > 0
+                  ? Math.hypot(npc.x - activeGrenadeHazard.x, npc.z - activeGrenadeHazard.z)
+                  : 999;
+              if (activeGrenadeHazard.timer > 0 && distToGrenade < activeGrenadeHazard.radius + 1.5) {
+                // Tactical panic flee: break cover, stand up, and sprint radially away from the live frag grenade!
+                const fx = npc.x - activeGrenadeHazard.x;
+                const fz = npc.z - activeGrenadeHazard.z;
+                const fd = Math.max(0.05, Math.hypot(fx, fz));
+                desiredMoveX = fx / fd;
+                desiredMoveZ = fz / fd;
+                desiredMoveSpeed = 4.65;
+                npc.aiProne = false;
+                npc.crouching = false;
+                npc.aiLeanTarget = 0;
+                allowShoot = false;
+              } else if (npc.aiTactic === 'reload_cover') {
                 npc.crouching = !npc.aiProne;
                 npc.aiLeanTarget = 0;
                 if (npc.aiHasGoal) {

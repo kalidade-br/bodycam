@@ -69,7 +69,23 @@ type SampleSlotKey =
   | 'npcAgonyBreath'
   | 'bulletFlybyA'
   | 'bulletFlybyB'
-  | 'footsteps';
+  | 'footsteps'
+  | 'grenadeExplosion'
+  | 'grenadeCallout'
+  | 'realShot1'
+  | 'realShot2'
+  | 'realShot3'
+  | 'realShot4'
+  | 'realShot5'
+  | 'realShot6'
+  | 'realFlyby1'
+  | 'realFlyby2'
+  | 'realFlyby3'
+  | 'realFlyby4'
+  | 'realBurst1'
+  | 'realBurst2'
+  | 'realBurst3'
+  | 'realBurst4';
 
 export class ProceduralAudio {
   private ctx: AudioContext | null = null;
@@ -203,7 +219,61 @@ export class ProceduralAudio {
       fetchStarted: false,
       decoding: false,
     },
+    grenadeExplosion: {
+      url: resolvePublicAssetUrl('/assets/aistudio/24f36a0b852c63e97e34e7a2dde0bcee_c8252043.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    grenadeCallout: {
+      url: resolvePublicAssetUrl('/assets/aistudio/call_of_duty_grenada_a410df80.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    realShot1: { url: resolvePublicAssetUrl('/assets/audio/real_shot_1.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realShot2: { url: resolvePublicAssetUrl('/assets/audio/real_shot_2.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realShot3: { url: resolvePublicAssetUrl('/assets/audio/real_shot_3.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realShot4: { url: resolvePublicAssetUrl('/assets/audio/real_shot_4.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realShot5: { url: resolvePublicAssetUrl('/assets/audio/real_shot_5.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realShot6: { url: resolvePublicAssetUrl('/assets/audio/real_shot_6.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realFlyby1: { url: resolvePublicAssetUrl('/assets/audio/real_flyby_1.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realFlyby2: { url: resolvePublicAssetUrl('/assets/audio/real_flyby_2.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realFlyby3: { url: resolvePublicAssetUrl('/assets/audio/real_flyby_3.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realFlyby4: { url: resolvePublicAssetUrl('/assets/audio/real_flyby_4.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realBurst1: { url: resolvePublicAssetUrl('/assets/audio/real_burst_1.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realBurst2: { url: resolvePublicAssetUrl('/assets/audio/real_burst_2.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realBurst3: { url: resolvePublicAssetUrl('/assets/audio/real_burst_3.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
+    realBurst4: { url: resolvePublicAssetUrl('/assets/audio/real_burst_4.mp3'), rawBytes: null, buffer: null, trimStart: 0, fetchStarted: false, decoding: false },
   };
+
+  private readonly realShotKeys: ReadonlyArray<SampleSlotKey> = [
+    'realShot1',
+    'realShot2',
+    'realShot3',
+    'realShot4',
+    'realShot5',
+    'realShot6',
+  ];
+  private readonly realFlybyKeys: ReadonlyArray<SampleSlotKey> = [
+    'realFlyby1',
+    'realFlyby2',
+    'realFlyby3',
+    'realFlyby4',
+  ];
+  private readonly realBurstKeys: ReadonlyArray<SampleSlotKey> = [
+    'realBurst1',
+    'realBurst2',
+    'realBurst3',
+    'realBurst4',
+  ];
+  private lastRealShotKey: SampleSlotKey | null = null;
+  private lastRealBurstKey: SampleSlotKey | null = null;
+  private activeAmbienceVoices = 0;
 
   private flybyClips: BulletFlybyClip[] = [];
   private flybyVariantCursor = 0;
@@ -213,6 +283,34 @@ export class ProceduralAudio {
   private footstepLeftCursor = 0;
   private footstepRightCursor = 1;
   private activeNpcFootsteps = 0;
+  private activeRemoteShots = 0;
+  private lastRemoteShotMs = 0;
+  private activeImpacts = 0;
+  private lastImpactMs = 0;
+  private lastMatImpactMs = 0;
+  private lastGrenadeBounceMs = 0;
+  private lastGrenadeCalloutMs = 0;
+  private pendingDisconnects: Array<{ expireAt: number; cleanups: Array<() => void> }> = [];
+  private cleanupIntervalId: number | null = null;
+  private concussionFilter: BiquadFilterNode | null = null;
+  private concussionRestoreTimer: number | null = null;
+  private warAmbienceTimer: number | null = null;
+  private activeCalloutVoice: {
+    src: AudioBufferSourceNode;
+    lp: BiquadFilterNode;
+    gain: GainNode;
+    dryGain: GainNode;
+    wetGain: GainNode;
+    binaural: {
+      input: AudioNode;
+      output: AudioNode;
+      update: (worldPos: AudioVec3, now: number, timeConst: number) => void;
+      disconnect: () => void;
+    } | null;
+    worldPos: AudioVec3;
+    distanceM: number;
+    occluded: boolean;
+  } | null = null;
 
   // 3D Binaural / 8D HRTF Listener basis (stored in Babylon LH coordinates: +X right, +Y up, +Z fwd)
   private listenerPos: AudioVec3 = { x: 0, y: 0, z: 0 };
@@ -292,6 +390,11 @@ export class ProceduralAudio {
       this.prefetchSample('bulletFlybyA'),
       this.prefetchSample('bulletFlybyB'),
       this.prefetchSample('footsteps'),
+      this.prefetchSample('grenadeExplosion'),
+      this.prefetchSample('grenadeCallout'),
+      ...this.realShotKeys.map((k) => this.prefetchSample(k)),
+      ...this.realFlybyKeys.map((k) => this.prefetchSample(k)),
+      ...this.realBurstKeys.map((k) => this.prefetchSample(k)),
     ];
   }
 
@@ -329,7 +432,14 @@ export class ProceduralAudio {
         // Downmix weapon shots & headshot recordings to pure mono so baked-in stereo panning
         // never fights our real-ear 8D binaural spatializer.
         const isMonoSpatialKey =
-          key === 'ak' || key === 'glock' || key === 'shotgun' || key === 'headshot';
+          key === 'ak' ||
+          key === 'glock' ||
+          key === 'shotgun' ||
+          key === 'headshot' ||
+          key === 'grenadeExplosion' ||
+          key === 'grenadeCallout' ||
+          key.startsWith('realShot') ||
+          key.startsWith('realBurst');
         const finalBuf =
           isMonoSpatialKey && this.ctx && decoded.numberOfChannels > 1
             ? this.downmixToMono(this.ctx, decoded)
@@ -343,8 +453,34 @@ export class ProceduralAudio {
           key === 'shotgunPumpFwd' ||
           key === 'shotgunShellIn' ||
           key === 'shotgunShellFumble' ||
-          key === 'shotgunShellPick'
+          key === 'shotgunShellPick' ||
+          key === 'grenadeExplosion' ||
+          key === 'grenadeCallout' ||
+          key.startsWith('realShot') ||
+          key.startsWith('realBurst')
         ) {
+          slot.trimStart = 0;
+          return;
+        }
+        if (key.startsWith('realFlyby') && this.ctx) {
+          const monoClip = finalBuf.numberOfChannels > 1 ? this.downmixToMono(this.ctx, finalBuf) : finalBuf;
+          const ch = monoClip.getChannelData(0);
+          let peakIdx = 0;
+          let peakVal = 0;
+          for (let i = 0; i < ch.length; i++) {
+            const av = Math.abs(ch[i]);
+            if (av > peakVal) {
+              peakVal = av;
+              peakIdx = i;
+            }
+          }
+          // Prepend real EXCLUSIVO bullet cracks ahead of/alongside existing whiz/whistle pool
+          this.flybyClips.unshift({
+            buffer: monoClip,
+            peakOffsetSec: Math.max(0.012, peakIdx / monoClip.sampleRate),
+            kind: 'snap',
+          });
+          slot.buffer = monoClip;
           slot.trimStart = 0;
           return;
         }
@@ -751,6 +887,11 @@ export class ProceduralAudio {
     this.prefetchSample('bulletFlybyA');
     this.prefetchSample('bulletFlybyB');
     this.prefetchSample('footsteps');
+    this.prefetchSample('grenadeExplosion');
+    this.prefetchSample('grenadeCallout');
+    for (const k of this.realShotKeys) this.prefetchSample(k);
+    for (const k of this.realFlybyKeys) this.prefetchSample(k);
+    for (const k of this.realBurstKeys) this.prefetchSample(k);
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
     this.decodeSampleIfReady('shotgun');
@@ -767,8 +908,15 @@ export class ProceduralAudio {
     this.decodeSampleIfReady('bulletFlybyA');
     this.decodeSampleIfReady('bulletFlybyB');
     this.decodeSampleIfReady('footsteps');
+    this.decodeSampleIfReady('grenadeExplosion');
+    this.decodeSampleIfReady('grenadeCallout');
+    for (const k of this.realShotKeys) this.decodeSampleIfReady(k);
+    for (const k of this.realFlybyKeys) this.decodeSampleIfReady(k);
+    for (const k of this.realBurstKeys) this.decodeSampleIfReady(k);
+    this.startCleanupLoop();
     this.startAmbientWind();
     this.scheduleDistantArtillery();
+    this.scheduleWarAmbience();
   }
 
   private buildAcousticGraph(ctx: AudioContext): void {
@@ -785,13 +933,20 @@ export class ProceduralAudio {
     compressor.release.value = 0.15;
     compressor.connect(masterGain);
 
+    // Master ear-concussion low-pass filter (transparent at 20kHz, drops briefly after nearby blasts)
+    const concussionFilter = ctx.createBiquadFilter();
+    concussionFilter.type = 'lowpass';
+    concussionFilter.frequency.value = 20000;
+    concussionFilter.Q.value = 0.55;
+    concussionFilter.connect(compressor);
+
     const intimateDryBus = ctx.createGain();
     intimateDryBus.gain.value = 1.0;
-    intimateDryBus.connect(compressor);
+    intimateDryBus.connect(concussionFilter);
 
     const sfxDryBus = ctx.createGain();
     sfxDryBus.gain.value = 1.0;
-    sfxDryBus.connect(compressor);
+    sfxDryBus.connect(concussionFilter);
 
     // Pre-reverb acoustic conditioning: strips mud (<165Hz), tames harsh sibilance (>5.2kHz), and keeps low-mids clean
     const reverbSendBus = ctx.createGain();
@@ -839,6 +994,7 @@ export class ProceduralAudio {
 
     this.masterGain = masterGain;
     this.masterCompressor = compressor;
+    this.concussionFilter = concussionFilter;
     this.intimateDryBus = intimateDryBus;
     this.sfxDryBus = sfxDryBus;
     this.reverbSendBus = reverbSendBus;
@@ -1018,8 +1174,43 @@ export class ProceduralAudio {
   }
 
   /**
-   * Creates a real-ear 8D binaural stereo processing graph (ITD + ILD + head shadow + front/back pinna).
-   * Preserves clean stereo separation directly into the stereo-capable dry & reverb buses.
+   * Batched node cleanup prevents hundreds of orphaned DelayNode/BiquadFilterNode graphs
+   * from piling up on the Web Audio rendering thread during sustained firefights.
+   */
+  private startCleanupLoop(): void {
+    if (this.cleanupIntervalId !== null) return;
+    this.cleanupIntervalId = window.setInterval(() => {
+      if (this.pendingDisconnects.length === 0) return;
+      const nowMs = performance.now();
+      let writeIdx = 0;
+      for (let i = 0; i < this.pendingDisconnects.length; i++) {
+        const entry = this.pendingDisconnects[i];
+        if (nowMs >= entry.expireAt) {
+          for (let k = 0; k < entry.cleanups.length; k++) {
+            try {
+              entry.cleanups[k]();
+            } catch {
+              // Ignore already disconnected node errors
+            }
+          }
+        } else {
+          this.pendingDisconnects[writeIdx++] = entry;
+        }
+      }
+      this.pendingDisconnects.length = writeIdx;
+    }, 250);
+  }
+
+  private scheduleDisconnect(lifeSec: number, ...cleanups: Array<() => void>): void {
+    this.pendingDisconnects.push({
+      expireAt: performance.now() + Math.max(120, Math.round(lifeSec * 1000)),
+      cleanups,
+    });
+  }
+
+  /**
+   * Creates a lightweight real-ear 8D binaural stereo processing graph (ITD + ILD + head shadow + rear pinna).
+   * Static one-shots omit unused filters/delays on the near ear, cutting per-voice CPU cost in half.
    */
   private createBinaural8DNode(
     worldPos: AudioVec3,
@@ -1035,11 +1226,123 @@ export class ProceduralAudio {
       const ctx = this.ctx;
       const now = ctx.currentTime;
       const p = this.computeBinaural8DParams(worldPos);
+      const nodesToDisconnect: AudioNode[] = [];
+
+      const merger = ctx.createChannelMerger(2);
+      nodesToDisconnect.push(merger);
+
+      if (!dynamic) {
+        // Ultra-fast static 8D graph: only allocate pinna/elev/delay/shadow nodes that are actually audible
+        let headNode: AudioNode | null = null;
+        let feedNode: AudioNode | null = null;
+        const appendFilter = (node: BiquadFilterNode) => {
+          nodesToDisconnect.push(node);
+          if (!headNode) {
+            headNode = node;
+            feedNode = node;
+          } else {
+            feedNode!.connect(node);
+            feedNode = node;
+          }
+        };
+
+        if (p.rearLp < 16500) {
+          const pinnaFilter = ctx.createBiquadFilter();
+          pinnaFilter.type = 'lowpass';
+          pinnaFilter.frequency.setValueAtTime(p.rearLp, now);
+          pinnaFilter.Q.setValueAtTime(0.55, now);
+          appendFilter(pinnaFilter);
+        }
+        if (Math.abs(p.elevGainDb) > 0.35) {
+          const elevShelf = ctx.createBiquadFilter();
+          elevShelf.type = 'peaking';
+          elevShelf.frequency.setValueAtTime(6800, now);
+          elevShelf.Q.setValueAtTime(0.85, now);
+          elevShelf.gain.setValueAtTime(p.elevGainDb, now);
+          appendFilter(elevShelf);
+        }
+
+        const gainL = ctx.createGain();
+        const gainR = ctx.createGain();
+        gainL.gain.setValueAtTime(p.gainL, now);
+        gainR.gain.setValueAtTime(p.gainR, now);
+        nodesToDisconnect.push(gainL, gainR);
+
+        let leftTail: AudioNode = gainL;
+        if (p.delayL > 0.00004 || p.lpL < 16500) {
+          let chain: AudioNode = gainL;
+          if (p.delayL > 0.00004) {
+            const dL = ctx.createDelay(0.002);
+            dL.delayTime.setValueAtTime(p.delayL, now);
+            nodesToDisconnect.push(dL);
+            chain.connect(dL);
+            chain = dL;
+          }
+          if (p.lpL < 16500) {
+            const fL = ctx.createBiquadFilter();
+            fL.type = 'lowpass';
+            fL.frequency.setValueAtTime(p.lpL, now);
+            fL.Q.setValueAtTime(0.55, now);
+            nodesToDisconnect.push(fL);
+            chain.connect(fL);
+            chain = fL;
+          }
+          leftTail = chain;
+        }
+        leftTail.connect(merger, 0, 0);
+
+        let rightTail: AudioNode = gainR;
+        if (p.delayR > 0.00004 || p.lpR < 16500) {
+          let chain: AudioNode = gainR;
+          if (p.delayR > 0.00004) {
+            const dR = ctx.createDelay(0.002);
+            dR.delayTime.setValueAtTime(p.delayR, now);
+            nodesToDisconnect.push(dR);
+            chain.connect(dR);
+            chain = dR;
+          }
+          if (p.lpR < 16500) {
+            const fR = ctx.createBiquadFilter();
+            fR.type = 'lowpass';
+            fR.frequency.setValueAtTime(p.lpR, now);
+            fR.Q.setValueAtTime(0.55, now);
+            nodesToDisconnect.push(fR);
+            chain.connect(fR);
+            chain = fR;
+          }
+          rightTail = chain;
+        }
+        rightTail.connect(merger, 0, 1);
+
+        let input: AudioNode;
+        if (headNode && feedNode) {
+          input = headNode;
+          (feedNode as AudioNode).connect(gainL);
+          (feedNode as AudioNode).connect(gainR);
+        } else {
+          const split = ctx.createGain();
+          split.gain.value = 1.0;
+          nodesToDisconnect.push(split);
+          split.connect(gainL);
+          split.connect(gainR);
+          input = split;
+        }
+
+        const disconnect = () => {
+          for (let i = 0; i < nodesToDisconnect.length; i++) {
+            try {
+              nodesToDisconnect[i].disconnect();
+            } catch {
+              // Ignore disconnect errors
+            }
+          }
+        };
+        return { input, output: merger, update: () => {}, disconnect };
+      }
 
       const input = ctx.createGain();
       input.gain.value = 1.0;
 
-      // Shared rear-pinna + elevation spectral cue (only affects frequency color symmetrically)
       const pinnaFilter = ctx.createBiquadFilter();
       pinnaFilter.type = 'lowpass';
       pinnaFilter.frequency.setValueAtTime(p.rearLp, now);
@@ -1071,8 +1374,6 @@ export class ProceduralAudio {
       gainL.gain.setValueAtTime(p.gainL, now);
       gainR.gain.setValueAtTime(p.gainR, now);
 
-      const merger = ctx.createChannelMerger(2);
-
       input.connect(pinnaFilter);
       pinnaFilter.connect(elevShelf);
 
@@ -1087,7 +1388,6 @@ export class ProceduralAudio {
       gainR.connect(merger, 0, 1);
 
       const update = (pos: AudioVec3, t: number, timeConst: number) => {
-        if (!dynamic) return;
         const np = this.computeBinaural8DParams(pos);
         try {
           pinnaFilter.frequency.setTargetAtTime(np.rearLp, t, timeConst);
@@ -1154,45 +1454,84 @@ export class ProceduralAudio {
 
   /**
    * Routes an audio source through the calibrated dry + organic stereo reverb bus,
-   * placing any world-positioned source in vivid real-ear 8D binaural headphone space.
+   * placing any world-positioned source in vivid real-ear 8D binaural headphone space,
+   * and guarantees full node disconnection after playback so gunfire never leaks audio nodes.
    */
   private routeToAcousticBus(
     source: AudioNode,
     dryLevel: number,
     reverbSendLevel: number,
-    worldPos?: AudioVec3
+    worldPos?: AudioVec3,
+    autoCleanupSec = 1.9
   ): void {
     if (!this.ctx) return;
+    const cleanups: Array<() => void> = [
+      () => {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore
+        }
+      },
+    ];
     let outNode: AudioNode = source;
     if (worldPos && this.hasListenerPose) {
       const binaural = this.createBinaural8DNode(worldPos, false);
       if (binaural) {
         source.connect(binaural.input);
         outNode = binaural.output;
+        cleanups.push(() => binaural.disconnect());
       } else {
         const panner = this.createSpatialPanner(worldPos);
         if (panner) {
           source.connect(panner);
           outNode = panner;
+          cleanups.push(() => {
+            try {
+              panner.disconnect();
+            } catch {
+              // Ignore
+            }
+          });
         }
       }
     }
     if (!this.sfxDryBus || !this.reverbSendBus) {
       outNode.connect(this.ctx.destination);
+      this.scheduleDisconnect(autoCleanupSec, ...cleanups);
       return;
     }
     if (dryLevel > 0.001) {
-      const dg = this.ctx.createGain();
-      dg.gain.value = dryLevel;
-      outNode.connect(dg);
-      dg.connect(this.sfxDryBus);
+      if (Math.abs(dryLevel - 1.0) < 0.025) {
+        outNode.connect(this.sfxDryBus);
+      } else {
+        const dg = this.ctx.createGain();
+        dg.gain.value = dryLevel;
+        outNode.connect(dg);
+        dg.connect(this.sfxDryBus);
+        cleanups.push(() => {
+          try {
+            dg.disconnect();
+          } catch {
+            // Ignore
+          }
+        });
+      }
     }
     if (reverbSendLevel > 0.001) {
       const wg = this.ctx.createGain();
       wg.gain.value = reverbSendLevel;
       outNode.connect(wg);
       wg.connect(this.reverbSendBus);
+      cleanups.push(() => {
+        try {
+          wg.disconnect();
+        } catch {
+          // Ignore
+        }
+      });
     }
+    this.scheduleDisconnect(autoCleanupSec, ...cleanups);
   }
 
   private routeIntimate(source: AudioNode): void {
@@ -1264,6 +1603,12 @@ export class ProceduralAudio {
     } else if (!enabled && this.ctx && this.artilleryTimer === null) {
       this.scheduleDistantArtillery();
     }
+    if (enabled && this.warAmbienceTimer !== null) {
+      window.clearTimeout(this.warAmbienceTimer);
+      this.warAmbienceTimer = null;
+    } else if (!enabled && this.ctx && this.warAmbienceTimer === null) {
+      this.scheduleWarAmbience();
+    }
     if (this.windFilter && this.ctx) {
       this.windFilter.frequency.setValueAtTime(enabled ? 195 : 285, this.ctx.currentTime);
     }
@@ -1326,8 +1671,384 @@ export class ProceduralAudio {
 
     noise.connect(lp);
     lp.connect(nGain);
-    this.routeToAcousticBus(nGain, 0.78, 0.54, boomPos);
+    this.routeToAcousticBus(nGain, 0.78, 0.54, boomPos, 1.9);
     noise.start(now, Math.random(), 1.65);
+  }
+
+  /**
+   * Continuous realistic battlefield soundscape: layered distant bursts, rapid pipocos,
+   * isolated single rifle shots, and distant pistol fire placed in 8D around the horizon
+   * so the battlefield feels alive like a real firefight without altering weapon audio.
+   */
+  private scheduleWarAmbience(): void {
+    if (this.zombieAudioMode || this.warAmbienceTimer !== null) return;
+    const triggerNext = () => {
+      // Dynamic pacing: active war rhythm (1.4s - 3.9s between distant events, brief occasional lulls)
+      const isLull = Math.random() < 0.14;
+      const delayMs = isLull ? 3600 + Math.random() * 2400 : 1200 + Math.random() * 2600;
+      this.warAmbienceTimer = window.setTimeout(() => {
+        this.warAmbienceTimer = null;
+        if (!this.zombieAudioMode) {
+          const r = Math.random();
+          if (r < 0.05) {
+            this.playDistantRadioCrackle();
+          } else {
+            const baseAng = Math.random() * Math.PI * 2;
+            this.playWarAmbienceEvent(baseAng);
+            // Crossfire overlap: distant reply from another direction on the horizon
+            if (Math.random() < 0.42 && this.activeAmbienceVoices < 6) {
+              const replyOffset = (Math.random() < 0.5 ? 1 : -1) * (1.1 + Math.random() * 1.9);
+              const replyDelay = 280 + Math.random() * 980;
+              window.setTimeout(() => {
+                if (!this.zombieAudioMode && this.enabled && this.ctx?.state === 'running') {
+                  this.playWarAmbienceEvent(baseAng + replyOffset, true);
+                }
+              }, replyDelay);
+            }
+          }
+          triggerNext();
+        }
+      }, delayMs);
+    };
+    triggerNext();
+  }
+
+  private pickRandomDecodedSlot(keys: ReadonlyArray<SampleSlotKey>, lastKey?: SampleSlotKey | null): SampleSlotKey | null {
+    const ready: SampleSlotKey[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (!this.samples[k].buffer) {
+        this.decodeSampleIfReady(k);
+      }
+      if (this.samples[k].buffer) {
+        ready.push(k);
+      }
+    }
+    if (ready.length === 0) return null;
+    if (ready.length === 1) return ready[0];
+    const filtered = lastKey ? ready.filter((k) => k !== lastKey) : ready;
+    const pool = filtered.length > 0 ? filtered : ready;
+    return pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  private trackAmbienceVoice(lifeSec: number): void {
+    this.activeAmbienceVoices++;
+    window.setTimeout(() => {
+      this.activeAmbienceVoices = Math.max(0, this.activeAmbienceVoices - 1);
+    }, Math.max(180, Math.round(lifeSec * 1000)));
+  }
+
+  private playWarAmbienceEvent(angleRad?: number, preferLight = false): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (this.activeAmbienceVoices >= 8 || this.activeRemoteShots >= 8) return;
+
+    const ang = angleRad ?? Math.random() * Math.PI * 2;
+    const roll = Math.random();
+    if (preferLight) {
+      if (roll < 0.42) {
+        this.playDistantSingleRifleShot(ang);
+      } else if (roll < 0.78) {
+        this.playDistantPistolExchange(ang);
+      } else {
+        this.playDistantPipocoBurst(ang);
+      }
+      return;
+    }
+
+    if (roll < 0.30) {
+      this.playDistantSkirmishBurst(ang);
+    } else if (roll < 0.56) {
+      this.playDistantPipocoBurst(ang);
+    } else if (roll < 0.79) {
+      this.playDistantSingleRifleShot(ang);
+    } else {
+      this.playDistantPistolExchange(ang);
+    }
+  }
+
+  /** Heavy real-operation automatic burst echoing across the distant hills in 8D. */
+  private playDistantSkirmishBurst(angleRad?: number): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    if (this.activeAmbienceVoices >= 8) return;
+    const now = this.ctx.currentTime;
+    const ang = angleRad ?? Math.random() * Math.PI * 2;
+    const dist = 70 + Math.random() * 88;
+    const pos: AudioVec3 = {
+      x: this.listenerPos.x + Math.cos(ang) * dist,
+      y: this.listenerPos.y + 1.4 + Math.random() * 3.0,
+      z: this.listenerPos.z + Math.sin(ang) * dist,
+    };
+
+    // Authentic voice-free real-operation firefight burst placed in 8D around the horizon
+    const burstKey = this.pickRandomDecodedSlot(this.realBurstKeys, this.lastRealBurstKey);
+    if (burstKey && this.samples[burstKey].buffer) {
+      this.lastRealBurstKey = burstKey;
+      const buf = this.samples[burstKey].buffer!;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = 0.90 + Math.random() * 0.16;
+
+      const airLp = this.ctx.createBiquadFilter();
+      airLp.type = 'lowpass';
+      const distNorm = (dist - 70) / 88;
+      airLp.frequency.setValueAtTime(2100 - distNorm * 950 + Math.random() * 380, now);
+      airLp.Q.setValueAtTime(0.55, now);
+
+      const g = this.ctx.createGain();
+      const targetVol = (0.095 + Math.random() * 0.055) * (1.0 - distNorm * 0.28);
+      const maxStart = Math.max(0, buf.duration - 2.2);
+      const startOff = Math.random() < 0.45 ? 0 : Math.random() * maxStart * 0.5;
+      const playDur = Math.min(buf.duration - startOff, 2.0 + Math.random() * 2.2);
+      g.gain.setValueAtTime(0.0005, now);
+      g.gain.linearRampToValueAtTime(targetVol, now + 0.07);
+      g.gain.setValueAtTime(targetVol * 0.92, Math.max(now + 0.12, now + playDur - 0.45));
+      g.gain.exponentialRampToValueAtTime(0.0005, now + playDur);
+
+      src.connect(airLp);
+      airLp.connect(g);
+      this.routeToAcousticBus(g, 0.72, 0.58, pos, playDur + 0.35);
+      this.trackAmbienceVoice(playDur + 0.1);
+      src.start(now, startOff, playDur);
+      return;
+    }
+
+    const shots = 2 + Math.floor(Math.random() * 4);
+    const cadence = 0.095 + Math.random() * 0.04;
+    for (let i = 0; i < shots; i++) {
+      const t = now + i * cadence + Math.random() * 0.025;
+      const n = this.ctx.createBufferSource();
+      n.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(620 + Math.random() * 480, t);
+      bp.Q.setValueAtTime(1.1, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0005, t);
+      g.gain.linearRampToValueAtTime(0.028 + Math.random() * 0.022, t + 0.005);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.14);
+      n.connect(bp);
+      bp.connect(g);
+      this.routeToAcousticBus(g, 0.72, 0.52, pos, (t - now) + 0.35);
+      n.start(t, Math.random() * 0.6, 0.17);
+    }
+    this.trackAmbienceVoice(shots * cadence + 0.25);
+  }
+
+  /** Rapid staccato "pipocos" (3-6 irregular crack-pop shots) from real recordings in 8D. */
+  private playDistantPipocoBurst(angleRad?: number): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    if (this.activeAmbienceVoices >= 8) return;
+    const now = this.ctx.currentTime;
+    const baseAng = angleRad ?? Math.random() * Math.PI * 2;
+    const baseDist = 52 + Math.random() * 72;
+    const count = 3 + Math.floor(Math.random() * 4);
+    let offset = 0;
+
+    for (let i = 0; i < count; i++) {
+      const shotKey = this.pickRandomDecodedSlot(this.realShotKeys, this.lastRealShotKey);
+      if (!shotKey || !this.samples[shotKey].buffer) continue;
+      this.lastRealShotKey = shotKey;
+      const buf = this.samples[shotKey].buffer!;
+
+      const jitterAng = baseAng + (Math.random() - 0.5) * 0.18;
+      const dist = Math.max(40, baseDist + (Math.random() - 0.5) * 14);
+      const pos: AudioVec3 = {
+        x: this.listenerPos.x + Math.cos(jitterAng) * dist,
+        y: this.listenerPos.y + 1.0 + Math.random() * 2.2,
+        z: this.listenerPos.z + Math.sin(jitterAng) * dist,
+      };
+      const t = now + offset;
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.playbackRate.value = 0.88 + Math.random() * 0.24;
+
+      const airLp = this.ctx.createBiquadFilter();
+      airLp.type = 'lowpass';
+      const distNorm = Math.min(1, (dist - 40) / 90);
+      airLp.frequency.setValueAtTime(2800 - distNorm * 1450 + Math.random() * 400, t);
+
+      const g = this.ctx.createGain();
+      const amp = (0.075 + Math.random() * 0.045) * (1.0 - distNorm * 0.35);
+      const playDur = Math.min(buf.duration, 0.58);
+      g.gain.setValueAtTime(amp, t);
+
+      src.connect(airLp);
+      airLp.connect(g);
+      this.routeToAcousticBus(g, 0.78, 0.54, pos, offset + playDur + 0.28);
+      src.start(t, 0, playDur);
+
+      // Irregular human semi/burst spacing for authentic "pipoco" feel
+      offset += 0.085 + Math.random() * 0.17;
+    }
+    this.trackAmbienceVoice(offset + 0.5);
+  }
+
+  /** Single isolated distant rifle shot ("1 tiro por vez") with occasional echoing follow-up shot. */
+  private playDistantSingleRifleShot(angleRad?: number): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    if (this.activeAmbienceVoices >= 8) return;
+    const shotKey = this.pickRandomDecodedSlot(this.realShotKeys, this.lastRealShotKey);
+    if (!shotKey || !this.samples[shotKey].buffer) {
+      this.playDistantPistolExchange(angleRad);
+      return;
+    }
+    this.lastRealShotKey = shotKey;
+
+    const now = this.ctx.currentTime;
+    const ang = angleRad ?? Math.random() * Math.PI * 2;
+    const dist = 48 + Math.random() * 90;
+    const distNorm = Math.min(1, (dist - 48) / 90);
+    const pos: AudioVec3 = {
+      x: this.listenerPos.x + Math.cos(ang) * dist,
+      y: this.listenerPos.y + 1.2 + Math.random() * 2.6,
+      z: this.listenerPos.z + Math.sin(ang) * dist,
+    };
+
+    const buf = this.samples[shotKey].buffer!;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = 0.84 + Math.random() * 0.22;
+
+    const airLp = this.ctx.createBiquadFilter();
+    airLp.type = 'lowpass';
+    airLp.frequency.setValueAtTime(3000 - distNorm * 1650 + Math.random() * 350, now);
+
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime((0.095 + Math.random() * 0.045) * (1.0 - distNorm * 0.32), now);
+
+    const playDur = Math.min(buf.duration, 0.72);
+    src.connect(airLp);
+    airLp.connect(g);
+    this.routeToAcousticBus(g, 0.78, 0.62, pos, playDur + 0.35);
+    this.trackAmbienceVoice(playDur + 0.2);
+    src.start(now, 0, playDur);
+
+    // 45% chance of a second slow, spaced shot (~0.55 - 1.25s later)
+    if (Math.random() < 0.45 && this.activeAmbienceVoices < 7) {
+      const followDelay = 0.55 + Math.random() * 0.7;
+      const fKey = this.pickRandomDecodedSlot(this.realShotKeys, shotKey) ?? shotKey;
+      const fBuf = this.samples[fKey].buffer;
+      if (fBuf) {
+        const fAng = ang + (Math.random() - 0.5) * 0.14;
+        const fPos: AudioVec3 = {
+          x: this.listenerPos.x + Math.cos(fAng) * dist,
+          y: pos.y,
+          z: this.listenerPos.z + Math.sin(fAng) * dist,
+        };
+        const t2 = now + followDelay;
+        const s2 = this.ctx.createBufferSource();
+        s2.buffer = fBuf;
+        s2.playbackRate.value = 0.86 + Math.random() * 0.20;
+        const lp2 = this.ctx.createBiquadFilter();
+        lp2.type = 'lowpass';
+        lp2.frequency.setValueAtTime(2800 - distNorm * 1550, t2);
+        const g2 = this.ctx.createGain();
+        g2.gain.setValueAtTime((0.08 + Math.random() * 0.04) * (1.0 - distNorm * 0.32), t2);
+        s2.connect(lp2);
+        lp2.connect(g2);
+        this.routeToAcousticBus(g2, 0.76, 0.60, fPos, followDelay + Math.min(fBuf.duration, 0.7) + 0.35);
+        this.trackAmbienceVoice(followDelay + 0.75);
+        s2.start(t2, 0, Math.min(fBuf.duration, 0.7));
+      }
+    }
+  }
+
+  /** Distant pistol fire (1-4 quick crisp pops) using the mono glock recording filtered for distance in 8D. */
+  private playDistantPistolExchange(angleRad?: number): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    if (this.activeAmbienceVoices >= 8) return;
+    const glockSlot = this.samples.glock;
+    if (!glockSlot.buffer) {
+      this.decodeSampleIfReady('glock');
+      return;
+    }
+
+    const now = this.ctx.currentTime;
+    const baseAng = angleRad ?? Math.random() * Math.PI * 2;
+    const dist = 42 + Math.random() * 68;
+    const distNorm = Math.min(1, (dist - 42) / 68);
+    const pos: AudioVec3 = {
+      x: this.listenerPos.x + Math.cos(baseAng) * dist,
+      y: this.listenerPos.y + 0.9 + Math.random() * 1.8,
+      z: this.listenerPos.z + Math.sin(baseAng) * dist,
+    };
+
+    const shots = Math.random() < 0.32 ? 1 : 2 + Math.floor(Math.random() * 3);
+    let offset = 0;
+    for (let i = 0; i < shots; i++) {
+      const t = now + offset;
+      const src = this.ctx.createBufferSource();
+      src.buffer = glockSlot.buffer;
+      src.playbackRate.value = 0.92 + Math.random() * 0.16;
+
+      const airLp = this.ctx.createBiquadFilter();
+      airLp.type = 'lowpass';
+      airLp.frequency.setValueAtTime(2450 - distNorm * 1150 + Math.random() * 350, t);
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime((0.088 + Math.random() * 0.042) * (1.0 - distNorm * 0.34), t);
+
+      const playDur = Math.min(glockSlot.buffer.duration - glockSlot.trimStart, 0.55);
+      src.connect(airLp);
+      airLp.connect(g);
+      this.routeToAcousticBus(g, 0.80, 0.50, pos, offset + playDur + 0.25);
+      src.start(t, glockSlot.trimStart, playDur);
+
+      offset += 0.14 + Math.random() * 0.22;
+    }
+    this.trackAmbienceVoice(offset + 0.45);
+  }
+
+  private playDistantRadioCrackle(): void {
+    if (this.zombieAudioMode || !this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    // Faint helmet/chest-rig radio static squelch (no voice words, authentic tactical ambience)
+    const dur = 0.32 + Math.random() * 0.35;
+    const n = this.ctx.createBufferSource();
+    n.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1750 + Math.random() * 550, now);
+    bp.Q.setValueAtTime(2.6, now);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0005, now);
+    g.gain.linearRampToValueAtTime(0.018, now + 0.018);
+    g.gain.setValueAtTime(0.014, now + dur * 0.55);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + dur);
+    n.connect(bp);
+    bp.connect(g);
+    this.routeIntimate(g);
+    this.scheduleDisconnect(dur + 0.12, () => {
+      try {
+        n.disconnect();
+        bp.disconnect();
+        g.disconnect();
+      } catch {
+        // Ignore
+      }
+    });
+    n.start(now, Math.random() * 0.6, dur + 0.04);
+
+    // Quick squelch beep chirp
+    const beep = this.ctx.createOscillator();
+    const bg = this.ctx.createGain();
+    beep.type = 'sine';
+    beep.frequency.setValueAtTime(1880, now);
+    bg.gain.setValueAtTime(0.0005, now);
+    bg.gain.linearRampToValueAtTime(0.012, now + 0.006);
+    bg.gain.exponentialRampToValueAtTime(0.0005, now + 0.048);
+    beep.connect(bg);
+    this.routeIntimate(bg);
+    this.scheduleDisconnect(0.14, () => {
+      try {
+        beep.disconnect();
+        bg.disconnect();
+      } catch {
+        // Ignore
+      }
+    });
+    beep.start(now);
+    beep.stop(now + 0.055);
   }
 
   private pickFootstepClip(isLeft: boolean): AudioBuffer | null {
@@ -2826,6 +3547,18 @@ export class ProceduralAudio {
     const isSniper = weapon === 'sniper';
     const isShotgun = weapon === 'shotgun';
     const isAk = weapon === 'ak';
+    // Strict voice cap & micro-coalescing keeps dense multi-bot firefights crisp and stutter-free
+    if (!isPlayerShot) {
+      const nowMs = performance.now();
+      if (this.activeRemoteShots >= 10) return;
+      if (distanceM > 14 && nowMs - this.lastRemoteShotMs < 28) return;
+      if (distanceM > 5 && nowMs - this.lastRemoteShotMs < 14) return;
+      this.lastRemoteShotMs = nowMs;
+      this.activeRemoteShots++;
+      window.setTimeout(() => {
+        this.activeRemoteShots = Math.max(0, this.activeRemoteShots - 1);
+      }, 360);
+    }
     // Realistic speed-of-sound propagation delay for distant shots (~343 m/s),
     // letting close bullet flyby cracks arrive right before distant muzzle reports
     const speedDelay = isPlayerShot ? 0 : Math.min(0.14, Math.max(0, (distanceM - 2.5) / 343));
@@ -3443,6 +4176,13 @@ export class ProceduralAudio {
     worldPos?: AudioVec3
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (!isHeadshot && (this.activeImpacts >= 6 || nowMs - this.lastImpactMs < 26)) return;
+    this.lastImpactMs = nowMs;
+    this.activeImpacts++;
+    window.setTimeout(() => {
+      this.activeImpacts = Math.max(0, this.activeImpacts - 1);
+    }, 160);
     const now = this.ctx.currentTime;
     const atten = Math.max(0.08, 1.0 / (1.0 + distanceM * 0.09));
 
@@ -3471,6 +4211,13 @@ export class ProceduralAudio {
     worldPos?: AudioVec3
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (this.activeImpacts >= 6 || (distanceM > 6 && nowMs - this.lastMatImpactMs < 32)) return;
+    this.lastMatImpactMs = nowMs;
+    this.activeImpacts++;
+    window.setTimeout(() => {
+      this.activeImpacts = Math.max(0, this.activeImpacts - 1);
+    }, 200);
     const now = this.ctx.currentTime;
     const atten = Math.max(0.06, 1.0 / (1.0 + distanceM * 0.085));
     const wetSend = Math.min(0.48, 0.22 + distanceM * 0.012);
@@ -4283,15 +5030,457 @@ export class ProceduralAudio {
     });
   }
 
+  public playGrenadePinPull(): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    // 1. Tactical glove/ring hook rustle
+    const rustle = this.ctx.createBufferSource();
+    rustle.buffer = this.noiseBuffer;
+    const rBp = this.ctx.createBiquadFilter();
+    rBp.type = 'bandpass';
+    rBp.frequency.setValueAtTime(1450, now);
+    rBp.Q.value = 1.2;
+    const rGain = this.ctx.createGain();
+    rGain.gain.setValueAtTime(0.001, now);
+    rGain.gain.linearRampToValueAtTime(0.11, now + 0.06);
+    rGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    rustle.connect(rBp);
+    rBp.connect(rGain);
+    this.routeToAcousticBus(rGain, 0.96, 0.14, undefined, 0.45);
+    rustle.start(now, Math.random() * 0.4, 0.26);
+
+    // 2. Sharp metallic cotter-pin straighten & scrape click
+    const scrape = this.ctx.createBufferSource();
+    scrape.buffer = this.noiseBuffer;
+    const sBp = this.ctx.createBiquadFilter();
+    sBp.type = 'bandpass';
+    sBp.frequency.setValueAtTime(3800, now + 0.14);
+    sBp.frequency.exponentialRampToValueAtTime(5900, now + 0.27);
+    sBp.Q.value = 4.2;
+    const sGain = this.ctx.createGain();
+    sGain.gain.setValueAtTime(0.0008, now + 0.14);
+    sGain.gain.linearRampToValueAtTime(0.24, now + 0.175);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
+    scrape.connect(sBp);
+    sBp.connect(sGain);
+    this.routeToAcousticBus(sGain, 0.98, 0.16, undefined, 0.65);
+    scrape.start(now + 0.14, Math.random() * 0.4, 0.19);
+
+    // 3. Tiny steel ring "tink" free of the fuze channel
+    const ping = this.ctx.createOscillator();
+    const pGain = this.ctx.createGain();
+    ping.type = 'triangle';
+    ping.frequency.setValueAtTime(4650, now + 0.27);
+    ping.frequency.exponentialRampToValueAtTime(3420, now + 0.39);
+    pGain.gain.setValueAtTime(0.001, now + 0.27);
+    pGain.gain.linearRampToValueAtTime(0.14, now + 0.275);
+    pGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.40);
+    ping.connect(pGain);
+    this.routeToAcousticBus(pGain, 0.98, 0.18, undefined, 0.7);
+    ping.start(now + 0.27);
+    ping.stop(now + 0.42);
+  }
+
+  public playGrenadePinDrop(worldPos: AudioVec3): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const freqs = [5180, 6840];
+    freqs.forEach((f, idx) => {
+      if (!this.ctx) return;
+      const t = now + idx * 0.042;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f + Math.random() * 240, t);
+      osc.frequency.exponentialRampToValueAtTime(f * 0.88, t + 0.075);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(idx === 0 ? 0.085 : 0.042, t + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0006, t + 0.085);
+      osc.connect(g);
+      this.routeToAcousticBus(g, 0.95, 0.18, worldPos, 0.4);
+      osc.start(t);
+      osc.stop(t + 0.095);
+    });
+  }
+
+  public playGrenadeThrow(worldPos?: AudioVec3): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    // Arm swing air whoosh
+    const w = this.ctx.createBufferSource();
+    w.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(340, now);
+    bp.frequency.exponentialRampToValueAtTime(1180, now + 0.09);
+    bp.frequency.exponentialRampToValueAtTime(280, now + 0.22);
+    bp.Q.value = 0.85;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.24, now + 0.07);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    w.connect(bp);
+    bp.connect(g);
+    this.routeToAcousticBus(g, 0.96, 0.18, worldPos, 0.55);
+    w.start(now, Math.random() * 0.5, 0.26);
+
+    // Flying steel spoon lever "PING!" + striker cap snap
+    const spoon = this.ctx.createOscillator();
+    const sGain = this.ctx.createGain();
+    spoon.type = 'triangle';
+    spoon.frequency.setValueAtTime(3380, now + 0.085);
+    spoon.frequency.exponentialRampToValueAtTime(2840, now + 0.26);
+    sGain.gain.setValueAtTime(0.001, now + 0.085);
+    sGain.gain.linearRampToValueAtTime(0.11, now + 0.089);
+    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.28);
+    spoon.connect(sGain);
+    this.routeToAcousticBus(sGain, 0.96, 0.22, worldPos, 0.6);
+    spoon.start(now + 0.085);
+    spoon.stop(now + 0.30);
+  }
+
+  public playGrenadeBounce(worldPos: AudioVec3, impactSpeed: number, hardSurface = true): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastGrenadeBounceMs < 65) return;
+    this.lastGrenadeBounceMs = nowMs;
+
+    const now = this.ctx.currentTime;
+    const dist = Math.hypot(
+      worldPos.x - this.listenerPos.x,
+      worldPos.y - this.listenerPos.y,
+      worldPos.z - this.listenerPos.z
+    );
+    const atten = Math.max(0.12, 1.0 / (1.0 + dist * 0.16));
+    const strength = Math.min(1.0, Math.max(0.22, impactSpeed / 7.5)) * atten;
+
+    // Cast-iron body clank/thud
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    const baseF = hardSurface ? 860 + Math.random() * 240 : 195 + Math.random() * 45;
+    osc.frequency.setValueAtTime(baseF, now);
+    osc.frequency.exponentialRampToValueAtTime(baseF * 0.42, now + 0.085);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime((hardSurface ? 0.24 : 0.30) * strength, now + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(g);
+    this.routeToAcousticBus(g, 0.94, hardSurface ? 0.32 : 0.16, worldPos, 0.55);
+    osc.start(now);
+    osc.stop(now + 0.12);
+
+    if (hardSurface) {
+      const ring = this.ctx.createOscillator();
+      const rg = this.ctx.createGain();
+      ring.type = 'sine';
+      ring.frequency.setValueAtTime(2480 + Math.random() * 380, now);
+      rg.gain.setValueAtTime(0.001, now);
+      rg.gain.linearRampToValueAtTime(0.10 * strength, now + 0.002);
+      rg.gain.exponentialRampToValueAtTime(0.0006, now + 0.14);
+      ring.connect(rg);
+      this.routeToAcousticBus(rg, 0.94, 0.28, worldPos, 0.55);
+      ring.start(now);
+      ring.stop(now + 0.15);
+    }
+  }
+
+  private computeCalloutDistanceAtten(distanceM: number, occluded: boolean): {
+    gain: number;
+    cutoffHz: number;
+    dry: number;
+    wet: number;
+  } {
+    const d = Math.max(0, distanceM);
+    // Strong real-world voice drop-off: very loud/crisp right beside the bot, progressively quieter with distance
+    const gain =
+      Math.max(0.035, Math.min(1.25, 1.25 / Math.pow(1.0 + Math.max(0, d - 1.2) * 0.14, 1.32))) *
+      (occluded ? 0.62 : 1.0);
+    const cutoffHz = Math.max(
+      760,
+      16500 * Math.exp(-d * 0.048) * (occluded ? 0.44 : 1.0)
+    );
+    const dry = Math.max(0.48, 1.02 - d * 0.011);
+    const wet = Math.min(0.62, 0.16 + d * 0.014 + (occluded ? 0.12 : 0));
+    return { gain, cutoffHz, dry, wet };
+  }
+
+  private cleanupActiveCalloutVoice(): void {
+    const v = this.activeCalloutVoice;
+    if (!v) return;
+    this.activeCalloutVoice = null;
+    try {
+      v.src.onended = null;
+      v.src.disconnect();
+      v.lp.disconnect();
+      v.gain.disconnect();
+      v.dryGain.disconnect();
+      v.wetGain.disconnect();
+      v.binaural?.disconnect();
+    } catch {
+      // Ignore already disconnected node errors
+    }
+  }
+
+  /**
+   * Plays the uploaded Call of Duty "GRANADAAAA!" shout in live-tracking 8D binaural space
+   * anchored directly to the shouting enemy bot's head position, scaling volume and clarity by distance.
+   */
+  public playGrenadeCallout(worldPos: AudioVec3, distanceM: number, occluded = false): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastGrenadeCalloutMs < 1400) return;
+    this.lastGrenadeCalloutMs = nowMs;
+
+    const slot = this.samples.grenadeCallout;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('grenadeCallout');
+      return;
+    }
+
+    this.cleanupActiveCalloutVoice();
+
+    const now = this.ctx.currentTime + Math.min(0.10, Math.max(0, (distanceM - 1.5) / 343));
+    const mix = this.computeCalloutDistanceAtten(distanceM, occluded);
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 0.96 + Math.random() * 0.08;
+
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(mix.cutoffHz, now);
+    lp.Q.setValueAtTime(0.65, now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(mix.gain, now);
+
+    const dryGain = this.ctx.createGain();
+    dryGain.gain.setValueAtTime(mix.dry, now);
+
+    const wetGain = this.ctx.createGain();
+    wetGain.gain.setValueAtTime(mix.wet, now);
+
+    const binaural = this.createBinaural8DNode(worldPos, true);
+
+    src.connect(lp);
+    lp.connect(gain);
+    if (binaural) {
+      gain.connect(binaural.input);
+      binaural.output.connect(dryGain);
+      binaural.output.connect(wetGain);
+    } else {
+      gain.connect(dryGain);
+      gain.connect(wetGain);
+    }
+
+    if (this.sfxDryBus && this.reverbSendBus) {
+      dryGain.connect(this.sfxDryBus);
+      wetGain.connect(this.reverbSendBus);
+    } else {
+      dryGain.connect(this.ctx.destination);
+    }
+
+    const voice = {
+      src,
+      lp,
+      gain,
+      dryGain,
+      wetGain,
+      binaural,
+      worldPos: { x: worldPos.x, y: worldPos.y, z: worldPos.z },
+      distanceM,
+      occluded,
+    };
+    this.activeCalloutVoice = voice;
+    src.onended = () => {
+      if (this.activeCalloutVoice === voice) {
+        this.cleanupActiveCalloutVoice();
+      }
+    };
+    src.start(now);
+  }
+
+  /** Updates the live "GRANADAAAA!" shout's 8D ear position, distance volume, and wall occlusion every frame. */
+  public updateGrenadeCallout(worldPos: AudioVec3, distanceM: number, occluded = false): void {
+    const v = this.activeCalloutVoice;
+    if (!v || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const mix = this.computeCalloutDistanceAtten(distanceM, occluded);
+    v.worldPos.x = worldPos.x;
+    v.worldPos.y = worldPos.y;
+    v.worldPos.z = worldPos.z;
+    v.distanceM = distanceM;
+    v.occluded = occluded;
+    try {
+      v.gain.gain.setTargetAtTime(mix.gain, now, 0.045);
+      v.lp.frequency.setTargetAtTime(mix.cutoffHz, now, 0.055);
+      v.dryGain.gain.setTargetAtTime(mix.dry, now, 0.055);
+      v.wetGain.gain.setTargetAtTime(mix.wet, now, 0.055);
+      v.binaural?.update(v.worldPos, now, 0.028);
+    } catch {
+      // Ignore transient audio param scheduling errors
+    }
+  }
+
+  /**
+   * Plays the uploaded frag grenade explosion MP3 in powerful 8D binaural space,
+   * layered with sub-bass shockwave thump, raining dirt/shrapnel debris, and
+   * realistic bodycam ear-concussion muffling + tinnitus ring when the player is close.
+   */
+  public playGrenadeExplosion(worldPos: AudioVec3, distanceM: number, occluded = false): void {
+    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
+    const speedDelay = Math.min(0.18, Math.max(0, (distanceM - 2.0) / 343));
+    const now = this.ctx.currentTime + speedDelay;
+    const occlMul = occluded ? 0.72 : 1.0;
+    const atten = Math.max(0.18, Math.min(1.15, 1.15 / (1.0 + distanceM * 0.058))) * occlMul;
+
+    const slot = this.samples.grenadeExplosion;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('grenadeExplosion');
+    }
+    if (slot.buffer) {
+      const src = this.ctx.createBufferSource();
+      src.buffer = slot.buffer;
+      src.playbackRate.value = 0.94 + Math.random() * 0.1;
+
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(
+        Math.max(480, 18500 * Math.exp(-distanceM * 0.022) * (occluded ? 0.55 : 1.0)),
+        now
+      );
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(1.15 * atten, now);
+
+      src.connect(lp);
+      lp.connect(g);
+      const dur = slot.buffer.duration + 0.2;
+      this.routeToAcousticBus(
+        g,
+        Math.max(0.68, 1.02 - distanceM * 0.006),
+        Math.min(0.75, 0.34 + distanceM * 0.012),
+        worldPos,
+        dur + 0.4
+      );
+      src.start(now);
+    }
+
+    // Concussive chest-pressure sub-bass shockwave
+    const sub = this.ctx.createOscillator();
+    const sGain = this.ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(92, now);
+    sub.frequency.exponentialRampToValueAtTime(22, now + 0.52);
+    sGain.gain.setValueAtTime(0.001, now);
+    sGain.gain.linearRampToValueAtTime(0.62 * atten, now + 0.008);
+    sGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.62);
+    sub.connect(sGain);
+    this.routeToAcousticBus(sGain, 0.96, 0.32, worldPos, 0.95);
+    sub.start(now);
+    sub.stop(now + 0.65);
+
+    // Raining dirt, pebbles & shrapnel debris after the shockwave
+    const debrisCount = distanceM < 24 ? 5 : 2;
+    for (let i = 0; i < debrisCount; i++) {
+      const t = now + 0.35 + Math.random() * 1.15;
+      const d = this.ctx.createBufferSource();
+      d.buffer = this.noiseBuffer;
+      const bp = this.ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1100 + Math.random() * 2400, t);
+      bp.Q.value = 1.6;
+      const dg = this.ctx.createGain();
+      dg.gain.setValueAtTime(0.0005, t);
+      dg.gain.linearRampToValueAtTime((0.06 + Math.random() * 0.07) * atten, t + 0.012);
+      dg.gain.exponentialRampToValueAtTime(0.0005, t + 0.14 + Math.random() * 0.16);
+      d.connect(bp);
+      bp.connect(dg);
+      const scatterPos: AudioVec3 = {
+        x: worldPos.x + (Math.random() - 0.5) * 6.5,
+        y: worldPos.y + 0.4 + Math.random() * 1.6,
+        z: worldPos.z + (Math.random() - 0.5) * 6.5,
+      };
+      this.routeToAcousticBus(dg, 0.88, 0.28, scatterPos, (t - now) + 0.5);
+      d.start(t, Math.random() * 0.5, 0.32);
+    }
+
+    // Close-range ear-concussion low-pass deafening + authentic high-frequency tinnitus ring
+    if (distanceM < 13.5) {
+      const severity = Math.pow(1 - distanceM / 13.5, 1.15) * (occluded ? 0.65 : 1.0);
+      this.triggerBlastConcussion(severity);
+    }
+  }
+
+  private triggerBlastConcussion(severity: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const sev = Math.max(0, Math.min(1, severity));
+
+    if (this.concussionFilter) {
+      const muffleHz = Math.max(460, 2200 - sev * 1650);
+      this.concussionFilter.frequency.cancelScheduledValues(now);
+      this.concussionFilter.frequency.setValueAtTime(muffleHz, now);
+      this.concussionFilter.frequency.exponentialRampToValueAtTime(20000, now + 2.2 + sev * 2.8);
+      if (this.concussionRestoreTimer !== null) {
+        window.clearTimeout(this.concussionRestoreTimer);
+      }
+      this.concussionRestoreTimer = window.setTimeout(() => {
+        this.concussionRestoreTimer = null;
+        if (this.concussionFilter && this.ctx) {
+          this.concussionFilter.frequency.setValueAtTime(20000, this.ctx.currentTime);
+        }
+      }, Math.round((2.6 + sev * 2.9) * 1000));
+    }
+
+    if (sev > 0.14) {
+      // High-frequency ear-ringing sine connected directly to masterGain (bypasses concussion low-pass!)
+      const ring = this.ctx.createOscillator();
+      const rg = this.ctx.createGain();
+      ring.type = 'sine';
+      ring.frequency.setValueAtTime(4120 + Math.random() * 380, now);
+      const ringDur = 1.9 + sev * 3.1;
+      rg.gain.setValueAtTime(0.0005, now);
+      rg.gain.linearRampToValueAtTime(0.068 * sev, now + 0.08);
+      rg.gain.exponentialRampToValueAtTime(0.0004, now + ringDur);
+      ring.connect(rg);
+      rg.connect(this.masterGain);
+      this.scheduleDisconnect(ringDur + 0.2, () => {
+        try {
+          ring.disconnect();
+          rg.disconnect();
+        } catch {
+          // Ignore
+        }
+      });
+      ring.start(now);
+      ring.stop(now + ringDur + 0.05);
+    }
+  }
+
   public dispose(): void {
     this.stopAkReload();
     this.stopSniperReload();
     this.stopSniperBoltSlice();
     this.stopGlockReload();
     this.stopAllNpcAgonyBreathing();
+    this.cleanupActiveCalloutVoice();
+    if (this.cleanupIntervalId !== null) {
+      window.clearInterval(this.cleanupIntervalId);
+      this.cleanupIntervalId = null;
+    }
+    this.pendingDisconnects.length = 0;
+    if (this.concussionRestoreTimer !== null) {
+      window.clearTimeout(this.concussionRestoreTimer);
+      this.concussionRestoreTimer = null;
+    }
     if (this.artilleryTimer !== null) {
       window.clearTimeout(this.artilleryTimer);
       this.artilleryTimer = null;
+    }
+    if (this.warAmbienceTimer !== null) {
+      window.clearTimeout(this.warAmbienceTimer);
+      this.warAmbienceTimer = null;
     }
     if (this.windLfo) {
       try {
@@ -4318,6 +5507,7 @@ export class ProceduralAudio {
     this.windFilter = null;
     this.masterGain = null;
     this.masterCompressor = null;
+    this.concussionFilter = null;
     this.intimateDryBus = null;
     this.sfxDryBus = null;
     this.reverbSendBus = null;

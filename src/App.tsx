@@ -1197,6 +1197,7 @@ export default function App() {
             isTraining={gameMode === 'training'}
             nearbyBenchWeapon={telemetry.nearbyBenchWeapon ?? null}
             playerCount={mpScoreboard.length}
+            grenadeCount={telemetry.grenades ?? 0}
             hudLayout={controls.hudLayout}
             onToggleWeapon={handleToggleWeapon}
             onToggleTacticalDevice={handleToggleTacticalDevice}

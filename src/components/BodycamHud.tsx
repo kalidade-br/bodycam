@@ -1,4 +1,4 @@
-import { Hand, RotateCcw, Skull, Sliders, Target } from 'lucide-react';
+import { Bomb, Hand, RotateCcw, Skull, Sliders, Target } from 'lucide-react';
 import {
   getWeaponProfile,
   WEAPON_PROFILES,
@@ -282,11 +282,17 @@ export function BodycamHud({
               <div className="text-[10px] font-semibold text-amber-300 leading-tight whitespace-nowrap">
                 {activeWeapon.name}
               </div>
-              <div className="text-[11px] font-bold tabular-nums leading-tight whitespace-nowrap">
-                <span className={telemetry.ammo === 0 ? 'text-red-400' : lowAmmo ? 'text-amber-300' : 'text-white'}>
-                  {telemetry.ammo}
+              <div className="flex items-center gap-2 text-[11px] font-bold tabular-nums leading-tight whitespace-nowrap">
+                <span>
+                  <span className={telemetry.ammo === 0 ? 'text-red-400' : lowAmmo ? 'text-amber-300' : 'text-white'}>
+                    {telemetry.ammo}
+                  </span>
+                  <span className="text-zinc-400 text-[10px]">/{telemetry.maxAmmo}</span>
                 </span>
-                <span className="text-zinc-400 text-[10px]">/{telemetry.maxAmmo}</span>
+                <span className="inline-flex items-center gap-0.5 text-[10px] text-lime-300">
+                  <Bomb className="w-2.5 h-2.5" />
+                  {telemetry.grenades ?? 0}
+                </span>
               </div>
             </div>
           </div>
@@ -332,30 +338,44 @@ export function BodycamHud({
               </div>
             </div>
 
-            {/* Compact 1-4 Weapon Loadout Strip */}
-            <div className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#080c13]/75 border border-white/10 backdrop-blur-md">
-              {WEAPON_PROFILES.map((wp, idx) => {
-                const active = optics.selectedWeapon === wp.id;
-                return (
-                  <div
-                    key={wp.id}
-                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors ${
-                      active
-                        ? 'bg-amber-400/20 border-amber-400/70'
-                        : 'bg-white/[0.03] border-white/5 opacity-60'
-                    }`}
-                  >
-                    <span
-                      className={`text-[9px] font-bold tabular-nums ${
-                        active ? 'text-amber-300' : 'text-zinc-400'
+            {/* Compact 1-4 Weapon Loadout Strip + Frag Grenade Chip */}
+            <div className="flex items-center gap-1.5">
+              <div
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg border backdrop-blur-md text-[10px] font-bold tabular-nums ${
+                  (telemetry.grenades ?? 0) > 0
+                    ? 'bg-[#080c13]/82 border-lime-400/40 text-lime-300'
+                    : 'bg-[#080c13]/65 border-white/10 text-zinc-500'
+                }`}
+                title="Granada de Explosão [G]"
+              >
+                <Bomb className="w-3.5 h-3.5" />
+                <span>{telemetry.grenades ?? 0}</span>
+                <span className="text-[9px] text-zinc-400">[G]</span>
+              </div>
+              <div className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-[#080c13]/75 border border-white/10 backdrop-blur-md">
+                {WEAPON_PROFILES.map((wp, idx) => {
+                  const active = optics.selectedWeapon === wp.id;
+                  return (
+                    <div
+                      key={wp.id}
+                      className={`flex items-center gap-1 px-1.5 py-0.5 rounded border transition-colors ${
+                        active
+                          ? 'bg-amber-400/20 border-amber-400/70'
+                          : 'bg-white/[0.03] border-white/5 opacity-60'
                       }`}
                     >
-                      {idx + 1}
-                    </span>
-                    <WeaponProfileImage weaponId={wp.id} className="w-9 h-4 rounded-sm" />
-                  </div>
-                );
-              })}
+                      <span
+                        className={`text-[9px] font-bold tabular-nums ${
+                          active ? 'text-amber-300' : 'text-zinc-400'
+                        }`}
+                      >
+                        {idx + 1}
+                      </span>
+                      <WeaponProfileImage weaponId={wp.id} className="w-9 h-4 rounded-sm" />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )
