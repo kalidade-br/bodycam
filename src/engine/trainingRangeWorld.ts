@@ -323,10 +323,11 @@ function createConcreteWallTextures(scene: Scene): { albedo: DynamicTexture; bum
     ctxB.stroke();
   }
 
-  // Soft warm dust/sand splash near bottom edge of concrete wall (v=0 maps to bottom in world UV)
+  // Subtle damp mineral darkening & concrete dust along bottom edge of wall (meets stone floor seamlessly)
   const dustGrad = ctxA.createLinearGradient(0, size, 0, size * 0.78);
-  dustGrad.addColorStop(0, 'rgba(156,130,96,0.34)');
-  dustGrad.addColorStop(1, 'rgba(156,130,96,0)');
+  dustGrad.addColorStop(0, 'rgba(62,64,66,0.38)');
+  dustGrad.addColorStop(0.55, 'rgba(84,85,84,0.16)');
+  dustGrad.addColorStop(1, 'rgba(84,85,84,0)');
   ctxA.fillStyle = dustGrad;
   ctxA.fillRect(0, size * 0.78, size, size * 0.22);
 
@@ -335,7 +336,7 @@ function createConcreteWallTextures(scene: Scene): { albedo: DynamicTexture; bum
   return { albedo, bump };
 }
 
-/** Smooth weathered cast concrete for shooting bay slab & benches (no giant wall panel seams). */
+/** Crisp poured concrete stone slab with fine aggregate, subtle expansion joints, and wear. */
 function createConcreteSlabTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
   const size = 512;
   const albedo = new DynamicTexture('trainSlabAlb', size, scene, true);
@@ -344,46 +345,65 @@ function createConcreteSlabTextures(scene: Scene): { albedo: DynamicTexture; bum
   const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
   const rand = makeSeededRand(6113);
 
-  ctxA.fillStyle = '#8b8882';
+  ctxA.fillStyle = '#92918e';
   ctxA.fillRect(0, 0, size, size);
   ctxB.fillStyle = '#808080';
   ctxB.fillRect(0, 0, size, size);
 
-  // Troweled concrete patches + subtle dark oil/wear spots
-  for (let i = 0; i < 340; i++) {
+  // Subtle mineral mottling across troweled concrete stone
+  for (let i = 0; i < 380; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const rx = 14 + rand() * 52;
+    const rx = 14 + rand() * 54;
     const ry = 10 + rand() * 44;
-    const d = (rand() - 0.5) * 34;
-    ctxA.fillStyle = `rgba(${clamp(Math.round(138 + d), 92, 184)},${clamp(Math.round(135 + d), 90, 180)},${clamp(Math.round(128 + d), 84, 172)},0.14)`;
+    const d = (rand() - 0.5) * 32;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(145 + d), 96, 192)},${clamp(Math.round(144 + d), 95, 190)},${clamp(Math.round(141 + d), 92, 186)},0.14)`;
     fillWrappedEllipse(ctxA, size, x, y, rx, ry, rand() * Math.PI);
 
-    const bv = clamp(Math.round(128 + d * 1.2), 75, 185);
-    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.16)`;
-    fillWrappedEllipse(ctxB, size, x, y, rx * 0.75, ry * 0.75, rand() * Math.PI);
+    const bv = clamp(Math.round(128 + d * 1.3), 72, 188);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.18)`;
+    fillWrappedEllipse(ctxB, size, x, y, rx * 0.78, ry * 0.78, rand() * Math.PI);
   }
 
-  // Fine dusty grit & pores
-  for (let i = 0; i < 9500; i++) {
+  // Fine basalt & pale quartz aggregate grit
+  for (let i = 0; i < 12000; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const r = 0.7 + rand() * 2.0;
-    const v = 96 + Math.floor(rand() * 88);
-    ctxA.fillStyle = `rgba(${v + 2},${v},${v - 4},0.22)`;
+    const r = 0.7 + rand() * 2.1;
+    const v = 90 + Math.floor(rand() * 102);
+    ctxA.fillStyle = `rgba(${v},${v},${v - 2},0.26)`;
     ctxA.fillRect(x, y, r, r);
 
-    const bv = 72 + Math.floor(rand() * 112);
-    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.34)`;
+    const bv = 64 + Math.floor(rand() * 124);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.36)`;
     ctxB.fillRect(x, y, r, r);
   }
 
-  // Faint sandy boot dust speckles
-  for (let i = 0; i < 420; i++) {
+  // Crisp 2x2 expansion control joints
+  const half = size / 2;
+  ctxA.fillStyle = 'rgba(56,57,58,0.62)';
+  ctxA.fillRect(0, 0, size, 3);
+  ctxA.fillRect(0, half - 1, size, 3);
+  ctxA.fillRect(0, 0, 3, size);
+  ctxA.fillRect(half - 1, 0, 3, size);
+  ctxA.fillStyle = 'rgba(202,202,200,0.22)';
+  ctxA.fillRect(0, 3, size, 1);
+  ctxA.fillRect(0, half + 2, size, 1);
+  ctxA.fillRect(3, 0, 1, size);
+  ctxA.fillRect(half + 2, 0, 1, size);
+
+  ctxB.fillStyle = '#282828';
+  ctxB.fillRect(0, 0, size, 4);
+  ctxB.fillRect(0, half - 2, size, 4);
+  ctxB.fillRect(0, 0, 4, size);
+  ctxB.fillRect(half - 2, 0, 4, size);
+
+  // Subtle boot dust / scuffs
+  for (let i = 0; i < 240; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    ctxA.fillStyle = 'rgba(182,158,122,0.16)';
-    fillWrappedEllipse(ctxA, size, x, y, 2 + rand() * 7, 1.5 + rand() * 5, rand() * Math.PI);
+    ctxA.fillStyle = rand() > 0.5 ? 'rgba(68,69,70,0.12)' : 'rgba(182,180,174,0.12)';
+    fillWrappedEllipse(ctxA, size, x, y, 2 + rand() * 8, 1.5 + rand() * 5, rand() * Math.PI);
   }
 
   finalizeTiledTex(albedo, 8);
@@ -501,78 +521,165 @@ function createWoodTextures(scene: Scene): { albedo: DynamicTexture; bump: Dynam
   return { albedo, bump };
 }
 
-/** Seamless high-detail packed sandy earth texture (zero visible tile seams!). */
-function createSandyDirtTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+/** Seamless high-detail staggered concrete stone paver texture ("pedra de concreto"). */
+function createConcreteStoneGroundTextures(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
   const size = 1024;
-  const albedo = new DynamicTexture('trainDirtAlb', size, scene, true);
-  const bump = new DynamicTexture('trainDirtBmp', size, scene, true);
+  const albedo = new DynamicTexture('trainStoneGroundAlb', size, scene, true);
+  const bump = new DynamicTexture('trainStoneGroundBmp', size, scene, true);
   const ctxA = albedo.getContext() as unknown as CanvasRenderingContext2D;
   const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
-  const rand = makeSeededRand(1733);
+  const rand = makeSeededRand(2941);
 
-  // Warm compacted natural sandy soil ("terra de areia normal")
-  ctxA.fillStyle = '#bfa27a';
+  // Dark weathered mortar / stone joint base
+  ctxA.fillStyle = '#4c4d4e';
   ctxA.fillRect(0, 0, size, size);
-  ctxB.fillStyle = '#808080';
+  ctxB.fillStyle = '#242424';
   ctxB.fillRect(0, 0, size, size);
 
-  // Seamless broad soil/sand patches
-  for (let i = 0; i < 420; i++) {
+  const rows = 6;
+  const cols = 4;
+  const rowH = size / rows;
+  const colW = size / cols;
+  const joint = 7;
+
+  // Draw staggered ashlar concrete stone slabs with rounded/chamfered beveled edges
+  for (let r = 0; r < rows; r++) {
+    const stagger = (r % 2) * (colW * 0.5);
+    const y0 = r * rowH;
+    for (let c = -1; c <= cols; c++) {
+      const x0 = c * colW + stagger;
+      const shade = Math.round((rand() - 0.5) * 26);
+      const warm = Math.round((rand() - 0.5) * 10);
+      const sr = clamp(144 + shade + warm, 102, 184);
+      const sg = clamp(143 + shade + Math.round(warm * 0.5), 102, 182);
+      const sb = clamp(140 + shade - Math.round(warm * 0.5), 98, 178);
+
+      const bx = x0 + joint * 0.5;
+      const by = y0 + joint * 0.5;
+      const bw = colW - joint;
+      const bh = rowH - joint;
+
+      // Outer bevel shoulder
+      ctxA.fillStyle = `rgb(${Math.max(60, sr - 20)},${Math.max(60, sg - 20)},${Math.max(58, sb - 20)})`;
+      ctxA.fillRect(bx, by, bw, bh);
+      ctxB.fillStyle = '#7e7e7e';
+      ctxB.fillRect(bx, by, bw, bh);
+
+      // Raised concrete stone slab top face
+      const pad = 4;
+      ctxA.fillStyle = `rgb(${sr},${sg},${sb})`;
+      ctxA.fillRect(bx + pad, by + pad, bw - pad * 2, bh - pad * 2);
+
+      // Subtle bevel top-left highlight & bottom-right edge wear
+      ctxA.fillStyle = `rgba(218,218,214,0.16)`;
+      ctxA.fillRect(bx + pad, by + pad, bw - pad * 2, 3);
+      ctxA.fillRect(bx + pad, by + pad, 3, bh - pad * 2);
+      ctxA.fillStyle = `rgba(50,52,54,0.16)`;
+      ctxA.fillRect(bx + pad, by + bh - pad - 3, bw - pad * 2, 3);
+      ctxA.fillRect(bx + bw - pad - 3, by + pad, 3, bh - pad * 2);
+
+      const stoneBump = clamp(142 + Math.round((rand() - 0.5) * 28), 116, 176);
+      ctxB.fillStyle = `rgb(${stoneBump},${stoneBump},${stoneBump})`;
+      ctxB.fillRect(bx + pad, by + pad, bw - pad * 2, bh - pad * 2);
+    }
+  }
+
+  // Re-stamp fine dark mortar dust across slab seams so joints look deeply recessed
+  ctxA.fillStyle = 'rgba(66,65,62,0.55)';
+  ctxB.fillStyle = '#202020';
+  for (let r = 0; r < rows; r++) {
+    const sy = r * rowH;
+    ctxA.fillRect(0, sy - 2, size, 4);
+    ctxB.fillRect(0, sy - 3, size, 6);
+    const stagger = (r % 2) * (colW * 0.5);
+    for (let c = 0; c <= cols; c++) {
+      const sx = (c * colW + stagger) % size;
+      ctxA.fillRect(sx - 2, sy, 4, rowH);
+      ctxB.fillRect(sx - 3, sy, 6, rowH);
+    }
+  }
+
+  // Broad mineral clouding, dampness & subtle stone discoloration (seamlessly wrapped)
+  for (let i = 0; i < 520; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const rx = 28 + rand() * 88;
-    const ry = 20 + rand() * 64;
+    const rx = 20 + rand() * 72;
+    const ry = 14 + rand() * 54;
     const ang = rand() * Math.PI;
-    const warmShift = (rand() - 0.5) * 32;
-    ctxA.fillStyle = `rgba(${clamp(Math.round(188 + warmShift), 134, 224)},${clamp(Math.round(160 + warmShift * 0.88), 112, 194)},${clamp(Math.round(120 + warmShift * 0.72), 82, 154)},0.15)`;
+    const d = (rand() - 0.5) * 42;
+    ctxA.fillStyle = `rgba(${clamp(Math.round(140 + d), 78, 198)},${clamp(Math.round(139 + d), 78, 196)},${clamp(Math.round(136 + d), 74, 192)},0.12)`;
     fillWrappedEllipse(ctxA, size, x, y, rx, ry, ang);
 
-    const bv = clamp(Math.round(128 + warmShift * 1.15), 76, 184);
-    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.16)`;
+    const bv = clamp(Math.round(128 + d * 1.2), 68, 192);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.13)`;
     fillWrappedEllipse(ctxB, size, x, y, rx * 0.85, ry * 0.85, ang);
   }
 
-  // Subtle compacted dust scuffs & pebble beds
-  for (let i = 0; i < 180; i++) {
+  // Crisp coarse concrete aggregate pitting, tiny basalt chips & pale quartz stone flecks
+  for (let i = 0; i < 30000; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const rx = 14 + rand() * 44;
-    const ry = 6 + rand() * 14;
-    const dark = rand() > 0.4;
-    ctxA.fillStyle = dark ? 'rgba(130,108,82,0.16)' : 'rgba(218,196,162,0.14)';
-    fillWrappedEllipse(ctxA, size, x, y, rx, ry, rand() * Math.PI);
-  }
-
-  // Crisp fine sand grain + packed earth micro-relief
-  for (let i = 0; i < 28000; i++) {
-    const x = rand() * size;
-    const y = rand() * size;
-    const r = 0.8 + rand() * 2.4;
-    const delta = Math.floor((rand() - 0.5) * 52);
-    ctxA.fillStyle = `rgba(${clamp(192 + delta, 120, 238)},${clamp(164 + delta, 98, 210)},${clamp(124 + delta, 72, 170)},0.29)`;
+    const r = 0.8 + rand() * 2.3;
+    const tone = rand();
+    const v = tone < 0.25 ? 74 + Math.floor(rand() * 34) : tone > 0.82 ? 174 + Math.floor(rand() * 36) : 114 + Math.floor(rand() * 56);
+    ctxA.fillStyle = `rgba(${v},${v},${v - 2},0.30)`;
     ctxA.fillRect(x, y, r, r);
 
-    const bv = clamp(128 + delta * 1.65, 38, 224);
-    ctxB.fillStyle = `rgba(${Math.round(bv)},${Math.round(bv)},${Math.round(bv)},0.34)`;
+    const bv = tone < 0.25 ? 58 + Math.floor(rand() * 38) : tone > 0.82 ? 168 + Math.floor(rand() * 44) : 110 + Math.floor(rand() * 48);
+    ctxB.fillStyle = `rgba(${bv},${bv},${bv},0.38)`;
     ctxB.fillRect(x, y, r, r);
   }
 
-  // Scattered small gravel stones & light quartz flecks (wrapped)
-  for (let i = 0; i < 950; i++) {
+  // Small weathered stone pebbles & subtle aggregate bumps
+  for (let i = 0; i < 720; i++) {
     const x = rand() * size;
     const y = rand() * size;
-    const rx = 1.4 + rand() * 3.4;
+    const rx = 1.2 + rand() * 2.9;
     const ry = rx * (0.65 + rand() * 0.4);
     const ang = rand() * Math.PI;
-    const light = rand() > 0.46;
-    ctxA.fillStyle = light ? 'rgba(226,208,176,0.52)' : 'rgba(116,96,72,0.48)';
+    const light = rand() > 0.48;
+    ctxA.fillStyle = light ? 'rgba(196,195,190,0.44)' : 'rgba(72,73,74,0.44)';
     fillWrappedEllipse(ctxA, size, x, y, rx, ry, ang);
-    ctxB.fillStyle = light ? 'rgba(202,202,202,0.55)' : 'rgba(66,66,66,0.52)';
+    ctxB.fillStyle = light ? 'rgba(198,198,198,0.48)' : 'rgba(54,54,54,0.48)';
     fillWrappedEllipse(ctxB, size, x, y, rx * 0.9, ry * 0.9, ang);
   }
 
-  finalizeTiledTex(albedo, 8);
-  finalizeTiledTex(bump, 8);
+  // Hairline weathering cracks across occasional stone slabs
+  ctxA.strokeStyle = 'rgba(54,55,56,0.36)';
+  ctxB.strokeStyle = 'rgba(42,42,42,0.50)';
+  ctxA.lineWidth = 1.1;
+  ctxB.lineWidth = 1.5;
+  for (let c = 0; c < 18; c++) {
+    let cx = rand() * size;
+    let cy = rand() * size;
+    ctxA.beginPath();
+    ctxB.beginPath();
+    ctxA.moveTo(cx, cy);
+    ctxB.moveTo(cx, cy);
+    const segs = 3 + Math.floor(rand() * 4);
+    for (let s = 0; s < segs; s++) {
+      cx += (rand() - 0.5) * 42;
+      cy += (rand() - 0.5) * 32;
+      ctxA.lineTo(cx, cy);
+      ctxB.lineTo(cx, cy);
+    }
+    ctxA.stroke();
+    ctxB.stroke();
+  }
+
+  // Faint gritty dust nestled along horizontal mortar seams
+  for (let r = 0; r < rows; r++) {
+    const sy = r * rowH;
+    const dg = ctxA.createLinearGradient(0, sy - 10, 0, sy + 10);
+    dg.addColorStop(0, 'rgba(92,89,82,0)');
+    dg.addColorStop(0.5, 'rgba(74,71,66,0.22)');
+    dg.addColorStop(1, 'rgba(92,89,82,0)');
+    ctxA.fillStyle = dg;
+    ctxA.fillRect(0, sy - 10, size, 20);
+  }
+
+  finalizeTiledTex(albedo, 16);
+  finalizeTiledTex(bump, 16);
   return { albedo, bump };
 }
 
@@ -728,52 +835,21 @@ function createSkyDomeTexture(scene: Scene): DynamicTexture {
   const h = 512;
   const tex = new DynamicTexture('trainSkyTex', { width: w, height: h }, scene, true);
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  const rand = makeSeededRand(5150);
 
+  // Clean, cloudless, realistic Rayleigh clear-daylight blue sky gradient
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0.0, '#1455c0');
-  grad.addColorStop(0.28, '#2c7be2');
-  grad.addColorStop(0.54, '#62abf4');
-  grad.addColorStop(0.80, '#a3d3fa');
-  grad.addColorStop(1.0, '#d8edfe');
+  grad.addColorStop(0.0, '#124698');
+  grad.addColorStop(0.18, '#1e60be');
+  grad.addColorStop(0.36, '#3981dc');
+  grad.addColorStop(0.50, '#62a4ec');
+  grad.addColorStop(0.64, '#92c4f4');
+  grad.addColorStop(0.79, '#c4dff7');
+  grad.addColorStop(0.92, '#dfeefb');
+  grad.addColorStop(1.0, '#e9f2fa');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  for (let c = 0; c < 46; c++) {
-    const cx = rand() * w;
-    const cy = h * (0.14 + rand() * 0.34);
-    const puffs = 6 + Math.floor(rand() * 8);
-    for (let p = 0; p < puffs; p++) {
-      const px = cx + (rand() - 0.5) * 115;
-      const py = cy + 6 + rand() * 14;
-      const rx = 24 + rand() * 44;
-      const ry = 9 + rand() * 15;
-      const sg = ctx.createRadialGradient(px, py, rx * 0.12, px, py, rx);
-      sg.addColorStop(0, 'rgba(210,228,248,0.52)');
-      sg.addColorStop(0.65, 'rgba(218,234,252,0.22)');
-      sg.addColorStop(1, 'rgba(218,234,252,0)');
-      ctx.fillStyle = sg;
-      ctx.beginPath();
-      ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    for (let p = 0; p < puffs; p++) {
-      const px = cx + (rand() - 0.5) * 110;
-      const py = cy + (rand() - 0.5) * 20;
-      const rx = 20 + rand() * 42;
-      const ry = 10 + rand() * 18;
-      const cg = ctx.createRadialGradient(px, py - ry * 0.18, rx * 0.12, px, py, rx);
-      cg.addColorStop(0, 'rgba(255,255,255,0.92)');
-      cg.addColorStop(0.55, 'rgba(250,253,255,0.56)');
-      cg.addColorStop(1, 'rgba(245,250,255,0)');
-      ctx.fillStyle = cg;
-      ctx.beginPath();
-      ctx.ellipse(px, py, rx, ry, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  tex.update();
+  tex.update(false);
   return tex;
 }
 
@@ -784,15 +860,15 @@ function createSunHaloTexture(scene: Scene): DynamicTexture {
   const half = size * 0.5;
   ctx.clearRect(0, 0, size, size);
   const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
-  grad.addColorStop(0.0, 'rgba(255,254,242,1.0)');
-  grad.addColorStop(0.16, 'rgba(255,247,212,0.96)');
-  grad.addColorStop(0.32, 'rgba(255,232,165,0.58)');
-  grad.addColorStop(0.60, 'rgba(255,222,145,0.18)');
-  grad.addColorStop(1.0, 'rgba(255,220,145,0.0)');
+  grad.addColorStop(0.0, 'rgba(255,255,248,1.0)');
+  grad.addColorStop(0.10, 'rgba(255,250,226,0.92)');
+  grad.addColorStop(0.24, 'rgba(255,240,196,0.42)');
+  grad.addColorStop(0.48, 'rgba(255,234,182,0.12)');
+  grad.addColorStop(1.0, 'rgba(255,230,175,0.0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   tex.hasAlpha = true;
-  tex.update();
+  tex.update(false);
   return tex;
 }
 
@@ -806,17 +882,19 @@ function createEnvCubemap(scene: Scene): RawCubeTexture {
       for (let x = 0; x < size; x++) {
         const idx = (y * size + x) * 4;
         if (f === 2) {
-          data[idx] = 92;
-          data[idx + 1] = 160;
-          data[idx + 2] = 238;
+          // Clear zenith sky blue
+          data[idx] = 52;
+          data[idx + 1] = 118;
+          data[idx + 2] = 218;
         } else if (f === 3) {
-          data[idx] = 196;
-          data[idx + 1] = 168;
-          data[idx + 2] = 126;
+          // Cool dark concrete stone bounce (keeps undersides & shadowed walls realistic)
+          data[idx] = 92;
+          data[idx + 1] = 94;
+          data[idx + 2] = 98;
         } else {
-          const r = Math.round(188 * (1 - v) + 84 * v);
-          const g = Math.round(212 * (1 - v) + 150 * v);
-          const b = Math.round(234 * (1 - v) + 232 * v);
+          const r = Math.round(186 * (1 - v) + 56 * v);
+          const g = Math.round(212 * (1 - v) + 122 * v);
+          const b = Math.round(238 * (1 - v) + 216 * v);
           data[idx] = r;
           data[idx + 1] = g;
           data[idx + 2] = b;
@@ -868,21 +946,31 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   const envCubeTex = createEnvCubemap(scene);
   scene.environmentTexture = envCubeTex;
-  scene.environmentIntensity = 0.72;
+  scene.environmentIntensity = 0.22;
 
-  const toSunDayDir = new Vector3(0.46, 0.54, 0.70).normalize();
+  const toSunDayDir = new Vector3(0.56, 0.62, 0.55).normalize();
   const toSunDuskDir = new Vector3(0.68, 0.24, 0.69).normalize();
+  const shadowTarget = new Vector3(0, 1.5, 13.0);
 
-  const hemiLight = new HemisphericLight('trainHemi', new Vector3(0.1, 1, -0.15), scene);
+  const hemiLight = new HemisphericLight('trainHemi', new Vector3(0.05, 1, -0.05), scene);
   const sunLight = new DirectionalLight('trainSun', toSunDayDir.scale(-1), scene);
-  sunLight.position = sunLight.direction.scale(-70);
-  sunLight.shadowMinZ = 6;
-  sunLight.shadowMaxZ = 140;
+  sunLight.position = shadowTarget.add(toSunDayDir.scale(58));
+  // Tight orthographic shadow frustum covering the playable range with ~2.5cm texel sharpness
+  sunLight.autoUpdateExtends = false;
+  sunLight.autoCalcShadowZBounds = false;
+  sunLight.orthoLeft = -26;
+  sunLight.orthoRight = 26;
+  sunLight.orthoTop = 32;
+  sunLight.orthoBottom = -30;
+  sunLight.shadowMinZ = 12;
+  sunLight.shadowMaxZ = 108;
 
   let shadowGen: ShadowGenerator = new ShadowGenerator(2048, sunLight);
   shadowGen.usePercentageCloserFiltering = true;
-  shadowGen.bias = 0.00055;
-  shadowGen.normalBias = 0.015;
+  shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
+  shadowGen.darkness = 0.0; // Block 100% of direct sun in occluded zones (only sky ambient remains)
+  shadowGen.bias = 0.00028;
+  shadowGen.normalBias = 0.012;
 
   const registerShadowCaster = (mesh: AbstractMesh) => {
     if (!shadowCasters.includes(mesh)) {
@@ -891,11 +979,11 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   };
 
-  // Clear blue sky dome + crisp white clouds + bright Sun disc & halo
+  // Clean, cloudless blue sky dome + crisp realistic sun disc & tight corona halo
   const skyTex = createSkyDomeTexture(scene);
   const skyDome = MeshBuilder.CreateSphere(
     'trainSkyDome',
-    { diameter: 220, segments: 24, sideOrientation: Mesh.BACKSIDE },
+    { diameter: 220, segments: 28, sideOrientation: Mesh.BACKSIDE },
     scene
   );
   const skyMat = new StandardMaterial('trainSkyMat', scene);
@@ -908,7 +996,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   skyDome.alwaysSelectAsActiveMesh = true;
 
   const sunHaloTex = createSunHaloTexture(scene);
-  const sunGlow = MeshBuilder.CreatePlane('trainSunGlow', { size: 30 }, scene);
+  const sunGlow = MeshBuilder.CreatePlane('trainSunGlow', { size: 22 }, scene);
   const sunGlowMat = new StandardMaterial('trainSunGlowMat', scene);
   sunGlowMat.disableLighting = true;
   sunGlowMat.fogEnabled = false;
@@ -925,12 +1013,12 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   sunGlow.alwaysSelectAsActiveMesh = true;
   sunGlow.position.copyFrom(toSunDayDir.scale(98));
 
-  const sunDisc = MeshBuilder.CreateDisc('trainSunDisc', { radius: 3.1, tessellation: 32 }, scene);
+  const sunDisc = MeshBuilder.CreateDisc('trainSunDisc', { radius: 2.1, tessellation: 32 }, scene);
   const sunDiscMat = new StandardMaterial('trainSunDiscMat', scene);
   sunDiscMat.disableLighting = true;
   sunDiscMat.fogEnabled = false;
   sunDiscMat.backFaceCulling = false;
-  sunDiscMat.emissiveColor = new Color3(1.0, 0.98, 0.88);
+  sunDiscMat.emissiveColor = new Color3(1.0, 0.99, 0.94);
   sunDisc.material = sunDiscMat;
   sunDisc.billboardMode = Mesh.BILLBOARDMODE_ALL;
   sunDisc.isPickable = false;
@@ -968,18 +1056,18 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   woodMat.roughness = 0.87;
   woodMat.albedoColor = new Color3(0.96, 0.91, 0.84);
 
-  const dirtTex = createSandyDirtTextures(scene);
-  dirtTex.albedo.uScale = 14;
-  dirtTex.albedo.vScale = 14;
-  dirtTex.bump.uScale = 14;
-  dirtTex.bump.vScale = 14;
+  const dirtTex = createConcreteStoneGroundTextures(scene);
+  dirtTex.albedo.uScale = 24;
+  dirtTex.albedo.vScale = 24;
+  dirtTex.bump.uScale = 24;
+  dirtTex.bump.vScale = 24;
   const dirtMat = new PBRMaterial('trainDirtMat', scene);
   dirtMat.albedoTexture = dirtTex.albedo;
   dirtMat.bumpTexture = dirtTex.bump;
-  dirtMat.bumpTexture.level = 0.90;
-  dirtMat.metallic = 0.0;
-  dirtMat.roughness = 0.96;
-  dirtMat.albedoColor = new Color3(1.0, 0.98, 0.94);
+  dirtMat.bumpTexture.level = 1.15;
+  dirtMat.metallic = 0.02;
+  dirtMat.roughness = 0.90;
+  dirtMat.albedoColor = new Color3(0.95, 0.95, 0.94);
 
   const ammoBoxTex = createAmmoBoxTexture(scene);
   const ammoBoxMat = new PBRMaterial('trainAmmoBoxMat', scene);
@@ -1081,41 +1169,41 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       positions.push(wx, wy, wz);
       uvs.push((wx + TERRAIN_HALF) / (TERRAIN_HALF * 2), (wz + TERRAIN_HALF) / (TERRAIN_HALF * 2));
 
-      // Natural tonal variation breaks up any repetition & matches the reference sandy earth range
+      // Natural weathered stone gray variation across the concrete stone range floor
       const n1 = Math.sin(wx * 0.23 + wz * 0.19) * 0.5 + 0.5;
       const n2 = Math.cos(wx * 0.61 - wz * 0.53) * 0.5 + 0.5;
-      let r = 0.96 + (n1 - 0.5) * 0.12 + (n2 - 0.5) * 0.06;
-      let g = 0.94 + (n1 - 0.5) * 0.11 + (n2 - 0.5) * 0.06;
-      let b = 0.89 + (n1 - 0.5) * 0.09 + (n2 - 0.5) * 0.05;
+      let r = 0.94 + (n1 - 0.5) * 0.12 + (n2 - 0.5) * 0.06;
+      let g = 0.94 + (n1 - 0.5) * 0.12 + (n2 - 0.5) * 0.06;
+      let b = 0.93 + (n1 - 0.5) * 0.11 + (n2 - 0.5) * 0.05;
 
-      // Slightly darker compacted dust trail down the middle shooting lanes
+      // Subtle darker boot-scuff wear down the center shooting lanes
       if (wz > -7.2 && wz < 32.0) {
-        const laneWear = Math.exp(-((wx - 0.6) * (wx - 0.6)) / 24.0) * 0.07;
+        const laneWear = Math.exp(-((wx - 0.6) * (wx - 0.6)) / 24.0) * 0.08;
         r -= laneWear;
-        g -= laneWear * 1.05;
-        b -= laneWear * 1.1;
+        g -= laneWear;
+        b -= laneWear * 0.96;
       }
 
-      // Soft ambient occlusion darkening along the left & right concrete walls
+      // Ground contact ambient occlusion along the left & right concrete walls
       const wallDist = Math.max(0, 12.2 - Math.abs(wx));
       if (wallDist < 2.2) {
-        const ao = (1 - wallDist / 2.2) * 0.18;
+        const ao = (1 - wallDist / 2.2) * 0.24;
         r *= 1 - ao;
-        g *= 1 - ao * 0.95;
-        b *= 1 - ao;
+        g *= 1 - ao;
+        b *= 1 - ao * 0.96;
       }
 
-      // Berm slope transitions from sandy soil into earthy dry grass / scrub near the crest
+      // Berm slope transitions from cool concrete stone into darker earthy rock & dry scrub
       if (wz > BERM_START_Z - 1.2) {
         const bt = smoothstep(BERM_START_Z - 1.2, BERM_CREST_Z - 0.5, wz);
         const tuft = 0.65 + 0.35 * Math.sin(wx * 1.15 + wz * 0.95);
-        const grassAmt = bt * tuft * 0.52;
-        r = r * (1 - grassAmt) + 0.64 * grassAmt;
-        g = g * (1 - grassAmt) + 0.63 * grassAmt;
-        b = b * (1 - grassAmt) + 0.44 * grassAmt;
+        const earthAmt = bt * 0.72;
+        r = r * (1 - earthAmt) + (0.62 - tuft * 0.08) * earthAmt;
+        g = g * (1 - earthAmt) + (0.58 - tuft * 0.05) * earthAmt;
+        b = b * (1 - earthAmt) + (0.48 - tuft * 0.06) * earthAmt;
       }
 
-      colors.push(clamp(r, 0.4, 1.0), clamp(g, 0.4, 1.0), clamp(b, 0.4, 1.0), 1.0);
+      colors.push(clamp(r, 0.35, 1.0), clamp(g, 0.35, 1.0), clamp(b, 0.35, 1.0), 1.0);
     }
   }
   for (let iz = 0; iz < GRID_RES; iz++) {
@@ -1696,24 +1784,26 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
   const applyLightingPreset = (preset: LightingPreset) => {
     if (preset === 'overcast') {
+      // Crystal-clear cloudless daylight sky with crisp real-world sun vs cool-blue shadow contrast
       skyDome.isVisible = true;
       sunDisc.isVisible = true;
       sunGlow.isVisible = true;
       sunDisc.position.copyFrom(toSunDayDir.scale(96));
       sunGlow.position.copyFrom(toSunDayDir.scale(98));
-      sunDiscMat.emissiveColor = new Color3(1.0, 0.98, 0.88);
-      sunGlowMat.emissiveColor = new Color3(1.0, 0.94, 0.78);
+      sunDiscMat.emissiveColor = new Color3(1.0, 0.99, 0.94);
+      sunGlowMat.emissiveColor = new Color3(1.0, 0.97, 0.88);
       skyMat.emissiveColor = new Color3(1, 1, 1);
-      scene.clearColor = new Color4(0.46, 0.72, 0.96, 1.0);
-      scene.fogColor = new Color3(0.68, 0.84, 0.97);
-      scene.fogDensity = 0.0012;
-      hemiLight.intensity = 0.78;
-      hemiLight.diffuse = new Color3(0.84, 0.92, 1.0);
-      hemiLight.groundColor = new Color3(0.56, 0.46, 0.34);
-      sunLight.intensity = 2.65;
-      sunLight.diffuse = new Color3(1.0, 0.96, 0.86);
+      scene.clearColor = new Color4(0.38, 0.64, 0.92, 1.0);
+      scene.fogColor = new Color3(0.72, 0.84, 0.96);
+      scene.fogDensity = 0.0007;
+      hemiLight.intensity = 0.24;
+      hemiLight.diffuse = new Color3(0.46, 0.66, 0.96);
+      hemiLight.groundColor = new Color3(0.11, 0.12, 0.14);
+      sunLight.intensity = 3.65;
+      sunLight.diffuse = new Color3(1.0, 0.96, 0.89);
       sunLight.direction = toSunDayDir.scale(-1);
-      scene.environmentIntensity = 0.76;
+      sunLight.position = shadowTarget.add(toSunDayDir.scale(58));
+      scene.environmentIntensity = 0.22;
     } else if (preset === 'dusk') {
       skyDome.isVisible = true;
       sunDisc.isVisible = true;
@@ -1722,33 +1812,34 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       sunGlow.position.copyFrom(toSunDuskDir.scale(98));
       sunDiscMat.emissiveColor = new Color3(1.0, 0.64, 0.34);
       sunGlowMat.emissiveColor = new Color3(1.0, 0.52, 0.24);
-      skyMat.emissiveColor = new Color3(0.58, 0.44, 0.40);
-      scene.clearColor = new Color4(0.32, 0.25, 0.24, 1.0);
+      skyMat.emissiveColor = new Color3(0.56, 0.42, 0.38);
+      scene.clearColor = new Color4(0.30, 0.24, 0.24, 1.0);
       scene.fogColor = new Color3(0.36, 0.28, 0.25);
-      scene.fogDensity = 0.008;
-      hemiLight.intensity = 0.42;
-      hemiLight.diffuse = new Color3(0.82, 0.62, 0.56);
-      hemiLight.groundColor = new Color3(0.24, 0.18, 0.14);
-      sunLight.intensity = 1.75;
+      scene.fogDensity = 0.0045;
+      hemiLight.intensity = 0.18;
+      hemiLight.diffuse = new Color3(0.56, 0.50, 0.64);
+      hemiLight.groundColor = new Color3(0.08, 0.07, 0.08);
+      sunLight.intensity = 2.65;
       sunLight.diffuse = new Color3(1.0, 0.58, 0.32);
       sunLight.direction = toSunDuskDir.scale(-1);
-      scene.environmentIntensity = 0.34;
+      sunLight.position = shadowTarget.add(toSunDuskDir.scale(58));
+      scene.environmentIntensity = 0.16;
     } else {
       skyDome.isVisible = false;
       sunDisc.isVisible = false;
       sunGlow.isVisible = false;
       scene.clearColor = new Color4(0.012, 0.018, 0.032, 1.0);
       scene.fogColor = new Color3(0.014, 0.020, 0.036);
-      scene.fogDensity = 0.024;
-      hemiLight.intensity = 0.08;
-      hemiLight.diffuse = new Color3(0.20, 0.28, 0.48);
-      hemiLight.groundColor = new Color3(0.02, 0.02, 0.03);
-      sunLight.intensity = 0.35;
+      scene.fogDensity = 0.018;
+      hemiLight.intensity = 0.05;
+      hemiLight.diffuse = new Color3(0.18, 0.26, 0.46);
+      hemiLight.groundColor = new Color3(0.01, 0.01, 0.02);
+      sunLight.intensity = 0.45;
       sunLight.diffuse = new Color3(0.52, 0.66, 0.96);
       sunLight.direction = new Vector3(0.35, -0.82, -0.45).normalize();
+      sunLight.position = shadowTarget.subtract(sunLight.direction.scale(58));
       scene.environmentIntensity = 0.04;
     }
-    sunLight.position = sunLight.direction.scale(-70);
   };
 
   let currentLightingPreset: LightingPreset = 'overcast';
@@ -1784,8 +1875,12 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
         shadowGen.dispose();
         shadowGen = new ShadowGenerator(targetSize, sunLight);
         shadowGen.usePercentageCloserFiltering = shadowQuality !== 'low';
-        shadowGen.bias = 0.00055;
-        shadowGen.normalBias = 0.015;
+        if (shadowQuality !== 'low') {
+          shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
+        }
+        shadowGen.darkness = 0.0;
+        shadowGen.bias = 0.00028;
+        shadowGen.normalBias = 0.012;
         shadowCasters.forEach((m) => shadowGen.addShadowCaster(m, false));
       }
     }
@@ -1919,7 +2014,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
           const nx = getGroundHeight(hx - eps, hz) - getGroundHeight(hx + eps, hz);
           const nz = getGroundHeight(hx, hz - eps) - getGroundHeight(hx, hz + eps);
           outHit.normal.set(nx, eps * 2, nz).normalize();
-          bestSurface = hz <= BAY_END_Z ? 'concrete' : 'mud';
+          bestSurface = hz < BERM_START_Z ? 'concrete' : 'mud';
           hitFound = true;
         }
         break;
@@ -1960,7 +2055,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     getFloorSurface(x, z, _refY, outFloor: DebrisFloorSample) {
       outFloor.y = getGroundHeight(x, z);
       outFloor.normal.set(0, 1, 0);
-      outFloor.surface = z <= BAY_END_Z ? 'concrete' : 'mud';
+      outFloor.surface = z < BERM_START_Z ? 'concrete' : 'mud';
     },
     isOnDuckboard: (_x, z) => z <= BAY_END_Z,
     getTunnelDarkness: (_x, _z) => 0,

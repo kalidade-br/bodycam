@@ -214,8 +214,11 @@ export class ProceduralAudio {
   private footstepRightCursor = 1;
   private activeNpcFootsteps = 0;
 
-  // 3D HRTF Listener state (stored in Babylon LH coordinates, converted to Web Audio RH on set)
+  // 3D Binaural / 8D HRTF Listener basis (stored in Babylon LH coordinates: +X right, +Y up, +Z fwd)
   private listenerPos: AudioVec3 = { x: 0, y: 0, z: 0 };
+  private listenerFwd: AudioVec3 = { x: 0, y: 0, z: 1 };
+  private listenerUp: AudioVec3 = { x: 0, y: 1, z: 0 };
+  private listenerRight: AudioVec3 = { x: 1, y: 0, z: 0 };
   private hasListenerPose = false;
 
   // Master dynamics & organic dual-space convolution reverb graph
@@ -247,7 +250,12 @@ export class ProceduralAudio {
       src: AudioBufferSourceNode;
       hp: BiquadFilterNode;
       lp: BiquadFilterNode;
-      spatialPanner: PannerNode | null;
+      binaural: {
+        input: AudioNode;
+        output: AudioNode;
+        update: (worldPos: AudioVec3, now: number, timeConst: number) => void;
+        disconnect: () => void;
+      } | null;
       panner: StereoPannerNode | null;
       dryGain: GainNode;
       wetGain: GainNode;
@@ -318,7 +326,15 @@ export class ProceduralAudio {
     void this.ctx
       .decodeAudioData(copy)
       .then((decoded) => {
-        slot.buffer = decoded;
+        // Downmix weapon shots & headshot recordings to pure mono so baked-in stereo panning
+        // never fights our real-ear 8D binaural spatializer.
+        const isMonoSpatialKey =
+          key === 'ak' || key === 'glock' || key === 'shotgun' || key === 'headshot';
+        const finalBuf =
+          isMonoSpatialKey && this.ctx && decoded.numberOfChannels > 1
+            ? this.downmixToMono(this.ctx, decoded)
+            : decoded;
+        slot.buffer = finalBuf;
         if (
           key === 'headshot' ||
           key === 'npcAgonyBreath' ||
@@ -415,15 +431,15 @@ export class ProceduralAudio {
           }
           return;
         }
-        const ch = decoded.getChannelData(0);
+        const ch = finalBuf.getChannelData(0);
         let firstActive = 0;
-        for (let i = 0; i < Math.min(ch.length, Math.floor(decoded.sampleRate * 0.18)); i++) {
+        for (let i = 0; i < Math.min(ch.length, Math.floor(finalBuf.sampleRate * 0.18)); i++) {
           if (Math.abs(ch[i]) > 0.035) {
             firstActive = Math.max(0, i - 24);
             break;
           }
         }
-        slot.trimStart = firstActive / decoded.sampleRate;
+        slot.trimStart = firstActive / finalBuf.sampleRate;
       })
       .catch(() => {
         // Keep procedural fallback
@@ -431,6 +447,23 @@ export class ProceduralAudio {
       .finally(() => {
         slot.decoding = false;
       });
+  }
+
+  /** Downmixes a multi-channel AudioBuffer to clean mono preserving exact transient timing and energy. */
+  private downmixToMono(ctx: AudioContext, src: AudioBuffer): AudioBuffer {
+    const channels = src.numberOfChannels;
+    if (channels <= 1) return src;
+    const len = src.length;
+    const mono = ctx.createBuffer(1, len, src.sampleRate);
+    const out = mono.getChannelData(0);
+    const inv = 1 / channels;
+    for (let c = 0; c < channels; c++) {
+      const data = src.getChannelData(c);
+      for (let i = 0; i < len; i++) {
+        out[i] += data[i] * inv;
+      }
+    }
+    return mono;
   }
 
   /**
@@ -596,21 +629,44 @@ export class ProceduralAudio {
     this.listenerPos.x = pos.x;
     this.listenerPos.y = pos.y;
     this.listenerPos.z = pos.z;
+
+    const fLen = Math.hypot(fwd.x, fwd.y, fwd.z) || 1;
+    const fnx = fwd.x / fLen;
+    const fny = fwd.y / fLen;
+    const fnz = fwd.z / fLen;
+    this.listenerFwd.x = fnx;
+    this.listenerFwd.y = fny;
+    this.listenerFwd.z = fnz;
+
+    const uLen = Math.hypot(up.x, up.y, up.z) || 1;
+    const unx = up.x / uLen;
+    const uny = up.y / uLen;
+    const unz = up.z / uLen;
+    this.listenerUp.x = unx;
+    this.listenerUp.y = uny;
+    this.listenerUp.z = unz;
+
+    // Babylon LH coordinate basis: right = up x forward (+X right when facing +Z with +Y up)
+    const rx = uny * fnz - unz * fny;
+    const ry = unz * fnx - unx * fnz;
+    const rz = unx * fny - uny * fnx;
+    const rLen = Math.hypot(rx, ry, rz) || 1;
+    this.listenerRight.x = rx / rLen;
+    this.listenerRight.y = ry / rLen;
+    this.listenerRight.z = rz / rLen;
+
     this.hasListenerPose = true;
 
     if (!this.ctx || this.ctx.state !== 'running') return;
     const listener = this.ctx.listener;
     if (!listener) return;
 
-    const fLen = Math.hypot(fwd.x, fwd.y, fwd.z) || 1;
-    const fx = fwd.x / fLen;
-    const fy = fwd.y / fLen;
-    const fz = -fwd.z / fLen;
-
-    const uLen = Math.hypot(up.x, up.y, up.z) || 1;
-    const ux = up.x / uLen;
-    const uy = up.y / uLen;
-    const uz = -up.z / uLen;
+    const fx = fnx;
+    const fy = fny;
+    const fz = -fnz;
+    const ux = unx;
+    const uy = uny;
+    const uz = -unz;
 
     try {
       if (listener.positionX && listener.forwardX && listener.upX) {
@@ -885,6 +941,191 @@ export class ProceduralAudio {
     return buffer;
   }
 
+  /**
+   * Computes physically modeled real-ear binaural (8D) spatial cues from a Babylon world position:
+   * - Woodworth ITD (0 to ~0.66ms arrival delay between near & far ear)
+   * - Enhanced natural ILD (dominant near ear, naturally audible far ear)
+   * - Skull head-shadow low-pass cutoff (far ear loses sharp highs while near ear stays crisp)
+   * - Rear-pinna spectral dimming (front vs back discrimination)
+   */
+  private computeBinaural8DParams(worldPos: AudioVec3): {
+    delayL: number;
+    delayR: number;
+    gainL: number;
+    gainR: number;
+    lpL: number;
+    lpR: number;
+    rearLp: number;
+    elevGainDb: number;
+    sinAz: number;
+  } {
+    const dx = worldPos.x - this.listenerPos.x;
+    const dy = worldPos.y - this.listenerPos.y;
+    const dz = worldPos.z - this.listenerPos.z;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < 0.001) {
+      return {
+        delayL: 0,
+        delayR: 0,
+        gainL: 1,
+        gainR: 1,
+        lpL: 19500,
+        lpR: 19500,
+        rearLp: 19500,
+        elevGainDb: 0,
+        sinAz: 0,
+      };
+    }
+
+    const localRight = dx * this.listenerRight.x + dy * this.listenerRight.y + dz * this.listenerRight.z;
+    const localUp = dx * this.listenerUp.x + dy * this.listenerUp.y + dz * this.listenerUp.z;
+    const localFwd = dx * this.listenerFwd.x + dy * this.listenerFwd.y + dz * this.listenerFwd.z;
+
+    // Smooth near-field blend inside 0.45m prevents abrupt ear jumps right through the head center
+    const nearBlend = Math.min(1, dist / 0.45);
+    const sinAz = Math.max(-1, Math.min(1, (localRight / dist) * nearBlend));
+    const side = Math.abs(sinAz);
+    const horiz = Math.hypot(localRight, localFwd) || 0.0001;
+    const cosAz = (localFwd / horiz) * nearBlend;
+    const sinEl = Math.max(-1, Math.min(1, (localUp / dist) * nearBlend));
+
+    // Woodworth's formula: head radius a = 0.088m, speed of sound c = 343 m/s (~0.66ms max ITD)
+    const theta = Math.asin(side);
+    const itdSec = Math.min(0.00072, (0.088 / 343) * (theta + side));
+    const delayL = sinAz > 0 ? itdSec : 0; // source on right -> left ear hears later
+    const delayR = sinAz < 0 ? itdSec : 0; // source on left -> right ear hears later
+
+    // Real-world ILD: facing ear is noticeably stronger (+1.4 dB), far ear stays naturally audible (~0.36x)
+    const rearMul = cosAz < 0 ? 1.0 - 0.14 * (-cosAz) : 1.0;
+    const nearGain = (1.0 + 0.18 * side) * rearMul;
+    const farGain = Math.max(0.28, 1.0 - 0.64 * Math.pow(side, 0.82)) * rearMul;
+    const gainL = sinAz > 0 ? farGain : nearGain;
+    const gainR = sinAz < 0 ? farGain : nearGain;
+
+    // Skull shadow low-pass: facing ear stays crisp (~19.5kHz), opposite ear warms to ~2.1kHz at 90 deg
+    const farShadowFreq = Math.max(2050, 19500 * Math.exp(-side * 2.25));
+    const lpL = sinAz > 0 ? farShadowFreq : 19500;
+    const lpR = sinAz < 0 ? farShadowFreq : 19500;
+
+    // Pinna front-to-back cue: sounds behind head lose upper air presence (>6.8kHz)
+    const rearAmount = Math.max(0, -cosAz);
+    const rearLp = Math.max(6600, 19500 * Math.exp(-rearAmount * 1.08));
+
+    // Subtle elevation presence cue (overhead slightly brighter, underfoot slightly warmer)
+    const elevGainDb = sinEl * 2.2;
+
+    return { delayL, delayR, gainL, gainR, lpL, lpR, rearLp, elevGainDb, sinAz };
+  }
+
+  /**
+   * Creates a real-ear 8D binaural stereo processing graph (ITD + ILD + head shadow + front/back pinna).
+   * Preserves clean stereo separation directly into the stereo-capable dry & reverb buses.
+   */
+  private createBinaural8DNode(
+    worldPos: AudioVec3,
+    dynamic = false
+  ): {
+    input: AudioNode;
+    output: AudioNode;
+    update: (pos: AudioVec3, now: number, timeConst: number) => void;
+    disconnect: () => void;
+  } | null {
+    if (!this.ctx || typeof this.ctx.createChannelMerger !== 'function') return null;
+    try {
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const p = this.computeBinaural8DParams(worldPos);
+
+      const input = ctx.createGain();
+      input.gain.value = 1.0;
+
+      // Shared rear-pinna + elevation spectral cue (only affects frequency color symmetrically)
+      const pinnaFilter = ctx.createBiquadFilter();
+      pinnaFilter.type = 'lowpass';
+      pinnaFilter.frequency.setValueAtTime(p.rearLp, now);
+      pinnaFilter.Q.setValueAtTime(0.55, now);
+
+      const elevShelf = ctx.createBiquadFilter();
+      elevShelf.type = 'peaking';
+      elevShelf.frequency.setValueAtTime(6800, now);
+      elevShelf.Q.setValueAtTime(0.85, now);
+      elevShelf.gain.setValueAtTime(p.elevGainDb, now);
+
+      const delayL = ctx.createDelay(0.004);
+      const delayR = ctx.createDelay(0.004);
+      delayL.delayTime.setValueAtTime(p.delayL, now);
+      delayR.delayTime.setValueAtTime(p.delayR, now);
+
+      const lpL = ctx.createBiquadFilter();
+      lpL.type = 'lowpass';
+      lpL.frequency.setValueAtTime(p.lpL, now);
+      lpL.Q.setValueAtTime(0.55, now);
+
+      const lpR = ctx.createBiquadFilter();
+      lpR.type = 'lowpass';
+      lpR.frequency.setValueAtTime(p.lpR, now);
+      lpR.Q.setValueAtTime(0.55, now);
+
+      const gainL = ctx.createGain();
+      const gainR = ctx.createGain();
+      gainL.gain.setValueAtTime(p.gainL, now);
+      gainR.gain.setValueAtTime(p.gainR, now);
+
+      const merger = ctx.createChannelMerger(2);
+
+      input.connect(pinnaFilter);
+      pinnaFilter.connect(elevShelf);
+
+      elevShelf.connect(delayL);
+      delayL.connect(lpL);
+      lpL.connect(gainL);
+      gainL.connect(merger, 0, 0);
+
+      elevShelf.connect(delayR);
+      delayR.connect(lpR);
+      lpR.connect(gainR);
+      gainR.connect(merger, 0, 1);
+
+      const update = (pos: AudioVec3, t: number, timeConst: number) => {
+        if (!dynamic) return;
+        const np = this.computeBinaural8DParams(pos);
+        try {
+          pinnaFilter.frequency.setTargetAtTime(np.rearLp, t, timeConst);
+          elevShelf.gain.setTargetAtTime(np.elevGainDb, t, timeConst);
+          delayL.delayTime.setTargetAtTime(np.delayL, t, timeConst);
+          delayR.delayTime.setTargetAtTime(np.delayR, t, timeConst);
+          lpL.frequency.setTargetAtTime(np.lpL, t, timeConst);
+          lpR.frequency.setTargetAtTime(np.lpR, t, timeConst);
+          gainL.gain.setTargetAtTime(np.gainL, t, timeConst);
+          gainR.gain.setTargetAtTime(np.gainR, t, timeConst);
+        } catch {
+          // Ignore transient audio param scheduling errors
+        }
+      };
+
+      const disconnect = () => {
+        try {
+          input.disconnect();
+          pinnaFilter.disconnect();
+          elevShelf.disconnect();
+          delayL.disconnect();
+          delayR.disconnect();
+          lpL.disconnect();
+          lpR.disconnect();
+          gainL.disconnect();
+          gainR.disconnect();
+          merger.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      };
+
+      return { input, output: merger, update, disconnect };
+    } catch {
+      return null;
+    }
+  }
+
   private createSpatialPanner(pos: AudioVec3): PannerNode | null {
     if (!this.ctx || typeof this.ctx.createPanner !== 'function') return null;
     try {
@@ -912,8 +1153,8 @@ export class ProceduralAudio {
   }
 
   /**
-   * Routes an audio source through the calibrated dry + organic reverb bus,
-   * optionally placing it in true 3D binaural HRTF headphone space.
+   * Routes an audio source through the calibrated dry + organic stereo reverb bus,
+   * placing any world-positioned source in vivid real-ear 8D binaural headphone space.
    */
   private routeToAcousticBus(
     source: AudioNode,
@@ -924,10 +1165,16 @@ export class ProceduralAudio {
     if (!this.ctx) return;
     let outNode: AudioNode = source;
     if (worldPos && this.hasListenerPose) {
-      const panner = this.createSpatialPanner(worldPos);
-      if (panner) {
-        source.connect(panner);
-        outNode = panner;
+      const binaural = this.createBinaural8DNode(worldPos, false);
+      if (binaural) {
+        source.connect(binaural.input);
+        outNode = binaural.output;
+      } else {
+        const panner = this.createSpatialPanner(worldPos);
+        if (panner) {
+          source.connect(panner);
+          outNode = panner;
+        }
       }
     }
     if (!this.sfxDryBus || !this.reverbSendBus) {
@@ -1041,7 +1288,16 @@ export class ProceduralAudio {
     if (this.zombieAudioMode || !this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
 
-    // Muffled sub-bass horizon thud + organic valley tail
+    // Place distant artillery booms in a real random 3D horizon direction around the player (8D immersion)
+    const ang = Math.random() * Math.PI * 2;
+    const horizonDist = 95 + Math.random() * 55;
+    const boomPos: AudioVec3 = {
+      x: this.listenerPos.x + Math.cos(ang) * horizonDist,
+      y: this.listenerPos.y + 1.5 + Math.random() * 3.0,
+      z: this.listenerPos.z + Math.sin(ang) * horizonDist,
+    };
+
+    // Muffled sub-bass horizon thud + organic directional valley tail
     const osc = this.ctx.createOscillator();
     const oscGain = this.ctx.createGain();
     osc.type = 'sine';
@@ -1049,10 +1305,10 @@ export class ProceduralAudio {
     osc.frequency.exponentialRampToValueAtTime(22, now + 0.55);
 
     oscGain.gain.setValueAtTime(0.001, now);
-    oscGain.gain.linearRampToValueAtTime(0.09, now + 0.05);
+    oscGain.gain.linearRampToValueAtTime(0.095, now + 0.05);
     oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
     osc.connect(oscGain);
-    this.routeToAcousticBus(oscGain, 0.9, 0.35);
+    this.routeToAcousticBus(oscGain, 0.92, 0.28, boomPos);
     osc.start(now);
     osc.stop(now + 0.75);
 
@@ -1065,12 +1321,12 @@ export class ProceduralAudio {
 
     const nGain = this.ctx.createGain();
     nGain.gain.setValueAtTime(0.001, now);
-    nGain.gain.linearRampToValueAtTime(0.088, now + 0.08);
+    nGain.gain.linearRampToValueAtTime(0.092, now + 0.08);
     nGain.gain.exponentialRampToValueAtTime(0.001, now + 1.6);
 
     noise.connect(lp);
     lp.connect(nGain);
-    this.routeToAcousticBus(nGain, 0.75, 0.72);
+    this.routeToAcousticBus(nGain, 0.78, 0.54, boomPos);
     noise.start(now, Math.random(), 1.65);
   }
 
@@ -1147,7 +1403,7 @@ export class ProceduralAudio {
       let outNode: AudioNode = gain;
       if (typeof this.ctx.createStereoPanner === 'function') {
         const pan = this.ctx.createStereoPanner();
-        pan.pan.value = isLeft ? -0.09 : 0.09;
+        pan.pan.value = isLeft ? -0.16 : 0.16;
         gain.connect(pan);
         outNode = pan;
       }
@@ -2579,18 +2835,19 @@ export class ProceduralAudio {
     const occlCutoffMul = occluded ? 0.34 : 1.0;
     const atten = (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) * occlGainMul;
 
-    // Distance-aware & occlusion-aware organic reverb send: sniper carries longest trench valley echo; shotgun punches wide low-end; Glock stays dry
+    // Keep dry directional transient dominant on remote shots so the exact ear/side pops clearly in 8D,
+    // while our stereo binaural bus feeds the echo tail from the matching side.
     const wetSend = isPlayerShot
-      ? (isSniper ? 0.48 : isShotgun ? 0.42 : isAk ? 0.28 : 0.14)
+      ? (isSniper ? 0.46 : isShotgun ? 0.38 : isAk ? 0.26 : 0.14)
       : Math.min(
-          0.98,
-          (isSniper ? 0.56 : isShotgun ? 0.48 : isAk ? 0.36 : 0.22) +
-            Math.min(0.45, distanceM * 0.018) +
-            (occluded ? 0.24 : 0)
+          0.64,
+          (isSniper ? 0.42 : isShotgun ? 0.34 : isAk ? 0.26 : 0.16) +
+            Math.min(0.24, distanceM * 0.009) +
+            (occluded ? 0.14 : 0)
         );
     const dryScale = isPlayerShot
       ? 1.0
-      : Math.max(0.32, 1.0 - Math.min(0.42, distanceM * 0.012)) * (occluded ? 0.68 : 1.0);
+      : Math.max(0.54, 1.04 - Math.min(0.32, distanceM * 0.008)) * (occluded ? 0.74 : 1.0);
 
     // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun shots
     if (isPlayerShot && (isSniper || isShotgun || isAk)) {
@@ -3006,13 +3263,44 @@ export class ProceduralAudio {
     const dryBus = this.sfxDryBus ?? ctx.destination;
     const wetBus = this.reverbSendBus ?? ctx.destination;
     const dryGain = ctx.createGain();
-    dryGain.gain.value = occluded ? 0.68 : 0.95;
+    dryGain.gain.value = occluded ? 0.76 : 1.04;
     const wetGain = ctx.createGain();
-    wetGain.gain.value = Math.min(0.68, 0.24 + missDist * 0.075 + (occluded ? 0.16 : 0));
+    wetGain.gain.value = Math.min(0.42, 0.14 + missDist * 0.055 + (occluded ? 0.10 : 0));
 
-    if (panner) {
+    // Additional subtle dynamic ear-separation StereoPanner tracking entry -> CPA -> exit along head axis
+    let flybyStereo: StereoPannerNode | null = null;
+    if (this.hasListenerPose && typeof ctx.createStereoPanner === 'function') {
+      flybyStereo = ctx.createStereoPanner();
+      const projPan = (wx: number, wy: number, wz: number): number => {
+        const px = wx - this.listenerPos.x;
+        const py = wy - this.listenerPos.y;
+        const pz = wz - this.listenerPos.z;
+        const d = Math.hypot(px, py, pz) || 1;
+        const lr = px * this.listenerRight.x + py * this.listenerRight.y + pz * this.listenerRight.z;
+        return Math.max(-0.62, Math.min(0.62, (lr / d) * 0.68));
+      };
+      const pEntry = projPan(opts.cpaPos.x - dx * 9.0, opts.cpaPos.y - dy * 9.0, opts.cpaPos.z - dz * 9.0);
+      const pCpa = projPan(opts.cpaPos.x, opts.cpaPos.y, opts.cpaPos.z);
+      const pExit = projPan(opts.cpaPos.x + dx * 13.5, opts.cpaPos.y + dy * 13.5, opts.cpaPos.z + dz * 13.5);
+      flybyStereo.pan.setValueAtTime(pEntry, now);
+      flybyStereo.pan.linearRampToValueAtTime(pCpa, tPeak);
+      flybyStereo.pan.linearRampToValueAtTime(pExit, tPeak + sweepExit);
+    }
+
+    if (panner && flybyStereo) {
+      panner.connect(flybyStereo);
+      flybyStereo.connect(dryGain);
+      flybyStereo.connect(wetGain);
+      dryGain.connect(dryBus);
+      wetGain.connect(wetBus);
+    } else if (panner) {
       panner.connect(dryGain);
       panner.connect(wetGain);
+      dryGain.connect(dryBus);
+      wetGain.connect(wetBus);
+    } else if (flybyStereo) {
+      flybyStereo.connect(dryGain);
+      flybyStereo.connect(wetGain);
       dryGain.connect(dryBus);
       wetGain.connect(wetBus);
     } else {
@@ -3076,6 +3364,7 @@ export class ProceduralAudio {
           airLp.disconnect();
           ampGain.disconnect();
           panner?.disconnect();
+          flybyStereo?.disconnect();
           dryGain.disconnect();
           wetGain.disconnect();
         } catch {
@@ -3510,7 +3799,7 @@ export class ProceduralAudio {
         v.src.disconnect();
         v.hp.disconnect();
         v.lp.disconnect();
-        v.spatialPanner?.disconnect();
+        v.binaural?.disconnect();
         v.panner?.disconnect();
         v.dryGain.disconnect();
         v.wetGain.disconnect();
@@ -3563,7 +3852,7 @@ export class ProceduralAudio {
           entry.src.disconnect();
           entry.hp.disconnect();
           entry.lp.disconnect();
-          entry.spatialPanner?.disconnect();
+          entry.binaural?.disconnect();
           entry.panner?.disconnect();
           entry.dryGain.disconnect();
           entry.wetGain.disconnect();
@@ -3604,7 +3893,7 @@ export class ProceduralAudio {
           existing.src.disconnect();
           existing.hp.disconnect();
           existing.lp.disconnect();
-          existing.spatialPanner?.disconnect();
+          existing.binaural?.disconnect();
           existing.panner?.disconnect();
           existing.dryGain.disconnect();
           existing.wetGain.disconnect();
@@ -3620,14 +3909,8 @@ export class ProceduralAudio {
         active.dryGain.gain.setTargetAtTime(dryVal, now, 0.055);
         active.wetGain.gain.setTargetAtTime(wetVal, now, 0.055);
         active.src.playbackRate.setTargetAtTime(v.rate, now, 0.12);
-        if (active.spatialPanner && v.pos) {
-          if (active.spatialPanner.positionX) {
-            active.spatialPanner.positionX.setTargetAtTime(v.pos.x, now, 0.045);
-            active.spatialPanner.positionY.setTargetAtTime(v.pos.y, now, 0.045);
-            active.spatialPanner.positionZ.setTargetAtTime(-v.pos.z, now, 0.045);
-          } else {
-            active.spatialPanner.setPosition?.(v.pos.x, v.pos.y, -v.pos.z);
-          }
+        if (active.binaural && v.pos) {
+          active.binaural.update(v.pos, now, 0.038);
         } else if (active.panner) {
           active.panner.pan.setTargetAtTime(panVal, now, 0.055);
         }
@@ -3651,9 +3934,9 @@ export class ProceduralAudio {
       lp.frequency.value = lpCutoff;
       lp.Q.value = 0.55;
 
-      const spatialPanner = v.pos && this.hasListenerPose ? this.createSpatialPanner(v.pos) : null;
+      const binaural = v.pos && this.hasListenerPose ? this.createBinaural8DNode(v.pos, true) : null;
       const panner =
-        !spatialPanner && typeof ctx.createStereoPanner === 'function'
+        !binaural && typeof ctx.createStereoPanner === 'function'
           ? ctx.createStereoPanner()
           : null;
       if (panner) {
@@ -3670,10 +3953,10 @@ export class ProceduralAudio {
 
       src.connect(hp);
       hp.connect(lp);
-      if (spatialPanner) {
-        lp.connect(spatialPanner);
-        spatialPanner.connect(dryGain);
-        spatialPanner.connect(wetGain);
+      if (binaural) {
+        lp.connect(binaural.input);
+        binaural.output.connect(dryGain);
+        binaural.output.connect(wetGain);
       } else if (panner) {
         lp.connect(panner);
         panner.connect(dryGain);
@@ -3699,7 +3982,7 @@ export class ProceduralAudio {
         src,
         hp,
         lp,
-        spatialPanner,
+        binaural,
         panner,
         dryGain,
         wetGain,
@@ -3915,6 +4198,12 @@ export class ProceduralAudio {
   public playZombieHordeAlert(): void {
     if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime;
+    const alertAng = (Math.random() - 0.5) * Math.PI * 1.4;
+    const alertPos: AudioVec3 = {
+      x: this.listenerPos.x + Math.sin(alertAng) * 32,
+      y: this.listenerPos.y + 2.0,
+      z: this.listenerPos.z + Math.cos(alertAng) * 32,
+    };
     const freqs = [92.5, 98.0, 138.6, 277.2];
     freqs.forEach((freq, idx) => {
       if (!this.ctx) return;
@@ -3935,7 +4224,7 @@ export class ProceduralAudio {
 
       osc.connect(lp);
       lp.connect(g);
-      this.routeToAcousticBus(g, 0.55, 0.62);
+      this.routeToAcousticBus(g, 0.72, 0.44, alertPos);
       osc.start(now);
       osc.stop(now + 1.8);
     });

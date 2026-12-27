@@ -8,6 +8,7 @@ import {
   DynamicTexture,
   Engine,
   HemisphericLight,
+  InstancedMesh,
   MaterialPluginBase,
   Matrix,
   Mesh,
@@ -124,6 +125,16 @@ export interface PhysicsDynamicTreeDelta {
   fallenCapsules: PhysicsTrunkCapsule[];
 }
 
+export interface VegetationPusher {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  height: number;
+  vx?: number;
+  vz?: number;
+}
+
 export interface TrenchWorld {
   colliders: ColliderBox[];
   queryCollidersInAABB: (minX: number, maxX: number, minZ: number, maxZ: number, out: ColliderBox[]) => void;
@@ -136,6 +147,7 @@ export interface TrenchWorld {
   setOutdoorLightsExcluded: (meshes: AbstractMesh[], excluded: boolean) => void;
   addShadowCaster: (mesh: AbstractMesh) => void;
   removeShadowCaster: (mesh: AbstractMesh) => void;
+  setVegetationPushers?: (pushers: ReadonlyArray<VegetationPusher>) => void;
   update: (elapsedSec: number, dt?: number) => void;
   applyTreeBulletDamage: (
     treeId: number,
@@ -1891,10 +1903,18 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   puddleMat.roughness = 0.07;
 
   const dryGrassMat = new PBRMaterial('dryGrassMat', scene);
-  dryGrassMat.albedoColor = new Color3(0.42, 0.38, 0.26);
+  dryGrassMat.albedoColor = Color3.White();
   dryGrassMat.metallic = 0.0;
-  dryGrassMat.roughness = 0.95;
+  dryGrassMat.roughness = 0.94;
+  dryGrassMat.environmentIntensity = 0.28;
   dryGrassMat.backFaceCulling = false;
+
+  const dryTwigMat = new PBRMaterial('dryTwigMat', scene);
+  dryTwigMat.albedoColor = Color3.White();
+  dryTwigMat.metallic = 0.0;
+  dryTwigMat.roughness = 0.93;
+  dryTwigMat.environmentIntensity = 0.24;
+  dryTwigMat.backFaceCulling = false;
 
   // Perimeter Boundary Barriers
   pushCollider({ minX: -54, maxX: 54, minY: -5, maxY: 10, minZ: 52, maxZ: 58 }, 'mud');
@@ -3238,9 +3258,242 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   finalizeWarGroup(ammoCrateParts, 'warAmmoCratesMerged', ammoWoodMat);
   finalizeWarGroup(steelPropParts, 'warSteelPropsMerged', rustySteelMat);
 
-  // 11. Dry Dead Grass / Root Tufts along Trench Lips & Crater Rims (Merged single mesh, non-pickable)
-  const grassParts: Mesh[] = [];
-  let tuftIdx = 0;
+  // 11. Dry Autumn/Winter Battlefield Vegetation:
+  //     (a) Low dry golden-straw grass carpet merged into 1 draw call
+  //     (b) Interactive instanced tall dry grass tufts
+  //     (c) Interactive instanced bare/twiggy autumn bushes & saplings (with sparse russet dried leaves)
+  //     All interactive items use a spatial hash grid + damped spring bend-aside physics.
+  const pushColoredQuad = (
+    pos: number[],
+    norm: number[],
+    col: number[],
+    idx: number[],
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    cx: number, cy: number, cz: number,
+    dx: number, dy: number, dz: number,
+    r0: number, g0: number, b0: number,
+    r1: number, g1: number, b1: number
+  ) => {
+    const base = pos.length / 3;
+    pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz);
+    const ux = bx - ax, uy = by - ay, uz = bz - az;
+    const vx = cx - ax, vy = cy - ay, vz = cz - az;
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl; ny /= nl; nz /= nl;
+    norm.push(nx, ny, nz, nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    col.push(r0, g0, b0, 1, r0, g0, b0, 1, r1, g1, b1, 1, r1, g1, b1, 1);
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  const pushTaperedBlade = (
+    pos: number[],
+    norm: number[],
+    col: number[],
+    idx: number[],
+    ox: number, oy: number, oz: number,
+    yaw: number,
+    height: number,
+    baseW: number,
+    lean: number,
+    bendArch: number,
+    r0: number, g0: number, b0: number,
+    r1: number, g1: number, b1: number
+  ) => {
+    const dirX = Math.cos(yaw);
+    const dirZ = Math.sin(yaw);
+    const sideX = -dirZ;
+    const sideZ = dirX;
+    const hw0 = baseW * 0.5;
+    const hw1 = baseW * 0.28;
+
+    const midY = oy + height * 0.52;
+    const midOff = lean * 0.42;
+    const tipY = oy + height * (1.0 - bendArch * 0.14);
+    const tipOff = lean + bendArch * height * 0.28;
+
+    const b0x = ox - sideX * hw0, b0z = oz - sideZ * hw0;
+    const b1x = ox + sideX * hw0, b1z = oz + sideZ * hw0;
+    const m0x = ox + dirX * midOff - sideX * hw1, m0z = oz + dirZ * midOff - sideZ * hw1;
+    const m1x = ox + dirX * midOff + sideX * hw1, m1z = oz + dirZ * midOff + sideZ * hw1;
+    const tx = ox + dirX * tipOff, tz = oz + dirZ * tipOff;
+
+    const rm = (r0 + r1) * 0.52;
+    const gm = (g0 + g1) * 0.52;
+    const bm = (b0 + b1) * 0.52;
+
+    const base = pos.length / 3;
+    pos.push(
+      b0x, oy, b0z,
+      b1x, oy, b1z,
+      m1x, midY, m1z,
+      m0x, midY, m0z,
+      tx, tipY, tz
+    );
+    const nx = -dirX * 0.25;
+    const ny = 0.94;
+    const nz = -dirZ * 0.25;
+    norm.push(
+      nx, ny, nz,
+      nx, ny, nz,
+      nx, ny, nz,
+      nx, ny, nz,
+      nx, ny, nz
+    );
+    col.push(
+      r0, g0, b0, 1,
+      r0, g0, b0, 1,
+      rm, gm, bm, 1,
+      rm, gm, bm, 1,
+      r1, g1, b1, 1
+    );
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3, base + 3, base + 2, base + 4);
+  };
+
+  const pushBranchRibbon = (
+    pos: number[],
+    norm: number[],
+    col: number[],
+    idx: number[],
+    ax: number, ay: number, az: number,
+    bx: number, by: number, bz: number,
+    w0: number, w1: number,
+    r0: number, g0: number, b0: number,
+    r1: number, g1: number, b1: number
+  ) => {
+    const dx = bx - ax, dy = by - ay, dz = bz - az;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    const tx = dx / len, ty = dy / len, tz = dz / len;
+    // Two crossed thin ribbons so twigs read crisply from every angle
+    let px = -tz, py = 0, pz = tx;
+    let pl = Math.hypot(px, pz);
+    if (pl < 0.05) {
+      px = 1; py = 0; pz = 0; pl = 1;
+    }
+    px /= pl; pz /= pl;
+    const qx = ty * pz - tz * py;
+    const qy = tz * px - tx * pz;
+    const qz = tx * py - ty * px;
+    const ql = Math.hypot(qx, qy, qz) || 1;
+    const s2x = qx / ql, s2y = qy / ql, s2z = qz / ql;
+
+    const hw0 = w0 * 0.5, hw1 = w1 * 0.5;
+    pushColoredQuad(
+      pos, norm, col, idx,
+      ax - px * hw0, ay - py * hw0, az - pz * hw0,
+      ax + px * hw0, ay + py * hw0, az + pz * hw0,
+      bx + px * hw1, by + py * hw1, bz + pz * hw1,
+      bx - px * hw1, by - py * hw1, bz - pz * hw1,
+      r0, g0, b0, r1, g1, b1
+    );
+    pushColoredQuad(
+      pos, norm, col, idx,
+      ax - s2x * hw0, ay - s2y * hw0, az - s2z * hw0,
+      ax + s2x * hw0, ay + s2y * hw0, az + s2z * hw0,
+      bx + s2x * hw1, by + s2y * hw1, bz + s2z * hw1,
+      bx - s2x * hw1, by - s2y * hw1, bz - s2z * hw1,
+      r0, g0, b0, r1, g1, b1
+    );
+  };
+
+  const pushDriedLeafCard = (
+    pos: number[],
+    norm: number[],
+    col: number[],
+    idx: number[],
+    cx: number, cy: number, cz: number,
+    yaw: number, tilt: number, size: number,
+    r: number, g: number, b: number
+  ) => {
+    const sy = Math.sin(yaw), cyw = Math.cos(yaw);
+    const st = Math.sin(tilt), ct = Math.cos(tilt);
+    const fx = cyw * ct, fy = st, fz = sy * ct;
+    const sx = -sy, sz = cyw;
+    const hw = size * 0.55;
+    const hl = size * 0.85;
+    const base = pos.length / 3;
+    pos.push(
+      cx - fx * hl * 0.4, cy - fy * hl * 0.4, cz - fz * hl * 0.4,
+      cx + sx * hw, cy - size * 0.08, cz + sz * hw,
+      cx + fx * hl, cy + fy * hl - size * 0.16, cz + fz * hl,
+      cx - sx * hw, cy - size * 0.08, cz - sz * hw
+    );
+    norm.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
+    col.push(
+      r * 0.82, g * 0.78, b * 0.72, 1,
+      r, g, b, 1,
+      r * 1.12, g * 1.04, b * 0.94, 1,
+      r * 0.92, g * 0.88, b * 0.82, 1
+    );
+    idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  const distToSeg2D = (px: number, pz: number, ax: number, az: number, bx: number, bz: number): number => {
+    const abx = bx - ax, abz = bz - az;
+    const ab2 = abx * abx + abz * abz;
+    if (ab2 < 1e-6) return Math.hypot(px - ax, pz - az);
+    const t = Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / ab2));
+    return Math.hypot(px - (ax + abx * t), pz - (az + abz * t));
+  };
+
+  const isInsideAnyTrenchClearance = (px: number, pz: number, margin: number): boolean => {
+    for (const seg of trenches) {
+      if (distToSeg2D(px, pz, seg.ax, seg.az, seg.bx, seg.bz) < seg.halfWidth + margin) {
+        return true;
+      }
+    }
+    for (const rm of ramps) {
+      if (distToSeg2D(px, pz, rm.ax, rm.az, rm.bx, rm.bz) < rm.halfWidth + margin * 0.7) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isInsideWaterCrater = (px: number, pz: number, pad = 0.25): boolean => {
+    for (const c of craters) {
+      if (c.hasPuddle && Math.hypot(px - c.x, pz - c.z) < c.radius * 0.74 + pad) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // (a) Low dry golden-straw grass carpet (merged single draw call)
+  const carpetPos: number[] = [];
+  const carpetNorm: number[] = [];
+  const carpetCol: number[] = [];
+  const carpetIdx: number[] = [];
+
+  const appendCarpetTuft = (gx: number, gz: number, sc: number, blades: number) => {
+    const gy = getGroundHeight(gx, gz);
+    const baseYaw = rand() * Math.PI * 2;
+    const tone = rand();
+    // Mix pale straw-wheat, warm dry khaki, and dead autumn brown like the reference battlefield photo
+    const r1 = tone < 0.48 ? 0.56 + rand() * 0.14 : tone < 0.80 ? 0.45 + rand() * 0.10 : 0.36 + rand() * 0.08;
+    const g1 = tone < 0.48 ? 0.48 + rand() * 0.12 : tone < 0.80 ? 0.38 + rand() * 0.08 : 0.27 + rand() * 0.06;
+    const b1 = tone < 0.48 ? 0.28 + rand() * 0.09 : tone < 0.80 ? 0.23 + rand() * 0.06 : 0.18 + rand() * 0.05;
+    const r0 = r1 * 0.42;
+    const g0 = g1 * 0.40;
+    const b0 = b1 * 0.36;
+    for (let b = 0; b < blades; b++) {
+      const yaw = baseYaw + (b * Math.PI * 2) / blades + (rand() - 0.5) * 0.45;
+      const offR = (0.04 + rand() * 0.10) * sc;
+      const bh = (0.18 + rand() * 0.22) * sc;
+      const lean = (0.07 + rand() * 0.12) * sc;
+      pushTaperedBlade(
+        carpetPos, carpetNorm, carpetCol, carpetIdx,
+        gx + Math.cos(yaw) * offR, gy - 0.03, gz + Math.sin(yaw) * offR,
+        yaw, bh, (0.042 + rand() * 0.022) * sc, lean, 0.35 + rand() * 0.45,
+        r0, g0, b0, r1, g1, b1
+      );
+    }
+  };
+
+  // Dense tufts along trench parapets & lips
   for (const seg of trenches) {
     if (seg.isUnderground) continue;
     const dx = seg.bx - seg.ax;
@@ -3248,35 +3501,53 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     const len = Math.hypot(dx, dz);
     const nx = -dz / len;
     const nz = dx / len;
-    const steps = Math.floor(len / 2.2);
+    const steps = Math.max(2, Math.floor(len / 1.45));
     for (let s = 0; s < steps; s++) {
-      const t = (s + 0.5) / steps;
+      const t = (s + 0.2 + rand() * 0.6) / steps;
       const side = rand() > 0.5 ? 1 : -1;
-      const gx = seg.ax + dx * t + nx * side * (seg.halfWidth + 0.55 + rand() * 0.45);
-      const gz = seg.az + dz * t + nz * side * (seg.halfWidth + 0.55 + rand() * 0.45);
-      if (isInsideOtherTrench(gx, gz, seg)) continue;
-      const gy = getGroundHeight(gx, gz);
-      const baseYaw = rand() * Math.PI * 2;
-      const sc = 0.75 + rand() * 0.65;
-      for (let b = 0; b < 5; b++) {
-        const blade = MeshBuilder.CreateBox(
-          `blade_${tuftIdx}_${b}`,
-          { width: 0.035 * sc, height: (0.42 + (b % 2) * 0.14) * sc, depth: 0.01 * sc },
-          scene
-        );
-        const yaw = baseYaw + (b * Math.PI) / 5 + 0.2;
-        blade.position.set(gx + Math.cos(yaw) * 0.05 * sc, gy - 0.04 + 0.10 * sc, gz + Math.sin(yaw) * 0.05 * sc);
-        blade.rotation.set(0.32 * (b % 2 === 0 ? 1 : -1), yaw, 0.24);
-        blade.computeWorldMatrix(true);
-        grassParts.push(blade);
-      }
-      tuftIdx++;
+      const gx = seg.ax + dx * t + nx * side * (seg.halfWidth + 0.52 + rand() * 0.85);
+      const gz = seg.az + dz * t + nz * side * (seg.halfWidth + 0.52 + rand() * 0.85);
+      if (isInsideOtherTrench(gx, gz, seg) || isInsideWaterCrater(gx, gz, 0.15)) continue;
+      appendCarpetTuft(gx, gz, 0.85 + rand() * 0.55, IS_MOBILE ? 5 : 6);
     }
   }
+
+  // Broad dry grass carpet across No Man's Land, flanks & crater rims
+  const carpetTargetCount = IS_MOBILE ? 290 : 680;
+  let carpetAdded = 0;
+  let carpetTries = 0;
+  while (carpetAdded < carpetTargetCount && carpetTries < carpetTargetCount * 5) {
+    carpetTries++;
+    const gx = (rand() - 0.5) * 90;
+    const gz = -30 + rand() * 78;
+    if (Math.abs(gx) > 45 || gz > 49 || gz < -30) continue;
+    if (isInsideAnyTrenchClearance(gx, gz, 0.35)) continue;
+    if (isInsideWaterCrater(gx, gz, 0.1)) continue;
+    // Slight clustering in natural patches
+    const sc = 0.78 + rand() * 0.68;
+    appendCarpetTuft(gx, gz, sc, IS_MOBILE ? 4 : 6);
+    if (carpetAdded + 1 < carpetTargetCount && rand() < 0.42) {
+      const ang = rand() * Math.PI * 2;
+      const rad = 0.42 + rand() * 0.85;
+      const gx2 = gx + Math.cos(ang) * rad;
+      const gz2 = gz + Math.sin(ang) * rad;
+      if (!isInsideAnyTrenchClearance(gx2, gz2, 0.35) && !isInsideWaterCrater(gx2, gz2, 0.1)) {
+        appendCarpetTuft(gx2, gz2, 0.70 + rand() * 0.58, IS_MOBILE ? 4 : 5);
+        carpetAdded++;
+      }
+    }
+    carpetAdded++;
+  }
+
   let grassMergedMesh: Mesh | null = null;
-  if (grassParts.length > 0) {
-    const grassMerged = Mesh.MergeMeshes(grassParts, true, true, undefined, false, false)!;
-    grassMerged.name = 'dryGrassTuftsMerged';
+  if (carpetPos.length > 0) {
+    const gvd = new VertexData();
+    gvd.positions = carpetPos;
+    gvd.normals = carpetNorm;
+    gvd.colors = carpetCol;
+    gvd.indices = carpetIdx;
+    const grassMerged = new Mesh('dryGrassTuftsMerged', scene);
+    gvd.applyToMesh(grassMerged);
     grassMerged.material = dryGrassMat;
     grassMerged.isPickable = false;
     grassMerged.receiveShadows = true;
@@ -3285,6 +3556,378 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     grassMergedMesh = grassMerged;
     disposableNodes.push(grassMerged);
   }
+
+  // (b) Master mesh: Interactive tall dry grass clump (vertex-colored straw/khaki)
+  const buildTallDryGrassMaster = (): Mesh => {
+    const pos: number[] = [];
+    const norm: number[] = [];
+    const col: number[] = [];
+    const idx: number[] = [];
+    const bladeCount = IS_MOBILE ? 8 : 11;
+    for (let b = 0; b < bladeCount; b++) {
+      const yaw = (b * Math.PI * 2) / bladeCount + (rand() - 0.5) * 0.4;
+      const offR = 0.03 + rand() * 0.10;
+      const bh = 0.44 + rand() * 0.34;
+      const lean = 0.09 + rand() * 0.16;
+      const tone = rand();
+      const r1 = tone < 0.55 ? 0.62 + rand() * 0.10 : 0.48 + rand() * 0.09;
+      const g1 = tone < 0.55 ? 0.53 + rand() * 0.09 : 0.38 + rand() * 0.07;
+      const b1 = tone < 0.55 ? 0.30 + rand() * 0.08 : 0.22 + rand() * 0.05;
+      pushTaperedBlade(
+        pos, norm, col, idx,
+        Math.cos(yaw) * offR, -0.04, Math.sin(yaw) * offR,
+        yaw, bh, 0.044 + rand() * 0.018, lean, 0.45 + rand() * 0.45,
+        r1 * 0.38, g1 * 0.36, b1 * 0.32, r1, g1, b1
+      );
+    }
+    const vd = new VertexData();
+    vd.positions = pos;
+    vd.normals = norm;
+    vd.colors = col;
+    vd.indices = idx;
+    const mesh = new Mesh('tallDryGrassMaster', scene);
+    vd.applyToMesh(mesh);
+    mesh.material = dryGrassMat;
+    mesh.isPickable = false;
+    mesh.receiveShadows = true;
+    mesh.setEnabled(false);
+    disposableNodes.push(mesh);
+    return mesh;
+  };
+
+  // (c) Master mesh: Interactive dry bare/twiggy bush sub-stem fan (grey-brown woody branches + sparse dried russet leaves)
+  const buildDryTwigFanMaster = (isSapling: boolean): Mesh => {
+    const pos: number[] = [];
+    const norm: number[] = [];
+    const col: number[] = [];
+    const idx: number[] = [];
+    const stemCount = isSapling ? 2 : IS_MOBILE ? 3 : 4;
+
+    for (let s = 0; s < stemCount; s++) {
+      const ang = (s / stemCount) * Math.PI * 2 + (rand() - 0.5) * 0.55;
+      const sx0 = Math.cos(ang) * (isSapling ? 0.02 : 0.04 + rand() * 0.05);
+      const sz0 = Math.sin(ang) * (isSapling ? 0.02 : 0.04 + rand() * 0.05);
+      const mainH = isSapling ? 2.15 + rand() * 0.85 : 1.15 + rand() * 0.65;
+      const spread = isSapling ? 0.24 + rand() * 0.16 : 0.36 + rand() * 0.28;
+      const r0 = 0.20 + rand() * 0.05, g0 = 0.17 + rand() * 0.04, b0 = 0.13 + rand() * 0.03;
+      const r1 = 0.31 + rand() * 0.06, g1 = 0.26 + rand() * 0.05, b1 = 0.20 + rand() * 0.04;
+
+      const x1 = sx0 + Math.cos(ang) * spread * 0.32 + (rand() - 0.5) * 0.10;
+      const y1 = mainH * 0.42;
+      const z1 = sz0 + Math.sin(ang) * spread * 0.32 + (rand() - 0.5) * 0.10;
+
+      const x2 = x1 + Math.cos(ang + (rand() - 0.5) * 0.6) * spread * 0.48;
+      const y2 = mainH * 0.78;
+      const z2 = z1 + Math.sin(ang + (rand() - 0.5) * 0.6) * spread * 0.48;
+
+      const x3 = x2 + Math.cos(ang + (rand() - 0.5) * 0.8) * spread * 0.38;
+      const y3 = mainH;
+      const z3 = z2 + Math.sin(ang + (rand() - 0.5) * 0.8) * spread * 0.38;
+
+      const baseW = isSapling ? 0.052 : 0.036;
+      pushBranchRibbon(pos, norm, col, idx, sx0, -0.05, sz0, x1, y1, z1, baseW, baseW * 0.74, r0, g0, b0, r0 * 1.15, g0 * 1.15, b0 * 1.15);
+      pushBranchRibbon(pos, norm, col, idx, x1, y1, z1, x2, y2, z2, baseW * 0.74, baseW * 0.46, r0 * 1.15, g0 * 1.15, b0 * 1.15, r1, g1, b1);
+      pushBranchRibbon(pos, norm, col, idx, x2, y2, z2, x3, y3, z3, baseW * 0.46, baseW * 0.22, r1, g1, b1, r1 * 1.18, g1 * 1.14, b1 * 1.10);
+
+      // Secondary forked twigs + occasional tiny dried russet autumn leaf clusters
+      const forkCount = isSapling ? 4 : IS_MOBILE ? 3 : 4;
+      for (let f = 0; f < forkCount; f++) {
+        const useUpper = f >= 1;
+        const fx0 = useUpper ? (x1 + (x2 - x1) * (0.3 + rand() * 0.7)) : x1;
+        const fy0 = useUpper ? (y1 + (y2 - y1) * (0.3 + rand() * 0.7)) : y1;
+        const fz0 = useUpper ? (z1 + (z2 - z1) * (0.3 + rand() * 0.7)) : z1;
+        const fAng = ang + (f % 2 === 0 ? 1 : -1) * (0.45 + rand() * 0.75);
+        const fLen = (isSapling ? 0.48 : 0.36) + rand() * 0.34;
+        const fx1 = fx0 + Math.cos(fAng) * fLen * 0.72;
+        const fy1 = fy0 + fLen * (0.55 + rand() * 0.38);
+        const fz1 = fz0 + Math.sin(fAng) * fLen * 0.72;
+        pushBranchRibbon(pos, norm, col, idx, fx0, fy0, fz0, fx1, fy1, fz1, baseW * 0.38, baseW * 0.14, r0 * 1.2, g0 * 1.18, b0 * 1.15, r1 * 1.22, g1 * 1.18, b1 * 1.12);
+
+        // One more fine sub-twig
+        const tAng = fAng + (rand() - 0.5) * 1.2;
+        const tLen = 0.22 + rand() * 0.24;
+        const tx1 = fx1 + Math.cos(tAng) * tLen * 0.78;
+        const ty1 = fy1 + tLen * (0.45 + rand() * 0.45);
+        const tz1 = fz1 + Math.sin(tAng) * tLen * 0.78;
+        pushBranchRibbon(pos, norm, col, idx, fx1, fy1, fz1, tx1, ty1, tz1, baseW * 0.16, 0.008, r1 * 1.1, g1 * 1.08, b1 * 1.04, r1 * 1.28, g1 * 1.22, b1 * 1.16);
+
+        // Sparse clinging dead russet-brown autumn leaves (matching upper-right twigs in the photo)
+        if (rand() < 0.48) {
+          const leafN = 1 + (rand() < 0.45 ? 1 : 0);
+          for (let l = 0; l < leafN; l++) {
+            const lr = 0.34 + rand() * 0.12;
+            const lg = 0.21 + rand() * 0.08;
+            const lb = 0.11 + rand() * 0.05;
+            pushDriedLeafCard(
+              pos, norm, col, idx,
+              fx1 + (rand() - 0.5) * 0.12, fy1 + (rand() - 0.5) * 0.08, fz1 + (rand() - 0.5) * 0.12,
+              rand() * Math.PI * 2, (rand() - 0.5) * 0.9, 0.07 + rand() * 0.045,
+              lr, lg, lb
+            );
+          }
+        }
+      }
+    }
+
+    const vd = new VertexData();
+    vd.positions = pos;
+    vd.normals = norm;
+    vd.colors = col;
+    vd.indices = idx;
+    const mesh = new Mesh(isSapling ? 'drySaplingMaster' : 'dryTwigBushMaster', scene);
+    vd.applyToMesh(mesh);
+    mesh.material = dryTwigMat;
+    mesh.isPickable = false;
+    mesh.receiveShadows = true;
+    mesh.setEnabled(false);
+    disposableNodes.push(mesh);
+    return mesh;
+  };
+
+  const tallDryGrassMaster = buildTallDryGrassMaster();
+  const dryTwigBushMaster = buildDryTwigFanMaster(false);
+  const drySaplingMaster = buildDryTwigFanMaster(true);
+
+  interface InteractiveVegItem {
+    inst: InstancedMesh;
+    x: number;
+    y: number;
+    z: number;
+    baseFwdX: number;
+    baseFwdZ: number;
+    restTiltX: number;
+    restTiltZ: number;
+    radius: number;
+    height: number;
+    maxBend: number;
+    stiffness: number;
+    damping: number;
+    bendX: number;
+    bendZ: number;
+    velX: number;
+    velZ: number;
+    seed: number;
+    active: boolean;
+    frozen: boolean;
+  }
+
+  const vegItems: InteractiveVegItem[] = [];
+  const activeVegIds = new Set<number>();
+  const vegGrid = new Map<number, number[]>();
+  const VEG_CELL = 4.0;
+  const vegCellKey = (cx: number, cz: number): number => ((cx + 64) << 8) | (cz + 64);
+
+  const registerInteractiveVeg = (
+    master: Mesh,
+    name: string,
+    x: number,
+    z: number,
+    yaw: number,
+    scaleXZ: number,
+    scaleY: number,
+    radius: number,
+    height: number,
+    maxBend: number,
+    stiffness: number,
+    damping: number
+  ) => {
+    const y = getGroundHeight(x, z);
+    const inst = master.createInstance(name);
+    inst.position.set(x, y, z);
+    inst.scaling.set(scaleXZ, scaleY, scaleXZ);
+    const baseFwdX = Math.sin(yaw);
+    const baseFwdZ = Math.cos(yaw);
+    const restTiltX = (rand() - 0.5) * 0.08;
+    const restTiltZ = (rand() - 0.5) * 0.08;
+    const rq = new Quaternion();
+    Quaternion.RotationYawPitchRollToRef(yaw, restTiltZ, -restTiltX, rq);
+    inst.rotationQuaternion = rq;
+    inst.isPickable = false;
+    inst.doNotSyncBoundingInfo = true;
+    inst.freezeWorldMatrix();
+    disposableNodes.push(inst);
+
+    const id = vegItems.length;
+    vegItems.push({
+      inst,
+      x,
+      y,
+      z,
+      baseFwdX,
+      baseFwdZ,
+      restTiltX,
+      restTiltZ,
+      radius,
+      height,
+      maxBend,
+      stiffness,
+      damping,
+      bendX: restTiltX,
+      bendZ: restTiltZ,
+      velX: 0,
+      velZ: 0,
+      seed: rand() * Math.PI * 2,
+      active: false,
+      frozen: true,
+    });
+
+    const cx = Math.floor(x / VEG_CELL);
+    const cz = Math.floor(z / VEG_CELL);
+    const k = vegCellKey(cx, cz);
+    let bucket = vegGrid.get(k);
+    if (!bucket) {
+      bucket = [];
+      vegGrid.set(k, bucket);
+    }
+    bucket.push(id);
+  };
+
+  // Curated + scattered dry twiggy bush clusters (each composed of 3–4 individually rooted sub-stems
+  // so characters walking through the middle genuinely part branches to the sides).
+  const bushAnchors: Array<{ x: number; z: number; scale: number; isSapling?: boolean }> = [
+    // Foreground flanks & No Man's Land approaches (visible immediately on match start)
+    { x: -6.5, z: 5.5, scale: 1.05 },
+    { x: 5.8, z: 6.2, scale: 1.1 },
+    { x: -12.5, z: 9.0, scale: 1.15 },
+    { x: 13.8, z: 9.2, scale: 1.2 },
+    { x: -7.2, z: 16.5, scale: 1.1 },
+    { x: 4.5, z: 17.5, scale: 1.15 },
+    { x: -14.8, z: 22.8, scale: 1.25 },
+    { x: 12.6, z: 22.2, scale: 1.18 },
+    { x: -8.8, z: 27.5, scale: 1.12 },
+    { x: 7.4, z: 27.0, scale: 1.22 },
+    { x: 14.5, z: 32.5, scale: 1.3 },
+    { x: -16.8, z: 33.8, scale: 1.25 },
+    { x: -3.2, z: 33.0, scale: 0.96 },
+    { x: 2.8, z: 21.5, scale: 0.92 },
+    { x: -11.5, z: -4.5, scale: 1.08 },
+    { x: 12.5, z: -5.2, scale: 1.1 },
+    { x: -15.5, z: -13.5, scale: 1.18 },
+    { x: 14.8, z: -13.2, scale: 1.15 },
+    // Taller spindly bare winter saplings framing the battlefield
+    { x: -29.5, z: 9.5, scale: 1.05, isSapling: true },
+    { x: 28.5, z: 10.5, scale: 1.12, isSapling: true },
+    { x: -30.5, z: 28.0, scale: 1.18, isSapling: true },
+    { x: 27.5, z: 31.0, scale: 1.15, isSapling: true },
+    { x: -19.0, z: 45.5, scale: 1.1, isSapling: true },
+    { x: 12.0, z: 46.0, scale: 1.15, isSapling: true },
+  ];
+
+  // Add randomized dry bush clusters across the map flanks, rear, and battlefield
+  const extraBushes = IS_MOBILE ? 10 : 28;
+  let bTries = 0;
+  while (bushAnchors.length < (IS_MOBILE ? 28 : 52) && bTries < extraBushes * 10) {
+    bTries++;
+    const bx = (rand() - 0.5) * 86;
+    const bz = -28 + rand() * 76;
+    if (Math.abs(bx) > 43 || bz > 47 || bz < -27) continue;
+    if (isInsideAnyTrenchClearance(bx, bz, 1.35)) continue;
+    if (isInsideWaterCrater(bx, bz, 0.7)) continue;
+    let tooClose = false;
+    for (let i = 0; i < bushAnchors.length; i++) {
+      if (Math.hypot(bx - bushAnchors[i].x, bz - bushAnchors[i].z) < 4.2) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (tooClose) continue;
+    bushAnchors.push({
+      x: bx,
+      z: bz,
+      scale: 0.88 + rand() * 0.44,
+      isSapling: rand() < 0.24,
+    });
+  }
+
+  let vegSerial = 0;
+  for (const ba of bushAnchors) {
+    if (isInsideAnyTrenchClearance(ba.x, ba.z, 0.95) || isInsideWaterCrater(ba.x, ba.z, 0.4)) continue;
+    const subCount = ba.isSapling ? (IS_MOBILE ? 2 : 3) : IS_MOBILE ? 3 : 4;
+    for (let s = 0; s < subCount; s++) {
+      const ang = (s / subCount) * Math.PI * 2 + rand() * 0.7;
+      const offR = ba.isSapling ? 0.14 + rand() * 0.16 : 0.18 + rand() * 0.16;
+      const sx = ba.x + Math.cos(ang) * offR;
+      const sz = ba.z + Math.sin(ang) * offR;
+      const scXZ = ba.scale * (0.86 + rand() * 0.28);
+      const scY = ba.scale * (0.88 + rand() * 0.30);
+      registerInteractiveVeg(
+        ba.isSapling ? drySaplingMaster : dryTwigBushMaster,
+        `dryBush_${vegSerial++}`,
+        sx,
+        sz,
+        ang + (rand() - 0.5) * 0.9,
+        scXZ,
+        scY,
+        ba.isSapling ? 0.44 * scXZ : 0.48 * scXZ,
+        ba.isSapling ? 2.6 * scY : 1.55 * scY,
+        ba.isSapling ? 0.54 : 0.76,
+        ba.isSapling ? 22.0 : 28.0,
+        ba.isSapling ? 5.8 : 6.4
+      );
+    }
+    // Carpet of dry straw grass right around the base of each bush
+    const baseGrass = IS_MOBILE ? 2 : 4;
+    for (let g = 0; g < baseGrass; g++) {
+      const ga = rand() * Math.PI * 2;
+      const gr = 0.28 + rand() * 0.52;
+      const gx = ba.x + Math.cos(ga) * gr;
+      const gz = ba.z + Math.sin(ga) * gr;
+      if (isInsideAnyTrenchClearance(gx, gz, 0.4)) continue;
+      registerInteractiveVeg(
+        tallDryGrassMaster,
+        `tallGrass_${vegSerial++}`,
+        gx,
+        gz,
+        rand() * Math.PI * 2,
+        0.92 + rand() * 0.42,
+        0.95 + rand() * 0.52,
+        0.38,
+        0.66,
+        0.86,
+        34.0,
+        7.0
+      );
+    }
+  }
+
+  // Additional scattered interactive tall dry grass patches across open ground & trench lips
+  const tallGrassCount = IS_MOBILE ? 70 : 165;
+  let tgTries = 0;
+  let tgAdded = 0;
+  while (tgAdded < tallGrassCount && tgTries < tallGrassCount * 5) {
+    tgTries++;
+    const gx = (rand() - 0.5) * 80;
+    const gz = -24 + rand() * 68;
+    if (isInsideAnyTrenchClearance(gx, gz, 0.55) || isInsideWaterCrater(gx, gz, 0.25)) continue;
+    const scXZ = 0.85 + rand() * 0.48;
+    const scY = 0.86 + rand() * 0.54;
+    registerInteractiveVeg(
+      tallDryGrassMaster,
+      `tallGrass_${vegSerial++}`,
+      gx,
+      gz,
+      rand() * Math.PI * 2,
+      scXZ,
+      scY,
+      0.38 * scXZ,
+      0.64 * scY,
+      0.88,
+      36.0,
+      7.2
+    );
+    tgAdded++;
+  }
+
+  let vegPushers: ReadonlyArray<VegetationPusher> = [];
+  const vegTargetX = new Float32Array(vegItems.length);
+  const vegTargetZ = new Float32Array(vegItems.length);
+  const vegTouchedFrame = new Uint32Array(vegItems.length);
+  let vegFrameStamp = 0;
+  const _vegUp = new Vector3();
+  const _vegFwd = new Vector3();
+  const _vegRight = new Vector3();
+  const _vegMat = new Matrix();
+  const _vegQuat = new Quaternion();
 
   // 12. Barbed-Wire Entanglements in No Man's Land (Trench paths & crates cleared for clean movement)
   const wireMaster = buildBarbedWireUnit(woodMat, rustySteelMat, scene);
@@ -3446,12 +4089,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     ammoWoodMat,
     puddleMat,
     dryGrassMat,
+    dryTwigMat,
     tunnelDirtMat,
     tunnelWoodMat,
     tunnelIronMat,
   ];
   staticWorldMats.forEach((m) => {
-    m.maxSimultaneousLights = 10;
+    m.maxSimultaneousLights = 8;
   });
 
   let freezeGen = 0;
@@ -3499,10 +4143,10 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     moonHalo.isVisible = isNight;
 
     if (preset === 'overcast') {
-      // Bleak, hazy, tense frontline overcast daylight with dense distant mist
-      scene.clearColor = new Color4(0.74, 0.77, 0.80, 1.0);
-      scene.fogColor = new Color3(0.71, 0.74, 0.77);
-      scene.fogDensity = 0.0225;
+      // Crisp bleak frontline overcast daylight (reduced distant mist so soldiers stay sharp)
+      scene.clearColor = new Color4(0.62, 0.65, 0.69, 1.0);
+      scene.fogColor = new Color3(0.58, 0.61, 0.64);
+      scene.fogDensity = 0.0068;
       hemiLight.intensity = 0.56;
       hemiLight.diffuse = new Color3(0.85, 0.88, 0.93);
       hemiLight.groundColor = new Color3(0.18, 0.16, 0.14);
@@ -3518,8 +4162,8 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       southPortalLight.diffuse = new Color3(0.86, 0.90, 0.96);
     } else if (preset === 'dusk') {
       scene.clearColor = new Color4(0.28, 0.23, 0.22, 1.0);
-      scene.fogColor = new Color3(0.30, 0.24, 0.23);
-      scene.fogDensity = 0.026;
+      scene.fogColor = new Color3(0.28, 0.23, 0.22);
+      scene.fogDensity = 0.0095;
       hemiLight.intensity = 0.36;
       hemiLight.diffuse = new Color3(0.68, 0.56, 0.62);
       hemiLight.groundColor = new Color3(0.10, 0.09, 0.08);
@@ -3537,7 +4181,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       // Pitch-dark Night Ops: cold moonlight + dark mist, requiring tactical flashlights
       scene.clearColor = new Color4(0.006, 0.009, 0.017, 1.0);
       scene.fogColor = new Color3(0.007, 0.011, 0.020);
-      scene.fogDensity = 0.044;
+      scene.fogDensity = 0.022;
       hemiLight.intensity = 0.022;
       hemiLight.diffuse = new Color3(0.14, 0.20, 0.36);
       hemiLight.groundColor = new Color3(0.008, 0.010, 0.016);
@@ -3573,7 +4217,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       if (preset === 'overcast') {
         scene.clearColor = new Color4(0.15, 0.20, 0.18, 1.0);
         scene.fogColor = new Color3(0.16, 0.21, 0.19);
-        scene.fogDensity = 0.036;
+        scene.fogDensity = 0.015;
         hemiLight.intensity = 0.36;
         hemiLight.diffuse = new Color3(0.62, 0.72, 0.66);
         sunLight.intensity = 1.05;
@@ -3581,13 +4225,13 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       } else if (preset === 'dusk') {
         scene.clearColor = new Color4(0.11, 0.13, 0.12, 1.0);
         scene.fogColor = new Color3(0.12, 0.14, 0.13);
-        scene.fogDensity = 0.038;
+        scene.fogDensity = 0.017;
         hemiLight.intensity = 0.28;
         sunLight.intensity = 0.95;
       } else {
         scene.clearColor = new Color4(0.007, 0.012, 0.012, 1.0);
         scene.fogColor = new Color3(0.008, 0.014, 0.013);
-        scene.fogDensity = 0.048;
+        scene.fogDensity = 0.026;
       }
     }
     if (appliedGraphicsQuality === 'performance') {
@@ -3662,7 +4306,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       staticWorldMats.forEach((m) => {
         m.unfreeze();
         m.bumpTexture = isPerf ? null : (savedBumpTextures.get(m) ?? null);
-        m.maxSimultaneousLights = isPerf ? 6 : 10;
+        m.maxSimultaneousLights = isPerf ? 6 : 8;
         m.markAsDirty(Constants.MATERIAL_TextureDirtyFlag | Constants.MATERIAL_LightDirtyFlag);
       });
       if (isPerf) {
@@ -4761,8 +5405,161 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
         tr.upperWoundsGroup = null;
       }
     },
+    setVegetationPushers(pushers: ReadonlyArray<VegetationPusher>) {
+      vegPushers = pushers;
+    },
     update(elapsedSec: number, dt = 0.016) {
       const clampedDt = Math.min(0.05, Math.max(0.001, dt));
+
+      // Interactive dry bush & tall grass bend-aside spring-damper physics (O(1) when untouched)
+      if (vegItems.length > 0) {
+        vegFrameStamp = (vegFrameStamp + 1) >>> 0;
+        if (vegFrameStamp === 0) {
+          vegTouchedFrame.fill(0);
+          vegFrameStamp = 1;
+        }
+        const pCount = vegPushers.length;
+        for (let pi = 0; pi < pCount; pi++) {
+          const p = vegPushers[pi];
+          const minCx = Math.floor((p.x - p.radius - 0.85) / VEG_CELL);
+          const maxCx = Math.floor((p.x + p.radius + 0.85) / VEG_CELL);
+          const minCz = Math.floor((p.z - p.radius - 0.85) / VEG_CELL);
+          const maxCz = Math.floor((p.z + p.radius + 0.85) / VEG_CELL);
+          const pTop = p.y + p.height;
+          for (let cx = minCx; cx <= maxCx; cx++) {
+            for (let cz = minCz; cz <= maxCz; cz++) {
+              const bucket = vegGrid.get(vegCellKey(cx, cz));
+              if (!bucket) continue;
+              for (let bi = 0; bi < bucket.length; bi++) {
+                const id = bucket[bi];
+                const it = vegItems[id];
+                if (pTop <= it.y || p.y >= it.y + it.height) continue;
+                const dx = it.x - p.x;
+                const dz = it.z - p.z;
+                const combinedR = it.radius + p.radius;
+                const d2 = dx * dx + dz * dz;
+                if (d2 >= combinedR * combinedR) continue;
+
+                const dist = Math.sqrt(d2);
+                let dirX: number;
+                let dirZ: number;
+                if (dist > 0.08) {
+                  dirX = dx / dist;
+                  dirZ = dz / dist;
+                } else {
+                  // Passing dead-center over stem root: part sideways perpendicular to motion or seed angle
+                  const pvLen = Math.hypot(p.vx ?? 0, p.vz ?? 0);
+                  const side = Math.sin(it.seed) >= 0 ? 1 : -1;
+                  if (pvLen > 0.25) {
+                    dirX = (-(p.vz ?? 0) / pvLen) * side;
+                    dirZ = ((p.vx ?? 0) / pvLen) * side;
+                  } else {
+                    dirX = Math.cos(it.seed);
+                    dirZ = Math.sin(it.seed);
+                  }
+                }
+                const pen = 1.0 - dist / combinedR;
+                const mag = Math.min(it.maxBend, (0.38 + 0.82 * pen) * it.maxBend);
+                if (vegTouchedFrame[id] !== vegFrameStamp) {
+                  vegTouchedFrame[id] = vegFrameStamp;
+                  vegTargetX[id] = dirX * mag;
+                  vegTargetZ[id] = dirZ * mag;
+                } else {
+                  vegTargetX[id] += dirX * mag;
+                  vegTargetZ[id] += dirZ * mag;
+                }
+                if (!it.active) {
+                  it.active = true;
+                  activeVegIds.add(id);
+                }
+                if (it.frozen) {
+                  it.inst.unfreezeWorldMatrix();
+                  it.frozen = false;
+                }
+              }
+            }
+          }
+        }
+
+        if (activeVegIds.size > 0) {
+          activeVegIds.forEach((id) => {
+            const it = vegItems[id];
+            const isTouched = vegTouchedFrame[id] === vegFrameStamp;
+            let tx = it.restTiltX;
+            let tz = it.restTiltZ;
+            if (isTouched) {
+              tx = vegTargetX[id];
+              tz = vegTargetZ[id];
+              const tSq = tx * tx + tz * tz;
+              const maxSq = it.maxBend * it.maxBend;
+              if (tSq > maxSq) {
+                const inv = it.maxBend / Math.sqrt(tSq);
+                tx *= inv;
+                tz *= inv;
+              }
+            }
+            // Fast push outward when touched, smooth damped spring return when released
+            const k = isTouched ? it.stiffness * 2.15 : it.stiffness;
+            const d = isTouched ? it.damping * 1.35 : it.damping;
+            const ax = (tx - it.bendX) * k - it.velX * d;
+            const az = (tz - it.bendZ) * k - it.velZ * d;
+            it.velX += ax * clampedDt;
+            it.velZ += az * clampedDt;
+            it.bendX += it.velX * clampedDt;
+            it.bendZ += it.velZ * clampedDt;
+
+            const bSq = it.bendX * it.bendX + it.bendZ * it.bendZ;
+            let bx = it.bendX;
+            let bz = it.bendZ;
+            let clampSq = bSq;
+            if (bSq > 0.88) {
+              const inv = Math.sqrt(0.88 / bSq);
+              bx *= inv;
+              bz *= inv;
+              clampSq = 0.88;
+            }
+            const upY = Math.sqrt(Math.max(0.12, 1.0 - clampSq));
+            _vegUp.set(bx, upY, bz).normalize();
+            const dotFU = it.baseFwdX * _vegUp.x + it.baseFwdZ * _vegUp.z;
+            _vegFwd.set(
+              it.baseFwdX - dotFU * _vegUp.x,
+              -dotFU * _vegUp.y,
+              it.baseFwdZ - dotFU * _vegUp.z
+            );
+            if (_vegFwd.lengthSquared() < 1e-5) {
+              _vegFwd.set(1, 0, 0);
+            } else {
+              _vegFwd.normalize();
+            }
+            Vector3.CrossToRef(_vegUp, _vegFwd, _vegRight);
+            _vegRight.normalize();
+            Matrix.FromXYZAxesToRef(_vegRight, _vegUp, _vegFwd, _vegMat);
+            Quaternion.FromRotationMatrixToRef(_vegMat, _vegQuat);
+            if (!it.inst.rotationQuaternion) {
+              it.inst.rotationQuaternion = _vegQuat.clone();
+            } else {
+              it.inst.rotationQuaternion.copyFrom(_vegQuat);
+            }
+
+            if (
+              !isTouched &&
+              Math.abs(it.bendX - it.restTiltX) < 0.004 &&
+              Math.abs(it.bendZ - it.restTiltZ) < 0.004 &&
+              Math.abs(it.velX) < 0.008 &&
+              Math.abs(it.velZ) < 0.008
+            ) {
+              it.bendX = it.restTiltX;
+              it.bendZ = it.restTiltZ;
+              it.velX = 0;
+              it.velZ = 0;
+              it.active = false;
+              it.inst.freezeWorldMatrix();
+              it.frozen = true;
+              activeVegIds.delete(id);
+            }
+          });
+        }
+      }
 
       // Update only actively shuddering or falling trees (O(1) when forest is at rest)
       if (activeAnimatingTreeIds.size > 0) {

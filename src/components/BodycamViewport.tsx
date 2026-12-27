@@ -13,7 +13,7 @@ import {
   type SoldierSystemHandle,
 } from '../engine/soldierSystem';
 import { buildTrainingRangeWorld } from '../engine/trainingRangeWorld';
-import { buildTrenchWorld, type TrenchWorld } from '../engine/trenchWorld';
+import { buildTrenchWorld, type TrenchWorld, type VegetationPusher } from '../engine/trenchWorld';
 import {
   createDefaultTrainingConfig,
   type BootLoadProgress,
@@ -227,6 +227,16 @@ export function BodycamViewport({
       },
       true
     );
+    // Avoid WebGL2 "VERTEX shader uniform block count exceeds GL_MAX_VERTEX_UNIFORM_BUFFERS (12)"
+    // when PBR materials bind Scene + Material + Mesh + multiple Light UBOs simultaneously.
+    const rawGl = (engine as unknown as { _gl?: WebGL2RenderingContext })._gl;
+    if (rawGl && engine.webGLVersion >= 2 && typeof rawGl.getParameter === 'function') {
+      const maxVertUbo = Number(rawGl.getParameter(rawGl.MAX_VERTEX_UNIFORM_BLOCKS) || 0);
+      const maxFragUbo = Number(rawGl.getParameter(rawGl.MAX_FRAGMENT_UNIFORM_BLOCKS) || 0);
+      if ((maxVertUbo > 0 && maxVertUbo <= 14) || (maxFragUbo > 0 && maxFragUbo <= 14)) {
+        engine.disableUniformBuffers = true;
+      }
+    }
     engine.setHardwareScalingLevel(
       computeHardwareScalingLevel(opticsRef.current.resolutionPreset, canvas)
     );
@@ -665,6 +675,10 @@ export function BodycamViewport({
     let lastMagTop = '';
     const _audioFwd = new Vector3(0, 0, 1);
     const _audioUp = new Vector3(0, 1, 0);
+    const _vegPushers: VegetationPusher[] = [];
+    let _prevPlayerX = 0;
+    let _prevPlayerZ = 0;
+    let _hasPrevPlayerPos = false;
 
     engine.runRenderLoop(() => {
       const nowMs = performance.now();
@@ -675,7 +689,8 @@ export function BodycamViewport({
       const currentOptics = opticsRef.current;
 
       const combatTelemetry = soldiers.getCombatTelemetry();
-      controller.setDynamicObstacles(soldiers.getDynamicObstacles());
+      const dynObstacles = soldiers.getDynamicObstacles();
+      controller.setDynamicObstacles(dynObstacles);
       controller.setCombatStats(combatTelemetry);
 
       const {
@@ -692,9 +707,52 @@ export function BodycamViewport({
       cam.getDirectionToRef(Vector3.Up(), _audioUp);
       audio.updateListener(cam.position, _audioFwd, _audioUp);
 
-      world.update(elapsedSec, dt);
-
       const bodyState = controller.getBodyState();
+      if (world.setVegetationPushers) {
+        let pCount = 0;
+        if (!bodyState.isDead) {
+          const pvx = _hasPrevPlayerPos ? (bodyState.x - _prevPlayerX) / dt : 0;
+          const pvz = _hasPrevPlayerPos ? (bodyState.z - _prevPlayerZ) / dt : 0;
+          _prevPlayerX = bodyState.x;
+          _prevPlayerZ = bodyState.z;
+          _hasPrevPlayerPos = true;
+          let slot = _vegPushers[pCount];
+          if (!slot) {
+            slot = { x: 0, y: 0, z: 0, radius: 0.44, height: 1.75, vx: 0, vz: 0 };
+            _vegPushers.push(slot);
+          }
+          slot.x = bodyState.x;
+          slot.y = bodyState.y;
+          slot.z = bodyState.z;
+          slot.radius = 0.44;
+          slot.height = 1.75;
+          slot.vx = pvx;
+          slot.vz = pvz;
+          pCount++;
+        } else {
+          _hasPrevPlayerPos = false;
+        }
+        for (let i = 0; i < dynObstacles.length; i++) {
+          const o = dynObstacles[i];
+          let slot = _vegPushers[pCount];
+          if (!slot) {
+            slot = { x: 0, y: 0, z: 0, radius: 0.4, height: 1.75, vx: 0, vz: 0 };
+            _vegPushers.push(slot);
+          }
+          slot.x = o.x;
+          slot.y = o.y;
+          slot.z = o.z;
+          slot.radius = Math.max(0.38, o.radius);
+          slot.height = Math.max(1.0, o.height);
+          slot.vx = 0;
+          slot.vz = 0;
+          pCount++;
+        }
+        _vegPushers.length = pCount;
+        world.setVegetationPushers(_vegPushers);
+      }
+
+      world.update(elapsedSec, dt);
       const faceBlurs = soldiers.update(
         dt,
         elapsedSec,

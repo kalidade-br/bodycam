@@ -179,15 +179,15 @@ const BODYCAM_FRAGMENT_SHADER = `
     float dist = sqrt(distSq);
 
     // Sample linear scene depth so close-up enemies render crisp/clean and fade into gritty bodycam look with distance
-    float farT = 0.50;
+    float farT = 0.25;
     float farSoftT = 0.0;
     float depthM = 12.0;
     #ifdef HAS_DEPTH
       if (uUseDepth > 0.5) {
         float depthNorm = clamp(texture2D(uDepthSampler, baseUV).r, 0.0, 1.0);
         depthM = depthNorm * uCamMaxZ;
-        farT = smoothstep(3.5, 22.0, depthM);
-        farSoftT = smoothstep(9.0, 34.0, depthM);
+        farT = smoothstep(20.0, 62.0, depthM);
+        farSoftT = 0.0;
       }
     #endif
 
@@ -196,10 +196,10 @@ const BODYCAM_FRAGMENT_SHADER = `
       // Mobile performance mode: single texture fetch saves 2/3 of screen bandwidth on Adreno 610 / low-end GPUs
       color = texture2D(textureSampler, baseUV).rgb;
     } else {
-      // 1. Radial Chromatic Aberration (tamed up close for sharp detail, full at distance)
-      float caDepthScale = mix(0.26, 1.0, farT);
+      // 1. Radial Chromatic Aberration (tamed across range for razor-sharp distant soldiers)
+      float caDepthScale = mix(0.24, 0.58, farT);
       float caOffset =
-        (0.0014 + 0.0095 * uChromatic) * distSq * caDepthScale +
+        (0.0010 + 0.0070 * uChromatic) * distSq * caDepthScale +
         (uImpact * 0.0045 + uSuppression * 0.0075 + uDamage * 0.006) * dist;
       vec2 dir = normalize(centered + vec2(0.00001));
 
@@ -292,23 +292,19 @@ const BODYCAM_FRAGMENT_SHADER = `
 
         // Dual-band RCAS crisp detail reconstruction without halo ringing
         vec3 wideAvg = crossAvg * 0.62 + diagAvg * 0.38;
-        float rcasGain = mix(0.82, 0.46, smoothstep(0.05, 0.35, edgeContrast)) * mix(1.0, 0.62, farT);
+        float rcasGain = mix(0.86, 0.52, smoothstep(0.05, 0.35, edgeContrast)) * mix(1.0, 0.92, farT);
         vec3 rcasDetail = clamp(color - wideAvg, vec3(-0.22), vec3(0.22)) * rcasGain;
         color = clamp(color + rcasDetail, minNb * 0.92, maxNb * 1.08);
       } else {
-        float sharpAmt = (uQualityLevel >= 2.5 ? 0.66 : 0.52) * mix(1.0, 0.58, farT);
-        float antiRing = mix(1.0, 0.45, smoothstep(0.12, 0.48, edgeContrast));
+        float sharpAmt = (uQualityLevel >= 2.5 ? 0.72 : 0.58) * mix(1.0, 0.92, farT);
+        float antiRing = mix(1.0, 0.50, smoothstep(0.12, 0.48, edgeContrast));
         color += clamp(color - crossAvg, vec3(-0.19), vec3(0.19)) * sharpAmt * antiRing;
-      }
-
-      if (farSoftT > 0.01 && uQualityLevel < 3.5) {
-        color = mix(color, crossAvg, farSoftT * 0.24);
       }
     } else if (uDeathBlur < 0.35 && uQualityLevel >= 0.5) {
       vec3 n1 = texture2D(textureSampler, clamp(baseUV + step1, 0.001, 0.999)).rgb;
       vec3 n2 = texture2D(textureSampler, clamp(baseUV - step1, 0.001, 0.999)).rgb;
       vec3 sharpAvg = (n1 + n2) * 0.5;
-      float sharpAmt = mix(0.45, 0.24, farT);
+      float sharpAmt = mix(0.50, 0.42, farT);
       color += clamp(color - sharpAvg, vec3(-0.16), vec3(0.16)) * sharpAmt;
     }
 
@@ -344,17 +340,17 @@ const BODYCAM_FRAGMENT_SHADER = `
       }
       float haloLuma = dot(haloAvg, vec3(0.299, 0.587, 0.114));
       vec3 bloom = max(haloAvg - vec3(0.62), vec3(0.0)) * smoothstep(0.58, 0.93, haloLuma);
-      float bloomMul = uQualityLevel >= 3.5 ? 0.19 : uQualityLevel >= 2.5 ? 0.16 : 0.13;
-      color += bloom * (bloomMul + 0.10 * farT);
+      float bloomMul = uQualityLevel >= 3.5 ? 0.14 : uQualityLevel >= 2.5 ? 0.12 : 0.10;
+      color += bloom * (bloomMul + 0.025 * farT);
     }
 
-    // 3. Rich crisp tones up close -> bleak desaturated tactical bodycam color grade at distance
+    // 3. Rich crisp tones across near & far distances (prevent washed-out white silhouettes)
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    vec3 desaturated = mix(vec3(luma), color, mix(0.92, 0.76, farT));
-    vec3 shadowGrade = mix(vec3(0.91, 0.94, 0.99), vec3(1.02, 1.00, 0.96), smoothstep(0.10, 0.72, luma));
-    color = desaturated * mix(vec3(1.0), shadowGrade, mix(0.45, 1.0, farT));
-    color = pow(max(color, vec3(0.0)), vec3(mix(1.02, 1.07, farT)));
-    color = acesToneGrade(color * mix(1.12, 1.15, farT));
+    vec3 desaturated = mix(vec3(luma), color, mix(0.95, 0.88, farT));
+    vec3 shadowGrade = mix(vec3(0.91, 0.94, 0.99), vec3(1.01, 0.99, 0.95), smoothstep(0.10, 0.72, luma));
+    color = desaturated * mix(vec3(1.0), shadowGrade, mix(0.40, 0.72, farT));
+    color = pow(max(color, vec3(0.0)), vec3(mix(1.04, 1.09, farT)));
+    color = acesToneGrade(color * mix(1.08, 1.06, farT));
 
     if (uIrMode > 0.01) {
       float irLuma = dot(color, vec3(0.25, 0.65, 0.10));

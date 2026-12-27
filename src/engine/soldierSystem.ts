@@ -8293,8 +8293,8 @@ function buildWarHelmetMesh(
     mat.bumpTexture = grimeBump;
     mat.bumpTexture.level = 0.24;
   }
-  mat.environmentIntensity = 0.86;
-  mat.directIntensity = 1.18;
+  mat.environmentIntensity = 0.56;
+  mat.directIntensity = 1.12;
   mat.maxSimultaneousLights = 10;
   _sharedAssetObjects.add(tex);
   _sharedAssetObjects.add(mat);
@@ -8574,12 +8574,12 @@ function buildBalaclavaFromHeadMesh(
     }
     if (!IS_MOBILE) {
       sharedMat.sheen.isEnabled = true;
-      sharedMat.sheen.intensity = 0.22;
-      sharedMat.sheen.roughness = 0.78;
-      sharedMat.sheen.color = new Color3(0.28, 0.29, 0.31);
+      sharedMat.sheen.intensity = 0.08;
+      sharedMat.sheen.roughness = 0.86;
+      sharedMat.sheen.color = new Color3(0.22, 0.23, 0.25);
     }
-    sharedMat.environmentIntensity = 0.78;
-    sharedMat.directIntensity = 1.16;
+    sharedMat.environmentIntensity = 0.46;
+    sharedMat.directIntensity = 1.08;
     sharedMat.maxSimultaneousLights = 10;
     _sharedAssetObjects.add(sharedTex);
     _sharedAssetObjects.add(sharedMat);
@@ -17330,15 +17330,15 @@ export function createSoldierSystem(
         }
         clonedMat.albedoTexture = swatTex;
         clonedMat.albedoColor = Color3.White();
-        clonedMat.roughness = role === 'pants' ? 0.72 : 0.70;
-        clonedMat.metallic = 0.08;
-        clonedMat.environmentIntensity = 0.68;
-        clonedMat.directIntensity = 1.24;
+        clonedMat.roughness = role === 'pants' ? 0.78 : 0.76;
+        clonedMat.metallic = 0.05;
+        clonedMat.environmentIntensity = 0.42;
+        clonedMat.directIntensity = 1.12;
         if (!IS_MOBILE) {
           clonedMat.sheen.isEnabled = true;
-          clonedMat.sheen.intensity = 0.22;
-          clonedMat.sheen.roughness = 0.66;
-          clonedMat.sheen.color = new Color3(0.30, 0.33, 0.38);
+          clonedMat.sheen.intensity = 0.07;
+          clonedMat.sheen.roughness = 0.82;
+          clonedMat.sheen.color = new Color3(0.22, 0.24, 0.28);
         }
         _sharedAssetObjects.add(swatTex);
         _sharedAssetObjects.add(clonedMat);
