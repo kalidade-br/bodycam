@@ -529,6 +529,9 @@ export function BodycamViewport({
         soldiers.applyGrenadeExplosion(bx, by, bz, radiusM, maxDamage),
       onPlayerBlast: (bx, by, bz, damage, shakePower) =>
         controller.applyExplosionImpulse(bx, by, bz, damage, shakePower),
+      onThrowPoseUpdate: (pose) => soldiers.setGrenadeThrowPose(pose),
+      getPalmAttach: (outPos, outFwd, outUp) =>
+        soldiers.getGrenadePalmWorldTransform(outPos, outFwd, outUp),
     });
     grenadeSystemRef.current = grenadeSystem;
     controller.setGrenadeHandler(() => grenadeSystem.tryThrowGrenade());

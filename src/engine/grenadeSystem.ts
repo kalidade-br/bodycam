@@ -21,7 +21,7 @@ const FUSE_DURATION_SEC = 4.5;
 const GROUND_FUSE_SEC = 2.0;
 const BLAST_RADIUS_M = 9.0;
 const BLAST_MAX_DAMAGE = 185;
-const ENEMY_ALERT_RADIUS_M = 12.0;
+const ENEMY_ALERT_RADIUS_M = 9.5;
 const MAX_GROUND_PINS = 24;
 const MAX_CRATERS = 16;
 
@@ -84,6 +84,15 @@ export interface GrenadeSystemCallbacks {
   onEnemyGrenadeAlert: (gx: number, gy: number, gz: number, radiusM: number) => boolean;
   onExplode: (bx: number, by: number, bz: number, radiusM: number, maxDamage: number) => void;
   onPlayerBlast: (bx: number, by: number, bz: number, damage: number, impulsePower: number) => void;
+  onThrowPoseUpdate?: (
+    pose: {
+      timeSec: number;
+      pinPullFrac: number;
+      pinDropped: boolean;
+      grenadeReleased: boolean;
+    } | null
+  ) => void;
+  getPalmAttach?: (outPos: Vector3, outFwd: Vector3, outUp: Vector3) => boolean;
 }
 
 export interface GrenadeSystemHandle {
@@ -174,11 +183,6 @@ export function createGrenadeSystem(
   spoonMat.albedoColor = new Color3(0.32, 0.35, 0.26); // dark parkerized steel lever
   spoonMat.metallic = 0.62;
   spoonMat.roughness = 0.44;
-
-  const gloveMat = new PBRMaterial('grenadeGloveMat', scene);
-  gloveMat.albedoColor = new Color3(0.14, 0.13, 0.11); // matte black/olive tactical glove cuff
-  gloveMat.metallic = 0.0;
-  gloveMat.roughness = 0.86;
 
   const sparkMat = new StandardMaterial('grenadeSparkMat', scene);
   sparkMat.emissiveColor = new Color3(1.0, 0.68, 0.22);
@@ -334,31 +338,11 @@ export function createGrenadeSystem(
     return node;
   };
 
-  // First-person viewmodel rig (attached dynamically in front of camera)
+  // First-person grenade viewmodel (positioned directly inside the real gloved soldier palm from soldierSystem)
   const vmRoot = new TransformNode('grenadeViewmodelRoot', scene);
   vmRoot.setEnabled(false);
   const vmGrenade = buildGrenadeBody('vmGrenade', true);
   vmGrenade.root.parent = vmRoot;
-
-  // Stylized glove hand fingers gripping the grenade body (adds huge tactile realism during pin pull)
-  const handGrip = MeshBuilder.CreateBox(
-    'vmGrenadeRightHand',
-    { width: 0.075, height: 0.056, depth: 0.095 },
-    scene
-  );
-  handGrip.position.set(0.024, -0.022, -0.042);
-  handGrip.rotation.set(0.28, -0.22, -0.18);
-  handGrip.material = gloveMat;
-  handGrip.parent = vmRoot;
-
-  // Left glove thumb/hand hooking and pulling the safety ring
-  const leftPullHand = MeshBuilder.CreateBox(
-    'vmGrenadeLeftHand',
-    { width: 0.058, height: 0.044, depth: 0.078 },
-    scene
-  );
-  leftPullHand.material = gloveMat;
-  leftPullHand.parent = vmRoot;
 
   // State
   let grenadesLeft = MAX_GRENADES;
@@ -380,6 +364,9 @@ export function createGrenadeSystem(
   const _tmpUp = new Vector3();
   const _tmpPos = new Vector3();
   const _tmpNext = new Vector3();
+  const _palmPos = new Vector3();
+  const _palmFwd = new Vector3();
+  const _palmUp = new Vector3();
 
   const spawnGroundPin = (worldPos: Vector3, throwDir: Vector3, rightDir: Vector3) => {
     const pinMesh = buildPinRingMesh(`droppedPin_${performance.now()}`);
@@ -622,10 +609,13 @@ export function createGrenadeSystem(
     _tmpRight.normalize();
     _tmpUp.normalize();
 
-    const startPos = camera.position
-      .add(_tmpFwd.scale(0.55))
-      .add(_tmpRight.scale(0.22))
-      .add(_tmpUp.scale(-0.08));
+    const hasPalm = callbacks.getPalmAttach?.(_palmPos, _palmFwd, _palmUp) ?? false;
+    const startPos = hasPalm
+      ? _palmPos.clone().add(_tmpFwd.scale(0.14))
+      : camera.position
+          .add(_tmpFwd.scale(0.55))
+          .add(_tmpRight.scale(0.22))
+          .add(_tmpUp.scale(-0.08));
 
     const throwSpeed = 16.5;
     const playerVelX = bodyState.fwdSpeed * Math.sin(bodyState.yaw) + bodyState.strafeSpeed * Math.cos(bodyState.yaw);
@@ -685,9 +675,13 @@ export function createGrenadeSystem(
       vmGrenade.spoonNode.setEnabled(true);
     }
     vmGrenade.root.setEnabled(true);
-    handGrip.setEnabled(true);
-    leftPullHand.setEnabled(true);
     vmRoot.setEnabled(true);
+    callbacks.onThrowPoseUpdate?.({
+      timeSec: 0,
+      pinPullFrac: 0,
+      pinDropped: false,
+      grenadeReleased: false,
+    });
     return true;
   };
 
@@ -696,6 +690,7 @@ export function createGrenadeSystem(
     throwAnimActive = false;
     throwAnimTime = 0;
     vmRoot.setEnabled(false);
+    callbacks.onThrowPoseUpdate?.(null);
     for (const g of activeGrenades) g.root.dispose();
     activeGrenades.length = 0;
     for (const p of droppedPieces) p.mesh.dispose();
@@ -728,12 +723,13 @@ export function createGrenadeSystem(
     _tmpRight.normalize();
     _tmpUp.normalize();
 
-    // 1. First-person pin-pull -> drop pin -> wind-up -> throw animation
+    // 1. First-person pin-pull -> drop pin -> wind-up -> throw animation (driven by real gloved hands rig)
     if (throwAnimActive) {
       throwAnimTime += safeDt;
       if (bodyState.isDead) {
         throwAnimActive = false;
         vmRoot.setEnabled(false);
+        callbacks.onThrowPoseUpdate?.(null);
       } else {
         const t = throwAnimTime;
 
@@ -742,98 +738,95 @@ export function createGrenadeSystem(
           audio.playGrenadePinPull();
         }
 
-        // Compute hand/grenade viewmodel position in camera space
-        let ox = 0.16;
-        let oy = -0.14;
+        // Compute fallback camera-space position + pin pull fraction
+        let ox = 0.14;
+        let oy = -0.11;
         let oz = 0.34;
-        let rx = 0.25;
-        let ry = -0.3;
+        let rx = 0.22;
+        let ry = -0.25;
         let rz = 0.12;
         let pinPullFrac = 0;
-        let leftHandX = -0.09;
-        let leftHandY = 0.04;
-        let leftHandZ = -0.02;
 
         if (t < 0.22) {
-          // Raise grenade into center-right view
           const u = t / 0.22;
           const s = u * u * (3 - 2 * u);
-          ox = 0.28 - 0.16 * s;
-          oy = -0.36 + 0.24 * s;
-          oz = 0.28 + 0.08 * s;
-          rx = 0.45 - 0.2 * s;
-          leftHandX = -0.18 + 0.11 * s;
-          leftHandY = -0.08 + 0.13 * s;
+          ox = 0.26 - 0.14 * s;
+          oy = -0.34 + 0.22 * s;
+          oz = 0.24 + 0.10 * s;
+          rx = 0.42 - 0.2 * s;
         } else if (t < 0.56) {
-          // Tug safety pin cleanly outward to the left with realistic tension jitter
           const u = (t - 0.22) / 0.34;
           const pull = u < 0.42 ? u * 0.45 : 0.19 + Math.pow((u - 0.42) / 0.58, 1.35) * 0.81;
-          const jitter = Math.sin(t * 78) * 0.004 * (1 - u * 0.5);
+          const jitter = Math.sin(t * 78) * 0.003 * (1 - u * 0.5);
           ox = 0.12 + pull * 0.03 + jitter;
           oy = -0.12 + jitter;
-          oz = 0.36;
-          rx = 0.25 - pull * 0.12;
-          rz = 0.12 + pull * 0.18;
+          oz = 0.34;
+          rx = 0.22 - pull * 0.10;
+          rz = 0.12 + pull * 0.16;
           pinPullFrac = pull;
-          leftHandX = -0.065 - pull * 0.135;
-          leftHandY = 0.052 - pull * 0.015;
-        } else if (t < 0.84) {
-          // Drop physical pin to ground at 0.56s! Wind up arm back-right to throw.
+        } else if (t < 0.82) {
           if (!pinDropped) {
             pinDropped = true;
             if (vmGrenade.pinNode) vmGrenade.pinNode.setEnabled(false);
-            const dropPos = camera.position
-              .add(_tmpFwd.scale(0.36))
-              .add(_tmpRight.scale(-0.04))
-              .add(_tmpUp.scale(-0.10));
+            const hasPalm = callbacks.getPalmAttach?.(_palmPos, _palmFwd, _palmUp) ?? false;
+            const dropPos = hasPalm
+              ? _palmPos.clone().add(_tmpRight.scale(-0.04))
+              : camera.position
+                  .add(_tmpFwd.scale(0.36))
+                  .add(_tmpRight.scale(-0.04))
+                  .add(_tmpUp.scale(-0.10));
             spawnGroundPin(dropPos, _tmpFwd, _tmpRight);
           }
-          const u = (t - 0.56) / 0.28;
+          const u = (t - 0.56) / 0.26;
           const s = u * u * (3 - 2 * u);
-          ox = 0.15 + 0.18 * s;
+          ox = 0.15 + 0.16 * s;
           oy = -0.12 + 0.19 * s;
-          oz = 0.36 - 0.12 * s;
-          rx = 0.13 - 0.58 * s;
-          ry = -0.3 + 0.48 * s;
-          rz = 0.3 - 0.42 * s;
-          leftHandX = -0.22 - 0.18 * s;
-          leftHandY = -0.06 - 0.18 * s;
-        } else if (t < 1.18) {
-          // Whip arm forward and release live grenade projectile!
+          oz = 0.34 - 0.14 * s;
+          rx = 0.12 - 0.54 * s;
+          ry = -0.25 + 0.44 * s;
+          rz = 0.28 - 0.38 * s;
+        } else if (t < 1.36) {
           if (!grenadeReleased) {
             grenadeReleased = true;
             vmGrenade.root.setEnabled(false);
-            handGrip.setEnabled(true);
             releaseGrenadeProjectile(camera, bodyState);
           }
-          const u = (t - 0.84) / 0.34;
-          const s = 1 - Math.pow(1 - u, 2.5);
-          ox = 0.33 - 0.28 * s;
-          oy = 0.07 - 0.36 * s;
-          oz = 0.24 + 0.22 * s;
-          rx = -0.45 + 0.85 * s;
-          leftHandX = -0.4;
-          leftHandY = -0.28;
         } else {
           throwAnimActive = false;
           vmRoot.setEnabled(false);
+          callbacks.onThrowPoseUpdate?.(null);
         }
 
         if (throwAnimActive) {
-          _tmpPos
-            .copyFrom(camera.position)
-            .addInPlace(_tmpRight.scale(ox))
-            .addInPlace(_tmpUp.scale(oy))
-            .addInPlace(_tmpFwd.scale(oz));
-          vmRoot.position.copyFrom(_tmpPos);
+          callbacks.onThrowPoseUpdate?.({
+            timeSec: t,
+            pinPullFrac,
+            pinDropped,
+            grenadeReleased,
+          });
+
+          const hasPalm = callbacks.getPalmAttach?.(_palmPos, _palmFwd, _palmUp) ?? false;
+          if (hasPalm) {
+            vmRoot.position.copyFrom(_palmPos);
+          } else {
+            _tmpPos
+              .copyFrom(camera.position)
+              .addInPlace(_tmpRight.scale(ox))
+              .addInPlace(_tmpUp.scale(oy))
+              .addInPlace(_tmpFwd.scale(oz));
+            vmRoot.position.copyFrom(_tmpPos);
+          }
           vmRoot.rotationQuaternion = null;
-          vmRoot.rotation.set(camera.rotation.x + rx, camera.rotation.y + ry, camera.rotation.z + rz);
+          vmRoot.rotation.set(
+            camera.rotation.x + rx,
+            camera.rotation.y + ry,
+            camera.rotation.z + rz
+          );
 
           if (vmGrenade.pinNode && !pinDropped) {
             vmGrenade.pinNode.position.set(-0.012 - pinPullFrac * 0.095, 0.056, 0.004);
             vmGrenade.pinNode.rotation.z = pinPullFrac * 0.65;
           }
-          leftPullHand.position.set(leftHandX, leftHandY, leftHandZ);
         }
       }
     }
@@ -1097,7 +1090,6 @@ export function createGrenadeSystem(
       bandMat.dispose();
       steelMat.dispose();
       spoonMat.dispose();
-      gloveMat.dispose();
       sparkMat.dispose();
       debrisMat.dispose();
       scorchMat.dispose();

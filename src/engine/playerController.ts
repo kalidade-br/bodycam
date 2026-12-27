@@ -16,6 +16,7 @@ import {
   type VirtualInputState,
   type WeaponId,
 } from '../types/bodycam';
+import { createDefaultAcousticProfile, probeAcousticSpace } from './acousticSpace';
 import type { ColliderBox, TrenchWorld } from './trenchWorld';
 
 const PLAYER_RADIUS = 0.38;
@@ -221,6 +222,8 @@ export function createPlayerController(
   let controlSettings: ControlSettings = initialControls ?? createDefaultControlSettings();
   let currentTacticalDevice = initialOptics.tacticalDevice;
   let currentWeapon = initialOptics.selectedWeapon;
+  const cachedAcousticProfile = createDefaultAcousticProfile();
+  let lastAcousticProbeMs = 0;
 
   // Tactical Chest/Weapon Flashlight
   const flashlight = new SpotLight(
@@ -2740,7 +2743,19 @@ export function createPlayerController(
       const isNight = optics.lightingPreset === 'night';
       const tunnelDark = world.getTunnelDarkness(pos.x, pos.z, pos.y);
       const trenchDepth = Math.max(0, Math.min(1, (-0.35 - pos.y) / 1.05));
-      audio.setEnvironment(tunnelDark, trenchDepth);
+      const nowAcousticMs = performance.now();
+      if (nowAcousticMs - lastAcousticProbeMs >= 70) {
+        lastAcousticProbeMs = nowAcousticMs;
+        probeAcousticSpace(
+          camera.position,
+          world,
+          tunnelDark,
+          trenchDepth,
+          'full',
+          cachedAcousticProfile
+        );
+      }
+      audio.setEnvironment(tunnelDark, trenchDepth, cachedAcousticProfile);
       const darkBoost = isNight ? 1 : tunnelDark;
       flashlight.angle = isNight ? 1.62 : 1.38 + 0.24 * darkBoost;
       flashlight.exponent = isNight ? 2.1 : 2.9 - 0.8 * darkBoost;

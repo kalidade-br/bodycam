@@ -62,6 +62,7 @@ import {
   type WeaponId,
 } from '../types/bodycam';
 import type { RemotePlayerSnapshot } from '../types/multiplayer';
+import { createDefaultAcousticProfile, probeAcousticSpace } from './acousticSpace';
 import type { CombatStatsSnapshot, DynamicObstacle, PlayerBodyState } from './playerController';
 import {
   calibrateHumanoidRig,
@@ -885,6 +886,13 @@ export interface CombatCallbacks {
   }) => void;
 }
 
+export interface GrenadeThrowPoseInput {
+  timeSec: number;
+  pinPullFrac: number;
+  pinDropped: boolean;
+  grenadeReleased: boolean;
+}
+
 export interface SoldierSystemHandle {
   setSelection: (weaponId: WeaponId) => void;
   setNightMode: (enabled: boolean) => void;
@@ -957,6 +965,12 @@ export interface SoldierSystemHandle {
   getDynamicObstacles: () => DynamicObstacle[];
   alertBotsToGrenade: (gx: number, gy: number, gz: number, radiusM: number) => boolean;
   applyGrenadeExplosion: (bx: number, by: number, bz: number, radiusM: number, maxDamage: number) => void;
+  setGrenadeThrowPose: (pose: GrenadeThrowPoseInput | null) => void;
+  getGrenadePalmWorldTransform: (
+    outPos: Vector3,
+    outFwd: Vector3,
+    outUp: Vector3
+  ) => boolean;
   getCombatTelemetry: () => CombatStatsSnapshot;
   update: (
     dt: number,
@@ -7300,6 +7314,615 @@ function projectWorldToDistortedHtmlPoint(
   };
 }
 
+interface FirstPersonGrenadeHandsRig {
+  root: TransformNode;
+  setVisible: (visible: boolean) => void;
+  setTunnelDarkness: (darkness: number, world: TrenchWorld) => void;
+  updatePose: (
+    pose: GrenadeThrowPoseInput,
+    elapsedSec: number,
+    camera: Camera
+  ) => void;
+  getPalmWorldTransform: (outPos: Vector3, outFwd: Vector3, outUp: Vector3) => boolean;
+  dispose: () => void;
+}
+
+function createFirstPersonGrenadeHandsRig(
+  armsContainer: AssetContainer,
+  scene: Scene
+): FirstPersonGrenadeHandsRig {
+  const ARMS_SCALE = 0.0092;
+  const root = new TransformNode('fpGrenadeHandsRoot', scene);
+  const armsRoot = new TransformNode('fpGrenadeArmsInner', scene);
+  armsRoot.parent = root;
+  armsRoot.scaling.setAll(ARMS_SCALE);
+
+  const armsInst = armsContainer.instantiateModelsToScene(
+    (name) => `fp_grn_arm_${name}`,
+    false
+  );
+  const caps = scene.getEngine().getCaps();
+  if (caps.textureFloat || caps.textureHalfFloat) {
+    armsInst.skeletons.forEach((sk) => {
+      sk.useTextureToStoreBoneMatrices = true;
+    });
+  }
+  armsInst.rootNodes.forEach((rn) => {
+    rn.parent = armsRoot;
+  });
+
+  const allMeshes: AbstractMesh[] = [];
+  const matCache = new Map<string, { mat: PBRMaterial; origEnv: number }>();
+  const registerClonedMat = (mesh: AbstractMesh) => {
+    const m = mesh.material;
+    if (!(m instanceof PBRMaterial)) return;
+    let entry = matCache.get(m.name);
+    if (!entry) {
+      const cloned = m.clone(`fpGrnMat_${m.name}`);
+      cloned.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
+      cloned.useAlphaFromAlbedoTexture = false;
+      cloned.forceDepthWrite = true;
+      cloned.maxSimultaneousLights = 10;
+      cloned.directIntensity = 1.26;
+      cloned.environmentIntensity = 0.92;
+      entry = { mat: cloned, origEnv: cloned.environmentIntensity };
+      matCache.set(m.name, entry);
+    }
+    mesh.material = entry.mat;
+  };
+
+  let lArm: TransformNode | null = null;
+  let lElbow: TransformNode | null = null;
+  let lWrist: TransformNode | null = null;
+  let lThumb1: TransformNode | null = null;
+  let lMiddle1: TransformNode | null = null;
+  let rArm: TransformNode | null = null;
+  let rElbow: TransformNode | null = null;
+  let rWrist: TransformNode | null = null;
+  let rThumb1: TransformNode | null = null;
+  let rMiddle1: TransformNode | null = null;
+
+  interface GrnFingerRest {
+    node: TransformNode;
+    rest: Quaternion;
+    weight: number;
+  }
+  const lFingers: GrnFingerRest[] = [];
+  const lThumbs: GrnFingerRest[] = [];
+  const rFingers: GrnFingerRest[] = [];
+  const rThumbs: GrnFingerRest[] = [];
+
+  const stack: Array<TransformNode | AbstractMesh> = [];
+  armsInst.rootNodes.forEach((rn) => {
+    if (rn instanceof TransformNode || rn instanceof AbstractMesh) stack.push(rn);
+  });
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node instanceof AbstractMesh) {
+      if (node.name !== '__root__' && !node.name.endsWith('__root__')) {
+        const isArm = isArmOverlayMesh(node);
+        node.isPickable = false;
+        node.isVisible = isArm;
+        if (!(node instanceof InstancedMesh)) node.receiveShadows = isArm;
+        node.alwaysSelectAsActiveMesh = isArm;
+        if (isArm) {
+          if (node instanceof Mesh && node.skeleton) {
+            node.makeGeometryUnique();
+            const posData = node.getVerticesData(VertexBuffer.PositionKind);
+            if (posData && posData.length > 0) {
+              for (let v = 0; v < posData.length; v += 3) {
+                const pz = posData[v + 2];
+                if (pz < -24.0) {
+                  posData[v + 2] = pz - ((-24.0 - pz) / 7.4) * 18.0;
+                }
+              }
+              node.updateVerticesData(VertexBuffer.PositionKind, posData);
+              const bi = node.getBoundingInfo();
+              const pad = new Vector3(24, 24, 24);
+              node.setBoundingInfo(new BoundingInfo(bi.minimum.subtract(pad), bi.maximum.add(pad)));
+            }
+          }
+          registerClonedMat(node);
+          allMeshes.push(node);
+        }
+      }
+    } else if (node instanceof TransformNode) {
+      if (/L_arm_\d+$/i.test(node.name)) lArm = node;
+      else if (/L_elbow_\d+$/i.test(node.name)) lElbow = node;
+      else if (/L_wrist_\d+$/i.test(node.name)) lWrist = node;
+      else if (/L_thumb1_\d+$/i.test(node.name)) lThumb1 = node;
+      else if (/L_middle1_\d+$/i.test(node.name)) lMiddle1 = node;
+      else if (/R_arm_\d+$/i.test(node.name)) rArm = node;
+      else if (/R_elbow_\d+$/i.test(node.name)) rElbow = node;
+      else if (/R_wrist_\d+$/i.test(node.name)) rWrist = node;
+      else if (/R_thumb1_\d+$/i.test(node.name)) rThumb1 = node;
+      else if (/R_middle1_\d+$/i.test(node.name)) rMiddle1 = node;
+
+      if (/^fp_grn_arm_L_(point|middle|ring|pink)[123]_\d+$/i.test(node.name)) {
+        const rest = captureRestQuaternion(node);
+        if (rest) lFingers.push({ node, rest, weight: /1_/.test(node.name) ? 0.85 : 1.05 });
+      } else if (/^fp_grn_arm_L_thumb[123]_\d+$/i.test(node.name)) {
+        const rest = captureRestQuaternion(node);
+        if (rest) lThumbs.push({ node, rest, weight: /1_/.test(node.name) ? 0.65 : 0.85 });
+      } else if (/^fp_grn_arm_R_(point|middle|ring|pink)[123]_\d+$/i.test(node.name)) {
+        const rest = captureRestQuaternion(node);
+        if (rest) rFingers.push({ node, rest, weight: /1_/.test(node.name) ? 0.90 : 1.08 });
+      } else if (/^fp_grn_arm_R_thumb[123]_\d+$/i.test(node.name)) {
+        const rest = captureRestQuaternion(node);
+        if (rest) rThumbs.push({ node, rest, weight: /1_/.test(node.name) ? 0.62 : 0.82 });
+      }
+    }
+    const children = node.getChildren();
+    for (let i = 0; i < children.length; i++) {
+      const c = children[i];
+      if (c instanceof TransformNode || c instanceof AbstractMesh) stack.push(c);
+    }
+  }
+
+  let lUpperLen = 0.292;
+  let lLowerLen = 0.295;
+  let rUpperLen = 0.292;
+  let rLowerLen = 0.295;
+  let lArmRefLocal = new Vector3(0, 1, 0);
+  let lForeRefLocal = new Vector3(0, 1, 0);
+  let rArmRefLocal = new Vector3(0, 1, 0);
+  let rForeRefLocal = new Vector3(0, 1, 0);
+  let lThumbRefLocal = new Vector3(0, 1, 0);
+  let rThumbRefLocal = new Vector3(0, 1, 0);
+
+  const armsAnim = armsInst.animationGroups[0] ?? null;
+  if (armsAnim) {
+    armsAnim.start(true, 1.0, 357, 368, false);
+    armsAnim.pause();
+    armsAnim.goToFrame(358);
+    root.computeWorldMatrix(true);
+
+    if (lArm && lElbow && lWrist) {
+      lArm.computeWorldMatrix(true);
+      lElbow.computeWorldMatrix(true);
+      lWrist.computeWorldMatrix(true);
+      lUpperLen = lElbow.position.length() * ARMS_SCALE;
+      lLowerLen = lWrist.position.length() * ARMS_SCALE;
+      lArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(lArm.getWorldMatrix())).normalize();
+      lForeRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(lElbow.getWorldMatrix())).normalize();
+    }
+    if (rArm && rElbow && rWrist) {
+      rArm.computeWorldMatrix(true);
+      rElbow.computeWorldMatrix(true);
+      rWrist.computeWorldMatrix(true);
+      rUpperLen = rElbow.position.length() * ARMS_SCALE;
+      rLowerLen = rWrist.position.length() * ARMS_SCALE;
+      rArmRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rArm.getWorldMatrix())).normalize();
+      rForeRefLocal = Vector3.TransformNormal(Vector3.Up(), Matrix.Invert(rElbow.getWorldMatrix())).normalize();
+    }
+    armsAnim.stop();
+  }
+  armsInst.animationGroups.forEach((ag) => {
+    ag.stop();
+    ag.dispose();
+  });
+
+  if (lThumb1 && lThumb1.position.lengthSquared() > 1e-5) {
+    lThumbRefLocal = lThumb1.position.clone().normalize();
+  }
+  if (rThumb1 && rThumb1.position.lengthSquared() > 1e-5) {
+    rThumbRefLocal = rThumb1.position.clone().normalize();
+  }
+
+  let fpOutdoorExcluded = false;
+  let isCurrentlyVisible = false;
+  let hasValidPalm = false;
+  const cachedPalmPos = new Vector3();
+  const cachedPalmFwd = new Vector3(0, 0, 1);
+  const cachedPalmUp = new Vector3(0, 1, 0);
+
+  const setAllVisible = (visible: boolean) => {
+    if (isCurrentlyVisible === visible) return;
+    isCurrentlyVisible = visible;
+    if (!visible) hasValidPalm = false;
+    for (let i = 0; i < allMeshes.length; i++) {
+      allMeshes[i].isVisible = visible;
+    }
+  };
+  setAllVisible(false);
+
+  const _shL = new Vector3(-0.21, -0.25, -0.14);
+  const _poleL = new Vector3(-0.48, -0.42, -0.04);
+  const _shR = new Vector3(0.21, -0.25, -0.14);
+  const _poleR = new Vector3(0.48, -0.42, -0.04);
+
+  const _gShW = new Vector3();
+  const _gPoleW = new Vector3();
+  const _gClampedSh = new Vector3();
+  const _gToW0 = new Vector3();
+  const _gToW = new Vector3();
+  const _gDir = new Vector3();
+  const _gPoleV = new Vector3();
+  const _gPerp = new Vector3();
+  const _gScaled = new Vector3();
+  const _gInv = new Matrix();
+  const _gElbow = new Vector3();
+  const _gUDir = new Vector3();
+  const _gFDir = new Vector3();
+  const _gBaseTwist = new Vector3();
+  const _gArmTwist = new Vector3();
+  const _gForeTwist = new Vector3();
+  const _gBlendA = new Vector3();
+  const _gBlendB = new Vector3();
+  const _gWristCam = new Vector3();
+  const _gFwdCam = new Vector3();
+  const _gUpCam = new Vector3();
+  const _gWristW = new Vector3();
+  const _gFwdW = new Vector3();
+  const _gUpW = new Vector3();
+  const _gLeftOffset = new Vector3();
+  const _gCurlQ = new Quaternion();
+
+  const blendPerp = (baseVec: Vector3, tgtVec: Vector3, axisDir: Vector3, w: number, out: Vector3) => {
+    axisDir.scaleToRef(Vector3.Dot(baseVec, axisDir), _gScaled);
+    baseVec.subtractToRef(_gScaled, _gBlendA);
+    axisDir.scaleToRef(Vector3.Dot(tgtVec, axisDir), _gScaled);
+    tgtVec.subtractToRef(_gScaled, _gBlendB);
+    if (_gBlendA.lengthSquared() < 1e-6 || _gBlendB.lengthSquared() < 1e-6) {
+      out.copyFrom(tgtVec);
+      return;
+    }
+    _gBlendA.normalize();
+    _gBlendB.normalize();
+    Vector3.LerpToRef(_gBlendA, _gBlendB, w, out);
+    if (out.lengthSquared() > 1e-6) out.normalize();
+    else out.copyFrom(_gBlendB);
+  };
+
+  const solveArmIK = (
+    arm: TransformNode,
+    elbow: TransformNode,
+    wrist: TransformNode,
+    wristChild: TransformNode,
+    shCam: Vector3,
+    poleCam: Vector3,
+    camWM: Matrix,
+    targetWristW: Vector3,
+    desiredHandFwdW: Vector3,
+    desiredThumbUpW: Vector3,
+    uLen: number,
+    lLen: number,
+    armRef: Vector3,
+    foreRef: Vector3,
+    wristThumbRef: Vector3
+  ) => {
+    if (!arm.parent) return;
+    Vector3.TransformCoordinatesToRef(shCam, camWM, _gShW);
+    Vector3.TransformCoordinatesToRef(poleCam, camWM, _gPoleW);
+
+    targetWristW.subtractToRef(_gShW, _gToW0);
+    const rawD0 = _gToW0.length();
+    if (rawD0 < 1e-4) return;
+    const maxR = (uLen + lLen) * 0.965;
+    if (rawD0 > maxR) {
+      _gToW0.scaleToRef(maxR / rawD0, _gScaled);
+      targetWristW.subtractToRef(_gScaled, _gClampedSh);
+    } else {
+      _gClampedSh.copyFrom(_gShW);
+    }
+
+    arm.parent.computeWorldMatrix(true);
+    arm.parent.getWorldMatrix().invertToRef(_gInv);
+    Vector3.TransformCoordinatesToRef(_gClampedSh, _gInv, arm.position);
+    arm.computeWorldMatrix(true);
+
+    targetWristW.subtractToRef(arm.absolutePosition, _gToW);
+    const rawD = _gToW.length();
+    if (rawD < 1e-4) return;
+    const d = Math.max(Math.abs(uLen - lLen) + 0.01, Math.min(rawD, (uLen + lLen) * 0.985));
+    _gToW.scaleToRef(1 / rawD, _gDir);
+
+    _gPoleW.subtractToRef(arm.absolutePosition, _gPoleV);
+    _gDir.scaleToRef(Vector3.Dot(_gPoleV, _gDir), _gScaled);
+    _gPoleV.subtractToRef(_gScaled, _gPerp);
+    if (_gPerp.lengthSquared() > 1e-5) _gPerp.normalize();
+    else {
+      Vector3.CrossToRef(_gDir, _UNIT_UP, _gPerp);
+      _gPerp.normalize();
+    }
+
+    const cosA = Math.max(-1, Math.min(1, (uLen * uLen + d * d - lLen * lLen) / (2 * uLen * d)));
+    const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+    _gDir.scaleToRef(cosA * uLen, _gScaled);
+    arm.absolutePosition.addToRef(_gScaled, _gElbow);
+    _gPerp.scaleToRef(sinA * uLen, _gScaled);
+    _gElbow.addInPlace(_gScaled);
+
+    _gElbow.subtractToRef(arm.absolutePosition, _gUDir);
+    _gUDir.normalize();
+    targetWristW.subtractToRef(_gElbow, _gFDir);
+    _gFDir.normalize();
+    _gPerp.scaleToRef(-1, _gBaseTwist);
+
+    blendPerp(_gBaseTwist, desiredThumbUpW, _gUDir, 0.55, _gArmTwist);
+    blendPerp(_gBaseTwist, desiredThumbUpW, _gFDir, 0.85, _gForeTwist);
+
+    orientBoneToWorldDir(arm, elbow, _gUDir, _gArmTwist, armRef);
+    orientBoneToWorldDir(elbow, wrist, _gFDir, _gForeTwist, foreRef);
+    orientBoneToWorldDir(wrist, wristChild, desiredHandFwdW, desiredThumbUpW, wristThumbRef);
+
+    arm.markAsDirty();
+    elbow.markAsDirty();
+    wrist.markAsDirty();
+  };
+
+  const smoothstep01 = (u: number) => {
+    const c = Math.max(0, Math.min(1, u));
+    return c * c * (3 - 2 * c);
+  };
+
+  return {
+    root,
+    setVisible: setAllVisible,
+    setTunnelDarkness(darkness: number, world: TrenchWorld) {
+      const shouldExclude = darkness > 0.45;
+      if (shouldExclude !== fpOutdoorExcluded) {
+        fpOutdoorExcluded = shouldExclude;
+        world.setOutdoorLightsExcluded(allMeshes, shouldExclude);
+      }
+      matCache.forEach((e) => {
+        e.mat.environmentIntensity = Math.max(0.26, e.origEnv * (1 - darkness * 0.65));
+        e.mat.fogEnabled = !shouldExclude;
+      });
+    },
+    updatePose(pose: GrenadeThrowPoseInput, elapsedSec: number, camera: Camera) {
+      if (root.parent !== camera) {
+        root.parent = camera;
+      }
+      root.position.set(0, 0, 0);
+      root.rotation.set(0, 0, 0);
+
+      camera.computeWorldMatrix();
+      root.computeWorldMatrix(true);
+      const camWM = camera.getWorldMatrix();
+
+      const t = pose.timeSec;
+      const pull = Math.max(0, Math.min(1, pose.pinPullFrac));
+      const breathX = Math.sin(elapsedSec * 1.45) * 0.0025;
+      const breathY = Math.cos(elapsedSec * 2.15) * 0.002;
+
+      // Keyframe camera-space right wrist target & hand orientation across full throw sequence
+      let rWx = 0.115;
+      let rWy = -0.115;
+      let rWz = 0.34;
+      let rFx = -0.25;
+      let rFy = 0.52;
+      let rFz = 0.82;
+      let rUx = 0.18;
+      let rUy = 0.85;
+      let rUz = -0.49;
+      let rCurl = 0.68;
+
+      // Left wrist pulls safety pin out, then clears downward cleanly
+      let lWx = -0.24;
+      let lWy = -0.34;
+      let lWz = 0.18;
+      let lFx = 0.72;
+      let lFy = 0.42;
+      let lFz = 0.55;
+      let lUx = -0.15;
+      let lUy = 0.90;
+      let lUz = -0.40;
+      let lCurl = 0.72;
+
+      if (t < 0.22) {
+        // 1. Raise grenade in right hand from chest pouch, left hand meets safety ring
+        const s = smoothstep01(t / 0.22);
+        rWx = 0.26 - 0.145 * s;
+        rWy = -0.35 + 0.235 * s;
+        rWz = 0.20 + 0.14 * s;
+        rFx = -0.15 - 0.14 * s;
+        rFy = 0.42 + 0.10 * s;
+        rFz = 0.89 - 0.07 * s;
+
+        lWx = -0.29 + 0.255 * s;
+        lWy = -0.32 + 0.278 * s;
+        lWz = 0.18 + 0.145 * s;
+        rCurl = 0.48 + 0.22 * s;
+        lCurl = 0.38 + 0.38 * s;
+      } else if (t < 0.56) {
+        // 2. Pull safety pin cleanly outward to the left with realistic tension jitter
+        const jitter = Math.sin(t * 74) * 0.003 * (1 - pull * 0.45);
+        rWx = 0.115 + pull * 0.032 + jitter;
+        rWy = -0.115 + jitter;
+        rWz = 0.34;
+        rFx = -0.29 - pull * 0.08;
+        rFy = 0.52 + pull * 0.04;
+        rFz = 0.80;
+        rUx = 0.18 + pull * 0.14;
+        rUy = 0.85;
+        rUz = -0.48;
+        rCurl = 0.74;
+
+        lWx = -0.035 - pull * 0.155;
+        lWy = -0.042 - pull * 0.018;
+        lWz = 0.325 - pull * 0.04;
+        lFx = 0.78 - pull * 0.15;
+        lFy = 0.36;
+        lFz = 0.51;
+        lCurl = 0.84;
+      } else if (t < 0.82) {
+        // 3. Pin dropped! Left arm clears down, right arm winds back-right to throw
+        const s = smoothstep01((t - 0.56) / 0.26);
+        rWx = 0.147 + 0.135 * s;
+        rWy = -0.115 + 0.185 * s;
+        rWz = 0.34 - 0.165 * s;
+        rFx = -0.37 + 0.22 * s;
+        rFy = 0.56 + 0.24 * s;
+        rFz = 0.73 - 0.30 * s;
+        rUx = 0.32 - 0.55 * s;
+        rUy = 0.85 - 0.18 * s;
+        rUz = -0.41;
+        rCurl = 0.74;
+
+        lWx = -0.19 - 0.12 * s;
+        lWy = -0.06 - 0.31 * s;
+        lWz = 0.285 - 0.12 * s;
+        lCurl = 0.78 - 0.52 * s;
+      } else if (t < 1.08) {
+        // 4. Whip right arm forward and release grenade (open fingers cleanly right at throw!)
+        const u = Math.max(0, Math.min(1, (t - 0.82) / 0.26));
+        const s = 1 - Math.pow(1 - u, 2.4);
+        rWx = 0.282 - 0.245 * s;
+        rWy = 0.070 - 0.155 * s;
+        rWz = 0.175 + 0.265 * s;
+        rFx = -0.15 + 0.02 * s;
+        rFy = 0.80 - 0.88 * s;
+        rFz = 0.43 + 0.52 * s;
+        rUx = -0.23 + 0.42 * s;
+        rUy = 0.67 + 0.18 * s;
+        rUz = -0.30;
+        rCurl = pose.grenadeReleased ? Math.max(0.06, 0.72 * (1 - s * 1.3)) : 0.72;
+
+        lWx = -0.31;
+        lWy = -0.38;
+        lWz = 0.16;
+        lCurl = 0.24;
+      } else {
+        // 5. Follow-through & lower right arm smoothly so weapon returns cleanly
+        const s = smoothstep01((t - 1.08) / 0.28);
+        rWx = 0.037 + 0.19 * s;
+        rWy = -0.085 - 0.31 * s;
+        rWz = 0.44 - 0.26 * s;
+        rFx = -0.13 + 0.10 * s;
+        rFy = -0.08 + 0.32 * s;
+        rFz = 0.95 - 0.12 * s;
+        rUx = 0.19;
+        rUy = 0.85;
+        rUz = -0.45;
+        rCurl = 0.08 + 0.18 * s;
+
+        lWx = -0.31;
+        lWy = -0.39;
+        lWz = 0.15;
+        lCurl = 0.22;
+      }
+
+      // Solve Right Hand IK (holding the M67 grenade)
+      if (rArm && rElbow && rWrist && rMiddle1) {
+        _gWristCam.set(rWx + breathX, rWy + breathY, rWz);
+        _gFwdCam.set(rFx, rFy, rFz).normalize();
+        _gUpCam.set(rUx, rUy, rUz).normalize();
+
+        Vector3.TransformCoordinatesToRef(_gWristCam, camWM, _gWristW);
+        Vector3.TransformNormalToRef(_gFwdCam, camWM, _gFwdW);
+        _gFwdW.normalize();
+        Vector3.TransformNormalToRef(_gUpCam, camWM, _gUpW);
+        _gUpW.normalize();
+
+        solveArmIK(
+          rArm,
+          rElbow,
+          rWrist,
+          rMiddle1,
+          _shR,
+          _poleR,
+          camWM,
+          _gWristW,
+          _gFwdW,
+          _gUpW,
+          rUpperLen,
+          rLowerLen,
+          rArmRefLocal,
+          rForeRefLocal,
+          rThumbRefLocal
+        );
+
+        for (let i = 0; i < rFingers.length; i++) {
+          const fb = rFingers[i];
+          Quaternion.RotationAxisToRef(Vector3.Up(), -rCurl * fb.weight, _gCurlQ);
+          if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
+          fb.rest.multiplyToRef(_gCurlQ, fb.node.rotationQuaternion);
+        }
+        for (let i = 0; i < rThumbs.length; i++) {
+          const tb = rThumbs[i];
+          Quaternion.RotationAxisToRef(Vector3.Right(), (0.24 * rCurl) * tb.weight, _gCurlQ);
+          if (!tb.node.rotationQuaternion) tb.node.rotationQuaternion = new Quaternion();
+          tb.rest.multiplyToRef(_gCurlQ, tb.node.rotationQuaternion);
+        }
+
+        // Compute exact palm attachment point tucked snugly inside curled gloved fingers
+        Vector3.CrossToRef(_gUpW, _gFwdW, _gLeftOffset);
+        if (_gLeftOffset.lengthSquared() > 1e-6) _gLeftOffset.normalize();
+        else _gLeftOffset.set(-1, 0, 0);
+
+        cachedPalmPos
+          .copyFrom(_gWristW)
+          .addInPlace(_gFwdW.scale(0.068))
+          .addInPlace(_gUpW.scale(0.012))
+          .addInPlace(_gLeftOffset.scale(0.018));
+        cachedPalmFwd.copyFrom(_gFwdW);
+        cachedPalmUp.copyFrom(_gUpW);
+        hasValidPalm = true;
+      } else {
+        hasValidPalm = false;
+      }
+
+      // Solve Left Hand IK (pinching & pulling the safety pin ring)
+      if (lArm && lElbow && lWrist && lMiddle1) {
+        _gWristCam.set(lWx + breathX * 0.6, lWy + breathY * 0.6, lWz);
+        _gFwdCam.set(lFx, lFy, lFz).normalize();
+        _gUpCam.set(lUx, lUy, lUz).normalize();
+
+        Vector3.TransformCoordinatesToRef(_gWristCam, camWM, _gWristW);
+        Vector3.TransformNormalToRef(_gFwdCam, camWM, _gFwdW);
+        _gFwdW.normalize();
+        Vector3.TransformNormalToRef(_gUpCam, camWM, _gUpW);
+        _gUpW.normalize();
+
+        solveArmIK(
+          lArm,
+          lElbow,
+          lWrist,
+          lMiddle1,
+          _shL,
+          _poleL,
+          camWM,
+          _gWristW,
+          _gFwdW,
+          _gUpW,
+          lUpperLen,
+          lLowerLen,
+          lArmRefLocal,
+          lForeRefLocal,
+          lThumbRefLocal
+        );
+
+        for (let i = 0; i < lFingers.length; i++) {
+          const fb = lFingers[i];
+          Quaternion.RotationAxisToRef(Vector3.Up(), -lCurl * fb.weight, _gCurlQ);
+          if (!fb.node.rotationQuaternion) fb.node.rotationQuaternion = new Quaternion();
+          fb.rest.multiplyToRef(_gCurlQ, fb.node.rotationQuaternion);
+        }
+        for (let i = 0; i < lThumbs.length; i++) {
+          const tb = lThumbs[i];
+          Quaternion.RotationAxisToRef(Vector3.Right(), (0.20 * lCurl) * tb.weight, _gCurlQ);
+          if (!tb.node.rotationQuaternion) tb.node.rotationQuaternion = new Quaternion();
+          tb.rest.multiplyToRef(_gCurlQ, tb.node.rotationQuaternion);
+        }
+      }
+    },
+    getPalmWorldTransform(outPos: Vector3, outFwd: Vector3, outUp: Vector3): boolean {
+      if (!isCurrentlyVisible || !hasValidPalm) return false;
+      outPos.copyFrom(cachedPalmPos);
+      outFwd.copyFrom(cachedPalmFwd);
+      outUp.copyFrom(cachedPalmUp);
+      return true;
+    },
+    dispose() {
+      armsInst.rootNodes.forEach((rn) => rn.dispose());
+      matCache.forEach((e) => e.mat.dispose());
+      matCache.clear();
+      root.dispose();
+    },
+  };
+}
+
 function createFirstPersonTabletRig(
   tabletContainer: AssetContainer,
   armsContainer: AssetContainer,
@@ -12629,6 +13252,9 @@ export function createSoldierSystem(
   let weaponMount: TransformNode | null = null;
   let playerWeapon: FirstPersonWeaponRig | null = null;
   let playerTablet: FirstPersonTabletRig | null = null;
+  let playerGrenadeHands: FirstPersonGrenadeHandsRig | null = null;
+  let activeGrenadePose: GrenadeThrowPoseInput | null = null;
+  let grenadeHideBlend = 0;
   let playerBodyInst: SoldierInstance | null = null;
   let playerBodyHipYaw = 0;
   let playerBodyTunnelDark = false;
@@ -17133,10 +17759,16 @@ export function createSoldierSystem(
   const rebuildPlayerTablet = () => {
     playerTablet?.dispose();
     playerTablet = null;
+    playerGrenadeHands?.dispose();
+    playerGrenadeHands = null;
     const glockC = weaponContainers.get('glock');
     if (tabletContainer && glockC) {
       playerTablet = createFirstPersonTabletRig(tabletContainer, glockC, scene);
       playerTablet.setVisible(tabletRaiseBlend > 0.008);
+    }
+    if (glockC) {
+      playerGrenadeHands = createFirstPersonGrenadeHandsRig(glockC, scene);
+      playerGrenadeHands.setVisible(activeGrenadePose !== null);
     }
   };
 
@@ -19662,7 +20294,17 @@ export function createSoldierSystem(
     }
     vmClimbDelay = playerState.isAiming ? 0.032 : 0.048;
 
-    audio.playGunshot(selectedWeapon, 0);
+    const playerShotTun = world.getTunnelDarkness(muzzleWorldPos.x, muzzleWorldPos.z, muzzleWorldPos.y);
+    const playerShotDep = Math.max(0, Math.min(1, (-0.35 - muzzleWorldPos.y) / 1.05));
+    const playerShotAcoustic = probeAcousticSpace(
+      muzzleWorldPos,
+      world,
+      playerShotTun,
+      playerShotDep,
+      'full',
+      createDefaultAcousticProfile()
+    );
+    audio.playGunshot(selectedWeapon, 0, undefined, false, playerShotAcoustic);
     playerGunshotRevealTimer = isSniper || isShotgun ? 3.4 : 2.6;
     spawnMuzzleFlash(muzzleWorldPos, isSniper ? 32 : isShotgun ? 30 : isAk ? 26 : 20, wFwd);
     // Bolt-action sniper and pump shotgun retain spent casings in chamber until actuation
@@ -20377,7 +21019,22 @@ export function createSoldierSystem(
     }
 
     const distToPlayer = Math.hypot(shooter.x - playerState.x, shooter.z - playerState.z);
-    audio.playGunshot(shooter.weaponId, muzzleToHeadDist, muzzlePos, muzzleOccluded);
+    const npcShotTun = world.getTunnelDarkness(muzzlePos.x, muzzlePos.z, muzzlePos.y);
+    const npcShotDep = Math.max(0, Math.min(1, (-0.35 - muzzlePos.y) / 1.05));
+    const npcShotAcoustic = probeAcousticSpace(
+      muzzlePos,
+      world,
+      npcShotTun,
+      npcShotDep,
+      'fast'
+    );
+    audio.playGunshot(
+      shooter.weaponId,
+      muzzleToHeadDist,
+      muzzlePos,
+      muzzleOccluded,
+      npcShotAcoustic
+    );
     spawnMuzzleFlash(muzzlePos, 14);
     if (distToPlayer < 24) {
       const rightX = fwdZ;
@@ -21252,7 +21909,16 @@ export function createSoldierSystem(
         const toCam = listenerPos.subtract(origin).normalize();
         occluded = world.raycast(origin, toCam, distToListener - 0.35) !== null;
       }
-      audio.playGunshot(weaponId, distToListener, origin, occluded);
+      const remShotTun = world.getTunnelDarkness(origin.x, origin.z, origin.y);
+      const remShotDep = Math.max(0, Math.min(1, (-0.35 - origin.y) / 1.05));
+      const remShotAcoustic = probeAcousticSpace(
+        origin,
+        world,
+        remShotTun,
+        remShotDep,
+        'fast'
+      );
+      audio.playGunshot(weaponId, distToListener, origin, occluded, remShotAcoustic);
       spawnMuzzleFlash(
         origin,
         weaponId === 'sniper' ? 24 : weaponId === 'shotgun' ? 22 : 16,
@@ -21426,8 +22092,20 @@ export function createSoldierSystem(
           : false;
       activeShoutingNpc = closestNpc;
       activeShoutTimer = 2.6;
-      audio.playGrenadeCallout(shoutPos, distToCam, occluded);
+      if (distToCam <= 19) {
+        audio.playGrenadeCallout(shoutPos, distToCam, occluded);
+      }
       return true;
+    },
+    setGrenadeThrowPose(pose: GrenadeThrowPoseInput | null): void {
+      activeGrenadePose = pose ? { ...pose } : null;
+      if (!activeGrenadePose) {
+        playerGrenadeHands?.setVisible(false);
+      }
+    },
+    getGrenadePalmWorldTransform(outPos: Vector3, outFwd: Vector3, outUp: Vector3): boolean {
+      if (!playerGrenadeHands) return false;
+      return playerGrenadeHands.getPalmWorldTransform(outPos, outFwd, outUp);
     },
     applyGrenadeExplosion(bx: number, by: number, bz: number, radiusM: number, maxDamage: number): void {
       if (activeGrenadeHazard.timer > 0 && Math.hypot(bx - activeGrenadeHazard.x, bz - activeGrenadeHazard.z) < 6.0) {
@@ -21619,10 +22297,21 @@ export function createSoldierSystem(
           weaponHideBlend = 1;
         }
       }
-      const menuStowEase = weaponHideBlend * weaponHideBlend * (3 - 2 * weaponHideBlend);
+      const throwingGrenadeNow = activeGrenadePose !== null && !playerState.isDead && !menuOpenState;
+      if (throwingGrenadeNow) {
+        grenadeHideBlend += (1 - grenadeHideBlend) * (1 - Math.exp(-20.0 * clampedDt));
+        if (grenadeHideBlend > 0.996) grenadeHideBlend = 1;
+      } else {
+        grenadeHideBlend += (0 - grenadeHideBlend) * (1 - Math.exp(-11.0 * clampedDt));
+        if (grenadeHideBlend < 0.004) grenadeHideBlend = 0;
+      }
+      const effectiveWeaponHide = Math.max(weaponHideBlend, grenadeHideBlend);
+      const menuStowEase = effectiveWeaponHide * effectiveWeaponHide * (3 - 2 * effectiveWeaponHide);
 
-      const effectiveWantsFire = wantsFire && !menuOpenState && tabletRaiseBlend < 0.02 && weaponHideBlend < 0.14;
-      const effectiveShotTap = hasShotTap && !menuOpenState && tabletRaiseBlend < 0.02 && weaponHideBlend < 0.14;
+      const effectiveWantsFire =
+        wantsFire && !menuOpenState && !throwingGrenadeNow && tabletRaiseBlend < 0.02 && effectiveWeaponHide < 0.14;
+      const effectiveShotTap =
+        hasShotTap && !menuOpenState && !throwingGrenadeNow && tabletRaiseBlend < 0.02 && effectiveWeaponHide < 0.14;
       if (hasShotTap && !effectiveShotTap) {
         onShotTapConsumed?.();
       }
@@ -22721,6 +23410,10 @@ export function createSoldierSystem(
                 | 'boltPull'
                 | 'boltRack'
             ) => {
+              if (isAkOnly && (stage === 'boltPull' || stage === 'boltRack')) {
+                audio.playReloadStage(stage);
+                return;
+              }
               if (suppressSampleStageSynth) return;
               if (isGlockOnly) {
                 audio.playGlockReloadStage(stage);
@@ -24393,6 +25086,18 @@ export function createSoldierSystem(
             ? 0.015
             : 0.05;
         latestTabletProjection = null;
+      }
+
+      // 3. Sync Real First-Person Gloved Arms/Hands for Grenade Throw Animation
+      if (playerGrenadeHands) {
+        const showGrnHands = activeGrenadePose !== null && !playerState.isDead && !menuOpenState;
+        playerGrenadeHands.setVisible(showGrnHands);
+        if (showGrnHands && activeGrenadePose) {
+          camera.minZ = 0.015;
+          const playerTunnelDark = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y);
+          playerGrenadeHands.setTunnelDarkness(playerTunnelDark, world);
+          playerGrenadeHands.updatePose(activeGrenadePose, elapsedSec, camera);
+        }
       }
 
       // 2b. Sync Full-Body Tactical Player Rig (hips, spine, legs, knees, boots & terrain conformity)
@@ -28266,6 +28971,8 @@ export function createSoldierSystem(
       microTex.grimeBump.dispose();
       playerTablet?.dispose();
       playerTablet = null;
+      playerGrenadeHands?.dispose();
+      playerGrenadeHands = null;
       playerWeapon?.dispose();
       playerWeapon = null;
       weaponMount?.dispose();

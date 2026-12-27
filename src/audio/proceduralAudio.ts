@@ -8,6 +8,21 @@ export interface AudioVec3 {
   z: number;
 }
 
+export interface AcousticProfile {
+  roofCover: number;
+  wallEnclosure: number;
+  trenchDepth: number;
+  tunnelAmount: number;
+  tightness: number;
+  nearestWallDist: number;
+  avgWallDist: number;
+  openness: number;
+  enclosedness: number;
+  trenchEcho: number;
+  overhang: number;
+  roofDist: number;
+}
+
 export interface BulletPassByOptions {
   weapon: 'ak' | 'glock' | 'sniper' | 'shotgun';
   missDist: number;
@@ -56,6 +71,8 @@ interface WeaponSampleSlot {
 type SampleSlotKey =
   | 'glock'
   | 'ak'
+  | 'akBolt'
+  | 'rifleBase'
   | 'shotgun'
   | 'akReload'
   | 'glockReload'
@@ -100,6 +117,22 @@ export class ProceduralAudio {
       decoding: false,
     },
     ak: {
+      url: resolvePublicAssetUrl('/assets/audio/ak_shot_new.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    akBolt: {
+      url: resolvePublicAssetUrl('/assets/audio/ak_bolt_pull.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    rifleBase: {
       url: resolvePublicAssetUrl('/assets/audio/ak_shot.mp3'),
       rawBytes: null,
       buffer: null,
@@ -298,6 +331,7 @@ export class ProceduralAudio {
   private activeCalloutVoice: {
     src: AudioBufferSourceNode;
     lp: BiquadFilterNode;
+    shelf: BiquadFilterNode;
     gain: GainNode;
     dryGain: GainNode;
     wetGain: GainNode;
@@ -326,6 +360,7 @@ export class ProceduralAudio {
   private sfxDryBus: GainNode | null = null;
   private reverbSendBus: GainNode | null = null;
   private openFieldReturn: GainNode | null = null;
+  private trenchReturn: GainNode | null = null;
   private bunkerReturn: GainNode | null = null;
 
   private windGain: GainNode | null = null;
@@ -369,6 +404,24 @@ export class ProceduralAudio {
   private lastShellSoundMs = 0;
   private lastTunnelAmount = -1;
   private lastTrenchDepth = -1;
+  private lastEnclosedness = -1;
+  private lastTrenchEcho = -1;
+  private lastOverhang = -1;
+  private activeEchoLayers = 0;
+  private currentAcoustic: AcousticProfile = {
+    roofCover: 0,
+    wallEnclosure: 0,
+    trenchDepth: 0,
+    tunnelAmount: 0,
+    tightness: 0,
+    nearestWallDist: 11.5,
+    avgWallDist: 11.5,
+    openness: 1,
+    enclosedness: 0,
+    trenchEcho: 0,
+    overhang: 0,
+    roofDist: 6.8,
+  };
 
   private prefetchPromises: Promise<void>[] = [];
 
@@ -376,6 +429,8 @@ export class ProceduralAudio {
     this.prefetchPromises = [
       this.prefetchSample('glock'),
       this.prefetchSample('ak'),
+      this.prefetchSample('akBolt'),
+      this.prefetchSample('rifleBase'),
       this.prefetchSample('shotgun'),
       this.prefetchSample('akReload'),
       this.prefetchSample('glockReload'),
@@ -433,6 +488,9 @@ export class ProceduralAudio {
         // never fights our real-ear 8D binaural spatializer.
         const isMonoSpatialKey =
           key === 'ak' ||
+          key === 'akBolt' ||
+          key === 'akReload' ||
+          key === 'rifleBase' ||
           key === 'glock' ||
           key === 'shotgun' ||
           key === 'headshot' ||
@@ -446,6 +504,8 @@ export class ProceduralAudio {
             : decoded;
         slot.buffer = finalBuf;
         if (
+          key === 'ak' ||
+          key === 'akBolt' ||
           key === 'headshot' ||
           key === 'npcAgonyBreath' ||
           key === 'shotgun' ||
@@ -826,35 +886,81 @@ export class ProceduralAudio {
   }
 
   /**
-   * Smoothly adapts the organic convolution reverb mix & wind muffling to the player's
-   * acoustic environment (open field vs deep dirt trench vs enclosed tunnel/dugout).
+   * Smoothly adapts the organic 3-space convolution reverb mix & wind muffling to the player's
+   * real-time acoustic environment (open field vs open-sky trench/alley vs semi-covered bay vs sealed tunnel/bunker).
    */
-  public setEnvironment(tunnelAmount: number, trenchDepth = 0): void {
+  public setEnvironment(tunnelAmount: number, trenchDepth = 0, profile?: AcousticProfile): void {
     if (!this.ctx || !this.openFieldReturn || !this.bunkerReturn) return;
     const tun = Math.max(0, Math.min(1, tunnelAmount));
     const dep = Math.max(0, Math.min(1, trenchDepth));
+    const enclosed = profile ? Math.max(0, Math.min(1, profile.enclosedness)) : tun;
+    const trenchEcho = profile
+      ? Math.max(0, Math.min(1, profile.trenchEcho))
+      : dep * (1 - tun * 0.7);
+    const overhang = profile ? Math.max(0, Math.min(1, profile.overhang)) : 0;
+
+    if (profile) {
+      this.currentAcoustic = { ...profile };
+    } else {
+      this.currentAcoustic.tunnelAmount = tun;
+      this.currentAcoustic.trenchDepth = dep;
+      this.currentAcoustic.enclosedness = enclosed;
+      this.currentAcoustic.trenchEcho = trenchEcho;
+      this.currentAcoustic.overhang = overhang;
+      this.currentAcoustic.openness = Math.max(0, 1 - enclosed * 0.9);
+      this.currentAcoustic.roofCover = tun;
+      this.currentAcoustic.wallEnclosure = Math.max(tun, dep * 0.52);
+    }
+
     if (
       Math.abs(tun - this.lastTunnelAmount) < 0.015 &&
-      Math.abs(dep - this.lastTrenchDepth) < 0.02
+      Math.abs(dep - this.lastTrenchDepth) < 0.02 &&
+      Math.abs(enclosed - this.lastEnclosedness) < 0.02 &&
+      Math.abs(trenchEcho - this.lastTrenchEcho) < 0.02 &&
+      Math.abs(overhang - this.lastOverhang) < 0.02
     ) {
       return;
     }
     this.lastTunnelAmount = tun;
     this.lastTrenchDepth = dep;
+    this.lastEnclosedness = enclosed;
+    this.lastTrenchEcho = trenchEcho;
+    this.lastOverhang = overhang;
 
     const now = this.ctx.currentTime;
-    const openGain = (0.54 + dep * 0.10) * (1 - tun * 0.72);
-    const bunkerGain = 0.08 * dep * (1 - tun) + tun * 0.76;
+    // Open field has a generous rolling sky echo; trenches boost wall slap while keeping sky roll;
+    // enclosed rooms/tunnels suppress the outdoor tail and ramp tight chamber resonance.
+    const openGain = Math.max(
+      0.06,
+      (0.72 + overhang * 0.08 + trenchEcho * 0.04) * (1 - enclosed * 0.88)
+    );
+    const trenchGain =
+      (0.08 + trenchEcho * 0.84 + overhang * 0.34) * (1 - enclosed * 0.72);
+    const bunkerGain = Math.max(
+      0.02,
+      enclosed * 0.94 + overhang * 0.32 + trenchEcho * 0.10 * (1 - enclosed)
+    );
 
     this.openFieldReturn.gain.setTargetAtTime(openGain, now, 0.09);
+    if (this.trenchReturn) {
+      this.trenchReturn.gain.setTargetAtTime(trenchGain, now, 0.09);
+    }
     this.bunkerReturn.gain.setTargetAtTime(bunkerGain, now, 0.09);
 
+    const roofMute = profile ? profile.roofCover : tun;
+    const wallMute = profile ? profile.wallEnclosure : Math.max(tun, dep * 0.4);
     if (this.windGain) {
-      const targetWind = this.enabled ? 0.036 * (1 - tun * 0.65) * (1 - dep * 0.22) : 0.0;
+      const targetWind = this.enabled
+        ? 0.036 * (1 - Math.max(tun, roofMute * 0.65) * 0.72) * (1 - wallMute * 0.28)
+        : 0.0;
       this.windGain.gain.setTargetAtTime(targetWind, now, 0.18);
     }
     if (this.windFilter) {
-      this.windFilter.frequency.setTargetAtTime(285 - tun * 155 - dep * 40, now, 0.18);
+      this.windFilter.frequency.setTargetAtTime(
+        Math.max(105, 290 - roofMute * 135 - wallMute * 55),
+        now,
+        0.18
+      );
     }
   }
 
@@ -873,6 +979,8 @@ export class ProceduralAudio {
     }
     this.prefetchSample('glock');
     this.prefetchSample('ak');
+    this.prefetchSample('akBolt');
+    this.prefetchSample('rifleBase');
     this.prefetchSample('shotgun');
     this.prefetchSample('akReload');
     this.prefetchSample('glockReload');
@@ -894,6 +1002,8 @@ export class ProceduralAudio {
     for (const k of this.realBurstKeys) this.prefetchSample(k);
     this.decodeSampleIfReady('glock');
     this.decodeSampleIfReady('ak');
+    this.decodeSampleIfReady('akBolt');
+    this.decodeSampleIfReady('rifleBase');
     this.decodeSampleIfReady('shotgun');
     this.decodeSampleIfReady('akReload');
     this.decodeSampleIfReady('glockReload');
@@ -977,17 +1087,27 @@ export class ProceduralAudio {
     openConvolver.buffer = this.createOrganicImpulseResponse(ctx, 'open');
 
     const openReturn = ctx.createGain();
-    openReturn.gain.value = 0.56;
+    openReturn.gain.value = 0.72;
     sendLp.connect(openConvolver);
     openConvolver.connect(openReturn);
     openReturn.connect(compressor);
+
+    const trenchConvolver = ctx.createConvolver();
+    trenchConvolver.normalize = false;
+    trenchConvolver.buffer = this.createOrganicImpulseResponse(ctx, 'trench');
+
+    const trenchReturn = ctx.createGain();
+    trenchReturn.gain.value = 0.10;
+    sendLp.connect(trenchConvolver);
+    trenchConvolver.connect(trenchReturn);
+    trenchReturn.connect(compressor);
 
     const bunkerConvolver = ctx.createConvolver();
     bunkerConvolver.normalize = false;
     bunkerConvolver.buffer = this.createOrganicImpulseResponse(ctx, 'tunnel');
 
     const bunkerReturn = ctx.createGain();
-    bunkerReturn.gain.value = 0.04;
+    bunkerReturn.gain.value = 0.03;
     sendLp.connect(bunkerConvolver);
     bunkerConvolver.connect(bunkerReturn);
     bunkerReturn.connect(compressor);
@@ -999,6 +1119,7 @@ export class ProceduralAudio {
     this.sfxDryBus = sfxDryBus;
     this.reverbSendBus = reverbSendBus;
     this.openFieldReturn = openReturn;
+    this.trenchReturn = trenchReturn;
     this.bunkerReturn = bunkerReturn;
   }
 
@@ -1006,33 +1127,42 @@ export class ProceduralAudio {
    * Generates a decorrelated stereo organic impulse response with discrete early reflections,
    * velvet-smooth pre-delay bloom, time-varying air/earth high-frequency absorption, and L2 normalization.
    */
-  private createOrganicImpulseResponse(ctx: AudioContext, kind: 'open' | 'tunnel'): AudioBuffer {
+  private createOrganicImpulseResponse(
+    ctx: AudioContext,
+    kind: 'open' | 'trench' | 'tunnel'
+  ): AudioBuffer {
     const sr = ctx.sampleRate;
     const isTunnel = kind === 'tunnel';
-    const durSec = isTunnel ? 0.92 : 1.55;
+    const isTrench = kind === 'trench';
+    const durSec = isTunnel ? 0.68 : isTrench ? 1.58 : 2.25;
     const length = Math.max(1, Math.floor(sr * durSec));
     const buffer = ctx.createBuffer(2, length, sr);
 
-    const tauFast = isTunnel ? 0.14 : 0.25;
-    const tauSlow = isTunnel ? 0.30 : 0.54;
-    const preDelayEnd = isTunnel ? 0.018 : 0.056;
-    const preDelayStart = isTunnel ? 0.004 : 0.016;
-    const startCutoff = isTunnel ? 4400 : 5400;
-    const endCutoff = isTunnel ? 520 : 720;
-    const hpCutoff = isTunnel ? 115 : 140;
+    const tauFast = isTunnel ? 0.095 : isTrench ? 0.21 : 0.34;
+    const tauSlow = isTunnel ? 0.21 : isTrench ? 0.48 : 0.78;
+    const preDelayEnd = isTunnel ? 0.012 : isTrench ? 0.028 : 0.078;
+    const preDelayStart = isTunnel ? 0.0025 : isTrench ? 0.006 : 0.022;
+    const startCutoff = isTunnel ? 3600 : isTrench ? 4800 : 5200;
+    const endCutoff = isTunnel ? 420 : isTrench ? 600 : 620;
+    const hpCutoff = isTunnel ? 95 : isTrench ? 125 : 145;
     const hpAlpha = (2 * Math.PI * hpCutoff) / (sr + 2 * Math.PI * hpCutoff);
-    const targetNorm = isTunnel ? 0.50 : 0.46;
+    const targetNorm = isTunnel ? 0.56 : isTrench ? 0.52 : 0.50;
 
-    // Asymmetric early reflection taps modeling earth trench walls / timber revetments
-    const tapCount = isTunnel ? 24 : 20;
+    // Asymmetric early reflection taps modeling sealed chamber walls vs trench banks vs distant terrain
+    const tapCount = isTunnel ? 28 : isTrench ? 26 : 22;
     const earlyTaps: Array<{ sample: number; l: number; r: number }> = [];
     for (let k = 0; k < tapCount; k++) {
       const frac = k / Math.max(1, tapCount - 1);
       const tapSec = isTunnel
-        ? 0.004 + Math.pow(frac, 1.35) * 0.058 + Math.random() * 0.003
-        : 0.015 + Math.pow(frac, 1.4) * 0.105 + Math.random() * 0.006;
+        ? 0.0025 + Math.pow(frac, 1.25) * 0.036 + Math.random() * 0.002
+        : isTrench
+          ? 0.006 + Math.pow(frac, 1.3) * 0.068 + Math.random() * 0.004
+          : 0.024 + Math.pow(frac, 1.35) * 0.165 + Math.random() * 0.009;
       const tapSample = Math.min(length - 1, Math.floor(tapSec * sr));
-      const amp = (isTunnel ? 0.62 : 0.52) * Math.exp(-tapSec * (isTunnel ? 18 : 13)) * (k % 2 === 0 ? 1 : -1);
+      const amp =
+        (isTunnel ? 0.74 : isTrench ? 0.68 : 0.56) *
+        Math.exp(-tapSec * (isTunnel ? 24 : isTrench ? 14 : 9.5)) *
+        (k % 2 === 0 ? 1 : -1);
       const pan = (k % 2 === 0 ? -1 : 1) * (0.28 + Math.random() * 0.58);
       const panAngle = ((pan + 1) * Math.PI) * 0.25;
       earlyTaps.push({
@@ -2672,6 +2802,41 @@ export class ProceduralAudio {
     }
   }
 
+  public playAkBoltPull(
+    volume = 0.78,
+    worldPos?: AudioVec3,
+    part: 'full' | 'pull' | 'release' = 'full'
+  ): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const slot = this.samples.akBolt;
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('akBolt');
+      this.playReloadStage(part === 'release' ? 'boltRack' : 'boltPull');
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.value = 0.98 + Math.random() * 0.04;
+
+    const total = Math.max(0.05, slot.buffer.duration);
+    const half = total * 0.5;
+    const startOff = part === 'release' ? half : 0;
+    const dur = part === 'full' ? total : Math.max(0.04, half);
+
+    const gain = this.ctx.createGain();
+    const fadeIn = Math.min(0.005, dur * 0.16);
+    const fadeOut = Math.min(0.025, dur * 0.22);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(volume, now + fadeIn);
+    gain.gain.setValueAtTime(volume * 0.92, Math.max(now + fadeIn, now + dur - fadeOut));
+    gain.gain.exponentialRampToValueAtTime(0.0005, now + dur);
+
+    src.connect(gain);
+    this.routeToAcousticBus(gain, 0.98, 0.20, worldPos, dur + 0.25);
+    src.start(now, startOff, dur);
+  }
+
   public getAkReloadElapsedSec(): number | null {
     if (!this.ctx || !this.akReloadSource || this.akReloadStartedAt < 0) return null;
     const elapsed = this.ctx.currentTime - this.akReloadStartedAt;
@@ -2977,6 +3142,10 @@ export class ProceduralAudio {
       return;
     }
     if (stage === 'magDrop' || stage === 'magFumble') {
+      this.playReloadStage(stage);
+      return;
+    }
+    if (stage === 'boltPull' || stage === 'boltRack') {
       this.playReloadStage(stage);
       return;
     }
@@ -3533,11 +3702,152 @@ export class ProceduralAudio {
     noise.start(now, Math.random() * 0.4, noiseDur + 0.015);
   }
 
+  /**
+   * Fires a lightweight location-specific reflection/echo tail for every gunshot:
+   * - Open field: smooth distant valley echo rolling across the horizon
+   * - Trench / walled alley: punchy left/right wall slapback + louder open-sky roll
+   * - Semi-covered overhang/bay: crisp overhead roof slap + escaping downrange echo
+   * - Enclosed room / tunnel: NO long outdoor echo — loud tight boxy chamber slap & boom
+   */
+  private playGunshotLocationEcho(
+    weapon: 'ak' | 'glock' | 'sniper' | 'shotgun',
+    startTime: number,
+    atten: number,
+    isPlayerShot: boolean,
+    worldPos: AudioVec3 | undefined,
+    occluded: boolean,
+    profile: AcousticProfile
+  ): void {
+    if (!this.ctx || !this.noiseBuffer) return;
+    if (!isPlayerShot && this.activeEchoLayers >= 12) return;
+    if (isPlayerShot && this.activeEchoLayers >= 18) return;
+
+    const ctx = this.ctx;
+    const isSniper = weapon === 'sniper';
+    const isShotgun = weapon === 'shotgun';
+    const isAk = weapon === 'ak';
+    const calPower = isSniper ? 1.28 : isShotgun ? 1.22 : isAk ? 1.0 : 0.72;
+    const occlMul = occluded ? 0.68 : 1.0;
+
+    const enclosed = profile.enclosedness;
+    const trench = profile.trenchEcho;
+    const overhang = profile.overhang;
+    const openness = profile.openness;
+    const nearWall = Math.max(0.5, Math.min(11.5, profile.nearestWallDist));
+
+    const spawnBurst = (
+      delaySec: number,
+      durSec: number,
+      filterType: BiquadFilterType,
+      freqStart: number,
+      freqEnd: number,
+      q: number,
+      peakGain: number,
+      reverbSend: number
+    ) => {
+      if (peakGain < 0.008 || !this.noiseBuffer) return;
+      this.activeEchoLayers++;
+      const t0 = startTime + delaySec;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = filterType;
+      filter.frequency.setValueAtTime(Math.max(110, freqStart), t0);
+      filter.frequency.exponentialRampToValueAtTime(Math.max(85, freqEnd), t0 + durSec);
+      filter.Q.setValueAtTime(q, t0);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0005, t0);
+      g.gain.linearRampToValueAtTime(peakGain, t0 + Math.min(0.022, durSec * 0.14));
+      g.gain.exponentialRampToValueAtTime(0.0005, t0 + durSec);
+
+      src.connect(filter);
+      filter.connect(g);
+      this.routeToAcousticBus(
+        g,
+        isPlayerShot ? 0.76 : 0.66,
+        reverbSend,
+        worldPos,
+        delaySec + durSec + 0.35
+      );
+      src.start(t0, Math.random() * 0.6, durSec + 0.04);
+
+      const releaseMs = Math.ceil((delaySec + durSec + 0.08) * 1000);
+      window.setTimeout(() => {
+        this.activeEchoLayers = Math.max(0, this.activeEchoLayers - 1);
+      }, releaseMs);
+    };
+
+    if (enclosed > 0.58) {
+      // Enclosed bunker/tunnel/room: loud trapped wall/ceiling slap + tight heavy chamber boom (NO outdoor sky tail)
+      const roomRoundTrip = Math.max(0.011, Math.min(0.045, (nearWall * 2) / 343));
+      spawnBurst(
+        roomRoundTrip,
+        (isSniper ? 0.24 : isShotgun ? 0.26 : 0.19) * (0.85 + (1 - profile.tightness) * 0.35),
+        'bandpass',
+        (isShotgun ? 540 : 680) * occlMul,
+        150,
+        1.15,
+        0.24 * enclosed * calPower * atten,
+        0.52
+      );
+      // Secondary opposing-wall tight metallic/concrete slap
+      spawnBurst(
+        roomRoundTrip * 2.15 + 0.012,
+        0.14,
+        'lowpass',
+        1250 * occlMul,
+        240,
+        0.75,
+        0.13 * enclosed * calPower * atten,
+        0.34
+      );
+      return;
+    }
+
+    // Close lateral wall / overhead roof slapback (strong in trenches, alleys, and covered firing bays)
+    if (trench > 0.22 || overhang > 0.22) {
+      const slapBase = overhang > trench
+        ? Math.max(0.014, Math.min(0.042, (profile.roofDist * 2) / 343))
+        : Math.max(0.026, Math.min(0.095, (nearWall * 2.1) / 343 + 0.012));
+      const slapStrength = Math.max(trench * 0.92, overhang * 0.82);
+      spawnBurst(
+        slapBase,
+        0.22 + (isSniper || isShotgun ? 0.12 : 0.04),
+        'bandpass',
+        (overhang > trench ? 1320 : 1080) * occlMul,
+        230,
+        0.85,
+        0.16 * slapStrength * calPower * atten,
+        0.48
+      );
+    }
+
+    // Outdoor rolling echo tail (all weapons echo gently in open places, and even more loudly out of trenches!)
+    if (openness > 0.25) {
+      const echoDelay = (trench > 0.35 ? 0.145 : 0.19) + Math.random() * 0.055;
+      const echoDur = (isSniper ? 0.86 : isShotgun ? 0.72 : isAk ? 0.62 : 0.44) * (0.85 + openness * 0.35);
+      const trenchEchoBoost = 1.0 + trench * 0.58 + overhang * 0.22;
+      spawnBurst(
+        echoDelay,
+        echoDur,
+        'lowpass',
+        (isSniper ? 1480 : isShotgun ? 1320 : isAk ? 1580 : 1380) * occlMul,
+        195,
+        0.65,
+        0.14 * openness * trenchEchoBoost * calPower * atten * (isPlayerShot ? 1.0 : 0.78),
+        0.62
+      );
+    }
+  }
+
   public playGunshot(
     weapon: 'ak' | 'glock' | 'sniper' | 'shotgun',
     distanceM = 0,
     worldPos?: AudioVec3,
-    occluded = false
+    occluded = false,
+    acoustic?: AcousticProfile
   ): void {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
       return;
@@ -3547,6 +3857,11 @@ export class ProceduralAudio {
     const isSniper = weapon === 'sniper';
     const isShotgun = weapon === 'shotgun';
     const isAk = weapon === 'ak';
+    const env = acoustic ?? this.currentAcoustic;
+    const envEnclosed = env.enclosedness;
+    const envTrench = env.trenchEcho;
+    const envOverhang = env.overhang;
+
     // Strict voice cap & micro-coalescing keeps dense multi-bot firefights crisp and stutter-free
     if (!isPlayerShot) {
       const nowMs = performance.now();
@@ -3566,46 +3881,73 @@ export class ProceduralAudio {
 
     const occlGainMul = occluded ? 0.64 : 1.0;
     const occlCutoffMul = occluded ? 0.34 : 1.0;
-    const atten = (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) * occlGainMul;
+    // Acoustic volume character: open field is baseline, trenches & overhangs amplify reflections,
+    // and sealed enclosed rooms/tunnels trap blast energy so shots sound heavier & louder.
+    const envLoudnessMul =
+      1.0 + envEnclosed * 0.28 + envTrench * 0.16 * (1 - envEnclosed * 0.6) + envOverhang * 0.15;
+    const atten =
+      (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) *
+      occlGainMul *
+      envLoudnessMul;
+    // Enclosed spaces darken very high fizz slightly and reinforce boxed low-mid punch
+    const envCutoffMul = 1.0 - envEnclosed * 0.26 - envOverhang * 0.08;
 
     // Keep dry directional transient dominant on remote shots so the exact ear/side pops clearly in 8D,
-    // while our stereo binaural bus feeds the echo tail from the matching side.
+    // while our 3-space reverb bus feeds the matching open/trench/chamber echo tail.
+    const baseWeaponWet = isSniper ? 0.62 : isShotgun ? 0.54 : isAk ? 0.44 : 0.30;
+    const envWetBoost = envTrench * 0.20 + envEnclosed * 0.18 + envOverhang * 0.14;
     const wetSend = isPlayerShot
-      ? (isSniper ? 0.46 : isShotgun ? 0.38 : isAk ? 0.26 : 0.14)
+      ? Math.min(0.92, baseWeaponWet + envWetBoost)
       : Math.min(
-          0.64,
-          (isSniper ? 0.42 : isShotgun ? 0.34 : isAk ? 0.26 : 0.16) +
-            Math.min(0.24, distanceM * 0.009) +
-            (occluded ? 0.14 : 0)
+          0.90,
+          baseWeaponWet * 0.90 +
+            envWetBoost * 0.85 +
+            Math.min(0.24, distanceM * 0.008) +
+            (occluded ? 0.12 : 0)
         );
     const dryScale = isPlayerShot
       ? 1.0
       : Math.max(0.54, 1.04 - Math.min(0.32, distanceM * 0.008)) * (occluded ? 0.74 : 1.0);
 
-    // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun shots
-    if (isPlayerShot && (isSniper || isShotgun || isAk)) {
+    // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun shots (stronger in enclosed spaces)
+    if (isPlayerShot && (isSniper || isShotgun || isAk || envEnclosed > 0.35)) {
       const punch = this.ctx.createOscillator();
       const punchGain = this.ctx.createGain();
       punch.type = 'sine';
-      punch.frequency.setValueAtTime(isShotgun ? 76 : isSniper ? 82 : 96, now);
+      punch.frequency.setValueAtTime(
+        isShotgun ? 76 : isSniper ? 82 : isAk ? 96 : 112,
+        now
+      );
       punch.frequency.exponentialRampToValueAtTime(
         isShotgun ? 24 : isSniper ? 26 : 34,
-        now + (isShotgun ? 0.115 : isSniper ? 0.095 : 0.055)
+        now + (isShotgun ? 0.115 : isSniper ? 0.095 : 0.06) + envEnclosed * 0.045
       );
+      const basePunch = isShotgun ? 0.28 : isSniper ? 0.22 : isAk ? 0.14 : 0.09;
       punchGain.gain.setValueAtTime(0.001, now);
       punchGain.gain.linearRampToValueAtTime(
-        isShotgun ? 0.28 : isSniper ? 0.22 : 0.14,
+        basePunch * (1 + envEnclosed * 0.45 + envTrench * 0.15),
         now + 0.002
       );
       punchGain.gain.exponentialRampToValueAtTime(
         0.001,
-        now + (isShotgun ? 0.125 : isSniper ? 0.105 : 0.062)
+        now + (isShotgun ? 0.125 : isSniper ? 0.105 : 0.068) + envEnclosed * 0.055
       );
       punch.connect(punchGain);
       this.routeIntimate(punchGain);
       punch.start(now);
-      punch.stop(now + 0.135);
+      punch.stop(now + 0.20);
     }
+
+    // Dedicated location-aware echo / slapback tail for ALL weapons
+    this.playGunshotLocationEcho(
+      weapon,
+      now,
+      isPlayerShot ? 1.0 : Math.max(0.08, 1.0 / (1.0 + distanceM * 0.105)) * occlGainMul,
+      isPlayerShot,
+      worldPos,
+      occluded,
+      env
+    );
 
     if (isShotgun) {
       // Heavy 12-gauge Remington 870 blast: cleaned real shotgun shot sample + subtle trench boom tail
@@ -3621,8 +3963,8 @@ export class ProceduralAudio {
         const airLp = this.ctx.createBiquadFilter();
         airLp.type = 'lowpass';
         const sgCutoff = isPlayerShot
-          ? 16500
-          : Math.max(380, 11800 * Math.exp(-distanceM * 0.04) * occlCutoffMul);
+          ? 16500 * envCutoffMul
+          : Math.max(380, 11800 * Math.exp(-distanceM * 0.04) * occlCutoffMul * envCutoffMul);
         airLp.frequency.setValueAtTime(sgCutoff, now);
 
         const mainGain = this.ctx.createGain();
@@ -3637,7 +3979,7 @@ export class ProceduralAudio {
         tailNoise.buffer = this.noiseBuffer;
         const tailLp = this.ctx.createBiquadFilter();
         tailLp.type = 'lowpass';
-        tailLp.frequency.setValueAtTime(980 * (occluded ? 0.52 : 1.0), now + 0.08);
+        tailLp.frequency.setValueAtTime(980 * (occluded ? 0.52 : 1.0) * envCutoffMul, now + 0.08);
         tailLp.frequency.exponentialRampToValueAtTime(140, now + 0.52);
         const tailGain = this.ctx.createGain();
         tailGain.gain.setValueAtTime(0.0005, now);
@@ -3650,7 +3992,7 @@ export class ProceduralAudio {
         return;
       }
 
-      const akSlot = this.samples.ak;
+      const akSlot = this.samples.rifleBase;
       if (akSlot.buffer) {
         const src = this.ctx.createBufferSource();
         src.buffer = akSlot.buffer;
@@ -3659,8 +4001,8 @@ export class ProceduralAudio {
         const airLp = this.ctx.createBiquadFilter();
         airLp.type = 'lowpass';
         const sgCutoff = isPlayerShot
-          ? 11200
-          : Math.max(320, 9600 * Math.exp(-distanceM * 0.04) * occlCutoffMul);
+          ? 11200 * envCutoffMul
+          : Math.max(320, 9600 * Math.exp(-distanceM * 0.04) * occlCutoffMul * envCutoffMul);
         airLp.frequency.setValueAtTime(sgCutoff, now);
 
         const mainGain = this.ctx.createGain();
@@ -3678,7 +4020,9 @@ export class ProceduralAudio {
       const crackBp = this.ctx.createBiquadFilter();
       crackBp.type = 'bandpass';
       crackBp.frequency.setValueAtTime(
-        (isPlayerShot ? 2450 : Math.max(760, 2450 - distanceM * 38)) * (occluded ? 0.55 : 1.0),
+        (isPlayerShot ? 2450 : Math.max(760, 2450 - distanceM * 38)) *
+          (occluded ? 0.55 : 1.0) *
+          envCutoffMul,
         now
       );
       crackBp.Q.setValueAtTime(0.72, now);
@@ -3695,7 +4039,7 @@ export class ProceduralAudio {
       boomNoise.buffer = this.noiseBuffer;
       const boomLp = this.ctx.createBiquadFilter();
       boomLp.type = 'lowpass';
-      boomLp.frequency.setValueAtTime(1650 * (occluded ? 0.52 : 1.0), now);
+      boomLp.frequency.setValueAtTime(1650 * (occluded ? 0.52 : 1.0) * envCutoffMul, now);
       boomLp.frequency.exponentialRampToValueAtTime(125, now + 0.54);
       const boomGain = this.ctx.createGain();
       boomGain.gain.setValueAtTime(0.001, now);
@@ -3710,7 +4054,7 @@ export class ProceduralAudio {
 
     if (isSniper) {
       // High-caliber .308 Winchester bolt-action crack + concussive shockwave + layered rifle sample
-      const akSlot = this.samples.ak;
+      const akSlot = this.samples.rifleBase;
       if (akSlot.buffer) {
         const src = this.ctx.createBufferSource();
         src.buffer = akSlot.buffer;
@@ -3719,8 +4063,8 @@ export class ProceduralAudio {
         const airLp = this.ctx.createBiquadFilter();
         airLp.type = 'lowpass';
         const sniperCutoff = isPlayerShot
-          ? 14500
-          : Math.max(360, 12200 * Math.exp(-distanceM * 0.038) * occlCutoffMul);
+          ? 14500 * envCutoffMul
+          : Math.max(360, 12200 * Math.exp(-distanceM * 0.038) * occlCutoffMul * envCutoffMul);
         airLp.frequency.setValueAtTime(sniperCutoff, now);
 
         const mainGain = this.ctx.createGain();
@@ -3739,7 +4083,9 @@ export class ProceduralAudio {
       const crackBp = this.ctx.createBiquadFilter();
       crackBp.type = 'bandpass';
       crackBp.frequency.setValueAtTime(
-        (isPlayerShot ? 2900 : Math.max(850, 2900 - distanceM * 42)) * (occluded ? 0.55 : 1.0),
+        (isPlayerShot ? 2900 : Math.max(850, 2900 - distanceM * 42)) *
+          (occluded ? 0.55 : 1.0) *
+          envCutoffMul,
         now
       );
       crackBp.Q.setValueAtTime(0.85, now);
@@ -3757,7 +4103,7 @@ export class ProceduralAudio {
       boomNoise.buffer = this.noiseBuffer;
       const boomLp = this.ctx.createBiquadFilter();
       boomLp.type = 'lowpass';
-      boomLp.frequency.setValueAtTime(1400 * (occluded ? 0.52 : 1.0), now);
+      boomLp.frequency.setValueAtTime(1400 * (occluded ? 0.52 : 1.0) * envCutoffMul, now);
       boomLp.frequency.exponentialRampToValueAtTime(145, now + 0.62);
       const boomGain = this.ctx.createGain();
       boomGain.gain.setValueAtTime(0.001, now);
@@ -3770,27 +4116,33 @@ export class ProceduralAudio {
       return;
     }
 
-    // Real MP3 weapon gunshot processed in real time with distance absorption, occlusion & 3D HRTF space
+    // Real MP3 weapon gunshot processed in real time with distance absorption, occlusion, location acoustics & 8D binaural HRTF space
     const slot = this.samples[weapon];
+    if (!slot.buffer) {
+      this.decodeSampleIfReady(weapon);
+    }
     if (slot.buffer) {
       const src = this.ctx.createBufferSource();
       src.buffer = slot.buffer;
       src.playbackRate.value = isAk
-        ? 0.975 + Math.random() * 0.05
+        ? 0.965 + Math.random() * 0.07
         : 0.97 + Math.random() * 0.06;
 
       const airLp = this.ctx.createBiquadFilter();
       airLp.type = 'lowpass';
       const cutoff = isPlayerShot
-        ? 16800
-        : Math.max(380, 14800 * Math.exp(-distanceM * 0.042) * occlCutoffMul);
+        ? (isAk ? 18500 : 16800) * envCutoffMul
+        : Math.max(
+            380,
+            (isAk ? 15600 : 14800) * Math.exp(-distanceM * 0.04) * occlCutoffMul * envCutoffMul
+          );
       airLp.frequency.setValueAtTime(cutoff, now);
 
       const mainGain = this.ctx.createGain();
       const baseVol = isAk
         ? isPlayerShot
-          ? 0.88
-          : 0.80
+          ? 1.02
+          : 0.96
         : isPlayerShot
           ? 1.10
           : 0.92;
@@ -3798,9 +4150,10 @@ export class ProceduralAudio {
 
       src.connect(airLp);
       airLp.connect(mainGain);
-      this.routeToAcousticBus(mainGain, dryScale, wetSend, worldPos);
+      const akWetSend = isAk ? Math.min(0.90, wetSend + 0.08) : wetSend;
+      this.routeToAcousticBus(mainGain, dryScale, akWetSend, worldPos, 1.45);
 
-      const maxClip = isAk ? 1.48 : 1.62;
+      const maxClip = isAk ? 1.08 : 1.62;
       const playDur = Math.min(maxClip, Math.max(0.2, slot.buffer.duration - slot.trimStart));
       src.start(now, slot.trimStart, playDur);
       return;
@@ -3825,7 +4178,10 @@ export class ProceduralAudio {
     noise.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    const startCutoff = Math.max(380, ((isAk ? 4800 : 3800) - distanceM * 80) * occlCutoffMul);
+    const startCutoff = Math.max(
+      380,
+      ((isAk ? 4800 : 3800) - distanceM * 80) * occlCutoffMul * envCutoffMul
+    );
     filter.frequency.setValueAtTime(startCutoff, now);
     filter.frequency.exponentialRampToValueAtTime(220, now + (isAk ? 0.42 : 0.26));
 
@@ -3857,67 +4213,12 @@ export class ProceduralAudio {
   }
 
   public playShellCasingBounce(
-    surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
-    impactSpeed: number,
-    distanceM = 0,
-    worldPos?: AudioVec3
+    _surface: 'mud' | 'wood' | 'tree' | 'metal' | 'brick' | 'concrete' | 'sandbag' | 'puddle',
+    _impactSpeed: number,
+    _distanceM = 0,
+    _worldPos?: AudioVec3
   ): void {
-    if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') return;
-    if (distanceM > 10 || impactSpeed < 0.4) return;
-    const nowMs = performance.now();
-    if (nowMs - this.lastShellSoundMs < 24) return;
-    this.lastShellSoundMs = nowMs;
-
-    const now = this.ctx.currentTime;
-    const atten = 1.0 / (1.0 + distanceM * 0.45);
-    const speedAmp = Math.min(1.0, Math.max(0.2, (impactSpeed - 0.3) / 2.6));
-    const amp = atten * speedAmp;
-
-    if (surface === 'mud' || surface === 'sandbag' || surface === 'puddle') {
-      const n = this.ctx.createBufferSource();
-      n.buffer = this.noiseBuffer;
-      const bp = this.ctx.createBiquadFilter();
-      bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(
-        surface === 'puddle' ? 2350 + Math.random() * 850 : 1600 + Math.random() * 600,
-        now
-      );
-      bp.Q.setValueAtTime(surface === 'puddle' ? 2.4 : 1.8, now);
-      const ng = this.ctx.createGain();
-      ng.gain.setValueAtTime(0.001, now);
-      ng.gain.linearRampToValueAtTime((surface === 'puddle' ? 0.028 : 0.024) * amp, now + 0.002);
-      ng.gain.exponentialRampToValueAtTime(0.0005, now + (surface === 'puddle' ? 0.042 : 0.028));
-      n.connect(bp);
-      bp.connect(ng);
-      this.routeToAcousticBus(ng, 0.95, 0.14, worldPos);
-      n.start(now, Math.random() * 0.5, 0.045);
-      return;
-    }
-
-    const isStone = surface === 'brick' || surface === 'concrete';
-    const baseFreq =
-      surface === 'metal'
-        ? 4400 + Math.random() * 900
-        : isStone
-          ? 3700 + Math.random() * 850
-          : 2550 + Math.random() * 650;
-    const ringDur = surface === 'metal' ? 0.085 : isStone ? 0.068 : 0.045;
-    const ringGainPeak = (surface === 'metal' ? 0.055 : isStone ? 0.042 : 0.034) * amp;
-
-    [1.0, 1.47].forEach((mult, idx) => {
-      if (!this.ctx) return;
-      const osc = this.ctx.createOscillator();
-      const g = this.ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(baseFreq * mult, now);
-      g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(idx === 0 ? ringGainPeak : ringGainPeak * 0.55, now + 0.0015);
-      g.gain.exponentialRampToValueAtTime(0.0004, now + (idx === 0 ? ringDur : ringDur * 0.65));
-      osc.connect(g);
-      this.routeToAcousticBus(g, 0.94, 0.24, worldPos);
-      osc.start(now);
-      osc.stop(now + ringDur + 0.01);
-    });
+    // Shell casing falling/bouncing audio disabled per user request; visual casings remain active.
   }
 
   /**
@@ -5192,16 +5493,17 @@ export class ProceduralAudio {
     wet: number;
   } {
     const d = Math.max(0, distanceM);
-    // Strong real-world voice drop-off: very loud/crisp right beside the bot, progressively quieter with distance
-    const gain =
-      Math.max(0.035, Math.min(1.25, 1.25 / Math.pow(1.0 + Math.max(0, d - 1.2) * 0.14, 1.32))) *
-      (occluded ? 0.62 : 1.0);
+    // Steep inverse-distance-squared vocal rolloff: clear at close range, quiet/distant past 6-10m, silent past ~19m
+    const distFade = d >= 20 ? 0 : Math.max(0, 1 - Math.max(0, d - 13) / 7);
+    const baseFalloff = 0.50 / Math.pow(1.0 + Math.max(0, d - 0.8) * 0.34, 1.55);
+    const gain = Math.max(0, Math.min(0.50, baseFalloff)) * distFade * (occluded ? 0.52 : 1.0);
+    // Natural outdoor air damping + remove shrill clipped meme frequencies
     const cutoffHz = Math.max(
-      760,
-      16500 * Math.exp(-d * 0.048) * (occluded ? 0.44 : 1.0)
+      580,
+      4600 * Math.exp(-d * 0.115) * (occluded ? 0.48 : 1.0)
     );
-    const dry = Math.max(0.48, 1.02 - d * 0.011);
-    const wet = Math.min(0.62, 0.16 + d * 0.014 + (occluded ? 0.12 : 0));
+    const dry = Math.max(0.28, 0.96 - d * 0.036);
+    const wet = Math.min(0.72, 0.14 + d * 0.028 + (occluded ? 0.14 : 0));
     return { gain, cutoffHz, dry, wet };
   }
 
@@ -5213,6 +5515,7 @@ export class ProceduralAudio {
       v.src.onended = null;
       v.src.disconnect();
       v.lp.disconnect();
+      v.shelf.disconnect();
       v.gain.disconnect();
       v.dryGain.disconnect();
       v.wetGain.disconnect();
@@ -5224,12 +5527,13 @@ export class ProceduralAudio {
 
   /**
    * Plays the uploaded Call of Duty "GRANADAAAA!" shout in live-tracking 8D binaural space
-   * anchored directly to the shouting enemy bot's head position, scaling volume and clarity by distance.
+   * anchored directly to the shouting enemy bot's head position, scaling volume and clarity realistically by distance.
    */
   public playGrenadeCallout(worldPos: AudioVec3, distanceM: number, occluded = false): void {
     if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    if (distanceM > 19) return;
     const nowMs = performance.now();
-    if (nowMs - this.lastGrenadeCalloutMs < 1400) return;
+    if (nowMs - this.lastGrenadeCalloutMs < 5200) return;
     this.lastGrenadeCalloutMs = nowMs;
 
     const slot = this.samples.grenadeCallout;
@@ -5242,6 +5546,7 @@ export class ProceduralAudio {
 
     const now = this.ctx.currentTime + Math.min(0.10, Math.max(0, (distanceM - 1.5) / 343));
     const mix = this.computeCalloutDistanceAtten(distanceM, occluded);
+    if (mix.gain < 0.008) return;
     const src = this.ctx.createBufferSource();
     src.buffer = slot.buffer;
     src.playbackRate.value = 0.96 + Math.random() * 0.08;
@@ -5249,7 +5554,13 @@ export class ProceduralAudio {
     const lp = this.ctx.createBiquadFilter();
     lp.type = 'lowpass';
     lp.frequency.setValueAtTime(mix.cutoffHz, now);
-    lp.Q.setValueAtTime(0.65, now);
+    lp.Q.setValueAtTime(0.58, now);
+
+    // Gentle high-shelf cut removes harsh shrieky ear-fatigue from the raw shout clip
+    const shelf = this.ctx.createBiquadFilter();
+    shelf.type = 'highshelf';
+    shelf.frequency.setValueAtTime(2200, now);
+    shelf.gain.setValueAtTime(-5.5, now);
 
     const gain = this.ctx.createGain();
     gain.gain.setValueAtTime(mix.gain, now);
@@ -5263,7 +5574,8 @@ export class ProceduralAudio {
     const binaural = this.createBinaural8DNode(worldPos, true);
 
     src.connect(lp);
-    lp.connect(gain);
+    lp.connect(shelf);
+    shelf.connect(gain);
     if (binaural) {
       gain.connect(binaural.input);
       binaural.output.connect(dryGain);
@@ -5283,6 +5595,7 @@ export class ProceduralAudio {
     const voice = {
       src,
       lp,
+      shelf,
       gain,
       dryGain,
       wetGain,
@@ -5512,6 +5825,7 @@ export class ProceduralAudio {
     this.sfxDryBus = null;
     this.reverbSendBus = null;
     this.openFieldReturn = null;
+    this.trenchReturn = null;
     this.bunkerReturn = null;
   }
 }
