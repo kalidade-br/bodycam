@@ -705,7 +705,7 @@ export function SafeLobbyScreen({
                               <span className="font-mono text-[10px] text-rose-300">Ondas Infinitas</span>
                             </div>
                             <p className="text-[10px] text-zinc-300 leading-relaxed">
-                              Enfrente Caminhantes, Corredores velozes e Brutes blindados na névoa. Limpar uma onda cura +40 HP e reabastece todas as 4 armas.
+                              Começa com poucos Caminhantes e escala rápido em ondas infinitas com dezenas de infectados, Corredores velozes e Brutes mais fortes e rápidos. Limpar uma onda cura +40 HP e reabastece todas as armas.
                             </p>
                           </div>
                         </div>

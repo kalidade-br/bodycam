@@ -378,6 +378,16 @@ interface FirstPersonWeaponRig {
       missZ: number;
       showHandShell: boolean;
       pumpPull: number;
+    },
+    reloadExtra?: {
+      dx: number;
+      dy: number;
+      dz: number;
+      pitch: number;
+      yaw: number;
+      roll: number;
+      suppressDefaultFumble?: boolean;
+      skipInspect?: boolean;
     }
   ) => void;
   setMagCheckPose: (
@@ -413,7 +423,8 @@ interface FirstPersonWeaponRig {
     crawlPhase?: number,
     floorWorldY?: number,
     crawlDirFwd?: number,
-    crawlDirStrafe?: number
+    crawlDirStrafe?: number,
+    lookDownBlend?: number
   ) => void;
   consumeGlockSlideSlam?: () => boolean;
   setDeviceMode: (mode: TacticalDeviceMode, animateSwap?: boolean) => void;
@@ -469,6 +480,15 @@ interface SoldierInstance {
   lastPivotYaw: number;
   lastPivotRoll: number;
   lastHipDropM: number;
+  locoIdle: number;
+  locoWalkFwd: number;
+  locoWalkBack: number;
+  locoRun: number;
+  locoStrafeL: number;
+  locoStrafeR: number;
+  locoSmoothFwd: number;
+  locoSmoothStrafe: number;
+  locoSmoothSpeed: number;
   skeleton?: Skeleton;
   headAttach?: TransformNode;
   balaclavaMesh?: Mesh;
@@ -648,6 +668,14 @@ interface NpcSoldier {
   goreStumps: Mesh[];
   bloodPool: BloodPoolDecal | null;
   crawlBloodAccum: number;
+  crawlPhaseStage?: 'ragdoll_fall' | 'turning' | 'crawling';
+  crawlStageTimer?: number;
+  crawlTurnFromPivotRot?: Quaternion;
+  crawlTurnFromPivotPos?: Vector3;
+  crawlTurnFromHipsPos?: Vector3;
+  crawlTurnFromHipsWorldRot?: Quaternion;
+  crawlTurnFromYaw?: number;
+  crawlTurnFromBones?: Array<[TransformNode, Quaternion]>;
   headGoreMeshes: Mesh[];
   injuredSide: 'left' | 'right';
   fatalZone: HitZone | null;
@@ -1232,6 +1260,9 @@ const _npcWFwd = new Vector3();
 const _npcRotMat = new Matrix();
 const _npcToCam = new Vector3();
 const _pFlashPos = new Vector3();
+const _stockGuardRot = new Matrix();
+const _stockGuardLocal = new Vector3();
+const _stockGuardCam = new Vector3();
 const _pFlashDir = new Vector3();
 const _pToFlash = new Vector3();
 const _laserHitPos = new Vector3();
@@ -3815,6 +3846,7 @@ function createFirstPersonWeaponRig(
   let currentCrawlPhase = 0;
   let currentCrawlDirFwd = 0;
   let currentCrawlDirStrafe = 0;
+  let currentLookDownBlend = 0;
   let currentFloorWorldY: number | null = null;
   let flashPoseBlend = 0;
   let flashBreathPhase = 0;
@@ -4407,6 +4439,9 @@ function createFirstPersonWeaponRig(
   const _fpProneLPole = new Vector3();
   const _fpProneRSh = new Vector3();
   const _fpProneRPole = new Vector3();
+  const _fpLookDownLSh = new Vector3();
+  const _fpLookDownLPole = new Vector3();
+  const _fpShCamCheck = new Vector3();
   const _fpUpPerp = new Vector3();
   const _fpFloorDirTmp = new Vector3();
   const _fpCamAdjSh = new Vector3();
@@ -4462,9 +4497,10 @@ function createFirstPersonWeaponRig(
     const dx = baseCam.x - pivX;
     const dy = baseCam.y - pivY;
     // Head peeks further out than the torso/shoulders, while prone shoulders lift cleanly clear of the floor
-    const shiftX = -lean * ((0.068 + 0.032 * prone) - 0.028 * aim);
+    // without pulling the left shoulder out of the viewport edge
+    const shiftX = -lean * ((0.068 + 0.008 * prone) - 0.028 * aim);
     const shiftY = -absLean * ((0.024 * (1 - 0.85 * prone)) - 0.008 * aim) + absLean * (0.032 * prone);
-    const shiftZ = -absLean * (0.018 + 0.014 * prone);
+    const shiftZ = -absLean * (0.018 + 0.010 * prone);
     out.set(
       pivX + (dx * cosR - dy * sinR) + shiftX,
       pivY + (dx * sinR + dy * cosR) + shiftY,
@@ -4929,6 +4965,42 @@ function createFirstPersonWeaponRig(
         wrist.position.normalize().scaleInPlace(baseWristRaw * stretch);
         wrist.markAsDirty();
       }
+    } else if (!isThirdPerson && wrist === lWristNode && cameraAdjustProgress === null) {
+      // Never pull the open first-person left shoulder sleeve cuff forward into the camera near plane;
+      // keep it safely behind camera (-Z) and gently extend sleeve segments if turning right or looking down reaches far.
+      const maxSafeShZ = currentProneBlend > 0.05 ? -0.118 : -0.082;
+      _fpClampedSh.copyFrom(_fpShWorld);
+      camWM.invertToRef(_fpInvMat);
+      Vector3.TransformCoordinatesToRef(_fpClampedSh, _fpInvMat, _fpShCamCheck);
+      if (_fpShCamCheck.z > maxSafeShZ) {
+        _fpShCamCheck.z = maxSafeShZ;
+        Vector3.TransformCoordinatesToRef(_fpShCamCheck, camWM, _fpClampedSh);
+      }
+      _fpTgtWristPos.subtractToRef(_fpClampedSh, _fpToW0);
+      const safeD0 = _fpToW0.length();
+      if (safeD0 > maxR && safeD0 > 1e-4) {
+        const reachLimit = (uLen + lLen) * 0.99;
+        const stretch = Math.min(1.24, safeD0 / reachLimit);
+        effULen = uLen * stretch;
+        effLLen = lLen * stretch;
+        if (lElbowRestPos && lElbowRestPos.lengthSquared() > 1e-6) {
+          elbow.position.copyFrom(lElbowRestPos).scaleInPlace(stretch);
+          elbow.markAsDirty();
+        }
+        if (lWristRestPos && lWristRestPos.lengthSquared() > 1e-6) {
+          wrist.position.copyFrom(lWristRestPos).scaleInPlace(stretch);
+          wrist.markAsDirty();
+        }
+      } else {
+        if (lElbowRestPos && elbow.position.lengthSquared() > 1e-6) {
+          elbow.position.copyFrom(lElbowRestPos);
+          elbow.markAsDirty();
+        }
+        if (lWristRestPos && wrist.position.lengthSquared() > 1e-6) {
+          wrist.position.copyFrom(lWristRestPos);
+          wrist.markAsDirty();
+        }
+      }
     } else if (rawD0 > maxR) {
       _fpToW0.scaleToRef(maxR / rawD0, _fpScaled);
       _fpTgtWristPos.subtractToRef(_fpScaled, _fpClampedSh);
@@ -5300,15 +5372,15 @@ function createFirstPersonWeaponRig(
         const reachL = Math.sin(currentCrawlPhase);
         const recoveryL = Math.max(0, Math.cos(currentCrawlPhase));
         const pullL = Math.max(0, -Math.cos(currentCrawlPhase));
-        const strafeInL = Math.max(0, -currentCrawlDirStrafe);
+        const strafeAbs = Math.abs(currentCrawlDirStrafe);
         const backBias = Math.max(0, -currentCrawlDirFwd);
-        // Keep left shoulder safely behind camera (-Z) so the sleeve cuff never slices or floats in view
-        const targetShX = -0.22 - 0.014 * recoveryL * cb + 0.012 * strafeInL * cb;
-        const targetShY = -0.185 + 0.016 * recoveryL * cb - 0.015 * pullL * cb;
-        const targetShZ = -0.125 + 0.022 * reachL * cb - 0.012 * backBias * cb;
-        const targetPoleX = -0.47 - 0.055 * cb - 0.028 * recoveryL * cb;
-        const targetPoleY = -0.255 + 0.045 * recoveryL * cb - 0.024 * pullL * cb;
-        const targetPoleZ = 0.13 + 0.115 * reachL * cb;
+        // Keep left shoulder safely behind camera (-Z) yet tucked inward enough that prone strafing either way never exits the screen
+        const targetShX = -0.172 - 0.008 * recoveryL * cb + 0.016 * strafeAbs * cb;
+        const targetShY = -0.176 + 0.012 * recoveryL * cb - 0.010 * pullL * cb;
+        const targetShZ = -0.142 + 0.014 * reachL * cb - 0.008 * backBias * cb;
+        const targetPoleX = -0.355 - 0.022 * cb - 0.014 * recoveryL * cb + 0.032 * strafeAbs * cb;
+        const targetPoleY = -0.252 + 0.030 * recoveryL * cb - 0.016 * pullL * cb;
+        const targetPoleZ = 0.095 + 0.075 * reachL * cb + 0.020 * strafeAbs * cb;
         _fpProneLSh.set(
           shCam.x + (targetShX - shCam.x) * pb,
           shCam.y + (targetShY - shCam.y) * pb,
@@ -5323,10 +5395,55 @@ function createFirstPersonWeaponRig(
         poleCam = _fpProneLPole;
         animElbBlend *= 1 - 0.65 * pb;
       }
+      if (currentLookDownBlend > 0.001 && !isThirdPerson) {
+        const ldStand = currentLookDownBlend * (1 - currentProneBlend) * (1 - akReloadBlend);
+        const ldProne = currentLookDownBlend * currentProneBlend * (1 - akReloadBlend);
+        if (ldStand > 0.001) {
+          const tgtLookShX = Math.max(shCam.x, isRifle ? -0.148 : -0.146);
+          const tgtLookShY = shCam.y + (isRifle ? 0.030 : 0.022);
+          const tgtLookShZ = Math.min(shCam.z, isRifle ? -0.090 : -0.175);
+          _fpLookDownLSh.set(
+            shCam.x + (tgtLookShX - shCam.x) * ldStand,
+            shCam.y + (tgtLookShY - shCam.y) * ldStand,
+            shCam.z + (tgtLookShZ - shCam.z) * ldStand
+          );
+          _fpLookDownLPole.set(
+            poleCam.x + 0.125 * ldStand,
+            poleCam.y + 0.125 * ldStand,
+            poleCam.z + 0.085 * ldStand
+          );
+          shCam = _fpLookDownLSh;
+          poleCam = _fpLookDownLPole;
+          maxReach = Math.min(0.995, maxReach + 0.02 * ldStand);
+          animElbBlend *= 1 - 0.55 * ldStand;
+        } else if (ldProne > 0.001) {
+          _fpLookDownLSh.set(
+            shCam.x + 0.014 * ldProne,
+            shCam.y + 0.014 * ldProne,
+            shCam.z - 0.012 * ldProne
+          );
+          _fpLookDownLPole.set(
+            poleCam.x + 0.028 * ldProne,
+            poleCam.y + 0.024 * ldProne,
+            poleCam.z + 0.018 * ldProne
+          );
+          shCam = _fpLookDownLSh;
+          poleCam = _fpLookDownLPole;
+        }
+      }
       const effLean = currentLeanAmount * (1 - akReloadBlend);
       if (Math.abs(effLean) > 1e-4) {
         applyLeanShoulderOffset(shCam, effLean, currentAimBlend, _fpLeanLSh, currentProneBlend);
         applyLeanShoulderOffset(poleCam, effLean, currentAimBlend, _fpLeanLPole, currentProneBlend);
+        shCam = _fpLeanLSh;
+        poleCam = _fpLeanLPole;
+      }
+      if (currentProneBlend > 0.01 && !isThirdPerson && cameraAdjustProgress === null) {
+        if (_fpLeanLSh !== shCam) _fpLeanLSh.copyFrom(shCam);
+        if (_fpLeanLPole !== poleCam) _fpLeanLPole.copyFrom(poleCam);
+        if (_fpLeanLSh.x < -0.184) _fpLeanLSh.x = -0.184;
+        if (_fpLeanLSh.z > -0.125) _fpLeanLSh.z = -0.125;
+        if (_fpLeanLPole.x < -0.395) _fpLeanLPole.x = -0.395;
         shCam = _fpLeanLSh;
         poleCam = _fpLeanLPole;
       }
@@ -5808,9 +5925,14 @@ function createFirstPersonWeaponRig(
       Math.abs(rotRollCam) > 1e-4;
     if (!hasRot) return;
 
+    // Anatomical human wrist clamp so fumble/inspect deltas can never bend the wrist backward
+    const safePitch = Math.max(-0.40, Math.min(0.22, rotPitchCam));
+    const safeYaw = Math.max(-0.30, Math.min(0.30, rotYawCam));
+    const safeRoll = Math.max(-0.26, Math.min(0.26, rotRollCam));
+
     // Build exact world-space rotation matrix from weapon-local Euler angles:
     // row-major: v_world_new = (v_world * inv(P3_root)) * R_local * P3_root
-    Matrix.RotationYawPitchRollToRef(rotYawCam, rotPitchCam, rotRollCam, _tmpMatA);
+    Matrix.RotationYawPitchRollToRef(safeYaw, safePitch, safeRoll, _tmpMatA);
     _p3Mat.copyFrom(rootWM);
     _p3Mat.setTranslationFromFloats(0, 0, 0);
     _p3Mat.invertToRef(_p3InvMat);
@@ -6134,6 +6256,16 @@ function createFirstPersonWeaponRig(
         missZ: number;
         showHandShell: boolean;
         pumpPull: number;
+      },
+      reloadExtra?: {
+        dx: number;
+        dy: number;
+        dz: number;
+        pitch: number;
+        yaw: number;
+        roll: number;
+        suppressDefaultFumble?: boolean;
+        skipInspect?: boolean;
       }
     ) {
       resetGlockBlowback();
@@ -6358,47 +6490,47 @@ function createFirstPersonWeaponRig(
       }
 
       // 1) Loaded-magazine showcase / inspection (deferred post-IK so shoulders/IK never fight the hand+mag pose):
-      // - AK: lifts & angles fresh 5.45 mag with visible brass rounds next to sideways-turned rifle (0.281..0.444)
-      // - Sniper: lifts & angles fresh .308 mag cleanly into bodycam frame before sliding straight into magwell (0.365..0.448)
-      // - Glock: brings fresh 9mm mag clearly up into bodycam view & tilts bullets toward camera ("olha para a munição") before trying to insert
-      if (weaponId === 'ak' && t >= 0.281 && t <= 0.444) {
-        const u = (t - 0.281) / (0.444 - 0.281);
-        const env = Math.sin(u * Math.PI);
-        hasPendingHandMagDelta = true;
-        pendingHandMagDelta.dx = -0.014 * env;
-        pendingHandMagDelta.dy = 0.022 * env;
-        pendingHandMagDelta.dz = -0.020 * env;
-        pendingHandMagDelta.pitch = -0.08 * env;
-        pendingHandMagDelta.yaw = 0.055 * env;
-        pendingHandMagDelta.roll = 0.045 * env;
-      } else if (isSniper && t >= 0.365 && t <= 0.448) {
-        const u = (t - 0.365) / (0.448 - 0.365);
-        const env = Math.sin(u * Math.PI);
-        hasPendingHandMagDelta = true;
-        pendingHandMagDelta.dx = -0.012 * env;
-        pendingHandMagDelta.dy = 0.020 * env;
-        pendingHandMagDelta.dz = -0.018 * env;
-        pendingHandMagDelta.pitch = -0.07 * env;
-        pendingHandMagDelta.yaw = 0.050 * env;
-        pendingHandMagDelta.roll = 0.040 * env;
-      } else if (weaponId === 'glock' && t >= 0.29 && t <= 0.51) {
-        const u = (t - 0.29) / (0.51 - 0.29);
-        const sIn = Math.min(1, u / 0.28);
-        const sOut = Math.min(1, (1 - u) / 0.24);
-        const smooth = (x: number) => x * x * (3 - 2 * x);
-        const plateau = smooth(sIn) * smooth(sOut);
-        hasPendingHandMagDelta = true;
-        pendingHandMagDelta.dx = -0.026 * plateau;
-        pendingHandMagDelta.dy = 0.062 * plateau;
-        pendingHandMagDelta.dz = -0.052 * plateau;
-        pendingHandMagDelta.pitch = -0.38 * plateau;
-        pendingHandMagDelta.yaw = 0.28 * plateau;
-        pendingHandMagDelta.roll = 0.18 * plateau;
+      // Skipped during urgent survival firefight reloads so the operator goes straight to the magwell without looking at bullets.
+      if (!reloadExtra?.skipInspect) {
+        if (weaponId === 'ak' && t >= 0.281 && t <= 0.444) {
+          const u = (t - 0.281) / (0.444 - 0.281);
+          const env = Math.sin(u * Math.PI);
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.014 * env;
+          pendingHandMagDelta.dy = 0.022 * env;
+          pendingHandMagDelta.dz = -0.020 * env;
+          pendingHandMagDelta.pitch = -0.08 * env;
+          pendingHandMagDelta.yaw = 0.055 * env;
+          pendingHandMagDelta.roll = 0.045 * env;
+        } else if (isSniper && t >= 0.365 && t <= 0.448) {
+          const u = (t - 0.365) / (0.448 - 0.365);
+          const env = Math.sin(u * Math.PI);
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.012 * env;
+          pendingHandMagDelta.dy = 0.020 * env;
+          pendingHandMagDelta.dz = -0.018 * env;
+          pendingHandMagDelta.pitch = -0.07 * env;
+          pendingHandMagDelta.yaw = 0.050 * env;
+          pendingHandMagDelta.roll = 0.040 * env;
+        } else if (weaponId === 'glock' && t >= 0.29 && t <= 0.51) {
+          const u = (t - 0.29) / (0.51 - 0.29);
+          const sIn = Math.min(1, u / 0.28);
+          const sOut = Math.min(1, (1 - u) / 0.24);
+          const smooth = (x: number) => x * x * (3 - 2 * x);
+          const plateau = smooth(sIn) * smooth(sOut);
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = -0.026 * plateau;
+          pendingHandMagDelta.dy = 0.062 * plateau;
+          pendingHandMagDelta.dz = -0.052 * plateau;
+          pendingHandMagDelta.pitch = -0.38 * plateau;
+          pendingHandMagDelta.yaw = 0.28 * plateau;
+          pendingHandMagDelta.roll = 0.18 * plateau;
+        }
       }
 
       // 2) Physical lateral/fore-aft/rotational rim-miss jitter under combat pressure
       // Glock: unmistakable nervous misses around the magwell hole after checking ammo (skipped on calm mag-check put-back)
-      if (weaponId === 'glock' && !skipFumble) {
+      if (weaponId === 'glock' && !skipFumble && !reloadExtra?.suppressDefaultFumble) {
         const fumbleStart = 0.52;
         const fumbleEnd = 0.74;
         if (t >= fumbleStart && t <= fumbleEnd) {
@@ -6423,6 +6555,26 @@ function createFirstPersonWeaponRig(
           pendingHandMagDelta.pitch = wobblePitch;
           pendingHandMagDelta.yaw = wobbleYaw;
           pendingHandMagDelta.roll = wobbleRoll;
+        }
+      }
+
+      // 3) Varied calm/stressed reload pack post-IK hand+mag overrides (replaces instead of stacking to prevent wrist over-rotation)
+      if (reloadExtra && !skipFumble) {
+        const hasExtra =
+          Math.abs(reloadExtra.dx) > 1e-4 ||
+          Math.abs(reloadExtra.dy) > 1e-4 ||
+          Math.abs(reloadExtra.dz) > 1e-4 ||
+          Math.abs(reloadExtra.pitch) > 1e-4 ||
+          Math.abs(reloadExtra.yaw) > 1e-4 ||
+          Math.abs(reloadExtra.roll) > 1e-4;
+        if (hasExtra) {
+          hasPendingHandMagDelta = true;
+          pendingHandMagDelta.dx = reloadExtra.dx;
+          pendingHandMagDelta.dy = reloadExtra.dy;
+          pendingHandMagDelta.dz = reloadExtra.dz;
+          pendingHandMagDelta.pitch = reloadExtra.pitch;
+          pendingHandMagDelta.yaw = reloadExtra.yaw;
+          pendingHandMagDelta.roll = reloadExtra.roll;
         }
       }
 
@@ -7025,7 +7177,8 @@ function createFirstPersonWeaponRig(
       crawlPhase = 0,
       floorWorldY?: number,
       crawlDirFwd = 0,
-      crawlDirStrafe = 0
+      crawlDirStrafe = 0,
+      lookDownBlend = 0
     ) {
       glockLocalClock += dt;
       if (weaponId === 'glock') {
@@ -7061,6 +7214,7 @@ function createFirstPersonWeaponRig(
       currentCrawlPhase = Number.isFinite(crawlPhase) ? crawlPhase : 0;
       currentCrawlDirFwd = Number.isFinite(crawlDirFwd) ? Math.max(-1, Math.min(1, crawlDirFwd)) : 0;
       currentCrawlDirStrafe = Number.isFinite(crawlDirStrafe) ? Math.max(-1, Math.min(1, crawlDirStrafe)) : 0;
+      currentLookDownBlend = Math.max(0, Math.min(1, Number.isFinite(lookDownBlend) ? lookDownBlend : 0));
       currentFloorWorldY = Number.isFinite(floorWorldY) ? (floorWorldY as number) : null;
       const ex = Math.max(0, Math.min(1.5, Number.isFinite(exertion) ? exertion : 0));
       const targetAkReload = isRifle && !isShotgun && currentClip === 'reload' ? 1 : 0;
@@ -9836,6 +9990,15 @@ function createSoldierInstance(
     lastPivotYaw: 0,
     lastPivotRoll: 0,
     lastHipDropM: 0,
+    locoIdle: 1,
+    locoWalkFwd: 0,
+    locoWalkBack: 0,
+    locoRun: 0,
+    locoStrafeL: 0,
+    locoStrafeR: 0,
+    locoSmoothFwd: 0,
+    locoSmoothStrafe: 0,
+    locoSmoothSpeed: 0,
     skeleton: proceduralSkeleton,
     headAttach,
     balaclavaMesh,
@@ -9951,6 +10114,7 @@ interface PoseHitImpulse {
   isZombie?: boolean;
   zombieVariant?: 'walker' | 'runner' | 'brute';
   zombieLunge?: number;
+  rootYaw?: number;
 }
 
 function resetHandAndFingersRelaxed(ik: HandIKNodes | undefined, curl = 0.30): void {
@@ -9968,6 +10132,439 @@ function resetHandAndFingersRelaxed(ik: HandIKNodes | undefined, curl = 0.30): v
 const _poseQuat = new Quaternion();
 const _poseQuatRoll = new Quaternion();
 const _poseVec = new Vector3();
+
+// Zero-allocation scratch buffers for 7-phase biomechanical gait & analytical 2-bone leg IK
+const _gaitHipW = new Vector3();
+const _gaitKneeW = new Vector3();
+const _gaitAnkleW = new Vector3();
+const _gaitFwdW = new Vector3();
+const _gaitRightW = new Vector3();
+const _gaitTargetAnkle = new Vector3();
+const _gaitToAnkle = new Vector3();
+const _gaitDir = new Vector3();
+const _gaitPole = new Vector3();
+const _gaitPoleScaled = new Vector3();
+const _gaitPolePerp = new Vector3();
+const _gaitKneeTarget = new Vector3();
+const _gaitThighDir = new Vector3();
+const _gaitShinDir = new Vector3();
+const _gaitPrevUpQ = new Quaternion();
+const _gaitPrevKneeQ = new Quaternion();
+const _gaitBlendUpQ = new Quaternion();
+const _gaitBlendKneeQ = new Quaternion();
+
+interface GaitLegResult {
+  footX: number;
+  footZ: number;
+  footY: number;
+  anklePitch: number;
+  ankleRoll: number;
+  toeCurl: number;
+  pelvisDip: number;
+}
+
+const _gaitResL: GaitLegResult = { footX: 0, footZ: 0, footY: 0, anklePitch: 0, ankleRoll: 0, toeCurl: 0, pelvisDip: 0 };
+const _gaitResR: GaitLegResult = { footX: 0, footZ: 0, footY: 0, anklePitch: 0, ankleRoll: 0, toeCurl: 0, pelvisDip: 0 };
+
+function locoSmooth01(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+/**
+ * Smoothly blends between Idle, Walking Forward, Running, Walking Backward,
+ * Strafing Left, and Strafing Right using frame-rate-independent deltaTime.
+ */
+function updateLocoBlendState(
+  inst: SoldierInstance,
+  dt: number,
+  speedMs: number,
+  fwdSpeed: number,
+  strafeSpeed: number
+): void {
+  const safeDt = Math.max(0.001, Math.min(0.1, Number.isFinite(dt) ? dt : 1 / 60));
+  const safeSpd = Math.max(0, Number.isFinite(speedMs) ? speedMs : 0);
+  const safeFwd = Number.isFinite(fwdSpeed) ? fwdSpeed : safeSpd;
+  const safeStrafe = Number.isFinite(strafeSpeed) ? strafeSpeed : 0;
+  const alpha = 1 - Math.exp(-10.5 * safeDt);
+  const velAlpha = 1 - Math.exp(-13.0 * safeDt);
+
+  inst.locoSmoothSpeed += (safeSpd - inst.locoSmoothSpeed) * velAlpha;
+  inst.locoSmoothFwd += (safeFwd - inst.locoSmoothFwd) * velAlpha;
+  inst.locoSmoothStrafe += (safeStrafe - inst.locoSmoothStrafe) * velAlpha;
+
+  const moveAmt = locoSmooth01((safeSpd - 0.10) / 0.38);
+  const runAmt = locoSmooth01((safeSpd - 3.55) / 1.85);
+  const fwdPos = Math.max(0, safeFwd);
+  const fwdNeg = Math.max(0, -safeFwd);
+  const strL = Math.max(0, -safeStrafe);
+  const strR = Math.max(0, safeStrafe);
+  const dirSum = fwdPos + fwdNeg + strL + strR;
+
+  let tIdle = 1 - moveAmt;
+  let tWalkFwd = 0;
+  let tWalkBack = 0;
+  let tRun = 0;
+  let tStrafeL = 0;
+  let tStrafeR = 0;
+
+  if (moveAmt > 1e-4) {
+    if (dirSum > 1e-4) {
+      const fW = fwdPos / dirSum;
+      const bW = fwdNeg / dirSum;
+      const lW = strL / dirSum;
+      const rW = strR / dirSum;
+      tRun = moveAmt * fW * runAmt;
+      tWalkFwd = moveAmt * fW * (1 - runAmt);
+      tWalkBack = moveAmt * bW;
+      tStrafeL = moveAmt * lW;
+      tStrafeR = moveAmt * rW;
+    } else {
+      tRun = moveAmt * runAmt;
+      tWalkFwd = moveAmt * (1 - runAmt);
+    }
+  }
+
+  inst.locoIdle += (tIdle - inst.locoIdle) * alpha;
+  inst.locoWalkFwd += (tWalkFwd - inst.locoWalkFwd) * alpha;
+  inst.locoWalkBack += (tWalkBack - inst.locoWalkBack) * alpha;
+  inst.locoRun += (tRun - inst.locoRun) * alpha;
+  inst.locoStrafeL += (tStrafeL - inst.locoStrafeL) * alpha;
+  inst.locoStrafeR += (tStrafeR - inst.locoStrafeR) * alpha;
+}
+
+/**
+ * Evaluates a continuous 7-phase human biomechanical gait cycle for a single leg:
+ * 1. Heel Strike (0.00–0.06)  2. Loading Response (0.06–0.18)  3. Mid Stance (0.18–0.38)
+ * 4. Toe Off (0.38–0.54)      5. Initial Swing (0.54–0.68)     6. Mid Swing (0.68–0.84)
+ * 7. Terminal Swing (0.84–1.00)
+ * Combines Idle, Walk Forward, Run, Walk Backward, Strafe Left, and Strafe Right seamlessly.
+ */
+function evalGaitLegKinematics(
+  uRaw: number,
+  isLeft: boolean,
+  inst: SoldierInstance,
+  out: GaitLegResult
+): void {
+  const u = ((uRaw % 1) + 1) % 1;
+  const wIdle = inst.locoIdle;
+  const wWalk = inst.locoWalkFwd;
+  const wRun = inst.locoRun;
+  const wBack = inst.locoWalkBack;
+  const wSL = inst.locoStrafeL;
+  const wSR = inst.locoStrafeR;
+  const sideSign = isLeft ? -1 : 1;
+
+  // --- Forward Walk & Run 7-Phase Trajectory ---
+  const evalFwdCycle = (halfStride: number, peakLift: number, isRun: boolean) => {
+    let fZ = 0;
+    let fY = 0;
+    let aP = 0;
+    let toe = 0;
+    let dip = 0;
+    const stanceEnd = isRun ? 0.42 : 0.54;
+    if (u < stanceEnd) {
+      // Stance phase: foot glides straight back across ground at constant world velocity (zero skating)
+      const sT = u / stanceEnd;
+      fZ = halfStride * (1 - 2 * sT);
+      if (u < 0.06) {
+        // 1. Heel Strike: heel lands first, toes dorsiflexed
+        const k = locoSmooth01(u / 0.06);
+        fY = 0;
+        aP = -0.24 * (1 - k * 0.25) - (isRun ? 0.04 : 0);
+        dip = k * (isRun ? 0.048 : 0.026);
+      } else if (u < 0.18) {
+        // 2. Loading Response: weight transfers, foot flattens, knee absorbs shock
+        const k = locoSmooth01((u - 0.06) / 0.12);
+        fY = 0;
+        aP = -0.18 * (1 - k);
+        dip = (isRun ? 0.048 : 0.026) + Math.sin(k * Math.PI * 0.5) * (isRun ? 0.018 : 0.012);
+      } else if (u < (isRun ? 0.30 : 0.38)) {
+        // 3. Mid Stance: body rides over planted foot, pelvis rises smoothly
+        const span = (isRun ? 0.30 : 0.38) - 0.18;
+        const k = locoSmooth01((u - 0.18) / span);
+        fY = 0;
+        aP = 0;
+        dip = (isRun ? 0.066 : 0.038) * (1 - k * 0.85);
+      } else {
+        // 4. Toe Off: heel peels up, ankle plantarflexes, toe curls off ground
+        const start = isRun ? 0.30 : 0.38;
+        const k = locoSmooth01((u - start) / (stanceEnd - start));
+        fY = k * (isRun ? 0.048 : 0.028);
+        aP = k * (isRun ? 0.44 : 0.34);
+        toe = -k * (isRun ? 0.44 : 0.34);
+        dip = (isRun ? 0.010 : 0.006) * (1 - k);
+      }
+    } else {
+      // Swing phase (5. Initial Swing -> 6. Mid Swing -> 7. Terminal Swing)
+      const wT = (u - stanceEnd) / (1 - stanceEnd);
+      const easeFwd = locoSmooth01(wT);
+      fZ = -halfStride + 2 * halfStride * easeFwd;
+      if (wT < 0.30) {
+        // 5. Initial Swing: brisk lift, knee folds cleanly under hip
+        const k = locoSmooth01(wT / 0.30);
+        fY = (isRun ? 0.048 : 0.028) + k * (peakLift - (isRun ? 0.048 : 0.028));
+        aP = (isRun ? 0.44 : 0.34) * (1 - k) + 0.08 * k;
+        toe = -(isRun ? 0.44 : 0.34) * (1 - k);
+        dip = 0;
+      } else if (wT < 0.68) {
+        // 6. Mid Swing: foot clears ground cleanly, ankle dorsiflexes
+        const k = locoSmooth01((wT - 0.30) / 0.38);
+        fY = peakLift * (1 - 0.14 * k * k);
+        aP = 0.08 * (1 - k) - 0.10 * k;
+        toe = 0.04 * k;
+        dip = 0;
+      } else {
+        // 7. Terminal Swing: foot extends down to heel-strike position
+        const k = locoSmooth01((wT - 0.68) / 0.32);
+        fY = peakLift * 0.86 * (1 - k);
+        aP = -0.10 * (1 - k) - 0.24 * k;
+        toe = 0.04 * (1 - k);
+        dip = 0;
+      }
+    }
+    return { fZ, fY, aP, toe, dip };
+  };
+
+  // --- Backward Walk 7-Phase Trajectory (true reverse toe-first contact!) ---
+  let bZ = 0;
+  let bY = 0;
+  let bAP = 0;
+  let bToe = 0;
+  let bDip = 0;
+  if (wBack > 1e-4) {
+    const bHalf = 0.255;
+    const bLift = 0.105;
+    if (u < 0.54) {
+      // Stance: foot lands behind center & glides forward relative to retreating pelvis
+      const sT = u / 0.54;
+      bZ = -bHalf + 2 * bHalf * sT;
+      if (u < 0.08) {
+        const k = locoSmooth01(u / 0.08);
+        bY = 0;
+        bAP = 0.26 * (1 - k * 0.35); // Toe/ball hits first!
+        bToe = -0.22 * (1 - k);
+        bDip = k * 0.022;
+      } else if (u < 0.22) {
+        const k = locoSmooth01((u - 0.08) / 0.14);
+        bY = 0;
+        bAP = 0.17 * (1 - k); // Lower heel gently onto ground
+        bDip = 0.022 + Math.sin(k * Math.PI * 0.5) * 0.010;
+      } else if (u < 0.40) {
+        const k = locoSmooth01((u - 0.22) / 0.18);
+        bY = 0;
+        bAP = 0;
+        bDip = 0.032 * (1 - k * 0.85);
+      } else {
+        const k = locoSmooth01((u - 0.40) / 0.14);
+        bY = k * 0.024;
+        bAP = -0.20 * k; // Heel lifts slightly as body retreats off front foot
+        bToe = 0.12 * k;
+        bDip = 0.004 * (1 - k);
+      }
+    } else {
+      const wT = (u - 0.54) / 0.46;
+      bZ = bHalf - 2 * bHalf * locoSmooth01(wT);
+      bY = Math.sin(wT * Math.PI) * bLift;
+      bAP = -0.20 * (1 - wT) + 0.26 * wT;
+      bToe = 0.12 * (1 - wT) - 0.22 * wT;
+      bDip = 0;
+    }
+  }
+
+  // --- Lateral Strafe Left/Right (side-shuffle step: lead leg abducts out, trail leg gathers) ---
+  const evalStrafe = (strafeDir: number) => {
+    const isLead = strafeDir * sideSign > 0;
+    const sLift = isLead ? 0.12 : 0.088;
+    const minX = isLead ? -0.01 : -0.11 * strafeDir;
+    const maxX = isLead ? 0.26 * strafeDir : 0.04 * strafeDir;
+    let fX = 0;
+    let fY = 0;
+    let aR = 0;
+    let dip = 0;
+    if (u < 0.54) {
+      const sT = u / 0.54;
+      fX = maxX + (minX - maxX) * sT;
+      fY = 0;
+      aR = -strafeDir * 0.08 * (1 - sT);
+      dip = Math.sin(sT * Math.PI) * 0.028;
+    } else {
+      const wT = (u - 0.54) / 0.46;
+      fX = minX + (maxX - minX) * locoSmooth01(wT);
+      fY = Math.sin(wT * Math.PI) * sLift;
+      aR = strafeDir * 0.06 * Math.sin(wT * Math.PI);
+      dip = 0;
+    }
+    return { fX, fY, aR, dip };
+  };
+
+  let sumX = sideSign * 0.020 * wIdle;
+  let sumZ = 0;
+  let sumY = 0;
+  let sumAP = 0;
+  let sumAR = 0;
+  let sumToe = 0;
+  let sumDip = 0.014 * wIdle; // Slight unlocked knees even when standing idle!
+
+  if (wWalk > 1e-4) {
+    const wk = evalFwdCycle(0.34, 0.125, false);
+    sumX += sideSign * 0.018 * wWalk;
+    sumZ += wk.fZ * wWalk;
+    sumY += wk.fY * wWalk;
+    sumAP += wk.aP * wWalk;
+    sumToe += wk.toe * wWalk;
+    sumDip += (0.018 + wk.dip) * wWalk;
+  }
+  if (wRun > 1e-4) {
+    const rn = evalFwdCycle(0.43, 0.255, true);
+    sumX += sideSign * 0.014 * wRun;
+    sumZ += rn.fZ * wRun;
+    sumY += rn.fY * wRun;
+    sumAP += rn.aP * wRun;
+    sumToe += rn.toe * wRun;
+    sumDip += (0.030 + rn.dip) * wRun;
+  }
+  if (wBack > 1e-4) {
+    sumX += sideSign * 0.024 * wBack;
+    sumZ += bZ * wBack;
+    sumY += bY * wBack;
+    sumAP += bAP * wBack;
+    sumToe += bToe * wBack;
+    sumDip += (0.016 + bDip) * wBack;
+  }
+  if (wSL > 1e-4) {
+    const sl = evalStrafe(-1);
+    sumX += (sl.fX + sideSign * 0.024) * wSL;
+    sumY += sl.fY * wSL;
+    sumAR += sl.aR * wSL;
+    sumDip += (0.020 + sl.dip) * wSL;
+  }
+  if (wSR > 1e-4) {
+    const sr = evalStrafe(1);
+    sumX += (sr.fX + sideSign * 0.024) * wSR;
+    sumY += sr.fY * wSR;
+    sumAR += sr.aR * wSR;
+    sumDip += (0.020 + sr.dip) * wSR;
+  }
+
+  out.footX = sumX;
+  out.footZ = sumZ;
+  out.footY = Math.max(0, sumY);
+  out.anklePitch = sumAP;
+  out.ankleRoll = sumAR;
+  out.toeCurl = sumToe;
+  out.pelvisDip = sumDip;
+}
+
+/**
+ * Exact Analytical 2-Bone Leg IK (Law of Cosines) in world space.
+ * Uses existing rigged bones without scaling, keeps knee smoothly bent (never 180° locked),
+ * keeps stance feet grounded, and blends seamlessly via quaternion slerp when ikWeight < 1.
+ */
+function solveHumanoidLegTwoBoneIK(
+  upLeg: TransformNode | undefined,
+  leg: TransformNode | undefined,
+  foot: TransformNode | undefined,
+  upLegRest: Quaternion | undefined,
+  legRest: Quaternion | undefined,
+  yaw: number,
+  isLeft: boolean,
+  target: GaitLegResult,
+  floorBaseY: number,
+  ikWeight: number,
+  strafeHint: number
+): void {
+  if (!upLeg || !leg || !foot || !upLegRest || !legRest || ikWeight <= 0.01) return;
+
+  if (ikWeight < 0.995) {
+    if (upLeg.rotationQuaternion) _gaitPrevUpQ.copyFrom(upLeg.rotationQuaternion);
+    else _gaitPrevUpQ.copyFrom(upLegRest);
+    if (leg.rotationQuaternion) _gaitPrevKneeQ.copyFrom(leg.rotationQuaternion);
+    else _gaitPrevKneeQ.copyFrom(legRest);
+  }
+
+  // Start cleanly from anatomical rest orientation so twist/kneecap orientation stays exact
+  if (!upLeg.rotationQuaternion) upLeg.rotationQuaternion = new Quaternion();
+  if (!leg.rotationQuaternion) leg.rotationQuaternion = new Quaternion();
+  upLeg.rotationQuaternion.copyFrom(upLegRest);
+  leg.rotationQuaternion.copyFrom(legRest);
+  upLeg.computeWorldMatrix(true);
+  leg.computeWorldMatrix(true);
+  foot.computeWorldMatrix(true);
+
+  _gaitHipW.copyFrom(upLeg.absolutePosition);
+  _gaitKneeW.copyFrom(leg.absolutePosition);
+  _gaitAnkleW.copyFrom(foot.absolutePosition);
+
+  const uLen = Math.max(0.18, Vector3.Distance(_gaitHipW, _gaitKneeW));
+  const lLen = Math.max(0.18, Vector3.Distance(_gaitKneeW, _gaitAnkleW));
+
+  const sinY = Math.sin(yaw);
+  const cosY = Math.cos(yaw);
+  _gaitFwdW.set(sinY, 0, cosY);
+  _gaitRightW.set(cosY, 0, -sinY);
+
+  // Target ankle rests on floor (+ankleHeight ~0.092m) during stance, lifts smoothly during swing
+  const ankleFloorY = floorBaseY + 0.092;
+  const maxReach = (uLen + lLen) * 0.985; // Guarantees softly unlocked knees (never hyperextended/rigid!)
+  const minAnkleY = _gaitHipW.y - maxReach * 0.992;
+  const tgtY = Math.max(minAnkleY, ankleFloorY + target.footY);
+
+  _gaitTargetAnkle.set(
+    _gaitHipW.x + _gaitFwdW.x * target.footZ + _gaitRightW.x * target.footX,
+    tgtY,
+    _gaitHipW.z + _gaitFwdW.z * target.footZ + _gaitRightW.z * target.footX
+  );
+
+  _gaitTargetAnkle.subtractToRef(_gaitHipW, _gaitToAnkle);
+  const rawD = _gaitToAnkle.length();
+  if (rawD < 1e-4) return;
+  const minReach = Math.abs(uLen - lLen) + 0.025;
+  const d = Math.max(minReach, Math.min(maxReach, rawD));
+  _gaitToAnkle.scaleToRef(1 / rawD, _gaitDir);
+
+  // Knee pole always aims forward & slightly outward over the 2nd toe so knees never fold backward
+  const outSign = isLeft ? -0.18 : 0.18;
+  _gaitPole.set(
+    _gaitFwdW.x + _gaitRightW.x * (outSign + strafeHint * 0.10),
+    0.05,
+    _gaitFwdW.z + _gaitRightW.z * (outSign + strafeHint * 0.10)
+  );
+  _gaitDir.scaleToRef(Vector3.Dot(_gaitPole, _gaitDir), _gaitPoleScaled);
+  _gaitPole.subtractToRef(_gaitPoleScaled, _gaitPolePerp);
+  if (_gaitPolePerp.lengthSquared() > 1e-5) {
+    _gaitPolePerp.normalize();
+  } else {
+    _gaitPolePerp.copyFrom(_gaitFwdW);
+  }
+
+  // Exact Law of Cosines
+  const cosA = Math.max(-0.999, Math.min(0.999, (uLen * uLen + d * d - lLen * lLen) / (2 * uLen * d)));
+  const along = uLen * cosA;
+  const perp = Math.sqrt(Math.max(0, uLen * uLen - along * along));
+
+  _gaitKneeTarget.set(
+    _gaitHipW.x + _gaitDir.x * along + _gaitPolePerp.x * perp,
+    _gaitHipW.y + _gaitDir.y * along + _gaitPolePerp.y * perp,
+    _gaitHipW.z + _gaitDir.z * along + _gaitPolePerp.z * perp
+  );
+
+  _gaitKneeTarget.subtractToRef(_gaitHipW, _gaitThighDir);
+  orientBoneToWorldDir(upLeg, leg, _gaitThighDir);
+
+  leg.computeWorldMatrix(true);
+  _gaitTargetAnkle.subtractToRef(leg.absolutePosition, _gaitShinDir);
+  orientBoneToWorldDir(leg, foot, _gaitShinDir);
+
+  if (ikWeight < 0.995) {
+    Quaternion.SlerpToRef(_gaitPrevUpQ, upLeg.rotationQuaternion, ikWeight, _gaitBlendUpQ);
+    Quaternion.SlerpToRef(_gaitPrevKneeQ, leg.rotationQuaternion, ikWeight, _gaitBlendKneeQ);
+    upLeg.rotationQuaternion.copyFrom(_gaitBlendUpQ);
+    leg.rotationQuaternion.copyFrom(_gaitBlendKneeQ);
+    upLeg.markAsDirty();
+    leg.markAsDirty();
+  }
+}
 
 function composeLyingPivotQuat(pitch: number, yaw: number, spineRoll: number, out: Quaternion): void {
   Quaternion.RotationYawPitchRollToRef(yaw, pitch, 0, out);
@@ -10002,7 +10599,7 @@ function animateSoldierPose(
   const blendRate = 1 - Math.exp(-12 * dt);
   inst.crouchBlend += ((isCrouching && !isDown ? 1 : 0) - inst.crouchBlend) * blendRate;
   inst.slideBlend += ((isSliding && !isDown ? 1 : 0) - inst.slideBlend) * blendRate;
-  const targetDownRate = status === 'dead' ? 7.2 : 7.5;
+  const targetDownRate = status === 'dead' ? 7.2 : status === 'crawling' ? 4.8 : 7.5;
   inst.downBlend += ((isDown ? 1 : 0) - inst.downBlend) * (1 - Math.exp(-targetDownRate * dt));
 
   const cb = inst.crouchBlend;
@@ -10201,32 +10798,90 @@ function animateSoldierPose(
     return;
   }
 
-  const moveFactor = Math.min(1.35, speedMs / 3.8) * (1 - db);
-  const walkStrideScale = 1 - cb * 0.34;
+  const moveFactor = Math.min(1.35, speedMs / 3.85) * (1 - db);
+  const walkStrideScale = 1 - cb * 0.30;
   const fwdSpd = impulse?.fwdSpeed ?? speedMs;
   const strafeSpd = impulse?.strafeSpeed ?? 0;
+
+  // Smooth dt-driven locomotion state blend (Idle / Walk / Run / WalkBack / StrafeL / StrafeR)
+  updateLocoBlendState(inst, dt, status === 'active' ? speedMs : 0, fwdSpd, strafeSpd);
+  const wRun = inst.locoRun;
+  const wWalk = inst.locoWalkFwd;
+  const wBack = inst.locoWalkBack;
+  const wSL = inst.locoStrafeL;
+  const wSR = inst.locoStrafeR;
+  const locoActiveW = Math.max(0, Math.min(1, 1 - inst.locoIdle));
+  const locoStrafeSigned = wSR - wSL;
+  const uCycleR = stridePhase / (Math.PI * 2);
+  const uCycleL = uCycleR + 0.5;
+  if (status === 'active') {
+    evalGaitLegKinematics(uCycleL, true, inst, _gaitResL);
+    evalGaitLegKinematics(uCycleR, false, inst, _gaitResR);
+  }
+  const ikWeight =
+    status === 'active' && !isAirborne && !isSliding
+      ? Math.max(0, Math.min(1, (1 - cb) * (1 - sb) * (1 - db)))
+      : 0;
+
   const absVelTotal = Math.max(0.01, Math.abs(fwdSpd) + Math.abs(strafeSpd));
   const fwdWeight = Math.min(1, Math.abs(fwdSpd) / absVelTotal);
-  const strafeSigned = Math.max(-1, Math.min(1, strafeSpd / Math.max(0.8, absVelTotal)));
-  const fwdSigned = fwdSpd < -0.25 ? -1 : 1;
-  const strafeRatio = Math.abs(strafeSigned);
+  const strafeSigned = Math.max(-1, Math.min(1, strafeSpd / Math.max(0.65, absVelTotal)));
+  // Smooth continuous forward/back sign prevents harsh 1-frame leg flips when reversing
+  const fwdSigned = Math.abs(fwdSpd) < 0.08 ? 1 : Math.tanh(fwdSpd * 1.65);
+  const strafeRatio = Math.min(1, Math.abs(strafeSpd) / Math.max(0.45, speedMs + 0.15));
+  const sinP = Math.sin(stridePhase);
+  const cosP = Math.cos(stridePhase);
+  const moveActive = status === 'active' && !isAirborne && !isSliding && speedMs > 0.16 ? moveFactor : 0;
+  const uprightReadyW =
+    status === 'active' && !isAirborne && !isSliding ? (1 - cb) * (1 - db) : 0;
   const swing =
-    Math.sin(stridePhase) * 0.62 * moveFactor * walkStrideScale * (0.28 + 0.72 * fwdWeight) * fwdSigned;
+    sinP *
+    (0.58 + 0.12 * Math.min(1, speedMs / 6.2)) *
+    moveFactor *
+    walkStrideScale *
+    (0.14 + 0.86 * fwdWeight) *
+    fwdSigned;
+  // Asymmetric lead/trail lateral strafe step (athletic side-shuffle toward actual sideways velocity)
+  const strafeLeadBias = strafeSigned * 0.14 * moveActive;
+  const strafeSwingAmp = 0.38 * moveFactor * walkStrideScale * strafeRatio;
   const strafeLegOutL =
     status === 'active'
-      ? 0.05 + Math.max(-0.12, Math.sin(stridePhase) * 0.34 * moveFactor * walkStrideScale * strafeRatio)
+      ? 0.068 +
+        strafeLeadBias * (0.32 + 0.68 * Math.max(0, sinP)) +
+        Math.max(-0.12, sinP * strafeSwingAmp)
       : 0;
   const strafeLegOutR =
     status === 'active'
-      ? 0.05 + Math.max(-0.12, -Math.sin(stridePhase) * 0.34 * moveFactor * walkStrideScale * strafeRatio)
+      ? 0.068 -
+        strafeLeadBias * (0.32 + 0.68 * Math.max(0, -sinP)) +
+        Math.max(-0.12, -sinP * strafeSwingAmp)
       : 0;
-  const kneeSwingL = Math.max(0, -Math.cos(stridePhase)) * 0.85 * moveFactor * walkStrideScale;
-  const kneeSwingR = Math.max(0, Math.cos(stridePhase)) * 0.85 * moveFactor * walkStrideScale;
+  const strafeTwistL = status === 'active' ? strafeSigned * 0.12 * strafeRatio * moveActive * Math.max(0, sinP) : 0;
+  const strafeTwistR = status === 'active' ? strafeSigned * 0.12 * strafeRatio * moveActive * Math.max(0, -sinP) : 0;
+  // Natural relaxed athletic knee bend (never locked straight) + stance shock absorption + side-step lift
+  const relaxedKnee = 0.15 * uprightReadyW * (1 - Math.min(1, moveActive));
+  const stanceFlex = (0.19 + 0.09 * Math.min(1, speedMs / 5.5)) * moveActive * (1 - cb);
+  const stanceThighFlex = (relaxedKnee * 0.54 + stanceFlex * 0.50);
+  const swingArcL = Math.pow(Math.max(0, -cosP * fwdSigned), 0.85) * (0.30 + 0.70 * fwdWeight);
+  const swingArcR = Math.pow(Math.max(0, cosP * fwdSigned), 0.85) * (0.30 + 0.70 * fwdWeight);
+  const strafeLiftL = Math.max(0, cosP) * 0.48 * strafeRatio * moveActive;
+  const strafeLiftR = Math.max(0, -cosP) * 0.48 * strafeRatio * moveActive;
+  const kneeSwingL =
+    (relaxedKnee + stanceFlex + swingArcL * (0.76 + 0.16 * Math.min(1, speedMs / 6.0)) * moveFactor + strafeLiftL) *
+    walkStrideScale;
+  const kneeSwingR =
+    (relaxedKnee + stanceFlex + swingArcR * (0.76 + 0.16 * Math.min(1, speedMs / 6.0)) * moveFactor + strafeLiftR) *
+    walkStrideScale;
 
-  const hipBobDropM =
-    !isAirborne && !isSliding && speedMs > 0.25
-      ? Math.abs(Math.sin(stridePhase)) * 0.042 * moveFactor
-      : 0;
+  const readyKneeDropM = (relaxedKnee * 0.075 + Math.min(0.018, stanceFlex * 0.068)) * uprightReadyW;
+  const ikPelvisDip =
+    status === 'active' ? Math.max(_gaitResL.pelvisDip, _gaitResR.pelvisDip) : 0;
+  const fkHipBobDropM =
+    readyKneeDropM +
+    (!isAirborne && !isSliding && speedMs > 0.18
+      ? (Math.pow(Math.abs(sinP), 1.35) * 0.044 + 0.008) * moveFactor * (1 - 0.25 * strafeRatio)
+      : 0);
+  const hipBobDropM = fkHipBobDropM * (1 - ikWeight) + ikPelvisDip * ikWeight;
   // Tactical one-knee-down kneeling stance (left foot planted forward, right knee on ground, right toes tucked).
   // Smoothly blends into a compact crouch-walk stride while moving so the knee isn't dragged across the floor.
   const kneelStillWeight =
@@ -10263,25 +10918,55 @@ function animateSoldierPose(
   inst.lastHipDropM = totalHipDropM;
 
   if (j.hips && j.hipsRestPos) {
+    // Lateral weight shift toward planted stance leg (right stance uR in 0..0.5 -> sinP > 0 -> +right)
+    const hipLatM =
+      status === 'active'
+        ? (sinP * (0.018 * (wWalk + wBack) + 0.024 * wRun) - sinP * 0.018 * Math.abs(locoStrafeSigned) * locoStrafeSigned) *
+          (1 - sb) *
+          (1 - kneelW)
+        : 0;
     if (j.hipsDownLocal) {
       j.hipsDownLocal.scaleToRef(totalHipDropM, _poseVec);
       j.hipsRestPos.addToRef(_poseVec, j.hips.position);
+      if (j.hipsRightLocal && Math.abs(hipLatM) > 1e-4) {
+        j.hips.position.x += j.hipsRightLocal.x * hipLatM;
+        j.hips.position.y += j.hipsRightLocal.y * hipLatM;
+        j.hips.position.z += j.hipsRightLocal.z * hipLatM;
+      }
     } else {
       j.hips.position.set(
-        j.hipsRestPos.x,
+        j.hipsRestPos.x + hipLatM * j.hipsUnitsPerMeter,
         j.hipsRestPos.y - totalHipDropM * j.hipsUnitsPerMeter,
         j.hipsRestPos.z
       );
     }
   }
   if (j.hips && j.hipsRestRot) {
-    if (!j.hips.rotationQuaternion) j.hips.rotationQuaternion = new Quaternion();
-    j.hips.rotationQuaternion.copyFrom(j.hipsRestRot);
+    if (status === 'active' && (locoActiveW > 0.01 || moveActive > 0.01)) {
+      // Natural human pelvic counter-twist (right hip leads at right heel strike uR=0 -> -cosP) & Trendelenburg drop
+      const twistScale = 0.095 * wWalk + 0.145 * wRun - 0.075 * wBack + 0.045 * Math.abs(locoStrafeSigned);
+      const hipTwistYaw = -cosP * twistScale * (1 - sb) * (1 - kneelW);
+      const hipRoll =
+        (sinP * (0.046 * wWalk + 0.068 * wRun + 0.036 * wBack) - locoStrafeSigned * 0.048) *
+        (1 - sb) *
+        (1 - kneelW);
+      applyJointRotation(
+        j.hips,
+        j.hipsRestRot,
+        { cal: j.hipsYaw, angle: hipTwistYaw },
+        { cal: j.hipsRoll, angle: hipRoll }
+      );
+    } else {
+      if (!j.hips.rotationQuaternion) j.hips.rotationQuaternion = new Quaternion();
+      j.hips.rotationQuaternion.copyFrom(j.hipsRestRot);
+    }
   }
 
   const breathe =
     status === 'dead' ? 0 : Math.sin(elapsedSec * 1.65) * 0.022 * (1 - db) + heavyPant;
-  const sprintLean = speedMs > 4.6 ? 0.22 : 0.09 * moveFactor;
+  // Distinct posture lean for walk (subtle), run (athletic forward), backward (slight upright/back counterbalance), strafe (lateral)
+  const sprintLean =
+    0.055 * wWalk + 0.215 * wRun - 0.048 * wBack + 0.028 * Math.abs(locoStrafeSigned);
   const flinchBack = -flinchAmount * 0.32 - recoilKick * 0.12;
   const crawlSpineHunch =
     status === 'crawling' ? (-0.16 - Math.abs(Math.sin(crawlPhase)) * 0.06) * db : 0;
@@ -10334,7 +11019,7 @@ function animateSoldierPose(
   const spineFwd = Math.max(-0.42, Math.min(1.26, rawSpineFwd));
 
   const rawSpineSide =
-    (leanValue * 0.26 + strafeSigned * 0.10 * moveFactor + flinchAmount * 0.16 * deathDir) * (1 - db) +
+    (leanValue * 0.26 + locoStrafeSigned * 0.125 + flinchAmount * 0.16 * deathDir) * (1 - db) +
     (status === 'crawling' ? Math.sin(crawlPhase) * 0.16 * db : 0) +
     deadSpineSide +
     torsoImpR;
@@ -10347,7 +11032,7 @@ function animateSoldierPose(
         ? deathDir * (deathStyle === 'side_crumple' ? 0.24 : 0.14 + deadSeed * 0.14) * gravityDrop
         : status === 'downed'
           ? (deathDir * 0.14 + agonyWave * 0.08 * agonyStrength) * db
-          : 0;
+          : cosP * (0.095 * wWalk + 0.165 * wRun - 0.065 * wBack + 0.03 * Math.abs(locoStrafeSigned)) * (1 - sb) * (1 - kneelW);
   const spineTwist = Math.max(-0.68, Math.min(0.68, rawSpineTwist));
 
   const hasMultiSpine = Boolean(j.spineLower && j.spineUpper && j.spine !== j.spineLower);
@@ -10384,7 +11069,9 @@ function animateSoldierPose(
     );
   }
 
-  // Scapular / Clavicle girdle release when unconscious/dead (AAOS elevation/depression -10..+22 deg, protraction/retraction -14..+18 deg)
+  // Active subtle clavicle/shoulder counter-swing opposing legs + release when unconscious/dead
+  const activeClavAmp = (0.045 * wWalk + 0.095 * wRun - 0.032 * wBack) * (1 - sb) * (1 - kneelW) * (1 - db);
+  const activeClavLift = Math.sin(stridePhase * 2) * (0.015 * wWalk + 0.030 * wRun) * (1 - db);
   if (j.leftClavicle && j.leftClavicleRest) {
     const clavBlend = db;
     const isSupine = status === 'dead' && (deathStyle === 'supine_sprawl' || deathStyle === 'blown_back');
@@ -10392,11 +11079,11 @@ function animateSoldierPose(
     const dropL =
       clavBlend > 0.02
         ? (isSide && deathDir > 0 ? -0.14 : isSupine ? 0.14 : 0.10 + deadSeed * 0.08) * clavBlend
-        : 0;
+        : -activeClavLift;
     const fwdL =
       clavBlend > 0.02
         ? (isSupine ? -0.14 : isSide && deathDir > 0 ? 0.22 : 0.06) * clavBlend
-        : 0;
+        : -cosP * activeClavAmp; // Left shoulder swings forward when right leg strikes (uR=0)
     applyJointRotation(
       j.leftClavicle,
       j.leftClavicleRest,
@@ -10411,11 +11098,11 @@ function animateSoldierPose(
     const dropR =
       clavBlend > 0.02
         ? (isSide && deathDir < 0 ? -0.14 : isSupine ? 0.14 : 0.10 + (1 - deadSeed) * 0.08) * clavBlend
-        : 0;
+        : activeClavLift;
     const fwdR =
       clavBlend > 0.02
         ? (isSupine ? -0.14 : isSide && deathDir < 0 ? 0.22 : 0.06) * clavBlend
-        : 0;
+        : cosP * activeClavAmp;
     applyJointRotation(
       j.rightClavicle,
       j.rightClavicleRest,
@@ -10468,6 +11155,8 @@ function animateSoldierPose(
               ? deathDir * (0.36 + deadSeed * 0.16) * dp
               : deathDir * (0.48 + deadSeed * 0.24) * headGravity + headFlopBounce * deathDir * 0.45
             : 0.06 * aimWeld;
+    const headBobPitch = Math.sin(stridePhase * 2) * (0.018 * wWalk + 0.036 * wRun + 0.012 * wBack) * (1 - aimWeld);
+    const headStabRoll = -sinP * (0.016 * wWalk + 0.028 * wRun) - locoStrafeSigned * 0.042 * (1 - aimWeld);
     const rawHeadPitch =
       status === 'dead'
         ? deathStyle === 'wall_slump'
@@ -10481,7 +11170,7 @@ function animateSoldierPose(
           ? -0.20 * db
           : status === 'downed'
             ? ((fallSign < 0 ? 0.20 : -0.16) + agonyWave * 0.08) * agonyStrength * db
-            : 0.05 * aimWeld;
+            : 0.05 * aimWeld + headBobPitch - sprintLean * 0.42;
     const zHeadRoll =
       isZombiePose && status === 'active'
         ? Math.sin(elapsedSec * 2.1 + phaseOffset) * 0.14 + (deadSeed > 0.5 ? 0.22 : -0.22)
@@ -10495,7 +11184,7 @@ function animateSoldierPose(
           ? (deathDir * 0.22 + agonyWave * 0.10 * agonyStrength) * db
           : isZombiePose
             ? zHeadRoll
-            : -0.12 * aimWeld;
+            : -0.12 * aimWeld + headStabRoll;
     applyJointRotation(
       j.head,
       j.headRest,
@@ -10744,7 +11433,7 @@ function animateSoldierPose(
             ? crawlTwistL + (deadThighTwistL - crawlTwistL) * contSmooth
             : deadThighTwistL * legCollapseCurve) +
           limbImpL * 0.4
-        : 0.20 * db;
+        : 0.20 * db + strafeTwistL * (1 - db);
   const thighTwistR =
     status === 'crawling'
       ? crawlTwistR
@@ -10753,14 +11442,14 @@ function animateSoldierPose(
             ? crawlTwistR + (deadThighTwistR - crawlTwistR) * contSmooth
             : deadThighTwistR * legCollapseCurve) +
           limbImpR * 0.4
-        : 0.20 * db;
+        : 0.20 * db + strafeTwistR * (1 - db);
 
   // AAOS Lower-Limb ROM clamps: Hip flex -25..+115 deg, abd/add -16..+42 deg, twist +-42 deg; Knee hinge 0..+133 deg (no hyperextension); Ankle 0..+45 deg
   const kneelSwingScale = (1 - sb) * (1 - kneelW);
   const rawHipFwdL =
-    (swing * kneelSwingScale + crouchThighL + slideThighL + airThigh) * (1 - db) + downThighL * db;
+    ((swing + stanceThighFlex) * kneelSwingScale + crouchThighL + slideThighL + airThigh) * (1 - db) + downThighL * db;
   const rawHipFwdR =
-    (-swing * kneelSwingScale + crouchThighR + slideThighR + airThigh * 0.7) * (1 - db) + downThighR * db;
+    ((-swing + stanceThighFlex) * kneelSwingScale + crouchThighR + slideThighR + airThigh * 0.7) * (1 - db) + downThighR * db;
   applyJointRotation(
     j.leftUpLeg,
     j.leftUpLegRest,
@@ -10790,7 +11479,50 @@ function animateSoldierPose(
     angle: Math.max(minDeadKnee, Math.min(2.32, rawKneeR)),
   });
 
-  // Relaxed limp ankle plantar-flexion (AAOS 0..50 deg) when dead/crawling/downed, or tucked kneel boot when active crouching
+  // Analytical 2-Bone Leg IK for realistic human knee bend, stance grounding, backward walk & lateral strafe
+  if (ikWeight > 0.02) {
+    let solvedYaw = impulse?.rootYaw;
+    if (!Number.isFinite(solvedYaw)) {
+      const rq = inst.root.rotationQuaternion;
+      solvedYaw = rq
+        ? Math.atan2(2 * (rq.w * rq.y + rq.x * rq.z), 1 - 2 * (rq.y * rq.y + rq.x * rq.x))
+        : 0;
+    }
+    inst.root.computeWorldMatrix(true);
+    solveHumanoidLegTwoBoneIK(
+      j.leftUpLeg,
+      j.leftLeg,
+      j.leftFoot,
+      j.leftUpLegRest,
+      j.leftLegRest,
+      solvedYaw!,
+      true,
+      _gaitResL,
+      inst.root.position.y,
+      ikWeight,
+      locoStrafeSigned
+    );
+    solveHumanoidLegTwoBoneIK(
+      j.rightUpLeg,
+      j.rightLeg,
+      j.rightFoot,
+      j.rightUpLegRest,
+      j.rightLegRest,
+      solvedYaw!,
+      false,
+      _gaitResR,
+      inst.root.position.y,
+      ikWeight,
+      locoStrafeSigned
+    );
+  }
+
+  // Active heel-strike (dorsiflex), toe-off (plantarflex) & toe roll blended cleanly with IK gait phase
+  const strideFootActive = moveActive * (1 - kneelW) * (1 - sb);
+  const fkFootRollL = Math.max(-0.26, Math.min(0.36, -cosP * 0.28 * fwdSigned * strideFootActive - strafeSigned * 0.08 * strafeRatio * strideFootActive));
+  const fkFootRollR = Math.max(-0.26, Math.min(0.36, cosP * 0.28 * fwdSigned * strideFootActive + strafeSigned * 0.08 * strafeRatio * strideFootActive));
+  const footRollL = fkFootRollL * (1 - ikWeight) + _gaitResL.anklePitch * ikWeight;
+  const footRollR = fkFootRollR * (1 - ikWeight) + _gaitResR.anklePitch * ikWeight;
   const footAngleL =
     status === 'crawling'
       ? (hurtLeft ? 0.18 : 0.10) * db
@@ -10798,7 +11530,7 @@ function animateSoldierPose(
         ? Math.max(0, Math.min(0.78, deadFootDropL * legCollapseCurve + Math.abs(limbImpL) * 0.25))
         : status === 'downed'
           ? Math.max(0, Math.min(0.78, (0.34 + agonyKickL * 0.8) * db))
-          : kneelFootL * (1 - db);
+          : (kneelFootL + footRollL) * (1 - db);
   const footAngleR =
     status === 'crawling'
       ? (hurtLeft ? 0.10 : 0.18) * db
@@ -10806,9 +11538,13 @@ function animateSoldierPose(
         ? Math.max(0, Math.min(0.78, deadFootDropR * legCollapseCurve + Math.abs(limbImpR) * 0.25))
         : status === 'downed'
           ? Math.max(0, Math.min(0.78, (0.34 + agonyKickR * 0.8) * db))
-          : kneelFootR * (1 - db);
-  const toeAngleL = status === 'active' ? 0 : footAngleL * 0.45;
-  const toeAngleR = status === 'active' ? kneelToeR * (1 - db) : footAngleR * 0.45;
+          : (kneelFootR + footRollR) * (1 - db);
+  const toePushL = Math.max(0, -sinP * fwdSigned) * 0.28 * strideFootActive;
+  const toePushR = Math.max(0, sinP * fwdSigned) * 0.28 * strideFootActive;
+  const activeToeL = -toePushL * (1 - ikWeight) + _gaitResL.toeCurl * ikWeight;
+  const activeToeR = -toePushR * (1 - ikWeight) + _gaitResR.toeCurl * ikWeight;
+  const toeAngleL = status === 'active' ? activeToeL * (1 - db) : footAngleL * 0.45;
+  const toeAngleR = status === 'active' ? (kneelToeR + activeToeR) * (1 - db) : footAngleR * 0.45;
   if (j.leftFoot && j.leftFootRest) {
     applyJointRotation(j.leftFoot, j.leftFootRest, { cal: j.leftFootDrop, angle: footAngleL });
   }
@@ -10872,8 +11608,9 @@ function animateSoldierPose(
     } else if (status === 'active') {
       if (isZombiePose) {
         const zLunge = Math.max(0, Math.min(1, (impulse?.zombieLunge ?? 0) / 0.35));
-        const reachWaveL = Math.sin(stridePhase + phaseOffset) * 0.18 + Math.sin(elapsedSec * 3.1 + phaseOffset) * 0.08;
-        const reachWaveR = -Math.sin(stridePhase + phaseOffset) * 0.18 + Math.cos(elapsedSec * 2.7 + phaseOffset) * 0.08;
+        const zSwingAmp = 0.16 + 0.22 * wRun;
+        const reachWaveL = Math.cos(stridePhase + phaseOffset) * zSwingAmp + Math.sin(elapsedSec * 3.1 + phaseOffset) * 0.08;
+        const reachWaveR = -Math.cos(stridePhase + phaseOffset) * zSwingAmp + Math.cos(elapsedSec * 2.7 + phaseOffset) * 0.08;
         const baseFwd = impulse?.zombieVariant === 'runner' ? 1.38 : impulse?.zombieVariant === 'brute' ? 1.24 : 1.46;
         const swipe = zLunge > 0 ? Math.sin(zLunge * Math.PI) * 0.58 : 0;
         if (!lArmSevered) {
@@ -10887,7 +11624,7 @@ function animateSoldierPose(
           if (j.leftForeArm && j.leftForeArmRest && j.leftForeArmBend) {
             applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
               cal: j.leftForeArmBend,
-              angle: 0.36 + zLunge * 0.26,
+              angle: 0.36 + 0.24 * wRun + zLunge * 0.26,
             });
           }
           resetHandAndFingersRelaxed(j.leftIK, 0.72);
@@ -10903,27 +11640,44 @@ function animateSoldierPose(
           if (j.rightForeArm && j.rightForeArmRest && j.rightForeArmBend) {
             applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
               cal: j.rightForeArmBend,
-              angle: 0.36 + zLunge * 0.26,
+              angle: 0.36 + 0.24 * wRun + zLunge * 0.26,
             });
           }
           resetHandAndFingersRelaxed(j.rightIK, 0.72);
         }
       } else if (!j.leftIK || !j.rightIK) {
-        // Active 1.glb recoil kick & flinch (aimPitch already drives parent Spine cleanly without separating hands from rifle)
+        // Active non-IK opposing arm swing, gently flexed elbows & wrist follow-through
         const armAim = (recoilKick * 0.12 - flinchAmount * 0.18) * (1 - db);
+        const oppSwingAmp = (0.28 * wWalk + 0.62 * wRun - 0.18 * wBack) * (1 - sb) * (1 - kneelW);
+        const armSwingL = cosP * oppSwingAmp; // Left arm swings forward opposite right leg (uR=0)
+        const armSwingR = -cosP * oppSwingAmp;
         if (!lArmSevered) {
           applyJointRotation(
             j.leftArm,
             j.leftArmRest,
-            { cal: j.leftArmFwd, angle: armAim }
+            { cal: j.leftArmFwd, angle: armAim + armSwingL }
           );
+          if (j.leftForeArm && j.leftForeArmRest && j.leftForeArmBend) {
+            applyJointRotation(j.leftForeArm, j.leftForeArmRest, {
+              cal: j.leftForeArmBend,
+              angle: 0.18 + 0.56 * wRun + Math.max(0, armSwingL) * 0.34,
+            });
+          }
+          resetHandAndFingersRelaxed(j.leftIK, 0.26 + 0.24 * wRun);
         }
         if (!rArmSevered) {
           applyJointRotation(
             j.rightArm,
             j.rightArmRest,
-            { cal: j.rightArmFwd, angle: armAim }
+            { cal: j.rightArmFwd, angle: armAim + armSwingR }
           );
+          if (j.rightForeArm && j.rightForeArmRest && j.rightForeArmBend) {
+            applyJointRotation(j.rightForeArm, j.rightForeArmRest, {
+              cal: j.rightForeArmBend,
+              angle: 0.18 + 0.56 * wRun + Math.max(0, armSwingR) * 0.34,
+            });
+          }
+          resetHandAndFingersRelaxed(j.rightIK, 0.26 + 0.24 * wRun);
         }
       } else {
         // Ensure stale ragdoll upper-arm/forearm rotations are cleanly cleared on active rigged soldiers
@@ -11287,16 +12041,16 @@ function solveDeadRagdollArms(npc: NpcSoldier, world: TrenchWorld, elapsedSec: n
       const cosP = Math.cos(phase);
       const isPulling = sinP >= 0;
 
-      const reachFwd = 0.22 + cosP * 0.19;
-      const latOut = 0.14 + Math.max(0, -sinP) * 0.08;
-      const lift = sinP < 0 ? (-sinP) * 0.095 : 0;
+      const reachFwd = 0.25 + cosP * 0.22;
+      const latOut = 0.145 + Math.max(0, -sinP) * 0.085;
+      const lift = sinP < 0 ? (-sinP) * 0.105 : 0;
 
       _ragFwd.scaleToRef(reachFwd, _ragScaled);
       _ragTarget.copyFrom(sPos).addInPlace(_ragScaled);
       _ragLat.scaleToRef(sideSign * latOut, _ragScaled);
       _ragTarget.addInPlace(_ragScaled);
       pushHandOutOfWalls(_ragTarget);
-      _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + 0.044 + lift + limbImp * 0.04;
+      _ragTarget.y = world.getGroundHeight(_ragTarget.x, _ragTarget.z) + (isPulling ? 0.036 : 0.046) + lift + limbImp * 0.04;
 
       Vector3.LerpToRef(_ragHandTarget, _ragTarget, inst.downBlend, _ragTarget);
 
@@ -12565,7 +13319,7 @@ function preparePlayerBodyForFPV(inst: SoldierInstance, world: TrenchWorld): voi
             if (stripArmNeckBones.has(bIdx)) armNeckWeight += w;
             else if (stripShoulderBones.has(bIdx)) shoulderWeight += w;
           }
-          if (armNeckWeight > 0.22 || shoulderWeight > 0.44) {
+          if (armNeckWeight > 0.16 || shoulderWeight > 0.30) {
             vertInvalid[vi] = 1;
             continue;
           }
@@ -12610,7 +13364,8 @@ function posePlayerFullBody(
   playerState: PlayerBodyState,
   hipYaw: number,
   world: TrenchWorld,
-  elapsedSec: number
+  elapsedSec: number,
+  dt = 1 / 60
 ): void {
   const j = inst.joints;
   if (!inst.isRigged || !j.hips) return;
@@ -12654,11 +13409,56 @@ function posePlayerFullBody(
   const crouchActive = cb * (1 - sb);
   const kneelW = crouchActive * kneelStillWeight;
   const crouchWalkW = crouchActive * (1 - kneelStillWeight);
+  const pFwdSpd = Number.isFinite(playerState.fwdSpeed) ? playerState.fwdSpeed : playerState.speedMs;
+  const pStrafeSpd = Number.isFinite(playerState.strafeSpeed) ? playerState.strafeSpeed : 0;
+
+  // Smooth dt-driven locomotion state blend for player full body (upright walk/run/back/strafe)
+  updateLocoBlendState(inst, dt, uprightWeight > 0.05 ? playerState.speedMs : 0, pFwdSpd, pStrafeSpd);
+  const pWRun = inst.locoRun;
+  const pWWalk = inst.locoWalkFwd;
+  const pWBack = inst.locoWalkBack;
+  const pWSL = inst.locoStrafeL;
+  const pWSR = inst.locoStrafeR;
+  const pLocoStrafeSigned = pWSR - pWSL;
+  if (uprightWeight > 0.05) {
+    const pUR = phase / (Math.PI * 2);
+    evalGaitLegKinematics(pUR + 0.5, true, inst, _gaitResL);
+    evalGaitLegKinematics(pUR, false, inst, _gaitResR);
+  }
+  const pIkWeight =
+    !playerState.isAirborne && !playerState.isSliding
+      ? Math.max(0, Math.min(1, uprightWeight * (1 - cb) * (1 - sb)))
+      : 0;
+
+  const pAbsVelTotal = Math.max(0.01, Math.abs(pFwdSpd) + Math.abs(pStrafeSpd));
+  const pFwdWeight = Math.min(1, Math.abs(pFwdSpd) / pAbsVelTotal);
+  const pFwdSigned = Math.abs(pFwdSpd) < 0.08 ? 1 : Math.tanh(pFwdSpd * 1.65);
+  const pStrafeSigned = Math.max(-1, Math.min(1, pStrafeSpd / Math.max(0.65, pAbsVelTotal)));
+  const pStrafeRatio = Math.min(1, Math.abs(pStrafeSpd) / Math.max(0.45, playerState.speedMs + 0.15));
+  const pUprightReadyW = !playerState.isAirborne && !playerState.isSliding ? uprightWeight * (1 - cb) : 0;
+  const pMoveActive = !playerState.isAirborne && !playerState.isSliding && playerState.speedMs > 0.14 ? upMove : 0;
+  const pRelaxedKnee = 0.16 * pUprightReadyW * (1 - Math.min(1, pMoveActive));
+  const pStanceFlex = (0.21 + 0.08 * Math.min(1, playerState.speedMs / 5.5)) * pMoveActive * (1 - cb);
+  const pReadyKneeDropM = (pRelaxedKnee * 0.075 + Math.min(0.018, pStanceFlex * 0.068)) * pUprightReadyW;
+  const pIkPelvisDip = uprightWeight > 0.05 ? Math.max(_gaitResL.pelvisDip, _gaitResR.pelvisDip) : 0;
+  const pFkStandDrop = pReadyKneeDropM + Math.abs(sinP) * 0.036 * upMove * (1 - 0.25 * pStrafeRatio);
+  const pStandingDrop = pFkStandDrop * (1 - pIkWeight) + pIkPelvisDip * pIkWeight;
+
   const upHipDrop =
-    (Math.abs(sinP) * 0.036 * upMove + 0.488 * kneelW + 0.44 * crouchWalkW + 0.56 * sb) * uprightWeight;
+    (pStandingDrop +
+      0.488 * kneelW +
+      0.44 * crouchWalkW +
+      0.56 * sb) *
+    uprightWeight;
   const proneHipDrop = (0.018 + 0.024 * crawlAct) * pb;
   const totalHipDropM = upHipDrop + proneHipDrop;
-  const hipLatM = -sinP * 0.034 * crawlAct;
+  const hipLatM =
+    -sinP * 0.034 * crawlAct +
+    (sinP * (0.016 * (pWWalk + pWBack) + 0.022 * pWRun) -
+      sinP * 0.018 * Math.abs(pLocoStrafeSigned) * pLocoStrafeSigned) *
+      (1 - sb) *
+      (1 - kneelW) *
+      uprightWeight;
   if (j.hips && j.hipsRestPos) {
     if (j.hipsDownLocal) {
       j.hipsDownLocal.scaleToRef(totalHipDropM, _pBodyHipsDown);
@@ -12677,8 +13477,16 @@ function posePlayerFullBody(
     );
   }
   if (j.hips && j.hipsRestRot) {
-    const hipTwistYaw = -sinP * 0.145 * crawlAct;
-    const hipRoll = cosP * 0.082 * crawlAct;
+    const pTwistScale = 0.09 * pWWalk + 0.14 * pWRun - 0.07 * pWBack + 0.045 * Math.abs(pLocoStrafeSigned);
+    const hipTwistYaw =
+      -sinP * 0.145 * crawlAct -
+      cosP * pTwistScale * (1 - sb) * (1 - kneelW) * uprightWeight;
+    const hipRoll =
+      cosP * 0.082 * crawlAct +
+      (sinP * (0.044 * pWWalk + 0.064 * pWRun + 0.034 * pWBack) - pLocoStrafeSigned * 0.048) *
+        (1 - sb) *
+        (1 - kneelW) *
+        uprightWeight;
     applyJointRotation(
       j.hips,
       j.hipsRestRot,
@@ -12687,20 +13495,32 @@ function posePlayerFullBody(
     );
   }
 
-  // 3. Thoracic & lumbar spine: chest propped when stationary prone, counter-rotating & flexing during crawl
+  // 3. Thoracic & lumbar spine: chest propped when stationary prone, counter-rotating & flexing during crawl and upright walk/run
   const breathe = Math.sin(elapsedSec * (1.65 + playerState.exertion * 1.4)) * 0.022;
+  const pRunLean = 0.050 * pWWalk + 0.205 * pWRun - 0.044 * pWBack + 0.026 * Math.abs(pLocoStrafeSigned);
   const upSpineFwd =
-    (0.08 * upMove + cb * (0.13 * kneelStillWeight + 0.24 * (1 - kneelStillWeight)) * (1 - sb) - 0.22 * sb) *
+    (pRunLean + cb * (0.13 * kneelStillWeight + 0.24 * (1 - kneelStillWeight)) * (1 - sb) - 0.22 * sb) *
     uprightWeight;
   const proneSpineFwd = (-0.21 * idleProne - (0.08 + Math.abs(sinP) * 0.05) * crawlAct) * pb;
   const spineFwd = Math.max(-0.42, Math.min(1.10, upSpineFwd + proneSpineFwd + breathe));
   const spineSide = Math.max(
     -0.48,
-    Math.min(0.48, (-cosP * 0.125 * crawlAct + playerState.leanValue * 0.22) * pb)
+    Math.min(
+      0.48,
+      (-cosP * 0.125 * crawlAct + playerState.leanValue * 0.22) * pb +
+        pLocoStrafeSigned * 0.11 * (1 - sb) * uprightWeight
+    )
   );
   const spineTwist = Math.max(
     -0.55,
-    Math.min(0.55, (sinP * 0.21 * crawlAct + playerState.leanValue * 0.16) * pb)
+    Math.min(
+      0.55,
+      (sinP * 0.21 * crawlAct + playerState.leanValue * 0.16) * pb +
+        cosP * (0.085 * pWWalk + 0.145 * pWRun - 0.055 * pWBack + 0.025 * Math.abs(pLocoStrafeSigned)) *
+          (1 - sb) *
+          (1 - kneelW) *
+          uprightWeight
+    )
   );
 
   if (j.spineLower && j.spineUpper && j.spine !== j.spineLower) {
@@ -12735,14 +13555,16 @@ function posePlayerFullBody(
     );
   }
 
-  // Clavicles follow arm protraction/retraction subtly
-  const clavFwdL = sinP * 0.18 * crawlAct;
-  const clavFwdR = -sinP * 0.18 * crawlAct;
+  // Clavicles follow arm protraction/retraction subtly during crawl and upright stride
+  const pClavAmp = (0.036 * pWWalk + 0.072 * pWRun - 0.025 * pWBack) * (1 - sb) * (1 - kneelW) * uprightWeight;
+  const pClavLift = Math.sin(phase * 2) * (0.012 * pWWalk + 0.022 * pWRun) * uprightWeight;
+  const clavFwdL = sinP * 0.18 * crawlAct - cosP * pClavAmp;
+  const clavFwdR = -sinP * 0.18 * crawlAct + cosP * pClavAmp;
   if (j.leftClavicle && j.leftClavicleRest) {
     applyJointRotation(
       j.leftClavicle,
       j.leftClavicleRest,
-      { cal: j.leftClavicleDrop, angle: 0.06 * pb },
+      { cal: j.leftClavicleDrop, angle: 0.06 * pb - pClavLift },
       { cal: j.leftClavicleFwd, angle: clavFwdL }
     );
   }
@@ -12750,7 +13572,7 @@ function posePlayerFullBody(
     applyJointRotation(
       j.rightClavicle,
       j.rightClavicleRest,
-      { cal: j.rightClavicleDrop, angle: 0.06 * pb },
+      { cal: j.rightClavicleDrop, angle: 0.06 * pb + pClavLift },
       { cal: j.rightClavicleFwd, angle: clavFwdR }
     );
   }
@@ -12759,12 +13581,14 @@ function posePlayerFullBody(
   }
   if (j.head && j.headRest) {
     const aimWeldP = playerState.isAiming ? 1 : 0;
+    const pHeadBob = Math.sin(phase * 2) * (0.014 * pWWalk + 0.028 * pWRun) * (1 - aimWeldP) * uprightWeight;
+    const pHeadRollStab = (-sinP * (0.012 * pWWalk + 0.022 * pWRun) - pLocoStrafeSigned * 0.036) * (1 - aimWeldP) * uprightWeight;
     applyJointRotation(
       j.head,
       j.headRest,
       { cal: j.headYaw, angle: 0.05 * aimWeldP },
-      { cal: j.headPitch, angle: -0.16 * pb + 0.04 * aimWeldP },
-      { cal: j.headRoll, angle: -0.11 * aimWeldP }
+      { cal: j.headPitch, angle: -0.16 * pb + 0.04 * aimWeldP + pHeadBob - pRunLean * 0.36 * uprightWeight },
+      { cal: j.headRoll, angle: -0.11 * aimWeldP + pHeadRollStab }
     );
   }
   if (j.leftArm && j.leftArmRest) {
@@ -12788,30 +13612,52 @@ function posePlayerFullBody(
     }
   }
 
-  // 4. Upright legs vs AAA Alternating Leopard-Crawl Legs (contralateral hip flexion, abduction, knee bend, ankle push)
+  // 4. Upright legs (direction-aware forward/back + lateral strafe + natural relaxed knee bend) vs Leopard-Crawl Legs
   const airThigh = playerState.isAirborne ? 0.32 : 0;
   const airKnee = playerState.isAirborne ? 0.60 : 0;
-  const upSwing = Math.sin(phase) * 0.54 * upMove;
-  const upKneeL = Math.max(0, -cosP) * 0.78 * upMove;
-  const upKneeR = Math.max(0, cosP) * 0.78 * upMove;
+  const upWalkStrideScale = 1 - cb * 0.25;
+  const upSwing = sinP * 0.56 * upMove * upWalkStrideScale * (0.14 + 0.86 * pFwdWeight) * pFwdSigned;
+  const upStanceThighFlex = pRelaxedKnee * 0.54 + pStanceFlex * 0.50;
+  const upSwingArcL = Math.pow(Math.max(0, -cosP * pFwdSigned), 0.85) * (0.28 + 0.72 * pFwdWeight);
+  const upSwingArcR = Math.pow(Math.max(0, cosP * pFwdSigned), 0.85) * (0.28 + 0.72 * pFwdWeight);
+  const upStrafeLiftL = Math.max(0, cosP) * 0.46 * pStrafeRatio * pMoveActive * upWalkStrideScale;
+  const upStrafeLiftR = Math.max(0, -cosP) * 0.46 * pStrafeRatio * pMoveActive * upWalkStrideScale;
+  const upKneeL =
+    pRelaxedKnee + pStanceFlex + upSwingArcL * 0.76 * upMove * upWalkStrideScale + upStrafeLiftL;
+  const upKneeR =
+    pRelaxedKnee + pStanceFlex + upSwingArcR * 0.76 * upMove * upWalkStrideScale + upStrafeLiftR;
+  const pStrafeLeadBias = pStrafeSigned * 0.14 * pMoveActive;
+  const pStrafeSwingAmp = 0.36 * pMoveActive * upWalkStrideScale * pStrafeRatio;
+  const pStrafeLegOutL =
+    0.072 +
+    pStrafeLeadBias * (0.32 + 0.68 * Math.max(0, sinP)) +
+    Math.max(-0.12, sinP * pStrafeSwingAmp);
+  const pStrafeLegOutR =
+    0.072 -
+    pStrafeLeadBias * (0.32 + 0.68 * Math.max(0, -sinP)) +
+    Math.max(-0.12, -sinP * pStrafeSwingAmp);
+  const pStrafeTwistL = pStrafeSigned * 0.12 * pStrafeRatio * pMoveActive * Math.max(0, sinP);
+  const pStrafeTwistR = pStrafeSigned * 0.12 * pStrafeRatio * pMoveActive * Math.max(0, -sinP);
   const kneelSwingScale = (1 - sb) * (1 - kneelW);
+  // Kneel on the left knee (right knee forward & lower) so the raised thigh never sits beneath the left arm/handguard
   const upThighL =
-    (upSwing * kneelSwingScale + 1.78 * kneelW + 1.18 * crouchWalkW + 1.15 * sb + airThigh) *
+    ((upSwing + upStanceThighFlex) * kneelSwingScale - 0.20 * kneelW + 1.02 * crouchWalkW + 1.15 * sb + airThigh) *
     uprightWeight;
   const upThighR =
-    (-upSwing * kneelSwingScale - 0.20 * kneelW + 1.18 * crouchWalkW + 0.32 * sb + airThigh * 0.7) *
+    ((-upSwing + upStanceThighFlex) * kneelSwingScale + 1.44 * kneelW + 1.02 * crouchWalkW + 0.32 * sb + airThigh * 0.7) *
     uprightWeight;
   const upBendL =
-    (upKneeL * kneelSwingScale + 1.58 * kneelW + 2.08 * crouchWalkW + 0.30 * sb + airKnee) *
+    (upKneeL * kneelSwingScale + 1.54 * kneelW + 1.96 * crouchWalkW + 0.30 * sb + airKnee) *
     uprightWeight;
   const upBendR =
-    (upKneeR * kneelSwingScale + 1.54 * kneelW + 2.08 * crouchWalkW + 1.62 * sb + airKnee * 1.1) *
+    (upKneeR * kneelSwingScale + 1.52 * kneelW + 1.96 * crouchWalkW + 1.62 * sb + airKnee * 1.1) *
     uprightWeight;
-  const upKneelOutL = 0.04 * kneelW * uprightWeight;
-  const upKneelOutR = 0.01 * kneelW * uprightWeight;
-  const upKneelFootL = 0.16 * kneelW * uprightWeight;
-  const upKneelFootR = -0.55 * kneelW * uprightWeight;
-  const upKneelToeR = -1.15 * kneelW * uprightWeight;
+  const upKneelOutL = 0.01 * kneelW * uprightWeight;
+  const upKneelOutR = 0.06 * kneelW * uprightWeight;
+  const upKneelFootL = -0.55 * kneelW * uprightWeight;
+  const upKneelFootR = 0.16 * kneelW * uprightWeight;
+  const upKneelToeL = -1.15 * kneelW * uprightWeight;
+  const upKneelToeR = 0;
 
   // Contralateral leg phases: Left leg drives opposite Left arm (phase + PI), Right leg matches (phase)
   const computeCrawlLeg = (legPhase: number, isLeftLeg: boolean) => {
@@ -12828,14 +13674,14 @@ function posePlayerFullBody(
       : Math.max(0, playerState.crawlDirStrafe);
 
     const idleOut = isLeftLeg ? 0.19 : 0.21;
-    const idleFwd = isLeftLeg ? 0.05 : 0.08;
-    const idleKnee = isLeftLeg ? 0.16 : 0.22;
+    const idleFwd = isLeftLeg ? 0.04 : 0.06;
+    const idleKnee = isLeftLeg ? 0.14 : 0.20;
     const idleFoot = isLeftLeg ? 0.34 : 0.38;
 
-    const crawlFwd = 0.03 + 0.76 * cock + 0.10 * recovery;
-    const crawlOut = 0.20 + 0.36 * cock + 0.14 * outerSideBias + 0.08 * strafeMag;
-    const crawlTwist = 0.22 + 0.34 * cock;
-    const crawlKnee = 0.14 + 1.14 * cock + 0.12 * Math.max(0, s);
+    const crawlFwd = 0.03 + 0.56 * cock + 0.08 * recovery;
+    const crawlOut = 0.20 + 0.34 * cock + 0.14 * outerSideBias + 0.08 * strafeMag;
+    const crawlTwist = 0.22 + 0.30 * cock;
+    const crawlKnee = 0.14 + 0.94 * cock + 0.08 * Math.max(0, s);
     // Dorsiflex during forward knee recovery so toe skims cleanly; plantarflex hard during push-off!
     const crawlFoot = -0.14 * recovery + 0.44 * push + 0.14 * (1 - cock);
     const crawlToe = Math.max(0, 0.34 * push + 0.10 * (1 - cock));
@@ -12861,10 +13707,10 @@ function posePlayerFullBody(
       cal: j.leftUpLegOut,
       angle: Math.max(
         -0.20,
-        Math.min(0.76, 0.08 * uprightWeight * (1 - kneelW) + upKneelOutL + legL.out * pb)
+        Math.min(0.76, pStrafeLegOutL * uprightWeight * (1 - kneelW) + upKneelOutL + legL.out * pb)
       ),
     },
-    { cal: j.leftUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legL.twist * pb)) }
+    { cal: j.leftUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, pStrafeTwistL * uprightWeight * (1 - kneelW) + legL.twist * pb)) }
   );
   applyJointRotation(
     j.rightUpLeg,
@@ -12874,10 +13720,10 @@ function posePlayerFullBody(
       cal: j.rightUpLegOut,
       angle: Math.max(
         -0.20,
-        Math.min(0.76, 0.08 * uprightWeight * (1 - kneelW) + upKneelOutR + legR.out * pb)
+        Math.min(0.76, pStrafeLegOutR * uprightWeight * (1 - kneelW) + upKneelOutR + legR.out * pb)
       ),
     },
-    { cal: j.rightUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, legR.twist * pb)) }
+    { cal: j.rightUpLegTwist, angle: Math.max(-0.68, Math.min(0.74, pStrafeTwistR * uprightWeight * (1 - kneelW) + legR.twist * pb)) }
   );
 
   applyJointRotation(j.leftLeg, j.leftLegRest, {
@@ -12889,28 +13735,38 @@ function posePlayerFullBody(
     angle: Math.max(0.04, Math.min(2.30, upBendR + legR.knee * pb)),
   });
 
+  const pFootActive = pMoveActive * (1 - kneelW) * (1 - sb) * uprightWeight;
+  const pFkFootRollL = Math.max(-0.26, Math.min(0.36, -cosP * 0.24 * pFwdSigned * pFootActive - pStrafeSigned * 0.08 * pStrafeRatio * pFootActive));
+  const pFkFootRollR = Math.max(-0.26, Math.min(0.36, cosP * 0.24 * pFwdSigned * pFootActive + pStrafeSigned * 0.08 * pStrafeRatio * pFootActive));
+  const pFootRollL = pFkFootRollL * (1 - pIkWeight) + _gaitResL.anklePitch * pIkWeight;
+  const pFootRollR = pFkFootRollR * (1 - pIkWeight) + _gaitResR.anklePitch * pIkWeight;
+  const pToePushL = Math.max(0, -sinP * pFwdSigned) * 0.24 * pFootActive;
+  const pToePushR = Math.max(0, sinP * pFwdSigned) * 0.24 * pFootActive;
+  const pToeActL = -pToePushL * (1 - pIkWeight) + _gaitResL.toeCurl * pIkWeight;
+  const pToeActR = -pToePushR * (1 - pIkWeight) + _gaitResR.toeCurl * pIkWeight;
+
   if (j.leftFoot && j.leftFootRest) {
     applyJointRotation(j.leftFoot, j.leftFootRest, {
       cal: j.leftFootDrop,
-      angle: Math.max(-1.10, Math.min(0.75, upKneelFootL + legL.foot * pb)),
+      angle: Math.max(-1.10, Math.min(0.75, upKneelFootL + pFootRollL + legL.foot * pb)),
     });
   }
   if (j.rightFoot && j.rightFootRest) {
     applyJointRotation(j.rightFoot, j.rightFootRest, {
       cal: j.rightFootDrop,
-      angle: Math.max(-1.10, Math.min(0.75, upKneelFootR + legR.foot * pb)),
+      angle: Math.max(-1.10, Math.min(0.75, upKneelFootR + pFootRollR + legR.foot * pb)),
     });
   }
   if (j.leftToe && j.leftToeRest) {
     applyJointRotation(j.leftToe, j.leftToeRest, {
       cal: j.leftToeCurl,
-      angle: Math.max(-1.25, Math.min(0.65, legL.toe * pb)),
+      angle: Math.max(-1.25, Math.min(0.65, upKneelToeL + pToeActL + legL.toe * pb)),
     });
   }
   if (j.rightToe && j.rightToeRest) {
     applyJointRotation(j.rightToe, j.rightToeRest, {
       cal: j.rightToeCurl,
-      angle: Math.max(-1.25, Math.min(0.65, upKneelToeR + legR.toe * pb)),
+      angle: Math.max(-1.25, Math.min(0.65, upKneelToeR + pToeActR + legR.toe * pb)),
     });
   }
 
@@ -12929,13 +13785,50 @@ function posePlayerFullBody(
   if (chestAnchor) {
     chestAnchor.computeWorldMatrix(true);
     const cp = chestAnchor.absolutePosition;
-    const targetChestOffsetBack = 0.08 * pb + (0.18 + 0.06 * cb) * uprightWeight;
+    // Push the player's own body progressively further back when pitching down (pitch > 0 in Babylon),
+    // with extra clearance when crouched so arms/hands never intersect the chest or forward kneeling knee.
+    const lookDownRaw = Math.max(0, Math.min(1, (playerState.pitch - 0.16) / 0.92));
+    const lookDownCurve = lookDownRaw * lookDownRaw * (3 - 2 * lookDownRaw);
+    const standBackExtra = (1 - cb) * (0.04 + 0.22 * lookDownCurve);
+    const crouchBackExtra = cb * (0.22 + 0.22 * lookDownCurve);
+    const targetChestOffsetBack =
+      (0.19 + 0.07 * lookDownCurve) * pb + (0.20 + standBackExtra + crouchBackExtra) * uprightWeight;
     const targetLatShift = playerState.leanValue * (0.14 * pb + 0.16 * uprightWeight);
     const targetX = playerState.x - sinCamY * targetChestOffsetBack + rightCamX * targetLatShift;
     const targetZ = playerState.z - cosCamY * targetChestOffsetBack + rightCamZ * targetLatShift;
     inst.root.position.x += targetX - cp.x;
     inst.root.position.z += targetZ - cp.z;
     inst.root.computeWorldMatrix(true);
+  }
+
+  // Run Analytical 2-Bone Leg IK after root is positioned in final world coordinates (zero frame lag!)
+  if (pIkWeight > 0.02) {
+    solveHumanoidLegTwoBoneIK(
+      j.leftUpLeg,
+      j.leftLeg,
+      j.leftFoot,
+      j.leftUpLegRest,
+      j.leftLegRest,
+      hipYaw,
+      true,
+      _gaitResL,
+      playerState.y,
+      pIkWeight,
+      pLocoStrafeSigned
+    );
+    solveHumanoidLegTwoBoneIK(
+      j.rightUpLeg,
+      j.rightLeg,
+      j.rightFoot,
+      j.rightUpLegRest,
+      j.rightLegRest,
+      hipYaw,
+      false,
+      _gaitResR,
+      playerState.y,
+      pIkWeight,
+      pLocoStrafeSigned
+    );
   }
 
   // If rear prone body overlaps a trench wall behind player, nudge forward cleanly so boots don't pierce concrete/wood
@@ -13698,7 +14591,26 @@ export function createSoldierSystem(
   let zombieIntermissionTimer = 0;
   let zombieWaveBannerTimer = 0;
   let zombieSpawnTimer = 0;
-  const ZOMBIE_ACTIVE_CAP = 10;
+  const ZOMBIE_ACTIVE_CAP = 26;
+  const getZombieWaveTotal = (wave: number): number => {
+    const w = Math.max(1, wave);
+    if (w === 1) return 5;
+    if (w === 2) return 9;
+    if (w === 3) return 14;
+    if (w === 4) return 21;
+    if (w === 5) return 30;
+    if (w === 6) return 40;
+    if (w === 7) return 52;
+    return Math.round(52 + (w - 7) * 14 + Math.pow(w - 6, 1.55) * 4);
+  };
+  const getZombieActiveLimit = (wave: number): number =>
+    Math.min(ZOMBIE_ACTIVE_CAP, 4 + Math.round(Math.max(1, wave) * 2.2));
+  const getZombieSpawnInterval = (wave: number): number =>
+    Math.max(0.18, 0.95 - (Math.max(1, wave) - 1) * 0.085);
+  const getZombieRunnerChance = (wave: number): number =>
+    wave <= 1 ? 0 : Math.min(0.62, 0.14 + (wave - 2) * 0.075);
+  const getZombieBruteCount = (wave: number): number =>
+    wave < 3 ? 0 : Math.min(6, Math.floor((wave - 1) / 2));
   const sharedZombieBodyMats = new Map<'walker' | 'runner' | 'brute', PBRMaterial>();
   const sharedZombieSkinMats = new Map<'walker' | 'runner' | 'brute', PBRMaterial>();
 
@@ -13790,8 +14702,10 @@ export function createSoldierSystem(
 
   let playerStateRefForSpawn: PlayerBodyState | null = null;
 
-  const getZombieMaxHp = (variant: 'walker' | 'runner' | 'brute', wave: number) =>
-    variant === 'brute' ? 320 + wave * 35 : variant === 'runner' ? 60 + wave * 4 : 85 + wave * 6;
+  const getZombieMaxHp = (variant: 'walker' | 'runner' | 'brute', wave: number) => {
+    const w = Math.max(0, wave - 1);
+    return variant === 'brute' ? 290 + w * 65 : variant === 'runner' ? 52 + w * 10 : 75 + w * 14;
+  };
 
   const resetZombieDirector = () => {
     zombieWave = 1;
@@ -14006,22 +14920,24 @@ export function createSoldierSystem(
 
   const initZombieWave = (wave: number) => {
     zombieWave = wave;
-    const total = 8 + wave * 4;
-    const brutes = wave >= 5 ? 2 : wave >= 2 ? 1 : 0;
+    const total = getZombieWaveTotal(wave);
+    const brutes = getZombieBruteCount(wave);
     zombiePendingBrutes = brutes;
     zombiesRemainingToSpawn = total;
     zombieHordeActive = true;
     zombieIntermissionTimer = 0;
     zombieWaveBannerTimer = 4.0;
-    zombieSpawnTimer = 0.35;
+    zombieSpawnTimer = wave <= 1 ? 0.85 : 0.35;
     audio.playZombieHordeAlert();
 
-    const initialBurst = Math.min(7, total);
+    const activeLimit = getZombieActiveLimit(wave);
+    const initialBurst = Math.min(total, Math.min(activeLimit, 2 + Math.round(wave * 1.4)));
+    const runnerChance = getZombieRunnerChance(wave);
     for (let i = 0; i < initialBurst; i++) {
       const v: 'walker' | 'runner' | 'brute' =
         zombiePendingBrutes > 0 && i === initialBurst - 1
           ? (zombiePendingBrutes--, 'brute')
-          : i % 3 === 1
+          : Math.random() < runnerChance
             ? 'runner'
             : 'walker';
       spawnOrRecycleZombie(v);
@@ -14159,6 +15075,9 @@ export function createSoldierSystem(
   let vmAirPitch = 0;
   let vmAirPitchVel = 0;
   let vmMomZ = 0;
+  let stockGuardPushX = 0;
+  let stockGuardPushY = 0;
+  let stockGuardPushZ = 0;
   let vmMomZVel = 0;
   let vmMomPitch = 0;
   let vmMomPitchVel = 0;
@@ -14167,6 +15086,17 @@ export function createSoldierSystem(
   let prevFreeAimYaw = 0;
   let freeYawRoll = 0;
   let freeYawRollVel = 0;
+  let adsRearX = 0;
+  let adsRearXVel = 0;
+  let adsRearY = 0;
+  let adsRearYVel = 0;
+  let adsFrontYaw = 0;
+  let adsFrontYawVel = 0;
+  let adsFrontPitch = 0;
+  let adsFrontPitchVel = 0;
+  let adsFrontRoll = 0;
+  let adsFrontRollVel = 0;
+  let adsInstability = 0;
   let vmRecoilX = 0;
   let vmRecoilXVel = 0;
   let vmRecoilY = 0;
@@ -14184,6 +15114,7 @@ export function createSoldierSystem(
   let vmClimbDelay = 0;
   let recoilRollSign = 1;
   let recoilHeat = 0;
+  let akPistonKickTimer = -1;
   let reloadTimer = -1;
   let reloadPoseLock = 0;
   let reloadDuration = 3.92;
@@ -14198,11 +15129,31 @@ export function createSoldierSystem(
   let reloadMagHookFired = false;
   let reloadMagInFired = false;
   let reloadMagTapFired = false;
+  let reloadMagTap2Fired = false;
   let reloadBoltPullFired = false;
   let reloadChamberEjected = false;
   let reloadBoltFired = false;
   let reloadRefilled = false;
   let reloadIsMagCheck = false;
+  type ReloadVariant =
+    | 'calm_speed'
+    | 'survival_fast'
+    | 'standard'
+    | 'fumble_side'
+    | 'fumble_flip'
+    | 'fumble_double_tap'
+    | 'fumble_shake_cant';
+  let activeReloadVariant: ReloadVariant = 'standard';
+  let lastReloadVariant: ReloadVariant = 'standard';
+  let reloadTimeScale = 1.0;
+  let reloadSkipInspect = false;
+  let reloadMagHadAmmoOnStart = true;
+  let reloadVariantSideSign = 1;
+  let reloadVariantStressSnap = 0;
+  let playerStressLevel = 0;
+  let latestPlayerBleed = 0;
+  let latestPlayerHpRatio = 1;
+  let latestPlayerTimeSinceHit = 10;
   let pendingChamberEject: { kind: 'live' | 'spent'; weaponId: WeaponId } | null = null;
   let magCheckHeld = false;
   let magCheckActive = false;
@@ -17445,16 +18396,117 @@ export function createSoldierSystem(
     cameraAdjustNudgeFired = false;
     cameraAdjustSecondNudgeFired = false;
     playerWeapon.setCameraAdjustProgress(null);
+    // Choose reload behavior:
+    // - Active firefight / survival: faster urgent reload, SKIPS bullet inspection pause, mostly clean (~68%) with occasional natural errors (~32%)
+    // - Calm / out of fire: keeps brief ammo inspection, smooth crisp speed, zero fumble
+    let closeHostilesAtReload = 0;
+    if (lastActiveCamera) {
+      const pxR = lastActiveCamera.position.x;
+      const pzR = lastActiveCamera.position.z;
+      for (let k = 0; k < npcSoldiers.length; k++) {
+        const npc = npcSoldiers[k];
+        if (npc.status !== 'active') continue;
+        const dx = npc.x - pxR;
+        const dz = npc.z - pzR;
+        if (dx * dx + dz * dz <= 18 * 18) {
+          closeHostilesAtReload++;
+          if (closeHostilesAtReload >= 2) break;
+        }
+      }
+    }
+    const isInFirefight =
+      latestPlayerSuppression >= 0.14 ||
+      latestPlayerTimeSinceHit < 6.0 ||
+      recoilHeat > 0.16 ||
+      (closeHostilesAtReload > 0 &&
+        (playerStressLevel >= 0.24 || latestPlayerBleed >= 0.06 || latestPlayerHpRatio < 0.88)) ||
+      (latestPlayerBleed >= 0.12 && latestPlayerHpRatio < 0.72);
+
+    const isTrulyCalm =
+      !isInFirefight &&
+      playerStressLevel < 0.24 &&
+      latestPlayerBleed < 0.05 &&
+      latestPlayerSuppression < 0.12 &&
+      latestPlayerTimeSinceHit > 6.5 &&
+      latestPlayerHpRatio > 0.82;
+
+    const pickNonRepeating = (pool: ReloadVariant[]): ReloadVariant => {
+      const filtered = pool.length > 1 ? pool.filter((v) => v !== lastReloadVariant) : pool;
+      return filtered[Math.floor(Math.random() * filtered.length)];
+    };
+
+    reloadSkipInspect = isInFirefight;
+    reloadMagHadAmmoOnStart = magAmmoByWeapon[selectedWeapon] > 0;
+
+    if (playerWeapon.weaponId === 'shotgun') {
+      if (isInFirefight) {
+        activeReloadVariant =
+          Math.random() < 0.70
+            ? 'survival_fast'
+            : pickNonRepeating(['fumble_side', 'fumble_shake_cant', 'fumble_flip']);
+      } else {
+        activeReloadVariant = isTrulyCalm ? 'calm_speed' : 'standard';
+      }
+    } else if (isInFirefight) {
+      // Mostly clean urgent speed reloads in survival firefights (~68% clean, ~32% natural minor miss)
+      const fumbleChance = Math.min(0.42, 0.26 + playerStressLevel * 0.16);
+      if (Math.random() >= fumbleChance) {
+        activeReloadVariant = 'survival_fast';
+      } else {
+        activeReloadVariant = pickNonRepeating([
+          'fumble_side',
+          'fumble_flip',
+          'fumble_double_tap',
+          'fumble_shake_cant',
+        ]);
+      }
+    } else if (isTrulyCalm) {
+      activeReloadVariant = 'calm_speed';
+    } else {
+      activeReloadVariant = pickNonRepeating(['standard', 'calm_speed']);
+    }
+    lastReloadVariant = activeReloadVariant;
+    reloadVariantSideSign = Math.random() < 0.5 ? -1 : 1;
+    reloadVariantStressSnap = playerStressLevel;
+
+    if (activeReloadVariant === 'survival_fast') {
+      reloadTimeScale = 1.28;
+    } else if (activeReloadVariant === 'calm_speed') {
+      reloadTimeScale = 1.18;
+    } else if (activeReloadVariant === 'standard') {
+      reloadTimeScale = 1.0;
+    } else if (activeReloadVariant === 'fumble_double_tap') {
+      reloadTimeScale = isInFirefight ? 1.12 : 0.96;
+    } else if (activeReloadVariant === 'fumble_side') {
+      reloadTimeScale = isInFirefight ? 1.08 : 0.94;
+    } else if (activeReloadVariant === 'fumble_flip') {
+      reloadTimeScale = isInFirefight ? 1.06 : 0.92;
+    } else {
+      reloadTimeScale = isInFirefight ? 1.04 : 0.92;
+    }
+
     if (playerWeapon.weaponId === 'ak') {
-      const akAudio = audio.playAkReload();
-      akReloadUsesSample = akAudio.played;
+      if (activeReloadVariant === 'standard' && !reloadSkipInspect) {
+        const akAudio = audio.playAkReload();
+        akReloadUsesSample = akAudio.played;
+        reloadDuration = akAudio.durationSec;
+      } else {
+        // Non-standard calm/survival/fumble variants drive synth mag sounds synced to animation,
+        // while still playing the classic metallic AK bolt pull/rack at the end of every reload.
+        akReloadUsesSample = false;
+        reloadDuration = reloadSkipInspect ? 2.95 : 3.42;
+      }
       sniperReloadUsesSample = false;
-      reloadDuration = akAudio.durationSec;
     } else if (playerWeapon.weaponId === 'sniper') {
-      const sniperAudio = audio.playSniperReload();
-      sniperReloadUsesSample = sniperAudio.played;
+      if (activeReloadVariant === 'standard' && !reloadSkipInspect) {
+        const sniperAudio = audio.playSniperReload();
+        sniperReloadUsesSample = sniperAudio.played;
+        reloadDuration = sniperAudio.durationSec;
+      } else {
+        sniperReloadUsesSample = false;
+        reloadDuration = reloadSkipInspect ? 3.05 : 3.55;
+      }
       akReloadUsesSample = false;
-      reloadDuration = sniperAudio.durationSec;
     } else if (playerWeapon.weaponId === 'shotgun') {
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
@@ -17463,40 +18515,37 @@ export function createSoldierSystem(
       shotgunReloadNeedsPump = !chamberByWeapon.shotgun || shotgunSpentHullInChamber;
       shotgunReloadPumpBackPlayed = false;
       shotgunReloadPumpFwdPlayed = false;
-      let activeHostilesAtReload = 0;
-      for (let k = 0; k < npcSoldiers.length; k++) {
-        if (npcSoldiers[k].status === 'active') activeHostilesAtReload++;
-      }
-      const isInCombat =
-        activeHostilesAtReload > 0 || latestPlayerSuppression > 0.14 || recoilHeat > 0.18;
-      const stressLevel = Math.min(
-        1,
-        latestPlayerSuppression * 0.65 +
-          recoilHeat * 0.35 +
-          (activeHostilesAtReload > 0 ? 0.22 : 0)
-      );
-      const fumbleProb = isInCombat ? Math.min(0.42, 0.18 + stressLevel * 0.24) : 0;
+      const fumbleProb = isInFirefight
+        ? Math.min(0.32, 0.14 + playerStressLevel * 0.18)
+        : 0;
       shotgunReloadSchedule = [];
-      let cursorSec = 0.20;
+      let cursorSec = isInFirefight ? 0.11 : isTrulyCalm ? 0.14 : 0.18;
       for (let s = 0; s < shotgunReloadShellsToAdd; s++) {
-        const hasFumble = isInCombat && Math.random() < fumbleProb;
-        const stepDur = hasFumble ? 0.84 : 0.54;
+        const hasFumble = fumbleProb > 0 && Math.random() < fumbleProb;
+        const stepDur = hasFumble
+          ? 0.68 + playerStressLevel * 0.10
+          : isInFirefight
+            ? 0.39
+            : isTrulyCalm
+              ? 0.43
+              : 0.50;
         shotgunReloadSchedule.push({
           startSec: cursorSec,
           endSec: cursorSec + stepDur,
           hasFumble,
           pickSoundPlayed: false,
           fumbleSoundPlayed: false,
-          fumbleSideSign: Math.random() < 0.5 ? -1 : 1,
+          fumbleSideSign: s % 2 === 0 ? reloadVariantSideSign : -reloadVariantSideSign,
         });
         cursorSec += stepDur;
       }
       shotgunShellPhaseEnd = cursorSec;
-      reloadDuration = shotgunShellPhaseEnd + (shotgunReloadNeedsPump ? 0.68 : 0.22);
+      reloadDuration = shotgunShellPhaseEnd + (shotgunReloadNeedsPump ? (isInFirefight ? 0.52 : isTrulyCalm ? 0.56 : 0.64) : 0.18);
+      reloadTimeScale = 1.0;
     } else {
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
-      reloadDuration = 3.85;
+      reloadDuration = reloadSkipInspect ? 3.05 : 3.65;
     }
     reloadTimer = 0;
     reloadIsMagCheck = false;
@@ -17509,6 +18558,7 @@ export function createSoldierSystem(
     reloadMagHookFired = false;
     reloadMagInFired = false;
     reloadMagTapFired = false;
+    reloadMagTap2Fired = false;
     reloadBoltPullFired = false;
     reloadChamberEjected = false;
     reloadBoltFired = false;
@@ -17695,6 +18745,10 @@ export function createSoldierSystem(
     magCheckAbortReverse = false;
     akReloadUsesSample = false;
     sniperReloadUsesSample = false;
+    activeReloadVariant = 'standard';
+    reloadTimeScale = 1.0;
+    reloadSkipInspect = false;
+    reloadMagTap2Fired = false;
     audio.stopAkReload();
     audio.stopSniperReload();
     audio.stopSniperBoltSlice();
@@ -17732,6 +18786,7 @@ export function createSoldierSystem(
     vmRecoilPitchVel = 0;
     vmRecoilYaw = 0;
     vmRecoilYawVel = 0;
+    akPistonKickTimer = -1;
     vmRecoilRoll = 0;
     vmRecoilRollVel = 0;
     vmClimbPitch = 0;
@@ -17753,6 +18808,9 @@ export function createSoldierSystem(
     vmAirPitch = 0;
     vmAirPitchVel = 0;
     vmMomZ = 0;
+    stockGuardPushX = 0;
+    stockGuardPushY = 0;
+    stockGuardPushZ = 0;
     vmMomZVel = 0;
     vmMomPitch = 0;
     vmMomPitchVel = 0;
@@ -18222,6 +19280,15 @@ export function createSoldierSystem(
     inst.lastPivotYaw = 0;
     inst.lastPivotRoll = 0;
     inst.lastHipDropM = 0;
+    inst.locoIdle = 1;
+    inst.locoWalkFwd = 0;
+    inst.locoWalkBack = 0;
+    inst.locoRun = 0;
+    inst.locoStrafeL = 0;
+    inst.locoStrafeR = 0;
+    inst.locoSmoothFwd = 0;
+    inst.locoSmoothStrafe = 0;
+    inst.locoSmoothSpeed = 0;
 
     inst.root.position.set(x, y, z);
     if (!inst.root.rotationQuaternion) inst.root.rotationQuaternion = new Quaternion();
@@ -18372,6 +19439,14 @@ export function createSoldierSystem(
     npc.crawlPhase = 0;
     npc.deathDir = 1;
     npc.crawlBloodAccum = 0;
+    npc.crawlPhaseStage = undefined;
+    npc.crawlStageTimer = 0;
+    npc.crawlTurnFromPivotRot = undefined;
+    npc.crawlTurnFromPivotPos = undefined;
+    npc.crawlTurnFromHipsPos = undefined;
+    npc.crawlTurnFromHipsWorldRot = undefined;
+    npc.crawlTurnFromYaw = undefined;
+    npc.crawlTurnFromBones = undefined;
     npc.reloadTimer = 0;
     npc.remoteSniperBoltTimer = -1;
     npc.remoteShotgunPumpTimer = -1;
@@ -20008,7 +21083,7 @@ export function createSoldierSystem(
             audio.playZombieGroan(distToAttacker, npc.zombieVariant ?? 'walker', { x: npc.x, y: npc.y + 1.4, z: npc.z });
           }
         }
-      } else if (customTrainingBot) {
+      } else if (customTrainingBot && !((hitZone === 'leftLeg' || hitZone === 'rightLeg') && !bothArmsSevered && npc.hp <= 0)) {
         if (npc.hp <= 0) {
           enterDeadState(npc, 'active', hitZone, bDirX, bDirZ, bLocalFwd, impactPoint, shotDir, damage, organZone);
           npc.trainingRespawnTimer = 2.6;
@@ -20023,22 +21098,37 @@ export function createSoldierSystem(
         npc.hitSlideVz += bDirZ * 0.72;
         npc.hp =
           npc.severedParts[hitZone] !== 'none'
-            ? Math.max(16, Math.min(npc.hp, 24))
-            : Math.max(20, Math.min(npc.hp > 0 ? npc.hp : 26, 42));
+            ? Math.max(20, Math.min(npc.hp > 0 ? npc.hp : 24, 28))
+            : Math.max(26, Math.min(npc.hp > 0 ? npc.hp : 32, 46));
         npc.bleedRate = Math.max(
           npc.bleedRate,
           npc.severedParts[hitZone] !== 'none' ? 4.4 : 2.3 + Math.random() * 1.1
         );
         npc.agonyGroanTimer = 0.4 + Math.random() * 0.7;
+        npc.crawlPhase = 0;
+        npc.crawlBloodAccum = 0;
+        npc.crawlStageTimer = 0;
+        npc.crawlTurnFromBones = undefined;
         npc.crouching = false;
-        if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
-        ensureNpcHavokRagdoll(
-          npc,
-          'agony_crawling',
-          ragdollHitPart,
-          impactPoint,
-          computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false)
-        );
+        if (npc.isTrainingBot) npc.trainingRespawnTimer = 18.0;
+        // Stage 1: Real Havok ragdoll fall on leg impact! Once settled on the ground,
+        // the soldier seamlessly rolls over onto their belly and begins the realistic IK hand-pull crawl.
+        if (ragdollPhysics && npc.instance.isRigged && npc.instance.ragdollCalibration) {
+          npc.crawlPhaseStage = 'ragdoll_fall';
+          ensureNpcHavokRagdoll(
+            npc,
+            'dead',
+            ragdollHitPart,
+            impactPoint,
+            computeBallisticImpulse(shotDir, bDirX, bDirZ, hitZone, damage, false)
+          );
+        } else {
+          npc.crawlPhaseStage = 'crawling';
+          if (npc.ragdoll) {
+            npc.ragdoll.dispose();
+            npc.ragdoll = null;
+          }
+        }
         audio.playLanding(5.0, { x: npc.x, y: npc.y, z: npc.z });
         if (isPlayerShot && !audio.hasNpcAgonyBreathSample()) {
           audio.playNpcAgonyGasp(distToAttacker, false, { x: npc.x, y: npc.y + 0.35, z: npc.z });
@@ -20070,7 +21160,7 @@ export function createSoldierSystem(
           );
           npc.agonyGroanTimer = 0.25 + Math.random() * 0.45;
           npc.crouching = false;
-          if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
+          if (npc.isTrainingBot) npc.trainingRespawnTimer = 12.0;
           ensureNpcHavokRagdoll(
             npc,
             'agony_downed',
@@ -20099,7 +21189,7 @@ export function createSoldierSystem(
         npc.bleedRate = Math.max(npc.bleedRate, 2.6 + Math.random() * 1.2);
         npc.agonyGroanTimer = 0.35 + Math.random() * 0.6;
         npc.crouching = false;
-        if (npc.isTrainingBot) npc.trainingRespawnTimer = 3.2;
+        if (npc.isTrainingBot) npc.trainingRespawnTimer = 12.0;
         ensureNpcHavokRagdoll(
           npc,
           'agony_downed',
@@ -20269,54 +21359,64 @@ export function createSoldierSystem(
           : 0.038;
     const maxClimbY = playerState.isAiming ? 0.005 : 0.016;
 
+    // Real-world impulse & shoulder/hand rearward displacement (Z negative = back toward shooter's shoulder):
+    // - Sniper (.308/.338, inline stock): heavy linear drive straight back into shoulder pocket (safe ADS eye relief)
+    // - 12ga Shotgun (~10-14 Ns impulse): massive, broad rearward shove across hands & torso
+    // - AK-47 (7.62x39, long-stroke gas piston): crisp rearward kick + delayed rear-trunnion piston thump (~42ms)
+    // - Glock 17 (9x19, light high-bore-axis pistol): snappy wrist kickback + brisk upward muzzle flip
     if (isSniper) {
-      vmRecoilZ += 0.032 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilZVel += 0.48 * (playerState.isAiming ? 0.55 : 1.0);
-      vmRecoilY += 0.0065 * adsScale;
-      vmRecoilYVel += 0.18 * adsScale;
+      const zAds = playerState.isAiming ? 0.60 : 1.0;
+      vmRecoilZ += 0.036 * zAds;
+      vmRecoilZVel += 0.72 * zAds * heatMul;
+      vmRecoilY += 0.0068 * adsScale;
+      vmRecoilYVel += 0.19 * adsScale;
       vmRecoilXVel += recoilRollSign * (0.055 + Math.random() * 0.04) * adsScale;
-      vmRecoilPitch += 0.045 * adsScale;
-      vmRecoilPitchVel += 1.38 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (0.95 + Math.random() * 0.45) * adsScale * heatMul;
-      vmRecoilYawVel += (recoilRollSign * 0.28 + (Math.random() - 0.5) * 0.5) * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.016 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.005 * adsScale));
+      vmRecoilPitch += 0.042 * adsScale;
+      vmRecoilPitchVel += 1.28 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.90 + Math.random() * 0.42) * adsScale * heatMul;
+      vmRecoilYawVel += (recoilRollSign * 0.26 + (Math.random() - 0.5) * 0.45) * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.015 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0048 * adsScale));
     } else if (isShotgun) {
-      vmRecoilZ += 0.036 * (playerState.isAiming ? 0.62 : 1.0);
-      vmRecoilZVel += 0.56 * (playerState.isAiming ? 0.62 : 1.0);
-      vmRecoilY += 0.0075 * adsScale;
-      vmRecoilYVel += 0.22 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.062 + Math.random() * 0.042) * adsScale;
-      vmRecoilPitch += 0.052 * adsScale;
-      vmRecoilPitchVel += 1.48 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (0.85 + Math.random() * 0.40) * adsScale * heatMul;
-      vmRecoilYawVel += (recoilRollSign * 0.24 + (Math.random() - 0.5) * 0.45) * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.018 * adsScale * crouchScale);
+      const zAds = playerState.isAiming ? 0.68 : 1.0;
+      vmRecoilZ += 0.044 * zAds;
+      vmRecoilZVel += 0.88 * zAds * heatMul;
+      vmRecoilY += 0.0085 * adsScale;
+      vmRecoilYVel += 0.26 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.068 + Math.random() * 0.045) * adsScale;
+      vmRecoilPitch += 0.056 * adsScale;
+      vmRecoilPitchVel += 1.56 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.88 + Math.random() * 0.42) * adsScale * heatMul;
+      vmRecoilYawVel += (recoilRollSign * 0.26 + (Math.random() - 0.5) * 0.46) * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.019 * adsScale * crouchScale);
       vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.006 * adsScale));
     } else if (isAk) {
-      vmRecoilZ += 0.017 * (playerState.isAiming ? 0.50 : 1.0);
-      vmRecoilZVel += 0.28 * (playerState.isAiming ? 0.50 : 1.0);
-      vmRecoilY += 0.0028 * adsScale;
-      vmRecoilYVel += 0.095 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.04 + Math.random() * 0.035) * adsScale;
-      vmRecoilPitch += 0.022 * adsScale;
-      vmRecoilPitchVel += 0.84 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (0.72 + Math.random() * 0.40) * adsScale * heatMul;
-      vmRecoilYawVel += (recoilRollSign * 0.24 + (Math.random() - 0.5) * 0.48) * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0048 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0038 * adsScale));
-    } else {
-      vmRecoilZ += 0.0165 * (playerState.isAiming ? 0.50 : 1.0);
-      vmRecoilZVel += 0.29 * (playerState.isAiming ? 0.50 : 1.0);
+      const zAds = playerState.isAiming ? 0.62 : 1.0;
+      vmRecoilZ += 0.025 * zAds;
+      vmRecoilZVel += 0.54 * zAds * heatMul;
       vmRecoilY += 0.0036 * adsScale;
       vmRecoilYVel += 0.12 * adsScale;
-      vmRecoilXVel += recoilRollSign * (0.036 + Math.random() * 0.030) * adsScale;
-      vmRecoilPitch += 0.034 * adsScale;
-      vmRecoilPitchVel += 1.08 * adsScale * heatMul;
-      vmRecoilRollVel += recoilRollSign * (0.74 + Math.random() * 0.38) * adsScale * heatMul;
+      vmRecoilXVel += recoilRollSign * (0.044 + Math.random() * 0.036) * adsScale;
+      vmRecoilPitch += 0.024 * adsScale;
+      vmRecoilPitchVel += 0.88 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.74 + Math.random() * 0.40) * adsScale * heatMul;
+      vmRecoilYawVel += (recoilRollSign * 0.26 + (Math.random() - 0.5) * 0.48) * adsScale * heatMul;
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0052 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0040 * adsScale));
+      akPistonKickTimer = 0.042;
+    } else {
+      const zAds = playerState.isAiming ? 0.62 : 1.0;
+      vmRecoilZ += 0.022 * zAds;
+      vmRecoilZVel += 0.50 * zAds * heatMul;
+      vmRecoilY += 0.0042 * adsScale;
+      vmRecoilYVel += 0.145 * adsScale;
+      vmRecoilXVel += recoilRollSign * (0.038 + Math.random() * 0.032) * adsScale;
+      vmRecoilPitch += 0.036 * adsScale;
+      vmRecoilPitchVel += 1.14 * adsScale * heatMul;
+      vmRecoilRollVel += recoilRollSign * (0.76 + Math.random() * 0.38) * adsScale * heatMul;
       vmRecoilYawVel += (Math.random() - 0.5) * 0.44 * adsScale * heatMul;
-      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0054 * adsScale * crouchScale);
-      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0034 * adsScale));
+      vmClimbPitch = Math.min(maxClimbP, vmClimbPitch + 0.0056 * adsScale * crouchScale);
+      vmClimbYaw = Math.max(-maxClimbY, Math.min(maxClimbY, vmClimbYaw + (Math.random() - 0.5) * 0.0036 * adsScale));
     }
     vmClimbDelay = playerState.isAiming ? 0.032 : 0.048;
 
@@ -21714,6 +22814,11 @@ export function createSoldierSystem(
       magCheckAbortReverse = false;
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
+      activeReloadVariant = 'standard';
+      reloadTimeScale = 1.0;
+      reloadSkipInspect = false;
+      reloadMagTap2Fired = false;
+      playerStressLevel = 0;
       audio.stopAkReload();
       audio.stopSniperReload();
       audio.stopSniperBoltSlice();
@@ -21756,6 +22861,7 @@ export function createSoldierSystem(
       vmRecoilPitchVel = 0;
       vmRecoilYaw = 0;
       vmRecoilYawVel = 0;
+      akPistonKickTimer = -1;
       vmRecoilRoll = 0;
       vmRecoilRollVel = 0;
       vmClimbPitch = 0;
@@ -21780,11 +22886,25 @@ export function createSoldierSystem(
       strafeShiftXVel = 0;
       freeYawRoll = 0;
       freeYawRollVel = 0;
+      adsRearX = 0;
+      adsRearXVel = 0;
+      adsRearY = 0;
+      adsRearYVel = 0;
+      adsFrontYaw = 0;
+      adsFrontYawVel = 0;
+      adsFrontPitch = 0;
+      adsFrontPitchVel = 0;
+      adsFrontRoll = 0;
+      adsFrontRollVel = 0;
+      adsInstability = 0;
       vmAirY = 0;
       vmAirYVel = 0;
       vmAirPitch = 0;
       vmAirPitchVel = 0;
       vmMomZ = 0;
+      stockGuardPushX = 0;
+      stockGuardPushY = 0;
+      stockGuardPushZ = 0;
       vmMomZVel = 0;
       vmMomPitch = 0;
       vmMomPitchVel = 0;
@@ -21831,6 +22951,11 @@ export function createSoldierSystem(
       magCheckAbortReverse = false;
       akReloadUsesSample = false;
       sniperReloadUsesSample = false;
+      activeReloadVariant = 'standard';
+      reloadTimeScale = 1.0;
+      reloadSkipInspect = false;
+      reloadMagTap2Fired = false;
+      playerStressLevel = 0;
       audio.stopAkReload();
       audio.stopSniperReload();
       audio.stopSniperBoltSlice();
@@ -22239,16 +23364,11 @@ export function createSoldierSystem(
       }
       ragdollPhysics = mgr;
       if (mgr) {
-        // Attach physics ragdolls to any NPCs already downed/crawling/dead before WASM finished loading
+        // Attach physics ragdolls to downed/dead NPCs created before WASM finished loading (keep crawling on IK prone animation)
         for (let i = 0; i < npcSoldiers.length; i++) {
           const n = npcSoldiers[i];
-          if (n.status !== 'active' && !n.ragdoll) {
-            const mode =
-              n.status === 'downed'
-                ? 'agony_downed'
-                : n.status === 'crawling'
-                  ? 'agony_crawling'
-                  : 'dead';
+          if (n.status !== 'active' && n.status !== 'crawling' && !n.ragdoll) {
+            const mode = n.status === 'downed' ? 'agony_downed' : 'dead';
             ensureNpcHavokRagdoll(n, mode);
           }
         }
@@ -22909,8 +24029,42 @@ export function createSoldierSystem(
       const aimClamped = Math.max(0, Math.min(1, aimBlend));
       const aimArc = Math.sin(aimClamped * Math.PI);
 
+      // AK-47 long-stroke gas piston secondary rear-trunnion impact (~42ms post-ignition)
+      if (akPistonKickTimer >= 0) {
+        akPistonKickTimer -= clampedDt;
+        if (akPistonKickTimer <= 0) {
+          akPistonKickTimer = -1;
+          if (selectedWeapon === 'ak' && !playerState.isDead) {
+            const pScale = wantAim ? 0.65 : 1.0;
+            vmRecoilZVel += 0.24 * pScale;
+            vmRecoilPitchVel += 0.22 * pScale;
+            vmRecoilRollVel += recoilRollSign * 0.14 * pScale;
+          }
+        }
+      }
+
+      // Per-weapon spring-damper mass/biomechanics for rearward hand/shoulder displacement
+      const recZK =
+        selectedWeapon === 'shotgun'
+          ? 118
+          : selectedWeapon === 'sniper'
+            ? 138
+            : selectedWeapon === 'ak'
+              ? 178
+              : 245;
+      const recZDamp =
+        selectedWeapon === 'shotgun'
+          ? 14.5
+          : selectedWeapon === 'sniper'
+            ? 16.0
+            : selectedWeapon === 'ak'
+              ? 17.2
+              : 21.2;
+      const maxRecZ =
+        selectedWeapon === 'sniper' && wantAim ? 0.048 : selectedWeapon === 'shotgun' ? 0.145 : 0.125;
+
       // Sub-stepped implicit spring-dampers for physical weapon recoil & reload jolts
-      const recZDenom = 1 + vmSubDt * 18.0 + vmSubDt * vmSubDt * 215;
+      const recZDenom = 1 + vmSubDt * recZDamp + vmSubDt * vmSubDt * recZK;
       const recXDenom = 1 + vmSubDt * 13.0 + vmSubDt * vmSubDt * 155;
       const recYDenom = 1 + vmSubDt * 14.5 + vmSubDt * vmSubDt * 175;
       const recPDenom = 1 + vmSubDt * 14.0 + vmSubDt * vmSubDt * 170;
@@ -22919,8 +24073,8 @@ export function createSoldierSystem(
       const bumpPosDenom = 1 + vmSubDt * 16.5 + vmSubDt * vmSubDt * 210;
       const bumpRotDenom = 1 + vmSubDt * 15.5 + vmSubDt * vmSubDt * 195;
       for (let s = 0; s < vmSteps; s++) {
-        vmRecoilZVel = (vmRecoilZVel - vmSubDt * 215 * vmRecoilZ) / recZDenom;
-        vmRecoilZ = Math.max(-0.016, Math.min(0.115, vmRecoilZ + vmRecoilZVel * vmSubDt));
+        vmRecoilZVel = (vmRecoilZVel - vmSubDt * recZK * vmRecoilZ) / recZDenom;
+        vmRecoilZ = Math.max(-0.018, Math.min(maxRecZ, vmRecoilZ + vmRecoilZVel * vmSubDt));
         vmRecoilXVel = (vmRecoilXVel - vmSubDt * 155 * vmRecoilX) / recXDenom;
         vmRecoilX = Math.max(-0.035, Math.min(0.035, vmRecoilX + vmRecoilXVel * vmSubDt));
         vmRecoilYVel = (vmRecoilYVel - vmSubDt * 175 * vmRecoilY) / recYDenom;
@@ -22958,7 +24112,52 @@ export function createSoldierSystem(
       }
       recoilHeat *= Math.exp(-3.4 * clampedDt);
       latestPlayerSuppression = playerState.suppression;
+      latestPlayerBleed = playerState.bleedIntensity;
+      latestPlayerHpRatio =
+        playerState.playerMaxHp && playerState.playerMaxHp > 0 && playerState.playerHp !== undefined
+          ? Math.max(0, Math.min(1, playerState.playerHp / playerState.playerMaxHp))
+          : 1;
+      latestPlayerTimeSinceHit = playerState.timeSinceHit ?? 10;
       playerGunshotRevealTimer = Math.max(0, playerGunshotRevealTimer - clampedDt);
+
+      // Realistic combat stress level (0 = calm tactical focus, 1 = high adrenaline / panic)
+      // Calm when not hit recently, not bleeding, not suppressed, healthy, and crouching/prone speeds recovery.
+      let nearHostiles = 0;
+      const pxS = playerState.x;
+      const pzS = playerState.z;
+      for (let k = 0; k < npcSoldiers.length; k++) {
+        const npc = npcSoldiers[k];
+        if (npc.status !== 'active') continue;
+        const dx = npc.x - pxS;
+        const dz = npc.z - pzS;
+        if (dx * dx + dz * dz <= 22 * 22) {
+          nearHostiles++;
+          if (nearHostiles >= 4) break;
+        }
+      }
+      const recentHitStress =
+        latestPlayerTimeSinceHit < 7.5 ? Math.max(0, 1 - latestPlayerTimeSinceHit / 7.5) : 0;
+      const injuryStress = latestPlayerHpRatio < 0.92 ? Math.min(1, (0.92 - latestPlayerHpRatio) / 0.72) : 0;
+      const sinceShotSec = elapsedSec - lastPlayerShotElapsed;
+      const recentShotStress =
+        sinceShotSec >= 0 && sinceShotSec < 4.0 ? Math.max(0, 1 - sinceShotSec / 4.0) * 0.32 : 0;
+      const stanceStressMul = playerState.isProne ? 0.72 : playerState.isCrouching ? 0.84 : 1.0;
+      const rawStressTarget = Math.min(
+        1,
+        (latestPlayerSuppression * 0.62 +
+          latestPlayerBleed * 0.58 +
+          recentHitStress * 0.52 +
+          injuryStress * 0.44 +
+          recoilHeat * 0.28 +
+          recentShotStress +
+          playerState.exertion * 0.24 +
+          Math.min(0.28, nearHostiles * 0.09)) *
+          stanceStressMul
+      );
+      const calmDecayRate = playerState.isProne ? 0.56 : playerState.isCrouching ? 0.44 : 0.28;
+      const stressRate = rawStressTarget > playerStressLevel ? 5.2 : calmDecayRate;
+      playerStressLevel += (rawStressTarget - playerStressLevel) * (1 - Math.exp(-stressRate * clampedDt));
+      if (playerStressLevel < 0.004 && rawStressTarget < 0.004) playerStressLevel = 0;
 
       // Subtle ongoing wound blood drips while player is bleeding, plus modest resting spot after fatal collapse
       if (!playerState.isDead && playerState.bleedIntensity > 0.05) {
@@ -23102,6 +24301,9 @@ export function createSoldierSystem(
           const isShotgun = playerWeapon.weaponId === 'shotgun';
           const isAk = playerWeapon.weaponId === 'ak' || isSniper || isShotgun;
 
+          const lookDownVmRaw = Math.max(0, Math.min(1, (playerState.pitch - 0.18) / 0.86));
+          const lookDownPitch01 = lookDownVmRaw * lookDownVmRaw * (3 - 2 * lookDownVmRaw);
+
           playerWeapon.updateAnim(
             clampedDt,
             aimClamped,
@@ -23113,7 +24315,8 @@ export function createSoldierSystem(
             playerState.stridePhase,
             playerState.y,
             playerState.crawlDirFwd,
-            playerState.crawlDirStrafe
+            playerState.crawlDirStrafe,
+            lookDownPitch01
           );
           if (playerWeapon.weaponId === 'glock' && playerWeapon.consumeGlockSlideSlam?.()) {
             const slamAds = 1 - aimClamped * 0.65;
@@ -23130,8 +24333,10 @@ export function createSoldierSystem(
           const swayK = isAk ? 132 : 184;
           const swayDamp = isAk ? 18.2 : 21.8;
           const swayDenom = 1 + vmSubDt * swayDamp + vmSubDt * vmSubDt * swayK;
-          const swayAdsScale = 1 - aimClamped * 0.74;
-          const swayAdsPosScale = 1 - aimClamped * 0.80;
+          const proneFrameDamp = 1 - proneBlendVm * 0.62;
+          const lookDownFrameDamp = 1 - lookDownPitch01 * 0.35;
+          const swayAdsScale = (1 - aimClamped * 0.74) * proneFrameDamp;
+          const swayAdsPosScale = (1 - aimClamped * 0.80) * proneFrameDamp * lookDownFrameDamp;
           const targetSwayYaw =
             Math.tanh(-safeYawRate * 0.22) * (isAk ? 0.072 : 0.056) * swayAdsScale;
           const targetSwayPitch =
@@ -23141,7 +24346,7 @@ export function createSoldierSystem(
           const targetSwayY =
             Math.tanh(safePitchRate * 0.22) * (isAk ? 0.018 : 0.014) * swayAdsPosScale;
           const targetSwayRoll =
-            Math.tanh(-safeYawRate * 0.24) * (isAk ? 0.088 : 0.068) * (1 - aimClamped * 0.76);
+            Math.tanh(-safeYawRate * 0.24) * (isAk ? 0.088 : 0.068) * (1 - aimClamped * 0.76) * proneFrameDamp;
 
           const strafeK = isAk ? 115 : 145;
           const strafeDamp = isAk ? 17.2 : 19.6;
@@ -23150,11 +24355,14 @@ export function createSoldierSystem(
             Math.tanh(-playerState.strafeSpeed * 0.24) *
             (isAk ? 0.062 : 0.048) *
             (1 - aimClamped * 0.76) *
+            proneFrameDamp *
             nonReloadWeight;
           const targetStrafeShift =
             Math.tanh(-playerState.strafeSpeed * 0.24) *
             (isAk ? 0.017 : 0.013) *
             (1 - aimClamped * 0.78) *
+            proneFrameDamp *
+            lookDownFrameDamp *
             nonReloadWeight;
 
           const momK = isAk ? 92 : 118;
@@ -23228,6 +24436,92 @@ export function createSoldierSystem(
             freeYawRoll = Math.max(-0.095, Math.min(0.095, freeYawRoll + freeYawRollVel * vmSubDt));
           }
 
+          // Dynamic ADS two-hand misalignment: rear hand shifts in pocket while front hand lags on turns/movement/fire,
+          // then smoothly settles back to dead-center when camera stops turning, feet stop moving, and firing stops.
+          const camTurnMag = Math.hypot(safeYawRate, safePitchRate);
+          const timeSinceShot = elapsedSec - lastPlayerShotElapsed;
+          const shotInstab = timeSinceShot >= 0 && timeSinceShot < 0.65 ? Math.max(0, 1 - timeSinceShot / 0.65) : 0;
+          const moveInstab = Math.min(1, Math.max(0, (playerState.speedMs - 0.12) / 2.2));
+          const turnInstab = Math.min(1, camTurnMag / 1.85);
+          const targetAdsInstab = Math.min(
+            1,
+            Math.max(turnInstab, moveInstab * 0.72, shotInstab * 0.95, recoilHeat * 0.85)
+          );
+          const instabRate = targetAdsInstab > adsInstability ? 14.0 : (3.2 + (1 - playerStressLevel) * 1.15);
+          adsInstability += (targetAdsInstab - adsInstability) * (1 - Math.exp(-instabRate * clampedDt));
+          if (adsInstability < 0.002 && targetAdsInstab === 0) adsInstability = 0;
+
+          // Adrenaline aim micro-tremor when stressed/bleeding/hit; crouch & prone significantly steady hands
+          const stanceTremorMul = playerState.isProne ? 0.45 : playerState.isCrouching ? 0.65 : 1.0;
+          const stressTremor =
+            playerStressLevel > 0.20 ? ((playerStressLevel - 0.20) / 0.80) * stanceTremorMul : 0;
+          const stressTremorX =
+            (Math.sin(elapsedSec * 19.3 + 0.4) * 0.6 + Math.sin(elapsedSec * 31.7 + 1.8) * 0.4) *
+            0.0018 *
+            stressTremor;
+          const stressTremorY =
+            (Math.cos(elapsedSec * 23.1 + 1.1) * 0.6 + Math.sin(elapsedSec * 28.9 + 0.2) * 0.4) *
+            0.0015 *
+            stressTremor;
+          const stressTremorRoll = Math.sin(elapsedSec * 25.4 + 2.3) * 0.0085 * stressTremor;
+
+          const adsHandWeight = aimClamped * nonReloadWeight;
+          const adsRearScale = isAk ? 1.0 : 0.78;
+          const adsFrontScale = isAk ? 1.0 : 0.82;
+          // Rear hand shifts slightly off-axis with camera swing, strafe, and sustained recoil
+          const targetAdsRearX =
+            (Math.tanh(-safeYawRate * 0.30) * 0.0115 * adsRearScale +
+              Math.tanh(-playerState.strafeSpeed * 0.28) * 0.0046 * adsRearScale +
+              Math.sin(elapsedSec * 5.2 + 0.7) * 0.0022 * adsInstability * (shotInstab * 0.8 + moveInstab * 0.45) +
+              stressTremorX) *
+            adsHandWeight;
+          const targetAdsRearY =
+            (Math.tanh(safePitchRate * 0.30) * 0.0085 * adsRearScale +
+              Math.tanh(-playerState.accelFwd * 0.08) * 0.0024 * adsRearScale +
+              Math.cos(elapsedSec * 6.8 + 0.2) * 0.0018 * adsInstability * (shotInstab * 0.85 + moveInstab * 0.40) +
+              stressTremorY) *
+            adsHandWeight;
+          // Front hand lags more softly (different spring frequency) so front/rear sight subtly break alignment while moving/firing
+          const targetAdsFrontYaw =
+            (Math.tanh(-safeYawRate * 0.32) * 0.036 * adsFrontScale +
+              Math.tanh(-playerState.strafeSpeed * 0.26) * 0.011 * adsFrontScale +
+              Math.sin(elapsedSec * 4.7 + 1.9) * 0.0068 * adsInstability * (shotInstab * 0.9 + moveInstab * 0.38) +
+              stressTremorX * 2.2) *
+            adsHandWeight;
+          const targetAdsFrontPitch =
+            (Math.tanh(-safePitchRate * 0.32) * 0.028 * adsFrontScale +
+              Math.tanh(-playerState.accelFwd * 0.08) * 0.0085 * adsFrontScale +
+              Math.cos(elapsedSec * 5.9 + 0.9) * 0.0052 * adsInstability * (shotInstab * 0.95 + moveInstab * 0.32) +
+              stressTremorY * 2.0) *
+            adsHandWeight;
+          const targetAdsFrontRoll =
+            (Math.tanh(-safeYawRate * 0.34) * 0.048 * adsFrontScale +
+              Math.tanh(-playerState.strafeSpeed * 0.25) * 0.019 * adsFrontScale +
+              Math.sin(elapsedSec * 7.4 + 2.5) * 0.0095 * adsInstability * shotInstab +
+              stressTremorRoll) *
+            adsHandWeight;
+
+          const rearK = isAk ? 148 : 196;
+          const rearDamp = isAk ? 19.6 : 22.8;
+          const rearDenom = 1 + vmSubDt * rearDamp + vmSubDt * vmSubDt * rearK;
+          const frontK = isAk ? 92 : 128;
+          const frontDamp = isAk ? 14.8 : 17.6;
+          const frontDenom = 1 + vmSubDt * frontDamp + vmSubDt * vmSubDt * frontK;
+
+          for (let s = 0; s < vmSteps; s++) {
+            adsRearXVel = (adsRearXVel + vmSubDt * rearK * (targetAdsRearX - adsRearX)) / rearDenom;
+            adsRearX = Math.max(-0.022, Math.min(0.022, adsRearX + adsRearXVel * vmSubDt));
+            adsRearYVel = (adsRearYVel + vmSubDt * rearK * (targetAdsRearY - adsRearY)) / rearDenom;
+            adsRearY = Math.max(-0.017, Math.min(0.017, adsRearY + adsRearYVel * vmSubDt));
+
+            adsFrontYawVel = (adsFrontYawVel + vmSubDt * frontK * (targetAdsFrontYaw - adsFrontYaw)) / frontDenom;
+            adsFrontYaw = Math.max(-0.068, Math.min(0.068, adsFrontYaw + adsFrontYawVel * vmSubDt));
+            adsFrontPitchVel = (adsFrontPitchVel + vmSubDt * frontK * (targetAdsFrontPitch - adsFrontPitch)) / frontDenom;
+            adsFrontPitch = Math.max(-0.056, Math.min(0.056, adsFrontPitch + adsFrontPitchVel * vmSubDt));
+            adsFrontRollVel = (adsFrontRollVel + vmSubDt * frontK * (targetAdsFrontRoll - adsFrontRoll)) / frontDenom;
+            adsFrontRoll = Math.max(-0.088, Math.min(0.088, adsFrontRoll + adsFrontRollVel * vmSubDt));
+          }
+
           // Alive natural idle hand breathing (exertion-modulated + multi-harmonic figure-8 drift)
           const targetWalkBlend = !playerState.isAirborne
             ? Math.min(1, Math.max(0, (playerState.speedMs - 0.10) / 1.85))
@@ -23290,7 +24584,9 @@ export function createSoldierSystem(
             swayY +
             vmAirY +
             airborneLift * (1 - aimClamped * 0.65) * 0.012;
-          const bobZ = walkPosZ + vmMomZ;
+          const bobZ = isAk
+            ? walkPosZ * 0.65 + vmMomZ * 0.60
+            : walkPosZ + vmMomZ;
           const handPitch =
             idlePitch * (1 - walkBobBlend * 0.35) +
             walkPitch +
@@ -23468,21 +24764,32 @@ export function createSoldierSystem(
                   ? Math.max(reloadTimer, audioElapsed)
                   : reloadTimer + clampedDt;
             } else {
-              reloadTimer += clampedDt;
+              let stepScale = reloadTimeScale;
+              // During firefight survival reloads, hurry right past the ammo-inspection pause so you go straight to the magwell
+              if (reloadSkipInspect && !reloadIsMagCheck && !isShotgunOnly) {
+                const curRT = reloadTimer / Math.max(1e-4, reloadDuration);
+                const skipStart = isAkOnly ? 0.285 : isGlockOnly ? 0.305 : 0.355;
+                const skipEnd = isAkOnly ? 0.435 : isGlockOnly ? 0.515 : 0.440;
+                if (curRT >= skipStart && curRT <= skipEnd) {
+                  stepScale *= 2.05;
+                }
+              }
+              reloadTimer += clampedDt * stepScale;
             }
             const rT = Math.min(1, reloadTimer / reloadDuration);
-            let activeHostiles = 0;
-            for (let k = 0; k < npcSoldiers.length; k++) {
-              if (npcSoldiers[k].status === 'active') activeHostiles++;
-            }
-            const combatStress = reloadIsMagCheck
+            const isCalmReload = activeReloadVariant === 'calm_speed';
+            const isSurvivalFast = activeReloadVariant === 'survival_fast';
+            const isFumbleReload =
+              activeReloadVariant === 'fumble_side' ||
+              activeReloadVariant === 'fumble_flip' ||
+              activeReloadVariant === 'fumble_double_tap' ||
+              activeReloadVariant === 'fumble_shake_cant';
+            const combatStress = reloadIsMagCheck || isCalmReload
               ? 0
               : Math.min(
                   1,
-                  0.38 +
-                    playerState.suppression * 0.55 +
-                    recoilHeat * 0.3 +
-                    (activeHostiles > 0 ? 0.18 : 0)
+                  Math.max(reloadVariantStressSnap, playerStressLevel) * 0.78 +
+                    (isFumbleReload ? 0.22 : isSurvivalFast ? 0.08 : 0.05)
                 );
 
             const smooth01 = (a: number, b: number, x: number) => {
@@ -23669,36 +24976,168 @@ export function createSoldierSystem(
                 pumpPull,
               });
 
-              reloadCantPosX = 0.115 * cantW;
-              reloadCantPosY = 0.025 * cantW;
+              const sgCantBoost = isCalmReload ? 0.84 : activeReloadVariant === 'fumble_shake_cant' ? 1.18 : 1.0;
+              reloadCantPosX = 0.115 * cantW * sgCantBoost;
+              reloadCantPosY = 0.025 * cantW * sgCantBoost;
               reloadCantPosZ = 0.025 * cantW - 0.012 * pumpPull;
-              reloadCantPitch = -0.56 * cantW + 0.035 * pumpPull;
-              reloadCantYaw = -0.72 * cantW;
-              reloadCantRoll = -0.76 * cantW + 0.12 * pumpPull;
+              reloadCantPitch = -0.56 * cantW * sgCantBoost + 0.035 * pumpPull;
+              reloadCantYaw = -0.72 * cantW * sgCantBoost;
+              reloadCantRoll = -0.76 * cantW * sgCantBoost + 0.12 * pumpPull;
+              if (!isCalmReload && combatStress > 0.22 && cantW > 0.1) {
+                const sgShake = cantW * combatStress * (activeReloadVariant === 'fumble_shake_cant' ? 1.45 : 0.9);
+                reloadCantPosX += Math.sin(elapsedSec * 49) * 0.0024 * sgShake;
+                reloadCantPosY += Math.cos(elapsedSec * 43) * 0.0020 * sgShake;
+                reloadCantPitch += Math.sin(elapsedSec * 45) * 0.016 * sgShake;
+                reloadCantRoll += Math.cos(elapsedSec * 39) * 0.028 * sgShake;
+              }
             } else {
               const catchThreshold = isAkOnly ? 0.068 : isGlockOnly ? 0.075 : 0.018;
               const magOutThreshold = isAkOnly ? 0.128 : isGlockOnly ? 0.12 : 0.058;
               const magDropThreshold = isAkOnly ? 0.135 : isGlockOnly ? 0.17 : 0.112;
               const magShowThreshold = isAkOnly ? 0.281 : isGlockOnly ? 0.28 : 0.365;
-              const fumble1Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.56;
-              const fumble2Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.63;
-              const fumble3Threshold = reloadIsMagCheck || !isGlockOnly ? 9.99 : 0.70;
+              const isVariantFumble =
+                !reloadIsMagCheck &&
+                (activeReloadVariant === 'fumble_side' ||
+                  activeReloadVariant === 'fumble_flip' ||
+                  activeReloadVariant === 'fumble_shake_cant');
+              const fumble1Threshold =
+                reloadIsMagCheck || isCalmReload || isSurvivalFast
+                  ? 9.99
+                  : isGlockOnly
+                    ? activeReloadVariant === 'fumble_double_tap'
+                      ? 9.99
+                      : activeReloadVariant === 'standard'
+                        ? 0.56
+                        : 0.55
+                    : isVariantFumble
+                      ? isAkOnly
+                        ? 0.42
+                        : 0.41
+                      : 9.99;
+              const fumble2Threshold =
+                reloadIsMagCheck || isCalmReload || isSurvivalFast
+                  ? 9.99
+                  : isGlockOnly
+                    ? activeReloadVariant === 'fumble_shake_cant'
+                      ? 0.63
+                      : activeReloadVariant === 'standard'
+                        ? 0.63
+                        : 9.99
+                    : activeReloadVariant === 'fumble_shake_cant'
+                      ? isAkOnly
+                        ? 0.468
+                        : 0.445
+                      : 9.99;
+              const fumble3Threshold =
+                reloadIsMagCheck || isCalmReload || isSurvivalFast || !isGlockOnly
+                  ? 9.99
+                  : activeReloadVariant === 'fumble_shake_cant'
+                    ? 0.70
+                    : 9.99;
               const magHookThreshold = isAkOnly ? 0.479 : 9.99;
               const magInThreshold = isAkOnly ? 0.505 : isGlockOnly ? (reloadIsMagCheck ? 0.73 : 0.77) : 0.464;
               const refillThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.80 : 0.596;
               const magTapThreshold = isAkOnly ? 0.567 : isGlockOnly ? 0.82 : 0.596;
+              const magTap2Threshold =
+                !reloadIsMagCheck && activeReloadVariant === 'fumble_double_tap'
+                  ? isAkOnly
+                    ? 0.635
+                    : isGlockOnly
+                      ? 0.858
+                      : 0.652
+                  : 9.99;
               const boltPullThreshold = isAkOnly ? 0.842 : isGlockOnly ? 0.910 : 0.829;
               const chamberEjectThreshold = isAkOnly ? 0.868 : isGlockOnly ? 0.922 : 0.842;
               const boltThreshold = isAkOnly ? 0.895 : isGlockOnly ? 0.950 : 0.902;
 
+              // Build distinct post-IK hand+mag motion & subtle hesitation retry dip for the active variant
+              let visualRT = rT;
+              let exDx = 0;
+              let exDy = 0;
+              let exDz = 0;
+              let exPitch = 0;
+              let exYaw = 0;
+              let exRoll = 0;
+              const fWinStart = isAkOnly ? 0.365 : isGlockOnly ? 0.515 : 0.375;
+              const fWinEnd = isAkOnly ? 0.498 : isGlockOnly ? 0.755 : 0.462;
+              if (!reloadIsMagCheck && isVariantFumble && rT >= fWinStart && rT <= fWinEnd) {
+                const u = (rT - fWinStart) / Math.max(1e-4, fWinEnd - fWinStart);
+                const env = Math.sin(u * Math.PI);
+                if (activeReloadVariant === 'fumble_side') {
+                  // Natural side-edge magwell miss, quick pull back, align & insert (safe wrist angles)
+                  const missArc = Math.sin(Math.min(1, u / 0.76) * Math.PI);
+                  const retryDip = Math.sin(u * Math.PI) * (isAkOnly ? 0.036 : isGlockOnly ? 0.042 : 0.032);
+                  visualRT = Math.max(magShowThreshold, rT - retryDip);
+                  exDx = reloadVariantSideSign * 0.024 * missArc;
+                  exDy = -0.011 * Math.sin(u * Math.PI * 1.3) + Math.sin(elapsedSec * 42) * 0.0018 * combatStress * env;
+                  exDz = 0.012 * reloadVariantSideSign * Math.sin(u * Math.PI * 1.5);
+                  exYaw = reloadVariantSideSign * 0.16 * missArc;
+                  exRoll = -reloadVariantSideSign * 0.16 * missArc;
+                  exPitch = -0.09 * missArc;
+                } else if (activeReloadVariant === 'fumble_flip') {
+                  // Natural wrong-angle bump & wrist reset without bending the wrist backward
+                  const wrongW = smooth01(0.06, 0.30, u) * (1 - smooth01(0.62, 0.92, u));
+                  const holdBack = Math.sin(u * Math.PI) * (isAkOnly ? 0.044 : isGlockOnly ? 0.052 : 0.036);
+                  visualRT = Math.max(magShowThreshold, rT - holdBack);
+                  exDx = -0.020 * reloadVariantSideSign * wrongW;
+                  exDy = -0.014 * wrongW;
+                  exDz = 0.014 * wrongW;
+                  exYaw = reloadVariantSideSign * 0.22 * wrongW;
+                  exRoll = reloadVariantSideSign * 0.19 * wrongW;
+                  exPitch = -0.14 * wrongW;
+                } else if (activeReloadVariant === 'fumble_shake_cant') {
+                  // Subtle adrenaline hand tremor around magwell rim (anatomically safe limits)
+                  const shakeEnv = env * (0.68 + 0.45 * combatStress);
+                  const retryDip = Math.max(0, Math.sin(u * Math.PI * 2.0)) * 0.024;
+                  visualRT = Math.max(magShowThreshold, rT - retryDip);
+                  exDx = (Math.sin(elapsedSec * 48) * 0.0065 + Math.sin(u * Math.PI * 2.6) * 0.016 * reloadVariantSideSign) * shakeEnv;
+                  exDy = (Math.cos(elapsedSec * 43) * 0.0052 - 0.008 * Math.abs(Math.sin(u * Math.PI * 2.2))) * shakeEnv;
+                  exDz = (Math.sin(elapsedSec * 39) * 0.0048 + Math.cos(u * Math.PI * 2.2) * 0.010) * shakeEnv;
+                  exPitch = Math.sin(elapsedSec * 44) * 0.065 * shakeEnv;
+                  exYaw = Math.cos(elapsedSec * 39) * 0.095 * shakeEnv;
+                  exRoll = Math.sin(elapsedSec * 47) * 0.115 * shakeEnv;
+                }
+              } else if (!reloadIsMagCheck && activeReloadVariant === 'fumble_double_tap') {
+                // Quick hesitation dip between first nervous tap and second firm slap
+                const dipStart = isAkOnly ? 0.575 : isGlockOnly ? 0.822 : 0.602;
+                const dipEnd = isAkOnly ? 0.642 : isGlockOnly ? 0.864 : 0.658;
+                if (rT >= dipStart && rT <= dipEnd) {
+                  const u = (rT - dipStart) / Math.max(1e-4, dipEnd - dipStart);
+                  const tapArc = Math.sin(u * Math.PI);
+                  exDy = -0.020 * tapArc;
+                  exPitch = 0.07 * tapArc;
+                  exRoll = reloadVariantSideSign * 0.08 * tapArc;
+                }
+              }
+
               // Empty mag leaves the gun at magDropThreshold and stays hidden during pouch reach until magShowThreshold
               const magHidden = !reloadIsMagCheck && rT >= magDropThreshold && rT < magShowThreshold;
-              // On mag-check put-back preserve actual magazine round visibility; on reload empty mag has 0 rounds and fresh mag has full brass
+              // Preserve bullet visibility when ejecting a partially loaded mag, and always show brass rounds on fresh mag!
               const showBullets = reloadIsMagCheck
                 ? magAmmoByWeapon[selectedWeapon] > 0
-                : rT >= magShowThreshold;
+                : rT >= magShowThreshold || reloadMagHadAmmoOnStart;
 
-              playerWeapon.setReloadPose(rT, combatStress, magHidden, showBullets, reloadIsMagCheck);
+              const cleanFast = isCalmReload || isSurvivalFast;
+              playerWeapon.setReloadPose(
+                visualRT,
+                combatStress,
+                magHidden,
+                showBullets,
+                reloadIsMagCheck || cleanFast,
+                undefined,
+                reloadIsMagCheck
+                  ? undefined
+                  : {
+                      dx: exDx,
+                      dy: exDy,
+                      dz: exDz,
+                      pitch: exPitch,
+                      yaw: exYaw,
+                      roll: exRoll,
+                      suppressDefaultFumble: activeReloadVariant !== 'standard',
+                      skipInspect: reloadSkipInspect,
+                    }
+              );
 
               if (rT >= catchThreshold && !reloadCatchFired) {
                 reloadCatchFired = true;
@@ -23852,10 +25291,18 @@ export function createSoldierSystem(
               if (rT >= magTapThreshold && !reloadMagTapFired) {
                 reloadMagTapFired = true;
                 playWeaponReloadStage('magTap');
-                reloadBumpYVel += isAkOnly ? 0.30 : isSniperOnly ? 0.34 : 0.28;
-                reloadBumpPitchVel += isAkOnly ? 0.86 : isSniperOnly ? 0.88 : 0.78;
-                if (isAkOnly) reloadBumpRollVel += 0.55;
-                else if (isSniperOnly) reloadBumpRollVel += 0.32;
+                const softFirstTap = activeReloadVariant === 'fumble_double_tap' ? 0.62 : 1.0;
+                reloadBumpYVel += (isAkOnly ? 0.30 : isSniperOnly ? 0.34 : 0.28) * softFirstTap;
+                reloadBumpPitchVel += (isAkOnly ? 0.86 : isSniperOnly ? 0.88 : 0.78) * softFirstTap;
+                if (isAkOnly) reloadBumpRollVel += 0.55 * softFirstTap;
+                else if (isSniperOnly) reloadBumpRollVel += 0.32 * softFirstTap;
+              }
+              if (rT >= magTap2Threshold && !reloadMagTap2Fired) {
+                reloadMagTap2Fired = true;
+                playWeaponReloadStage('magTap');
+                reloadBumpYVel += isAkOnly ? 0.42 : isSniperOnly ? 0.44 : 0.38;
+                reloadBumpPitchVel += isAkOnly ? 1.15 : isSniperOnly ? 1.12 : 1.02;
+                reloadBumpRollVel += reloadVariantSideSign * 0.68;
               }
               if (rT >= boltPullThreshold && !reloadBoltPullFired) {
                 reloadBoltPullFired = true;
@@ -23891,46 +25338,58 @@ export function createSoldierSystem(
               // - Sniper cants sideways while presenting & locking .308 mag before cycling bolt
               // - Glock cants inward sideways so you clearly see the magwell hole while fumbling under stress
               if (isAkOnly) {
+                const cantBoost = isCalmReload ? 0.76 : activeReloadVariant === 'fumble_shake_cant' ? 1.24 : 1.0;
                 const sideCant = smooth01(0.03, 0.15, rT) * (1 - smooth01(0.575, 0.725, rT));
                 const boltReadyLift = smooth01(0.72, 0.835, rT) * (1 - smooth01(0.91, 1.0, rT));
-                reloadCantPosX = -0.028 * sideCant + 0.012 * boltReadyLift;
-                reloadCantPosY = 0.034 * sideCant + 0.014 * boltReadyLift;
+                reloadCantPosX = -0.028 * sideCant * cantBoost + 0.012 * boltReadyLift;
+                reloadCantPosY = 0.034 * sideCant * cantBoost + 0.014 * boltReadyLift;
                 reloadCantPosZ = 0.012 * sideCant + 0.008 * boltReadyLift;
-                reloadCantPitch = -0.13 * sideCant - 0.04 * boltReadyLift;
-                reloadCantYaw = 0.18 * sideCant - 0.08 * boltReadyLift;
-                reloadCantRoll = -0.56 * sideCant - 0.14 * boltReadyLift;
+                reloadCantPitch = -0.13 * sideCant * cantBoost - 0.04 * boltReadyLift;
+                reloadCantYaw = 0.18 * sideCant * cantBoost - 0.08 * boltReadyLift;
+                reloadCantRoll = -0.56 * sideCant * cantBoost - 0.14 * boltReadyLift;
               } else if (isSniperOnly) {
+                const cantBoost = isCalmReload ? 0.78 : activeReloadVariant === 'fumble_shake_cant' ? 1.22 : 1.0;
                 // Phase 1 (0.02..0.69): cant rifle sideways so mag drop, .308 mag insert (0.464) & palm slap (0.596) read clearly, then level BEFORE forend grip lands (0.700)
                 // Phase 2 (0.705..0.97): lift & cant slightly inward to present the right-side bolt handle cleanly during unlock/pull/push/lock
                 const sideCant = smooth01(0.02, 0.12, rT) * (1 - smooth01(0.60, 0.69, rT));
                 const boltPresent = smooth01(0.705, 0.745, rT) * (1 - smooth01(0.915, 0.985, rT));
                 const boltCyclePull = smooth01(0.782, 0.832, rT) * (1 - smooth01(0.858, 0.885, rT));
-                reloadCantPosX = -0.024 * sideCant - 0.012 * boltPresent;
-                reloadCantPosY = 0.030 * sideCant + 0.020 * boltPresent;
+                reloadCantPosX = -0.024 * sideCant * cantBoost - 0.012 * boltPresent;
+                reloadCantPosY = 0.030 * sideCant * cantBoost + 0.020 * boltPresent;
                 reloadCantPosZ = 0.010 * sideCant + 0.008 * boltPresent - 0.014 * boltCyclePull;
-                reloadCantPitch = -0.12 * sideCant - 0.045 * boltPresent + 0.035 * boltCyclePull;
-                reloadCantYaw = 0.16 * sideCant - 0.075 * boltPresent;
-                reloadCantRoll = -0.50 * sideCant + 0.18 * boltPresent;
+                reloadCantPitch = -0.12 * sideCant * cantBoost - 0.045 * boltPresent + 0.035 * boltCyclePull;
+                reloadCantYaw = 0.16 * sideCant * cantBoost - 0.075 * boltPresent;
+                reloadCantRoll = -0.50 * sideCant * cantBoost + 0.18 * boltPresent;
               } else {
-                // Phase 1 (0.30 -> 0.51): gently clear pistol right/up slightly while looking at loaded 9mm mag
+                const cantBoost = (isCalmReload || isSurvivalFast) ? 0.78 : activeReloadVariant === 'fumble_shake_cant' ? 1.18 : 1.0;
+                // Phase 1 (0.30 -> 0.51): gently clear pistol right/up slightly while looking at loaded 9mm mag (skipped in survival firefight)
                 // Phase 2 (0.50 -> 0.84): cant pistol sideways exposing magwell hole while inserting
                 // Phase 3 (0.85 -> 0.97): tilt pistol cleanly so left hand wraps over & racks the slide
-                const inspectAside = smooth01(0.28, 0.38, rT) * (1 - smooth01(0.47, 0.55, rT));
-                const sideCant = smooth01(0.47, 0.56, rT) * (1 - smooth01(0.84, 0.92, rT));
+                const inspectAside = reloadSkipInspect
+                  ? 0
+                  : smooth01(0.28, 0.38, rT) * (1 - smooth01(0.47, 0.55, rT));
+                const sideCant = smooth01(reloadSkipInspect ? 0.30 : 0.47, reloadSkipInspect ? 0.46 : 0.56, rT) * (1 - smooth01(0.84, 0.92, rT));
                 const initialCant = smooth01(0.05, 0.16, rT) * (1 - smooth01(0.26, 0.36, rT));
                 const slideRackLift = smooth01(0.845, 0.895, rT) * (1 - smooth01(0.955, 1.0, rT));
-                reloadCantPosX = 0.032 * inspectAside - 0.030 * sideCant + 0.012 * slideRackLift;
-                reloadCantPosY = 0.024 * inspectAside + 0.044 * sideCant + 0.016 * slideRackLift;
+                reloadCantPosX = 0.032 * inspectAside - 0.030 * sideCant * cantBoost + 0.012 * slideRackLift;
+                reloadCantPosY = 0.024 * inspectAside + 0.044 * sideCant * cantBoost + 0.016 * slideRackLift;
                 reloadCantPosZ = 0.015 * inspectAside + 0.034 * sideCant + 0.008 * slideRackLift;
-                reloadCantPitch = -0.10 * initialCant - 0.14 * inspectAside - 0.28 * sideCant - 0.08 * slideRackLift;
-                reloadCantYaw = 0.14 * inspectAside + 0.22 * sideCant - 0.10 * slideRackLift;
-                reloadCantRoll = -0.28 * initialCant + 0.18 * inspectAside - 0.66 * sideCant + 0.14 * slideRackLift;
-                if (!reloadIsMagCheck && rT >= 0.52 && rT <= 0.75) {
-                  const fEnv = Math.sin(((rT - 0.52) / 0.23) * Math.PI) * combatStress;
-                  reloadCantPosX += Math.sin(elapsedSec * 52) * 0.0026 * fEnv;
-                  reloadCantPosY += Math.cos(elapsedSec * 46) * 0.0022 * fEnv;
-                  reloadCantPitch += Math.sin(elapsedSec * 48) * 0.016 * fEnv;
-                  reloadCantRoll += Math.cos(elapsedSec * 41) * 0.026 * fEnv;
+                reloadCantPitch = -0.10 * initialCant - 0.14 * inspectAside - 0.28 * sideCant * cantBoost - 0.08 * slideRackLift;
+                reloadCantYaw = 0.14 * inspectAside + 0.22 * sideCant * cantBoost - 0.10 * slideRackLift;
+                reloadCantRoll = -0.28 * initialCant + 0.18 * inspectAside - 0.66 * sideCant * cantBoost + 0.14 * slideRackLift;
+              }
+              // Weapon-wide stress tremor when nervously inserting magazine (AK, Sniper & Glock)
+              if (!reloadIsMagCheck && !isCalmReload && combatStress > 0.20) {
+                const tStart = isAkOnly ? 0.32 : isGlockOnly ? 0.50 : 0.34;
+                const tEnd = isAkOnly ? 0.58 : isGlockOnly ? 0.78 : 0.58;
+                if (rT >= tStart && rT <= tEnd) {
+                  const env = Math.sin(((rT - tStart) / (tEnd - tStart)) * Math.PI);
+                  const shakeBoost = activeReloadVariant === 'fumble_shake_cant' ? 1.55 : 0.95;
+                  const fEnv = env * combatStress * shakeBoost;
+                  reloadCantPosX += Math.sin(elapsedSec * 52) * 0.0028 * fEnv;
+                  reloadCantPosY += Math.cos(elapsedSec * 46) * 0.0024 * fEnv;
+                  reloadCantPitch += Math.sin(elapsedSec * 48) * 0.019 * fEnv;
+                  reloadCantRoll += Math.cos(elapsedSec * 41) * 0.032 * fEnv;
                 }
               }
             }
@@ -23940,6 +25399,10 @@ export function createSoldierSystem(
               reloadIsMagCheck = false;
               akReloadUsesSample = false;
               sniperReloadUsesSample = false;
+              activeReloadVariant = 'standard';
+              reloadTimeScale = 1.0;
+              reloadSkipInspect = false;
+              reloadMagTap2Fired = false;
               playerWeapon.setReloadPose(null);
               playerWeapon.playAnim('idle', true, 1.0);
             }
@@ -24120,13 +25583,14 @@ export function createSoldierSystem(
 
           const reloadSprintDamp = 1 - reloadPoseLock * 0.85;
           const freeWeight = (1 - sprintBlend) * nonReloadWeight;
+          const freePivotDamp = (1 - proneBlendVm * 0.68) * (1 - lookDownPitch01 * 0.45);
           const freePivotX =
-            Math.sin(safeFreeAimYaw) * (isAk ? 0.13 : 0.105) * (1 - aimClamped) * freeWeight;
+            Math.sin(safeFreeAimYaw) * (isAk ? 0.13 : 0.105) * (1 - aimClamped) * freeWeight * freePivotDamp;
           const freePivotY =
-            -Math.sin(safeFreeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimClamped) * freeWeight;
+            -Math.sin(safeFreeAimPitch) * (isAk ? 0.10 : 0.085) * (1 - aimClamped) * freeWeight * (1 - proneBlendVm * 0.45);
 
           const fightLevel = Math.min(1, recoilHeat * 0.85 + vmClimbPitch * 9.0);
-          const fightScale = fightLevel * 0.55 * (1 - aimClamped * 0.85);
+          const fightScale = fightLevel * 0.55 * (1 - aimClamped * 0.58);
           const fightPitch =
             (Math.sin(elapsedSec * 29.0) * 0.0055 + Math.cos(elapsedSec * 43.0) * 0.0032) * fightScale;
           const fightYaw =
@@ -24137,11 +25601,11 @@ export function createSoldierSystem(
           // Proportional tactical weapon cant synchronized with camera + shoulder peek
           const lean = playerState.leanValue * nonReloadWeight;
           const absLean = Math.abs(lean);
-          const cantRoll = -lean * ((0.56 + 0.24 * proneBlendVm) - 0.14 * aimClamped);
-          const hipCantX = -lean * (0.056 + 0.018 * proneBlendVm);
+          const cantRoll = -lean * ((0.56 + 0.18 * proneBlendVm) - 0.14 * aimClamped);
+          const hipCantX = -lean * (0.056 - 0.016 * proneBlendVm);
           const hipCantY = absLean * (0.026 * (1 - 0.55 * proneBlendVm)) + absLean * (0.036 * proneBlendVm);
-          const hipCantZ = -absLean * (0.020 + 0.012 * proneBlendVm);
-          const hipCantYaw = lean * (0.068 + 0.022 * proneBlendVm);
+          const hipCantZ = -absLean * ((isAk ? 0.006 : 0.020) + (isAk ? 0.003 : 0.008) * proneBlendVm);
+          const hipCantYaw = lean * (0.068 - 0.012 * proneBlendVm);
           const hipCantPitch = absLean * 0.022;
 
           const sightH = isSniper
@@ -24153,7 +25617,7 @@ export function createSoldierSystem(
                 : 0.1561;
           const adsX = sightH * Math.sin(cantRoll);
           const adsY = -sightH * Math.cos(cantRoll);
-          const adsZ = isSniper ? 0.052 : isShotgun ? 0.135 : isAk ? 0.20 : 0.16;
+          const adsZ = isSniper ? 0.052 : isShotgun ? 0.182 : isAk ? 0.228 : 0.16;
 
           const swapMotion = playerWeapon.getSwapMotion() * nonReloadWeight;
           const swapPosX = isAk ? -0.022 * swapMotion : 0.012 * swapMotion;
@@ -24171,7 +25635,7 @@ export function createSoldierSystem(
           const arcScale = aimArc * nonReloadWeight;
           const aimArcX = (isAk ? -0.015 : -0.009) * arcScale;
           const aimArcY = (isAk ? 0.016 : 0.020) * arcScale;
-          const aimArcZ = (isAk ? -0.014 : -0.010) * arcScale;
+          const aimArcZ = (isAk ? -0.004 : -0.010) * arcScale;
           const aimArcPitch = (isAk ? -0.044 : -0.028) * arcScale;
           const aimArcYaw = (isAk ? -0.032 : -0.022) * arcScale;
           const aimArcRoll = (isAk ? 0.095 : 0.068) * arcScale;
@@ -24180,10 +25644,10 @@ export function createSoldierSystem(
           const sprintSwing = sprintBlend * reloadSprintDamp * (1 - aimClamped);
           const sprintSwingX = strideC * (isAk ? 0.026 : 0.020) * sprintSwing;
           const sprintSwingY = -heelDrop * (isAk ? 0.022 : 0.018) * sprintSwing;
-          const sprintSwingZ = strideS2 * (isAk ? 0.012 : 0.009) * sprintSwing;
-          const sprintSwingPitch = (strideS2 * 0.034 + heelDrop * 0.020) * sprintSwing;
-          const sprintSwingYaw = strideC * (isAk ? 0.056 : 0.044) * sprintSwing;
-          const sprintSwingRoll = strideC * (isAk ? 0.072 : 0.054) * sprintSwing;
+          const sprintSwingZ = strideS2 * (isAk ? 0.0055 : 0.009) * sprintSwing;
+          const sprintSwingPitch = (strideS2 * 0.030 + heelDrop * 0.016) * sprintSwing;
+          const sprintSwingYaw = strideC * (isAk ? 0.048 : 0.044) * sprintSwing;
+          const sprintSwingRoll = strideC * (isAk ? 0.064 : 0.054) * sprintSwing;
 
           // Elbow-supported ground crawl cradle (weapon tilted diagonally across chest/forearms, clear of arms & mud)
           const crawlW = crawlBlendVm * nonReloadWeight * (1 - aimClamped);
@@ -24191,49 +25655,124 @@ export function createSoldierSystem(
           const crawlC = Math.cos(playerState.stridePhase);
           const crawlDouble = Math.sin(playerState.stridePhase * 2 - 0.42);
           const backCradleBias = Math.max(0, -playerState.crawlDirFwd);
-          const crawlPosX = (0.052 + crawlC * 0.022 + playerState.crawlDirStrafe * 0.022) * crawlW;
-          const crawlPosY = (0.042 + crawlDouble * 0.011) * crawlW;
-          const crawlPosZ = (-0.034 + crawlS * 0.014 - 0.012 * backCradleBias) * crawlW;
-          const crawlPitch = (-0.052 + crawlDouble * 0.032) * crawlW;
-          const crawlYaw = (-0.82 + crawlS * 0.075 + playerState.crawlDirStrafe * 0.09) * crawlW;
-          const crawlRoll = (1.24 + crawlC * 0.095 + playerState.crawlDirStrafe * 0.11) * crawlW;
+          const crawlPosX = (0.036 + crawlC * 0.013 + playerState.crawlDirStrafe * 0.010) * crawlW;
+          const crawlPosY = (0.044 + crawlDouble * 0.009) * crawlW;
+          const crawlPosZ = ((isAk ? 0.014 : -0.022) + crawlS * 0.009 - (isAk ? 0.004 : 0.008) * backCradleBias) * crawlW;
+          const crawlPitch = (-0.042 + crawlDouble * 0.026) * crawlW;
+          const crawlYaw = (-0.64 + crawlS * 0.052 + playerState.crawlDirStrafe * 0.045) * crawlW;
+          const crawlRoll = (0.98 + crawlC * 0.068 + playerState.crawlDirStrafe * 0.052) * crawlW;
+
+          const adsDriftX = (adsRearX + (walkPosX * 0.22 + strafeShiftX * 0.28) * aimClamped) * nonReloadWeight;
+          const adsDriftY = (adsRearY + (walkPosY * 0.20 + vmAirY * 0.28) * aimClamped) * nonReloadWeight;
+          const adsDriftZ = (vmMomZ * 0.35 + walkPosZ * 0.20) * aimClamped * nonReloadWeight;
+
+          // Natural arm extension clearance when aiming steeply downward (especially while crouching)
+          // while gently nudging the weapon inward (+X) so the left arm stays visibly inside the frame
+          const lookDownVm = lookDownPitch01 * (1 - proneBlendVm);
+          const lookDownClearX =
+            (isAk ? 0.016 : 0.014) * lookDownVm * (1 - aimClamped * 0.75);
+          const lookDownClearY =
+            (0.026 + 0.020 * crouchBlendVm) * lookDownVm * (1 - aimClamped * 0.72);
+          const lookDownClearZ =
+            (0.040 + 0.022 * crouchBlendVm) * lookDownVm * (1 - aimClamped * 0.60);
 
           if (isAk) {
             const hipX =
-              0.045 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingX + hipCantX + crawlPosX;
+              0.056 + bobX + freePivotX - sprintBlend * reloadSprintDamp * 0.004 + sprintSwingX + hipCantX + crawlPosX;
             const hipY =
-              -0.205 +
+              -0.208 +
               bobY +
               freePivotY -
-              sprintBlend * reloadSprintDamp * 0.045 +
+              sprintBlend * reloadSprintDamp * 0.042 +
               sprintSwingY -
               crouchBlendVm * 0.012 +
-              proneBlendVm * 0.048 +
+              proneBlendVm * 0.044 +
               hipCantY +
               crawlPosY;
             const hipZ =
-              (isShotgun ? 0.162 : 0.205) - sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + proneBlendVm * 0.022 + hipCantZ + crawlPosZ;
+              (isShotgun ? 0.215 : 0.244) +
+              sprintBlend * reloadSprintDamp * 0.032 +
+              walkBobBlend * (1 - aimClamped) * 0.020 +
+              sprintSwingZ +
+              bobZ +
+              proneBlendVm * 0.026 +
+              hipCantZ +
+              crawlPosZ;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
-              hipY + (adsY - hipY) * aimBlend + aimArcY + vmRecoilZ * (0.14 - aimClamped * 0.06) + vmRecoilY * (1 - aimClamped * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + adsDriftX + aimArcX + vmRecoilX * (1 - aimClamped * 0.62) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX + lookDownClearX,
+              hipY + (adsY - hipY) * aimBlend + adsDriftY + aimArcY + vmRecoilZ * (0.14 - aimClamped * 0.05) + vmRecoilY * (1 - aimClamped * 0.58) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY + lookDownClearY,
+              hipZ + (adsZ - hipZ) * aimBlend + adsDriftZ + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ + lookDownClearZ
             );
 
             const hipRx =
-              sprintBlend * reloadSprintDamp * 0.20 +
+              sprintBlend * reloadSprintDamp * 0.13 +
               sprintSwingPitch +
-              slideBlendVm * reloadSprintDamp * 0.14 +
+              slideBlendVm * reloadSprintDamp * 0.085 +
               hipCantPitch +
               crawlPitch;
-            const hipRy = -sprintBlend * reloadSprintDamp * 0.38 + sprintSwingYaw + hipCantYaw + crawlYaw;
-            const hipRz = sprintBlend * reloadSprintDamp * 0.18 + sprintSwingRoll + crawlRoll;
+            const hipRy = -sprintBlend * reloadSprintDamp * 0.30 + sprintSwingYaw + hipCantYaw + crawlYaw;
+            const hipRz = sprintBlend * reloadSprintDamp * 0.16 + sprintSwingRoll + crawlRoll;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
-              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + swayYaw * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.45) + vmClimbYaw * (1 - aimClamped * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
-              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
+              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + (swayPitch + adsFrontPitch) * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + (swayYaw + adsFrontYaw) * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.36) + vmClimbYaw * (1 - aimClamped * 0.52) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + (swayRoll + adsFrontRoll) * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.58) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
+
+            // Smooth C1-continuous camera-space buttstock clearance guard for AK-47, sniper, and shotgun
+            // (zero threshold snapping, temporally damped so moving/turning/sprinting stays silky smooth).
+            const stockGuardWeight = (1 - aimClamped * (isSniper ? 0.96 : 0.80)) * (1 - menuStowEase);
+            let targetPushZ = 0;
+            let targetPushY = 0;
+            let targetPushX = 0;
+            if (stockGuardWeight > 0.02) {
+              const smooth01 = (t: number) => {
+                const c = Math.max(0, Math.min(1, t));
+                return c * c * (3 - 2 * c);
+              };
+              Matrix.RotationYawPitchRollToRef(
+                weaponMount.rotation.y,
+                weaponMount.rotation.x,
+                weaponMount.rotation.z,
+                _stockGuardRot
+              );
+              const stockY = isShotgun ? 0.102 : 0.122;
+              for (let si = 0; si < 3; si++) {
+                const sz = si === 0 ? -0.14 : si === 1 ? -0.24 : -0.34;
+                const sy = stockY - si * 0.015;
+                _stockGuardLocal.set(0, sy, sz);
+                Vector3.TransformCoordinatesToRef(_stockGuardLocal, _stockGuardRot, _stockGuardCam);
+                _stockGuardCam.addInPlace(weaponMount.position);
+                const zBand =
+                  smooth01((_stockGuardCam.z + 0.08) / 0.10) *
+                  smooth01((0.16 - _stockGuardCam.z) / 0.08);
+                const xBand = smooth01((0.14 - Math.abs(_stockGuardCam.x)) / 0.10);
+                const yBand = smooth01((_stockGuardCam.y + 0.14) / 0.08);
+                const env = zBand * xBand * yBand;
+                if (env > 0.001) {
+                  const pz = env * 0.052;
+                  const py = env * 0.026;
+                  const px = env * 0.018 * smooth01((_stockGuardCam.x + 0.05) / 0.07);
+                  if (pz > targetPushZ) targetPushZ = pz;
+                  if (py > targetPushY) targetPushY = py;
+                  if (px > targetPushX) targetPushX = px;
+                }
+              }
+              targetPushX *= stockGuardWeight;
+              targetPushY *= stockGuardWeight;
+              targetPushZ *= stockGuardWeight;
+            }
+            const sgAlpha = 1 - Math.exp(-12 * clampedDt);
+            stockGuardPushX += (targetPushX - stockGuardPushX) * sgAlpha;
+            stockGuardPushY += (targetPushY - stockGuardPushY) * sgAlpha;
+            stockGuardPushZ += (targetPushZ - stockGuardPushZ) * sgAlpha;
+            if (Math.abs(stockGuardPushX) < 1e-4) stockGuardPushX = 0;
+            if (Math.abs(stockGuardPushY) < 1e-4) stockGuardPushY = 0;
+            if (Math.abs(stockGuardPushZ) < 1e-4) stockGuardPushZ = 0;
+            weaponMount.position.x += stockGuardPushX;
+            weaponMount.position.y -= stockGuardPushY;
+            weaponMount.position.z += stockGuardPushZ;
           } else {
             const glockIdleWeight = 1 - glockPhotoPresentEase;
             const hipX =
@@ -24253,9 +25792,9 @@ export function createSoldierSystem(
               0.178 + (-sprintBlend * reloadSprintDamp * 0.03 + sprintSwingZ + bobZ + proneBlendVm * 0.016 + hipCantZ + crawlPosZ * 0.65) * glockIdleWeight;
 
             weaponMount.position.set(
-              hipX + (adsX - hipX) * aimBlend + aimArcX + vmRecoilX * (1 - aimClamped * 0.78) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX,
-              hipY + (adsY - hipY) * aimBlend + aimArcY + vmRecoilZ * (0.16 - aimClamped * 0.06) + vmRecoilY * (1 - aimClamped * 0.72) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY,
-              hipZ + (adsZ - hipZ) * aimBlend + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ
+              hipX + (adsX - hipX) * aimBlend + adsDriftX * glockIdleWeight + aimArcX + vmRecoilX * (1 - aimClamped * 0.62) + reloadCantPosX + reloadBumpX + swapPosX + camAdjWeaponX + lookDownClearX * glockIdleWeight,
+              hipY + (adsY - hipY) * aimBlend + adsDriftY * glockIdleWeight + aimArcY + vmRecoilZ * (0.16 - aimClamped * 0.05) + vmRecoilY * (1 - aimClamped * 0.58) + reloadCantPosY + reloadBumpY + swapPosY + camAdjWeaponY + menuStowY + lookDownClearY * glockIdleWeight,
+              hipZ + (adsZ - hipZ) * aimBlend + adsDriftZ * glockIdleWeight + aimArcZ - vmRecoilZ + reloadCantPosZ + reloadBumpZ + swapPosZ + camAdjWeaponZ + menuStowZ + lookDownClearZ * glockIdleWeight
             );
 
             const hipRx =
@@ -24269,9 +25808,9 @@ export function createSoldierSystem(
             const hipRz = (sprintBlend * reloadSprintDamp * 0.14 + sprintSwingRoll + crawlRoll * 0.82) * glockIdleWeight;
 
             weaponMount.rotation.set(
-              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + swayPitch * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
-              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + swayYaw * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.45) + vmClimbYaw * (1 - aimClamped * 0.65) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
-              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + swayRoll * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.78) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
+              hipRx * (1 - aimClamped) + aimArcPitch + handPitch + (swayPitch + adsFrontPitch) * nonReloadWeight + safeFreeAimPitch * freeWeight - (vmRecoilPitch + vmClimbPitch + fightPitch) + reloadCantPitch + reloadBumpPitch + swapPitch + camAdjWeaponPitch + menuStowPitch,
+              hipRy * (1 - aimClamped) + aimArcYaw + handYaw + (swayYaw + adsFrontYaw) * nonReloadWeight + safeFreeAimYaw * freeWeight + vmRecoilYaw * (1 - aimClamped * 0.36) + vmClimbYaw * (1 - aimClamped * 0.52) + fightYaw + reloadCantYaw + reloadBumpYaw + swapYaw + camAdjWeaponYaw,
+              hipRz * (1 - aimClamped) + aimArcRoll + cantRoll + handRoll + (swayRoll + adsFrontRoll) * nonReloadWeight + strafeBank * nonReloadWeight + freeYawRoll * (1 - aimClamped) * nonReloadWeight + vmRecoilRoll * (1 - aimClamped * 0.58) + fightRoll + reloadCantRoll + reloadBumpRoll + swapRoll + camAdjWeaponRoll
             );
           }
 
@@ -25059,15 +26598,15 @@ export function createSoldierSystem(
           }
 
           if (isSniper && sniperScopeBlend > 0.03) {
-            const rawShadowX = Math.max(-0.24, Math.min(0.24, swayYaw * 4.5 + bobX * 14.0 + idlePosX * 26));
-            const rawShadowY = Math.max(-0.24, Math.min(0.24, -swayPitch * 4.5 - bobY * 14.0 - idlePosY * 26));
+            const rawShadowX = Math.max(-0.26, Math.min(0.26, (swayYaw + adsFrontYaw) * 4.2 + (bobX + adsRearX) * 14.0 + idlePosX * 26));
+            const rawShadowY = Math.max(-0.26, Math.min(0.26, -(swayPitch + adsFrontPitch) * 4.2 - (bobY + adsRearY) * 14.0 - idlePosY * 26));
             latestSniperScopeState.active = true;
             latestSniperScopeState.blend = sniperScopeBlend;
             latestSniperScopeState.shadowOffsetX = rawShadowX;
             latestSniperScopeState.shadowOffsetY = rawShadowY;
             latestSniperScopeState.dotOffsetX = 0;
             latestSniperScopeState.dotOffsetY = 0;
-            latestSniperScopeState.cantDeg = (cantRoll * 180) / Math.PI * 0.25;
+            latestSniperScopeState.cantDeg = ((cantRoll + adsFrontRoll * 0.6) * 180) / Math.PI * 0.25;
           } else {
             latestSniperScopeState.active = false;
             latestSniperScopeState.blend = 0;
@@ -25156,7 +26695,7 @@ export function createSoldierSystem(
           }
           const inDarkTun = world.getTunnelDarkness(playerState.x, playerState.z, playerState.y) > 0.45;
           syncPlayerBodyTunnelDarkness(inDarkTun);
-          posePlayerFullBody(playerBodyInst, playerState, playerBodyHipYaw, world, elapsedSec);
+          posePlayerFullBody(playerBodyInst, playerState, playerBodyHipYaw, world, elapsedSec, clampedDt);
         }
       }
 
@@ -25175,18 +26714,23 @@ export function createSoldierSystem(
         );
 
         if (!playerState.isDead) {
-          if (zombiesRemainingToSpawn > 0 && activeZombieCount < Math.min(ZOMBIE_ACTIVE_CAP, 6 + zombieWave)) {
+          const activeLimit = getZombieActiveLimit(zombieWave);
+          if (zombiesRemainingToSpawn > 0 && activeZombieCount < activeLimit) {
             zombieSpawnTimer -= clampedDt;
             if (zombieSpawnTimer <= 0) {
-              zombieSpawnTimer = 0.65;
-              const nextVariant: 'walker' | 'runner' | 'brute' =
-                zombiePendingBrutes > 0
-                  ? (zombiePendingBrutes--, 'brute')
-                  : Math.random() < Math.min(0.45, 0.25 + zombieWave * 0.04)
-                    ? 'runner'
-                    : 'walker';
-              spawnOrRecycleZombie(nextVariant);
-              zombiesRemainingToSpawn -= 1;
+              zombieSpawnTimer = getZombieSpawnInterval(zombieWave);
+              const spawnBatch = zombieWave >= 8 && zombiesRemainingToSpawn >= 2 && activeZombieCount + 1 < activeLimit ? 2 : 1;
+              const runnerChance = getZombieRunnerChance(zombieWave);
+              for (let sb = 0; sb < spawnBatch && zombiesRemainingToSpawn > 0; sb++) {
+                const nextVariant: 'walker' | 'runner' | 'brute' =
+                  zombiePendingBrutes > 0
+                    ? (zombiePendingBrutes--, 'brute')
+                    : Math.random() < runnerChance
+                      ? 'runner'
+                      : 'walker';
+                spawnOrRecycleZombie(nextVariant);
+                zombiesRemainingToSpawn -= 1;
+              }
             }
           } else if (activeZombieCount === 0 && zombiesRemainingToSpawn === 0) {
             if (zombieIntermissionTimer <= 0) {
@@ -25513,30 +27057,142 @@ export function createSoldierSystem(
             npc.agonyType = 'limb';
             npc.fallPitchDir = 1;
             npc.bleedRate = Math.max(npc.bleedRate, 3.8);
+            npc.crawlPhaseStage = undefined;
+            npc.crawlTurnFromBones = undefined;
             npc.ragdoll?.setMode('agony_downed', 'limb');
           } else {
-            // Prone belly-down hand-pull crawl: face crawl direction & pull across real Havok terrain/obstacles
+            const stage = npc.crawlPhaseStage ?? 'crawling';
+            npc.crawlStageTimer = (npc.crawlStageTimer ?? 0) + clampedDt;
+
             const awayX = npc.x - npc.lastThreatX;
             const awayZ = npc.z - npc.lastThreatZ;
             const awayDist = Math.hypot(awayX, awayZ);
             const dirX = awayDist > 0.2 ? awayX / awayDist : Math.sin(npc.yaw);
             const dirZ = awayDist > 0.2 ? awayZ / awayDist : Math.cos(npc.yaw);
 
-            const fatigue = Math.max(0.45, Math.min(1, npc.hp / 24));
-            npc.crawlPhase += clampedDt * (singleArmCrawl ? 3.2 : 3.7) * (0.7 + 0.3 * fatigue);
-            const pullEffort = singleArmCrawl
-              ? Math.max(0, Math.sin(npc.crawlPhase)) * 0.72
-              : Math.abs(Math.sin(npc.crawlPhase));
+            if (stage === 'ragdoll_fall') {
+              // Stage 1: Pure Havok ragdoll collapse onto ground/obstacles before rolling over to crawl
+              if (!npc.ragdoll) {
+                npc.crawlPhaseStage = 'crawling';
+                npc.crawlStageTimer = 0;
+              } else {
+                npc.ragdoll.getPelvisWorldPos(_ragPelvisTmp);
+                const floorAtPelvis = getNpcFloorY(world, _ragPelvisTmp.x, _ragPelvisTmp.z, _ragPelvisTmp.y + 0.35, 0.18);
+                const settledNearGround =
+                  _ragPelvisTmp.y <= floorAtPelvis + 0.36 && npc.ragdoll.getMaxSpeed() < 1.15;
+                if ((npc.crawlStageTimer >= 0.85 && settledNearGround) || npc.crawlStageTimer >= 1.95) {
+                  // Snapshot exact ragdoll world bone poses so the roll-over transition has ZERO teleport/pop
+                  npc.ragdoll.writePoseToRig(npc.instance.basePivotPos, npc.instance.basePivotRot);
+                  npc.instance.root.computeWorldMatrix(true);
 
-            if (npc.ragdoll) {
-              npc.ragdoll.setAgonyDrive(fatigue, dirX, dirZ, npc.crawlPhase, elapsedSec);
-              npc.crawlBloodAccum += clampedDt * (0.14 + pullEffort * 0.22);
-              if (npc.crawlBloodAccum >= 0.26) {
-                npc.crawlBloodAccum = 0;
-                spawnGroundBloodSmear(npc.x, npc.z, 0.21 + Math.random() * 0.10);
+                  const jSnap = npc.instance.joints;
+                  let landedYaw = npc.yaw;
+                  if (jSnap.hips && (jSnap.spineUpper ?? jSnap.spine)) {
+                    const topNode = (jSnap.spineUpper ?? jSnap.spine)!;
+                    const tdx = topNode.absolutePosition.x - jSnap.hips.absolutePosition.x;
+                    const tdz = topNode.absolutePosition.z - jSnap.hips.absolutePosition.z;
+                    if (Math.hypot(tdx, tdz) > 0.14) {
+                      landedYaw = Math.atan2(tdx, tdz);
+                    }
+                  }
+
+                  const snapList: Array<[TransformNode, Quaternion]> = [];
+                  const pushBoneSnap = (node?: TransformNode) => {
+                    if (node?.rotationQuaternion) {
+                      snapList.push([node, node.rotationQuaternion.clone()]);
+                    }
+                  };
+                  // Child bones below hips stay in parent-local space (exact match with zero snap)
+                  pushBoneSnap(jSnap.spineLower);
+                  pushBoneSnap(jSnap.spine);
+                  pushBoneSnap(jSnap.spineUpper);
+                  pushBoneSnap(jSnap.neck);
+                  pushBoneSnap(jSnap.head);
+                  pushBoneSnap(jSnap.leftClavicle);
+                  pushBoneSnap(jSnap.rightClavicle);
+                  pushBoneSnap(jSnap.leftArm);
+                  pushBoneSnap(jSnap.leftForeArm);
+                  pushBoneSnap(jSnap.leftHand);
+                  pushBoneSnap(jSnap.rightArm);
+                  pushBoneSnap(jSnap.rightForeArm);
+                  pushBoneSnap(jSnap.rightHand);
+                  pushBoneSnap(jSnap.leftUpLeg);
+                  pushBoneSnap(jSnap.leftLeg);
+                  pushBoneSnap(jSnap.leftFoot);
+                  pushBoneSnap(jSnap.leftToe);
+                  pushBoneSnap(jSnap.rightUpLeg);
+                  pushBoneSnap(jSnap.rightLeg);
+                  pushBoneSnap(jSnap.rightFoot);
+                  pushBoneSnap(jSnap.rightToe);
+
+                  // Hips captured in TRUE WORLD SPACE because writePoseToRig resets root/pivot rotations!
+                  if (jSnap.hips) {
+                    jSnap.hips.computeWorldMatrix(true);
+                    const hwPos = jSnap.hips.absolutePosition.clone();
+                    const hwRot = new Quaternion();
+                    const wmScale = new Vector3();
+                    jSnap.hips.getWorldMatrix().decompose(wmScale, hwRot);
+                    npc.crawlTurnFromHipsPos = hwPos;
+                    npc.crawlTurnFromHipsWorldRot = hwRot;
+                  } else {
+                    npc.crawlTurnFromHipsPos = undefined;
+                    npc.crawlTurnFromHipsWorldRot = undefined;
+                  }
+                  npc.crawlTurnFromPivotRot = undefined;
+                  npc.crawlTurnFromPivotPos = undefined;
+                  npc.crawlTurnFromYaw = landedYaw;
+                  npc.crawlTurnFromBones = snapList;
+
+                  npc.x = _ragPelvisTmp.x;
+                  npc.z = _ragPelvisTmp.z;
+                  npc.y = floorAtPelvis;
+                  npc.yaw = landedYaw;
+                  npc.instance.downBlend = 1;
+                  npc.crawlPhase = 0;
+
+                  npc.ragdoll.dispose();
+                  npc.ragdoll = null;
+                  npc.crawlPhaseStage = 'turning';
+                  npc.crawlStageTimer = 0;
+                }
+              }
+            } else if (stage === 'turning') {
+              // Stage 2: Smooth organic roll-over from exact fallen ragdoll pose onto belly facing away from threat
+              const turnDur = 0.92;
+              const rawT = Math.min(1, npc.crawlStageTimer / turnDur);
+              const tSmooth = rawT * rawT * (3 - 2 * rawT);
+              const startYaw = npc.crawlTurnFromYaw ?? npc.yaw;
+              const targetYaw = Math.atan2(dirX, dirZ);
+              let diff = targetYaw - startYaw;
+              while (diff > Math.PI) diff -= Math.PI * 2;
+              while (diff < -Math.PI) diff += Math.PI * 2;
+              npc.yaw = startYaw + diff * tSmooth;
+
+              // Gently keep bleeding slowly during roll-over
+              npc.hp = Math.max(4, npc.hp - Math.max(1.2, npc.bleedRate * 0.45) * clampedDt);
+              if (rawT >= 1) {
+                npc.crawlPhaseStage = 'crawling';
+                npc.crawlStageTimer = 0;
+                npc.crawlTurnFromBones = undefined;
+                npc.crawlTurnFromPivotRot = undefined;
+                npc.crawlTurnFromPivotPos = undefined;
+                npc.crawlTurnFromHipsPos = undefined;
+                npc.crawlTurnFromHipsWorldRot = undefined;
+                npc.crawlTurnFromYaw = undefined;
               }
             } else {
-              const crawlSpeed = (0.08 + pullEffort * 0.44) * fatigue;
+              // Stage 3: Prone belly-down alternating hand-pull crawl synced to real arm pulls
+              const fatigue = Math.max(0.55, Math.min(1, npc.hp / 26));
+              const leftArmOk = npc.severedParts.leftArm === 'none';
+              const rightArmOk = npc.severedParts.rightArm === 'none';
+              const dropCrawlGate = Math.max(0, Math.min(1, (npc.instance.downBlend - 0.52) / 0.36));
+              npc.crawlPhase += clampedDt * (singleArmCrawl ? 2.05 : 2.65) * (0.80 + 0.20 * fatigue) * (0.25 + 0.75 * dropCrawlGate);
+              const pullL = leftArmOk ? Math.max(0, Math.sin(npc.crawlPhase)) : 0;
+              const pullR = rightArmOk ? Math.max(0, Math.sin(npc.crawlPhase + Math.PI)) : 0;
+              const pullEffort = Math.pow(Math.max(pullL, pullR), 1.45);
+
+              const crawlSpeed =
+                (0.012 + pullEffort * 0.27) * fatigue * (singleArmCrawl ? 0.68 : 1.0) * dropCrawlGate;
               const step = crawlSpeed * clampedDt;
               const resolved = resolveNpcWorldCollision(
                 world,
@@ -25593,26 +27249,27 @@ export function createSoldierSystem(
               while (diff > Math.PI) diff -= Math.PI * 2;
               while (diff < -Math.PI) diff += Math.PI * 2;
               npc.yaw += diff * (1 - Math.exp(-4.8 * clampedDt));
-            }
 
-            // Heavy bleeding while dragging -> die right there on the mud when blood runs out
-            const activeBleed = Math.max(1.8, npc.bleedRate) * (0.85 + 0.35 * pullEffort);
-            npc.hp = Math.max(0, npc.hp - activeBleed * clampedDt);
-            npc.agonyGroanTimer -= clampedDt;
-            if (npc.agonyGroanTimer <= 0) {
-              npc.agonyGroanTimer = 2.0 + Math.random() * 1.8;
-              const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
-              if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-                audio.playNpcAgonyGasp(dPlayer, false, { x: npc.x, y: npc.y + 0.25, z: npc.z });
+              // Heavy bleeding while dragging -> die right there on the mud when blood runs out
+              const activeBleed = Math.max(1.8, npc.bleedRate) * (0.85 + 0.35 * pullEffort);
+              npc.hp = Math.max(0, npc.hp - activeBleed * clampedDt);
+              npc.agonyGroanTimer -= clampedDt;
+              if (npc.agonyGroanTimer <= 0) {
+                npc.agonyGroanTimer = 2.0 + Math.random() * 1.8;
+                const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
+                if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
+                  audio.playNpcAgonyGasp(dPlayer, false, { x: npc.x, y: npc.y + 0.25, z: npc.z });
+                }
               }
-            }
-            if (npc.hp <= 0) {
-              enterDeadState(npc, 'crawling', npc.fatalZone ?? 'leftLeg', dirX, dirZ, 0);
-              const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
-              if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
-                audio.playNpcAgonyGasp(dPlayer, true, { x: npc.x, y: npc.y + 0.25, z: npc.z });
+              if (npc.hp <= 0) {
+                enterDeadState(npc, 'crawling', npc.fatalZone ?? 'leftLeg', dirX, dirZ, 0);
+                if (npc.isTrainingBot) npc.trainingRespawnTimer = 2.6;
+                const dPlayer = Math.hypot(npc.x - playerState.x, npc.z - playerState.z);
+                if (dPlayer < 16 && !audio.hasNpcAgonyBreathSample()) {
+                  audio.playNpcAgonyGasp(dPlayer, true, { x: npc.x, y: npc.y + 0.25, z: npc.z });
+                }
+                audio.playLanding(2.4, { x: npc.x, y: npc.y, z: npc.z });
               }
-              audio.playLanding(2.4, { x: npc.x, y: npc.y, z: npc.z });
             }
           }
         } else if (npc.isRemotePlayer) {
@@ -25645,9 +27302,15 @@ export function createSoldierSystem(
           npcSpeed = npc.remoteSpeedMs ?? Math.hypot(npc.x - prevNpcX, npc.z - prevNpcZ) / Math.max(0.001, clampedDt);
           npc.grounded = !npc.remoteIsAirborne;
           const isProneState = Boolean(npc.remoteIsProne || (npc.remoteProneBlend ?? 0) > 0.25);
-          if (npcSpeed > 0.18) {
-            const rate = isProneState ? 4.4 : npcSpeed > 4.5 ? 2.8 : 2.55;
-            npc.stridePhase += Math.max(0.6, npcSpeed) * rate * clampedDt;
+          if (npcSpeed > 0.14) {
+            const cycleM = isProneState
+              ? 0.96
+              : npc.crouching
+                ? 1.28
+                : npcSpeed <= 4.15
+                  ? 1.40 + (1.76 - 1.40) * Math.min(1, npcSpeed / 4.15)
+                  : 1.76 + (2.22 - 1.76) * Math.min(1, (npcSpeed - 4.15) / 2.65);
+            npc.stridePhase += (npcSpeed / cycleM) * Math.PI * 2 * clampedDt;
             npc.crawlPhase = npc.stridePhase;
           }
         } else if (npc.isTrainingBot) {
@@ -25762,8 +27425,9 @@ export function createSoldierSystem(
             while (diff < -Math.PI) diff += Math.PI * 2;
             npc.yaw += diff * (1 - Math.exp(-9.5 * clampedDt));
 
-            const flinchSlow = npc.flinchTimer > 0 ? (variant === 'brute' ? 0.65 : 0.35) : 1.0;
-            const baseSpeed = variant === 'runner' ? 5.15 : variant === 'brute' ? 3.15 : 2.25;
+            const flinchSlow = npc.flinchTimer > 0 ? (variant === 'brute' ? 0.68 : 0.38) : 1.0;
+            const waveSpeedMul = Math.min(1.52, 1.0 + (zombieWave - 1) * 0.055);
+            const baseSpeed = (variant === 'runner' ? 4.95 : variant === 'brute' ? 3.05 : 2.15) * waveSpeedMul;
             if (pDist > 1.32) {
               npcSpeed = baseSpeed * flinchSlow;
               const step = Math.min(pDist - 1.05, npcSpeed * clampedDt);
@@ -25781,15 +27445,18 @@ export function createSoldierSystem(
               );
               npc.x = resolved.x;
               npc.z = resolved.z;
-              npc.stridePhase += npcSpeed * (variant === 'runner' ? 2.95 : 2.55) * clampedDt;
+              const zCycleM = variant === 'runner' ? 1.88 : variant === 'brute' ? 1.62 : 1.44;
+              npc.stridePhase += (npcSpeed / zCycleM) * Math.PI * 2 * clampedDt;
             } else {
               npcSpeed = 0;
             }
 
             if (pDist <= 1.72 && (npc.zombieAttackCooldown ?? 0) <= 0) {
               npc.zombieLungeTimer = 0.35;
-              npc.zombieAttackCooldown = variant === 'runner' ? 0.92 : variant === 'brute' ? 1.35 : 1.08;
-              const dmg = variant === 'brute' ? 28 : variant === 'runner' ? 15 : 12;
+              const baseCd = variant === 'runner' ? 0.92 : variant === 'brute' ? 1.35 : 1.08;
+              npc.zombieAttackCooldown = Math.max(0.55, baseCd - (zombieWave - 1) * 0.04);
+              const baseDmg = variant === 'brute' ? 28 : variant === 'runner' ? 15 : 12;
+              const dmg = Math.round(baseDmg * Math.min(1.9, 1.0 + (zombieWave - 1) * 0.08));
               audio.playZombieClawHit();
               callbacks?.onPlayerHit?.(
                 dmg,
@@ -26707,7 +28374,12 @@ export function createSoldierSystem(
                   while (diff < -Math.PI) diff += Math.PI * 2;
                   npc.yaw += diff * (1 - Math.exp(-8 * clampedDt));
 
-                  npc.stridePhase += npcSpeed * 2.55 * clampedDt;
+                  const npcCycleM = npc.forcedCrouch
+                    ? 1.28
+                    : npcSpeed <= 4.15
+                      ? 1.40 + (1.76 - 1.40) * Math.min(1, npcSpeed / 4.15)
+                      : 1.76 + (2.22 - 1.76) * Math.min(1, (npcSpeed - 4.15) / 2.65);
+                  npc.stridePhase += (npcSpeed / npcCycleM) * Math.PI * 2 * clampedDt;
                 }
               }
             }
@@ -26747,7 +28419,12 @@ export function createSoldierSystem(
               const actualMoved = Math.hypot(npc.x - beforeX, npc.z - beforeZ);
               const actualSpeed = clampedDt > 1e-4 ? actualMoved / clampedDt : 0;
               npcSpeed = actualSpeed;
-              npc.stridePhase += actualSpeed * 2.55 * clampedDt;
+              const botCycleM = npc.crouching
+                ? 1.28
+                : actualSpeed <= 4.15
+                  ? 1.40 + (1.76 - 1.40) * Math.min(1, actualSpeed / 4.15)
+                  : 1.76 + (2.22 - 1.76) * Math.min(1, (actualSpeed - 4.15) / 2.65);
+              npc.stridePhase += (actualSpeed / botCycleM) * Math.PI * 2 * clampedDt;
 
               // If patrolling/flanking, smoothly turn body toward the actual steered movement vector
               if (!threatPos && (npc.aiTactic === 'patrol' || npc.aiTactic === 'flank') && actualSpeed > 0.3) {
@@ -27002,7 +28679,7 @@ export function createSoldierSystem(
               isAirborne: Boolean(npc.remoteIsAirborne),
               isAiming: Boolean(npc.remoteIsAiming),
             };
-            posePlayerFullBody(npc.instance, remoteBodyProxy, npc.yaw, world, elapsedSec);
+            posePlayerFullBody(npc.instance, remoteBodyProxy, npc.yaw, world, elapsedSec, clampedDt);
           } else {
             npc.instance.root.position.set(npc.x, npc.y, npc.z);
             if (!npc.instance.root.rotationQuaternion) {
@@ -27048,12 +28725,25 @@ export function createSoldierSystem(
                 limbOffR: npc.hitLimbOffR,
                 agonyIntensity: Math.max(0.24, Math.min(1, npc.hp / 22)),
                 deathStartCrouchBlend: npc.deathStartCrouchBlend,
-                fwdSpeed: npc.isRemotePlayer || isFfaBotPose ? npc.remoteFwdSpeed : undefined,
-                strafeSpeed: npc.isRemotePlayer || isFfaBotPose ? npc.remoteStrafeSpeed : undefined,
+                fwdSpeed: npc.isRemotePlayer
+                  ? npc.remoteFwdSpeed
+                  : isFfaBotPose
+                    ? npc.aiFwdSpeed
+                    : Math.hypot(npc.moveVelX, npc.moveVelZ) > 0.08
+                      ? npc.moveVelX * Math.sin(npc.yaw) + npc.moveVelZ * Math.cos(npc.yaw)
+                      : npcSpeed,
+                strafeSpeed: npc.isRemotePlayer
+                  ? npc.remoteStrafeSpeed
+                  : isFfaBotPose
+                    ? npc.aiStrafeSpeed
+                    : Math.hypot(npc.moveVelX, npc.moveVelZ) > 0.08
+                      ? npc.moveVelX * Math.cos(npc.yaw) - npc.moveVelZ * Math.sin(npc.yaw)
+                      : 0,
                 aimBlend: npc.isRemotePlayer ? (npc.remoteAimBlend ?? 0) : isFfaBotPose ? 0.65 : 0,
                 isZombie: npc.isZombie,
                 zombieVariant: npc.zombieVariant,
                 zombieLunge: npc.zombieLungeTimer,
+                rootYaw: npc.yaw,
               }
             );
           }
@@ -27065,6 +28755,73 @@ export function createSoldierSystem(
           if (npc.status === 'dead' || npc.status === 'downed' || npc.status === 'crawling') {
             conformDeadLegsToGround(npc, world);
             solveDeadRagdollArms(npc, world, elapsedSec);
+
+            // Stage 2 roll-over blend: interpolate hips in TRUE WORLD SPACE & child bones in local space
+            // so transitioning from Havok ragdoll onto belly has ZERO snap or flip!
+            if (
+              npc.status === 'crawling' &&
+              npc.crawlPhaseStage === 'turning' &&
+              npc.crawlTurnFromBones &&
+              npc.crawlTurnFromHipsWorldRot &&
+              npc.crawlTurnFromHipsPos &&
+              npc.instance.joints.hips
+            ) {
+              const turnT = Math.max(0, Math.min(1, (npc.crawlStageTimer ?? 0) / 0.92));
+              const easeT = turnT * turnT * (3 - 2 * turnT);
+              const hipsNode = npc.instance.joints.hips;
+              const hipsParent = hipsNode.parent as TransformNode | null;
+              npc.instance.root.computeWorldMatrix(true);
+              if (hipsParent) hipsParent.computeWorldMatrix(true);
+              hipsNode.computeWorldMatrix(true);
+
+              // Target hips world pose from the procedural prone crawl pose
+              const tmpScale = _ragBodyDiff;
+              const tgtWorldPos = hipsNode.absolutePosition.clone();
+              const tgtWorldRot = new Quaternion();
+              hipsNode.getWorldMatrix().decompose(tmpScale, tgtWorldRot);
+
+              // Slerp world position (+ subtle organic mid-roll shoulder/hip lift) & world orientation
+              const blendWorldPos = Vector3.Lerp(npc.crawlTurnFromHipsPos, tgtWorldPos, easeT);
+              blendWorldPos.y += Math.sin(easeT * Math.PI) * 0.055;
+              const blendWorldRot = Quaternion.Slerp(npc.crawlTurnFromHipsWorldRot, tgtWorldRot, easeT).normalize();
+
+              if (hipsParent) {
+                const parentWM = hipsParent.getWorldMatrix();
+                const invParentWM = Matrix.Invert(parentWM);
+                Vector3.TransformCoordinatesToRef(blendWorldPos, invParentWM, hipsNode.position);
+                const parentWorldRot = new Quaternion();
+                parentWM.decompose(tmpScale, parentWorldRot);
+                parentWorldRot.conjugateInPlace();
+                if (!hipsNode.rotationQuaternion) hipsNode.rotationQuaternion = new Quaternion();
+                parentWorldRot.multiplyToRef(blendWorldRot, hipsNode.rotationQuaternion);
+                hipsNode.rotationQuaternion.normalize();
+              } else {
+                hipsNode.position.copyFrom(blendWorldPos);
+                if (!hipsNode.rotationQuaternion) hipsNode.rotationQuaternion = new Quaternion();
+                hipsNode.rotationQuaternion.copyFrom(blendWorldRot);
+              }
+              hipsNode.markAsDirty();
+
+              for (let bi = 0; bi < npc.crawlTurnFromBones.length; bi++) {
+                const [bNode, fromQ] = npc.crawlTurnFromBones[bi];
+                if (bNode.rotationQuaternion) {
+                  Quaternion.SlerpToRef(fromQ, bNode.rotationQuaternion, easeT, bNode.rotationQuaternion);
+                  bNode.markAsDirty();
+                }
+              }
+              npc.instance.root.computeWorldMatrix(true);
+            }
+
+            // Continuously snapshot live crawling/turning pose so death/bleed-out transitions seamlessly into Havok ragdoll
+            if (npc.status === 'crawling' && ragdollPhysics && npc.instance.isRigged && npc.instance.ragdollCalibration) {
+              npc.latestPreDeathState = ragdollPhysics.capturePreDeathSnapshot(
+                buildRagdollSkeletonNodes(npc.instance),
+                npc.instance.ragdollCalibration,
+                npc.preDeathBuf,
+                clampedDt,
+                _ragLocomotionTmp.set(0, 0, 0)
+              );
+            }
           } else if (ragdollPhysics && npc.instance.isRigged && npc.instance.ragdollCalibration) {
             npc.latestPreDeathState = ragdollPhysics.capturePreDeathSnapshot(
               buildRagdollSkeletonNodes(npc.instance),

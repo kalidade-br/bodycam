@@ -1371,8 +1371,8 @@ export async function createRagdollPhysicsManager(
           partName === 'shinR');
       const isHighGrip = partName === 'footL' || partName === 'footR' || partName === 'handL' || partName === 'handR';
       shape.material = {
-        friction: isSlideBody ? 0.38 : isHighGrip ? 0.86 : 0.72,
-        staticFriction: isSlideBody ? 0.44 : isHighGrip ? 0.92 : 0.78,
+        friction: isSlideBody ? 0.42 : isHighGrip ? 0.86 : 0.72,
+        staticFriction: isSlideBody ? 0.48 : isHighGrip ? 0.92 : 0.78,
         restitution: 0.02,
       };
       shape.filterMembershipMask = def.layerMask;
@@ -1388,7 +1388,7 @@ export async function createRagdollPhysicsManager(
         partName === 'footR' ||
         partName === 'forearmL' ||
         partName === 'forearmR';
-      body.setLinearDamping(mode === 'dead' ? 0.42 : isCrawlSpawn ? 2.6 : 0.65);
+      body.setLinearDamping(mode === 'dead' ? 0.42 : isCrawlSpawn ? 2.4 : 0.65);
       body.setAngularDamping(mode === 'dead' ? (isDistal ? 1.85 : 1.35) : 2.15);
 
       // Transfer captured live velocity + locomotion velocity cleanly
@@ -1564,7 +1564,7 @@ export async function createRagdollPhysicsManager(
         } else {
           const isCrawl = mode === 'agony_crawling';
           partBodies.forEach((b, pName) => {
-            b.setLinearDamping(isCrawl ? 2.6 : 0.65);
+            b.setLinearDamping(isCrawl ? 2.4 : 0.65);
             b.setAngularDamping(2.15);
             const sh = partShapes.get(pName);
             if (sh) {
@@ -1579,8 +1579,8 @@ export async function createRagdollPhysicsManager(
                   pName === 'shinR');
               const isHighGrip = pName === 'footL' || pName === 'footR' || pName === 'handL' || pName === 'handR';
               sh.material = {
-                friction: isSlideBody ? 0.38 : isHighGrip ? 0.86 : 0.72,
-                staticFriction: isSlideBody ? 0.44 : isHighGrip ? 0.92 : 0.78,
+                friction: isSlideBody ? 0.42 : isHighGrip ? 0.86 : 0.72,
+                staticFriction: isSlideBody ? 0.48 : isHighGrip ? 0.92 : 0.78,
                 restitution: 0.02,
               };
             }
@@ -1646,41 +1646,46 @@ export async function createRagdollPhysicsManager(
       } else if (mode === 'agony_crawling') {
         agonyAge += dtSub;
         stillnessTimer = 0;
-        const fatigue = Math.max(0.2, Math.min(1.0, agonyHpFrac));
-        const armF = 6.5 * fatigue;
-        const torsoF = 7.5 * fatigue;
+        const fatigue = Math.max(0.55, Math.min(1.0, agonyHpFrac));
+        const crawlRamp = Math.min(1, Math.max(0, (agonyAge - 0.18) / 0.42));
+        const armF = 11.5 * fatigue;
+        const torsoF = 12.0 * fatigue;
 
         // Keep legs trailing low and weak behind while chest stays slightly propped
-        setJointMotor('pelvis_thighL', PhysicsConstraintAxis.ANGULAR_X, 0.12, armF * 0.5);
-        setJointMotor('pelvis_thighR', PhysicsConstraintAxis.ANGULAR_X, 0.10, armF * 0.5);
-        setJointMotor('thighL_shinL', PhysicsConstraintAxis.ANGULAR_X, 0.34, armF * 0.45);
-        setJointMotor('thighR_shinR', PhysicsConstraintAxis.ANGULAR_X, 0.26, armF * 0.45);
-        setJointMotor('abdomen_chest', PhysicsConstraintAxis.ANGULAR_X, -0.18, torsoF);
-        setJointMotor('neck_head', PhysicsConstraintAxis.ANGULAR_X, -0.32, armF * 0.6);
+        setJointMotor('pelvis_thighL', PhysicsConstraintAxis.ANGULAR_X, 0.10, armF * 0.45);
+        setJointMotor('pelvis_thighR', PhysicsConstraintAxis.ANGULAR_X, 0.08, armF * 0.45);
+        setJointMotor('thighL_shinL', PhysicsConstraintAxis.ANGULAR_X, 0.28, armF * 0.42);
+        setJointMotor('thighR_shinR', PhysicsConstraintAxis.ANGULAR_X, 0.22, armF * 0.42);
+        setJointMotor('abdomen_chest', PhysicsConstraintAxis.ANGULAR_X, -0.24, torsoF);
+        setJointMotor('neck_head', PhysicsConstraintAxis.ANGULAR_X, -0.34, armF * 0.65);
 
         // Alternating reach-and-pull arm cycle
         const sinL = Math.sin(agonyCrawlPhase);
         const sinR = Math.sin(agonyCrawlPhase + Math.PI);
-        setJointMotor('chest_upperArmL', PhysicsConstraintAxis.ANGULAR_X, 0.75 + sinL * 0.52, armF);
-        setJointMotor('upperArmL_forearmL', PhysicsConstraintAxis.ANGULAR_X, 0.85 - sinL * 0.35, armF);
-        setJointMotor('chest_upperArmR', PhysicsConstraintAxis.ANGULAR_X, 0.75 + sinR * 0.52, armF);
-        setJointMotor('upperArmR_forearmR', PhysicsConstraintAxis.ANGULAR_X, 0.85 - sinR * 0.35, armF);
+        setJointMotor('chest_upperArmL', PhysicsConstraintAxis.ANGULAR_X, 0.86 + sinL * 0.62, armF);
+        setJointMotor('upperArmL_forearmL', PhysicsConstraintAxis.ANGULAR_X, 0.92 - sinL * 0.42, armF);
+        setJointMotor('chest_upperArmR', PhysicsConstraintAxis.ANGULAR_X, 0.86 + sinR * 0.62, armF);
+        setJointMotor('upperArmR_forearmR', PhysicsConstraintAxis.ANGULAR_X, 0.92 - sinR * 0.42, armF);
 
-        // Real physical ground traction pull force along crawl direction on chest & pelvis (collides naturally with terrain & corpses)
+        // Gentle fallback crawl traction (clamped so speed stays realistic even if used directly)
         const chestBody = partBodies.get('chest');
         const pelvisBody = partBodies.get('pelvis');
         const stroke = Math.max(0, Math.abs(Math.cos(agonyCrawlPhase)));
-        const pullForce = (115 + 145 * stroke) * fatigue;
+        const curChestSpd = chestBody ? Math.hypot(chestBody.getLinearVelocity().x, chestBody.getLinearVelocity().z) : 0;
+        const speedGate = curChestSpd < 0.35 ? 1 - curChestSpd / 0.35 : 0;
+        const pullForce = (65 + 95 * stroke) * fatigue * crawlRamp * speedGate;
         if (chestBody) {
+          const chestPt = partNodes.get('chest')?.absolutePosition ?? partNodes.get('chest')?.position ?? Vector3.Zero();
           chestBody.applyForce(
-            new Vector3(agonyCrawlDirX * (pullForce * 0.62), 0, agonyCrawlDirZ * (pullForce * 0.62)),
-            partNodes.get('chest')?.position ?? Vector3.Zero()
+            new Vector3(agonyCrawlDirX * (pullForce * 0.64), 0, agonyCrawlDirZ * (pullForce * 0.64)),
+            chestPt
           );
         }
         if (pelvisBody) {
+          const pelvisPt = partNodes.get('pelvis')?.absolutePosition ?? partNodes.get('pelvis')?.position ?? Vector3.Zero();
           pelvisBody.applyForce(
-            new Vector3(agonyCrawlDirX * (pullForce * 0.38), 0, agonyCrawlDirZ * (pullForce * 0.38)),
-            partNodes.get('pelvis')?.position ?? Vector3.Zero()
+            new Vector3(agonyCrawlDirX * (pullForce * 0.36), 0, agonyCrawlDirZ * (pullForce * 0.36)),
+            pelvisPt
           );
         }
       } else {
