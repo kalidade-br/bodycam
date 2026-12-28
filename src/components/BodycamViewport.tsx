@@ -3,6 +3,10 @@ import { useEffect, useRef } from 'react';
 import { ProceduralAudio } from '../audio/proceduralAudio';
 import { createBodycamPostProcess, type BodycamPostProcessHandle } from '../engine/bodycamShader';
 import { createGrenadeSystem, type GrenadeSystemHandle } from '../engine/grenadeSystem';
+import {
+  applySceneFastDefaults,
+  createPerformanceOptimizer,
+} from '../engine/performanceOptimizer';
 import { createPlayerController, type PlayerControllerHandle } from '../engine/playerController';
 import {
   createRagdollPhysicsManager,
@@ -248,10 +252,11 @@ export function BodycamViewport({
       useMaterialMeshMap: true,
       useClonedMeshMap: true,
     });
-    scene.collisionsEnabled = false;
-    scene.physicsEnabled = false;
-    scene.skipPointerMovePicking = true;
-    scene.constantlyUpdateMeshUnderPointer = false;
+    applySceneFastDefaults(scene);
+    const isMobilePerf =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+    const perfOptimizer = createPerformanceOptimizer(scene, isMobilePerf);
     const instrumentation = new SceneInstrumentation(scene);
     instrumentation.captureFrameTime = false;
     instrumentation.captureRenderTime = false;
@@ -488,6 +493,7 @@ export function BodycamViewport({
       }
       emitBootProgress();
       maybeStartShaderWarmup();
+      perfOptimizer.cleanCachedMemory();
 
       void createRagdollPhysicsManager(scene, world)
         .then((mgr) => {
@@ -697,17 +703,28 @@ export function BodycamViewport({
 
     engine.runRenderLoop(() => {
       const nowMs = performance.now();
-      const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastTimeMs) / 1000));
+      const rawFrameMs = nowMs - lastTimeMs;
+      const dt = Math.min(0.05, Math.max(0.001, rawFrameMs / 1000));
       lastTimeMs = nowMs;
       elapsedSec += dt;
 
       const currentOptics = opticsRef.current;
 
-      const combatTelemetry = {
-        ...soldiers.getCombatTelemetry(),
-        grenades: grenadeSystem.getGrenadeCount(),
-        isThrowingGrenade: grenadeSystem.isThrowing(),
-      };
+      if (
+        perfOptimizer.recordFrame(
+          rawFrameMs,
+          currentOptics.graphicsQuality,
+          currentOptics.shadowQuality
+        )
+      ) {
+        const ps = perfOptimizer.getState();
+        soldiers.setPerfThrottle?.(ps.npcFarIkStride, ps.npcFarIkDistSq);
+        grenadeSystem.setMaxSmokePuffs?.(ps.maxSmokePuffs);
+      }
+
+      const combatTelemetry = soldiers.getCombatTelemetry();
+      combatTelemetry.grenades = grenadeSystem.getGrenadeCount();
+      combatTelemetry.isThrowingGrenade = grenadeSystem.isThrowing();
       const dynObstacles = soldiers.getDynamicObstacles();
       controller.setDynamicObstacles(dynObstacles);
       controller.setCombatStats(combatTelemetry);

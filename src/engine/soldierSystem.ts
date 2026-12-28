@@ -972,6 +972,7 @@ export interface SoldierSystemHandle {
     outUp: Vector3
   ) => boolean;
   getCombatTelemetry: () => CombatStatsSnapshot;
+  setPerfThrottle?: (farIkStride: number, farIkDistSq: number) => void;
   update: (
     dt: number,
     elapsedSec: number,
@@ -2040,7 +2041,7 @@ function tuneSoldierMaterials(
     }
     mat.environmentIntensity = 0.86;
     mat.directIntensity = 1.18;
-    mat.maxSimultaneousLights = 10;
+    mat.maxSimultaneousLights = 6;
   });
 }
 
@@ -2063,7 +2064,7 @@ function tuneWeaponMaterials(container: AssetContainer, scene: Scene): void {
     });
     mat.environmentIntensity = 0.96;
     mat.directIntensity = 1.22;
-    mat.maxSimultaneousLights = 10;
+    mat.maxSimultaneousLights = 6;
   });
 }
 
@@ -2359,13 +2360,13 @@ function buildTacticalFlashlightMesh(tag: string, scene: Scene, unitScale: numbe
   bodyMat.albedoColor = new Color3(0.07, 0.075, 0.085);
   bodyMat.metallic = 0.80;
   bodyMat.roughness = 0.36;
-  bodyMat.maxSimultaneousLights = 10;
+  bodyMat.maxSimultaneousLights = 6;
 
   const bezelMat = new PBRMaterial(`tacFlashBezelMat_${tag}`, scene);
   bezelMat.albedoColor = new Color3(0.14, 0.15, 0.17);
   bezelMat.metallic = 0.84;
   bezelMat.roughness = 0.28;
-  bezelMat.maxSimultaneousLights = 10;
+  bezelMat.maxSimultaneousLights = 6;
 
   const lensMat = new PBRMaterial(`tacFlashLensMat_${tag}`, scene);
   lensMat.albedoColor = new Color3(0.65, 0.72, 0.80);
@@ -2373,14 +2374,14 @@ function buildTacticalFlashlightMesh(tag: string, scene: Scene, unitScale: numbe
   lensMat.metallic = 0.15;
   lensMat.roughness = 0.12;
   lensMat.backFaceCulling = false;
-  lensMat.maxSimultaneousLights = 10;
+  lensMat.maxSimultaneousLights = 6;
 
   const laserTipMat = new PBRMaterial(`tacLaserTipMat_${tag}`, scene);
   laserTipMat.albedoColor = new Color3(0.76, 0.05, 0.05);
   laserTipMat.emissiveColor = new Color3(0.08, 0.005, 0.005);
   laserTipMat.metallic = 0.65;
   laserTipMat.roughness = 0.28;
-  laserTipMat.maxSimultaneousLights = 10;
+  laserTipMat.maxSimultaneousLights = 6;
 
   const laserDiodeMat = new PBRMaterial(`tacLaserDiodeMat_${tag}`, scene);
   laserDiodeMat.albedoColor = new Color3(0.55, 0.04, 0.04);
@@ -2388,7 +2389,7 @@ function buildTacticalFlashlightMesh(tag: string, scene: Scene, unitScale: numbe
   laserDiodeMat.metallic = 0.10;
   laserDiodeMat.roughness = 0.10;
   laserDiodeMat.backFaceCulling = false;
-  laserDiodeMat.maxSimultaneousLights = 10;
+  laserDiodeMat.maxSimultaneousLights = 6;
 
   const body = MeshBuilder.CreateCylinder(
     `tacFlashBody_${tag}`,
@@ -2928,7 +2929,7 @@ function createFirstPersonWeaponRig(
       shotgunHandShellMat.albedoColor = new Color3(1, 1, 1);
       shotgunHandShellMat.metallic = 0.28;
       shotgunHandShellMat.roughness = 0.36;
-      shotgunHandShellMat.maxSimultaneousLights = 10;
+      shotgunHandShellMat.maxSimultaneousLights = 6;
 
       const makeColoredCyl = (
         name: string,
@@ -6057,7 +6058,7 @@ function createFirstPersonWeaponRig(
     let entry = fpMatCache.get(orig);
     if (!entry) {
       const cloned = orig.clone(`fpMat_${weaponId}_${fpMatCache.size}`);
-      cloned.maxSimultaneousLights = 10;
+      cloned.maxSimultaneousLights = 6;
       if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) cloned.albedoTexture.dispose();
       cloned.albedoTexture = orig.albedoTexture;
       if (cloned.bumpTexture && cloned.bumpTexture !== orig.bumpTexture) cloned.bumpTexture.dispose();
@@ -7362,7 +7363,7 @@ function createFirstPersonGrenadeHandsRig(
       cloned.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
       cloned.useAlphaFromAlbedoTexture = false;
       cloned.forceDepthWrite = true;
-      cloned.maxSimultaneousLights = 10;
+      cloned.maxSimultaneousLights = 6;
       cloned.directIntensity = 1.26;
       cloned.environmentIntensity = 0.92;
       entry = { mat: cloned, origEnv: cloned.environmentIntensity };
@@ -7966,7 +7967,7 @@ function createFirstPersonTabletRig(
       cloned.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
       cloned.useAlphaFromAlbedoTexture = false;
       cloned.forceDepthWrite = true;
-      cloned.maxSimultaneousLights = 10;
+      cloned.maxSimultaneousLights = 6;
       cloned.directIntensity = 1.26;
       cloned.environmentIntensity = 0.92;
       entry = { mat: cloned, origEnv: cloned.environmentIntensity };
@@ -8004,7 +8005,7 @@ function createFirstPersonTabletRig(
   screenGlassMat.emissiveColor = new Color3(0.008, 0.011, 0.016);
   screenGlassMat.metallic = 0.12;
   screenGlassMat.roughness = 0.16;
-  screenGlassMat.maxSimultaneousLights = 10;
+  screenGlassMat.maxSimultaneousLights = 6;
   const screenGlass = MeshBuilder.CreatePlane(
     'fpTabGlass',
     { width: 0.198, height: 0.135, sideOrientation: Mesh.DOUBLESIDE },
@@ -8920,7 +8921,7 @@ function buildWarHelmetMesh(
   }
   mat.environmentIntensity = 0.56;
   mat.directIntensity = 1.12;
-  mat.maxSimultaneousLights = 10;
+  mat.maxSimultaneousLights = 6;
   _sharedAssetObjects.add(tex);
   _sharedAssetObjects.add(mat);
 
@@ -9205,7 +9206,7 @@ function buildBalaclavaFromHeadMesh(
     }
     sharedMat.environmentIntensity = 0.46;
     sharedMat.directIntensity = 1.08;
-    sharedMat.maxSimultaneousLights = 10;
+    sharedMat.maxSimultaneousLights = 6;
     _sharedAssetObjects.add(sharedTex);
     _sharedAssetObjects.add(sharedMat);
     matEntry = { tex: sharedTex, mat: sharedMat };
@@ -14292,6 +14293,31 @@ export function createSoldierSystem(
   const CAMERA_ADJUST_DURATION = 1.08;
   let performanceMode = false;
   let currentGraphicsQuality: GraphicsQuality = 'medium';
+  let perfFarIkStride = 1;
+  let perfFarIkDistSq = 30 * 30;
+  let perfUpdateFrame = 0;
+  const cachedCombatTelemetry: CombatStatsSnapshot = {
+    ammo: 0,
+    maxAmmo: 0,
+    magAmmo: 0,
+    chambered: false,
+    isReloading: false,
+    isCheckingMag: false,
+    isMagCheckBusy: false,
+    isSlidePullBusy: false,
+    isInspectingWeapon: false,
+    reloadFrac: 0,
+    magCheckFrac: 0,
+    slidePullFrac: 0,
+    friendlyFireTimer: 0,
+    enemiesRemaining: 0,
+    alliesRemaining: 0,
+    nearbyBenchWeapon: null,
+    trainingHits: 0,
+    trainingHeadshots: 0,
+    trainingLastDamage: 0,
+    trainingLastZone: null,
+  };
   const npcMeshLookup = new WeakMap<AbstractMesh, NpcSoldier>();
 
   const muzzleLight = new PointLight('muzzleFlashLight', new Vector3(0, -100, 0), scene);
@@ -17256,7 +17282,7 @@ export function createSoldierSystem(
           let entry = cloneMap.get(orig);
           if (!entry) {
             const cloned = orig.clone(`npcDarkMat_${vfxSeq++}`);
-            cloned.maxSimultaneousLights = 10;
+            cloned.maxSimultaneousLights = 6;
             if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
               cloned.albedoTexture.dispose();
             }
@@ -17573,8 +17599,8 @@ export function createSoldierSystem(
     slideGrabReleasing = false;
     slidePullDirX = dirX;
     slidePullDirY = dirY;
-    if (slidePullCurrent <= 0.04) {
-      slidePullTarget = 0;
+    if (slidePullCurrent <= 0.12) {
+      slidePullTarget = slidePullCurrent;
       slidePullOpenedSound = false;
       slidePullHadOpened = false;
       slidePullEjectedThisPull = false;
@@ -17789,7 +17815,7 @@ export function createSoldierSystem(
           let entry = cloneMap.get(orig);
           if (!entry) {
             const cloned = orig.clone(`pBodyDarkMat_${vfxSeq++}`);
-            cloned.maxSimultaneousLights = 10;
+            cloned.maxSimultaneousLights = 6;
             if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
               cloned.albedoTexture.dispose();
             }
@@ -17951,7 +17977,7 @@ export function createSoldierSystem(
         const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
         const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, 'player');
         const clonedMat = origMat.clone(`swatMat_shared_${role}_${origTexKey}`);
-        clonedMat.maxSimultaneousLights = 10;
+        clonedMat.maxSimultaneousLights = 6;
         if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
         clonedMat.bumpTexture = origMat.bumpTexture;
         if (clonedMat.metallicTexture && clonedMat.metallicTexture !== origMat.metallicTexture) clonedMat.metallicTexture.dispose();
@@ -18152,7 +18178,7 @@ export function createSoldierSystem(
           let entry = cloneMap.get(orig);
           if (!entry) {
             const cloned = orig.clone(`npcDarkWpnMat_${vfxSeq++}`);
-            cloned.maxSimultaneousLights = 10;
+            cloned.maxSimultaneousLights = 6;
             if (cloned.albedoTexture && cloned.albedoTexture !== orig.albedoTexture) {
               cloned.albedoTexture.dispose();
             }
@@ -21541,8 +21567,8 @@ export function createSoldierSystem(
       const nextPerf = quality === 'performance';
       if (nextPerf === performanceMode) return;
       performanceMode = nextPerf;
-      const smallMatLights = performanceMode ? 5 : 4;
-      const midMatLights = performanceMode ? 6 : 6;
+      const smallMatLights = performanceMode ? 3 : 4;
+      const midMatLights = performanceMode ? 4 : 6;
       const setMatLights = (mat: PBRMaterial, lights: number) => {
         const wasFrozen = mat.isFrozen;
         if (wasFrozen) mat.unfreeze();
@@ -22158,41 +22184,45 @@ export function createSoldierSystem(
         }
       }
     },
+    setPerfThrottle(farIkStride: number, farIkDistSq: number) {
+      perfFarIkStride = Math.max(1, Math.min(6, Math.round(farIkStride)));
+      perfFarIkDistSq = Math.max(64, farIkDistSq);
+    },
     getCombatTelemetry(): CombatStatsSnapshot {
       let enemiesRemaining = 0;
-      for (const n of npcSoldiers) {
-        if (n.status === 'active') enemiesRemaining++;
+      for (let i = 0; i < npcSoldiers.length; i++) {
+        if (npcSoldiers[i].status === 'active') enemiesRemaining++;
       }
       const zombieRemaining = isZombieMode ? enemiesRemaining + zombiesRemainingToSpawn : 0;
-      return {
-        ammo: getTotalAmmo(selectedWeapon),
-        maxAmmo: getWeaponMaxMag(selectedWeapon),
-        magAmmo: magAmmoByWeapon[selectedWeapon],
-        chambered: chamberByWeapon[selectedWeapon],
-        isReloading: reloadTimer >= 0,
-        isCheckingMag: magCheckActive && !magCheckAbortReverse && magCheckT >= 0.72,
-        isMagCheckBusy: magCheckActive,
-        isSlidePullBusy: slidePullActive || slideGrabReleasing,
-        isInspectingWeapon: weaponInspectActive,
-        reloadFrac: reloadTimer >= 0 ? Math.max(0, Math.min(1, reloadTimer / Math.max(0.1, reloadDuration))) : 0,
-        magCheckFrac: magCheckActive ? Math.max(0, Math.min(1, magCheckT)) : 0,
-        slidePullFrac: slidePullCurrent,
-        friendlyFireTimer: 0,
-        enemiesRemaining: isZombieMode ? zombieRemaining : enemiesRemaining,
-        alliesRemaining: 0,
-        nearbyBenchWeapon: isTrainingMode ? nearbyBenchWeapon : null,
-        trainingHits: isTrainingMode ? trainingHits : 0,
-        trainingHeadshots: isTrainingMode ? trainingHeadshots : 0,
-        trainingLastDamage: isTrainingMode ? trainingLastDamage : 0,
-        trainingLastZone: isTrainingMode ? trainingLastZone : null,
-        zombieWave: isZombieMode ? zombieWave : undefined,
-        zombiesRemainingInWave: isZombieMode ? zombieRemaining : undefined,
-        zombieKills: isZombieMode ? zombieKills : undefined,
-        zombieHordeActive: isZombieMode ? zombieHordeActive : undefined,
-        zombieIntermissionSec: isZombieMode && zombieIntermissionTimer > 0 ? Math.ceil(zombieIntermissionTimer) : 0,
-        zombieBossActive: isZombieMode ? zombieBossActive : undefined,
-        zombieWaveBannerTimer: isZombieMode ? zombieWaveBannerTimer : undefined,
-      };
+      const t = cachedCombatTelemetry;
+      t.ammo = getTotalAmmo(selectedWeapon);
+      t.maxAmmo = getWeaponMaxMag(selectedWeapon);
+      t.magAmmo = magAmmoByWeapon[selectedWeapon];
+      t.chambered = chamberByWeapon[selectedWeapon];
+      t.isReloading = reloadTimer >= 0;
+      t.isCheckingMag = magCheckActive && !magCheckAbortReverse && magCheckT >= 0.72;
+      t.isMagCheckBusy = magCheckActive;
+      t.isSlidePullBusy = slidePullActive || slideGrabReleasing;
+      t.isInspectingWeapon = weaponInspectActive;
+      t.reloadFrac = reloadTimer >= 0 ? Math.max(0, Math.min(1, reloadTimer / Math.max(0.1, reloadDuration))) : 0;
+      t.magCheckFrac = magCheckActive ? Math.max(0, Math.min(1, magCheckT)) : 0;
+      t.slidePullFrac = slidePullCurrent;
+      t.friendlyFireTimer = 0;
+      t.enemiesRemaining = isZombieMode ? zombieRemaining : enemiesRemaining;
+      t.alliesRemaining = 0;
+      t.nearbyBenchWeapon = isTrainingMode ? nearbyBenchWeapon : null;
+      t.trainingHits = isTrainingMode ? trainingHits : 0;
+      t.trainingHeadshots = isTrainingMode ? trainingHeadshots : 0;
+      t.trainingLastDamage = isTrainingMode ? trainingLastDamage : 0;
+      t.trainingLastZone = isTrainingMode ? trainingLastZone : null;
+      t.zombieWave = isZombieMode ? zombieWave : undefined;
+      t.zombiesRemainingInWave = isZombieMode ? zombieRemaining : undefined;
+      t.zombieKills = isZombieMode ? zombieKills : undefined;
+      t.zombieHordeActive = isZombieMode ? zombieHordeActive : undefined;
+      t.zombieIntermissionSec = isZombieMode && zombieIntermissionTimer > 0 ? Math.ceil(zombieIntermissionTimer) : 0;
+      t.zombieBossActive = isZombieMode ? zombieBossActive : undefined;
+      t.zombieWaveBannerTimer = isZombieMode ? zombieWaveBannerTimer : undefined;
+      return t;
     },
     getLoadState() {
       return loadState;
@@ -23958,20 +23988,22 @@ export function createSoldierSystem(
                 slidePullCanFeedOnClose = true;
               }
             }
-            if (slidePullCurrent <= 0.05 && slidePullOpenedSound) {
+            if (slidePullCurrent <= 0.10 && (slidePullOpenedSound || slidePullEjectedThisPull || slidePullHadOpened)) {
               slidePullOpenedSound = false;
+              slidePullEjectedThisPull = false;
               if (slidePullHadOpened) {
                 slidePullHadOpened = false;
                 if (slidePullCanFeedOnClose && !chamberByWeapon.glock && magAmmoByWeapon.glock > 0) {
                   magAmmoByWeapon.glock -= 1;
                   chamberByWeapon.glock = true;
-                  slidePullCanFeedOnClose = false;
                 }
+                slidePullCanFeedOnClose = false;
                 audio.playGlockReloadStage('boltRack');
                 reloadBumpZVel += 0.18;
                 reloadBumpPitchVel -= 0.42;
                 reloadBumpRollVel -= 0.24;
               } else {
+                slidePullCanFeedOnClose = false;
                 audio.playGlockReloadStage('magCatch');
               }
             }
@@ -25181,6 +25213,7 @@ export function createSoldierSystem(
         }
       }
 
+      perfUpdateFrame = (perfUpdateFrame + 1) | 0;
       for (let i = 0; i < npcSoldiers.length; i++) {
         const npc = npcSoldiers[i];
         const inDarkTunnel = !npc.isZombie && world.getTunnelDarkness(npc.x, npc.z, npc.y) > 0.45;
@@ -27776,9 +27809,19 @@ export function createSoldierSystem(
               npc.flashlightLens.isVisible = false;
             }
           } else if (held && npc.instance.joints.rightIK && npc.instance.joints.leftIK) {
-            npc.instance.root.computeWorldMatrix(true);
-            npc.instance.joints.rightIK.arm.computeWorldMatrix(true);
-            npc.instance.joints.leftIK.arm.computeWorldMatrix(true);
+            const npcDxCam = npc.x - camera.position.x;
+            const npcDzCam = npc.z - camera.position.z;
+            const npcCamDistSq = npcDxCam * npcDxCam + npcDzCam * npcDzCam;
+            const runFullIk =
+              perfFarIkStride <= 1 ||
+              npcCamDistSq <= perfFarIkDistSq ||
+              npc.isRemotePlayer ||
+              ((perfUpdateFrame + i) % perfFarIkStride === 0);
+            if (runFullIk) {
+              npc.instance.root.computeWorldMatrix(true);
+              npc.instance.joints.rightIK.arm.computeWorldMatrix(true);
+              npc.instance.joints.leftIK.arm.computeWorldMatrix(true);
+            }
             const rArmAbs = npc.instance.joints.rightIK.arm.absolutePosition;
             const lArmAbs = npc.instance.joints.leftIK.arm.absolutePosition;
 
@@ -28629,8 +28672,13 @@ export function createSoldierSystem(
       for (let i = 0; i < npcSoldiers.length && blurBoxes.length < 8; i++) {
         const npc = npcSoldiers[i];
         if (npc.isZombie || npc.isTrainingBot) continue;
-        const dist = Math.hypot(npc.x - camPos.x, npc.y + 0.9 - camPos.y, npc.z - camPos.z);
+        const nDx = npc.x - camPos.x;
+        const nDy = npc.y + 0.9 - camPos.y;
+        const nDz = npc.z - camPos.z;
+        const dist = Math.hypot(nDx, nDy, nDz);
         if (dist > 48) continue;
+        // Skip behind-camera NPCs before running expensive world-matrix bone recomputations
+        if (dist > 1.8 && nDx * camFwd.x + nDy * camFwd.y + nDz * camFwd.z < dist * 0.08) continue;
 
         const censorStrength = distStrength(dist);
         if (censorStrength <= 0.02 || npc.severedParts.head) continue;

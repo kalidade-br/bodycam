@@ -99,6 +99,7 @@ export interface GrenadeSystemHandle {
   tryThrowGrenade: () => boolean;
   getGrenadeCount: () => number;
   isThrowing: () => boolean;
+  setMaxSmokePuffs?: (count: number) => void;
   reset: () => void;
   refill: (count?: number) => void;
   update: (dt: number, camera: UniversalCamera, bodyState: PlayerBodyState) => void;
@@ -203,6 +204,47 @@ export function createGrenadeSystem(
   scorchMat.zOffset = -2;
 
   const smokeTex = createSmokePuffTexture(scene);
+
+  // Cap maxSimultaneousLights on grenade PBR materials for fast shaders
+  bodyMat.maxSimultaneousLights = 5;
+  bandMat.maxSimultaneousLights = 5;
+  steelMat.maxSimultaneousLights = 5;
+  spoonMat.maxSimultaneousLights = 5;
+  debrisMat.maxSimultaneousLights = 4;
+
+  // Pre-allocated pooled blast light + fireball + shockwave ring (zero runtime PointLight shader recompiles!)
+  const pooledBlastLight = new PointLight('gBlastLightPool', new Vector3(0, -900, 0), scene);
+  pooledBlastLight.diffuse = new Color3(1.0, 0.66, 0.26);
+  pooledBlastLight.specular = new Color3(1.0, 0.55, 0.2);
+  pooledBlastLight.intensity = 0;
+  pooledBlastLight.range = 28;
+  pooledBlastLight.setEnabled(true);
+
+  const pooledCoreMat = new StandardMaterial('gBlastCoreMatPool', scene);
+  pooledCoreMat.emissiveColor = new Color3(1.0, 0.72, 0.25);
+  pooledCoreMat.alpha = 0;
+  pooledCoreMat.disableLighting = true;
+  const pooledCoreMesh = MeshBuilder.CreateSphere('gBlastCorePool', { diameter: 1.0, segments: 10 }, scene);
+  pooledCoreMesh.material = pooledCoreMat;
+  pooledCoreMesh.isPickable = false;
+  pooledCoreMesh.setEnabled(false);
+
+  const pooledRingMat = new StandardMaterial('gBlastRingMatPool', scene);
+  pooledRingMat.emissiveColor = new Color3(0.86, 0.76, 0.58);
+  pooledRingMat.alpha = 0;
+  pooledRingMat.disableLighting = true;
+  const pooledRingMesh = MeshBuilder.CreateTorus(
+    'gBlastRingPool',
+    { diameter: 1.0, thickness: 0.22, tessellation: 22 },
+    scene
+  );
+  pooledRingMesh.material = pooledRingMat;
+  pooledRingMesh.isPickable = false;
+  pooledRingMesh.setEnabled(false);
+
+  const smokePool: Array<{ mesh: Mesh; mat: StandardMaterial }> = [];
+  const debrisPool: Mesh[] = [];
+  let maxSmokePuffs = 48;
 
   // Build detailed procedural M67 frag grenade hierarchy
   const buildGrenadeBody = (namePrefix: string, includePinAndSpoon: boolean) => {
@@ -421,6 +463,48 @@ export function createGrenadeSystem(
     });
   };
 
+  const acquireSmokePuff = (): { mesh: Mesh; mat: StandardMaterial } => {
+    const recycled = smokePool.pop();
+    if (recycled) {
+      recycled.mesh.setEnabled(true);
+      return recycled;
+    }
+    const mesh = MeshBuilder.CreatePlane('gSmoke', { size: 1.0 }, scene);
+    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    mesh.isPickable = false;
+    const mat = new StandardMaterial('gSmokeMat', scene);
+    mat.diffuseTexture = smokeTex;
+    mat.opacityTexture = smokeTex;
+    mat.useAlphaFromDiffuseTexture = true;
+    mat.specularColor = Color3.Black();
+    mat.disableLighting = true;
+    mesh.material = mat;
+    return { mesh, mat };
+  };
+
+  const releaseSmokePuff = (s: { mesh: Mesh; mat: StandardMaterial }) => {
+    s.mesh.setEnabled(false);
+    smokePool.push(s);
+  };
+
+  const acquireDebrisChunk = (sz: number): Mesh => {
+    let mesh = debrisPool.pop();
+    if (!mesh) {
+      mesh = MeshBuilder.CreateBox('gDebris', { width: 1, height: 0.7, depth: 1.2 }, scene);
+      mesh.material = debrisMat;
+      mesh.isPickable = false;
+    } else {
+      mesh.setEnabled(true);
+    }
+    mesh.scaling.setAll(sz);
+    return mesh;
+  };
+
+  const releaseDebrisChunk = (mesh: Mesh) => {
+    mesh.setEnabled(false);
+    debrisPool.push(mesh);
+  };
+
   const spawnSmokePuff = (
     pos: Vector3,
     vel: Vector3,
@@ -430,30 +514,16 @@ export function createGrenadeSystem(
     baseAlpha: number,
     tone: number
   ) => {
-    if (smokePuffs.length > 52) {
+    while (smokePuffs.length >= maxSmokePuffs) {
       const old = smokePuffs.shift()!;
-      old.mesh.dispose();
-      old.mat.dispose();
+      releaseSmokePuff(old);
     }
-    const mesh = MeshBuilder.CreatePlane(
-      'gSmoke',
-      { size: 1.0 },
-      scene
-    );
-    mesh.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    const { mesh, mat } = acquireSmokePuff();
     mesh.position.copyFrom(pos);
     mesh.scaling.setAll(startScale);
-    mesh.isPickable = false;
-
-    const mat = new StandardMaterial('gSmokeMat', scene);
-    mat.diffuseTexture = smokeTex;
-    mat.opacityTexture = smokeTex;
-    mat.useAlphaFromDiffuseTexture = true;
-    mat.diffuseColor = new Color3(tone, tone * 0.97, tone * 0.92);
-    mat.emissiveColor = new Color3(tone * 0.16, tone * 0.14, tone * 0.12);
-    mat.specularColor = Color3.Black();
+    mat.diffuseColor.set(tone, tone * 0.97, tone * 0.92);
+    mat.emissiveColor.set(tone * 0.16, tone * 0.14, tone * 0.12);
     mat.alpha = baseAlpha;
-    mesh.material = mat;
 
     smokePuffs.push({ mesh, mat, vel, age: 0, maxAge, startScale, endScale, baseAlpha });
   };
@@ -500,36 +570,30 @@ export function createGrenadeSystem(
     // 1. Uploaded realistic explosion audio in 8D binaural + sub shockwave + concussion ring
     audio.playGrenadeExplosion({ x: bx, y: by, z: bz }, distToPlayer, occluded);
 
-    // 2. Fireball flash + expanding ground pressure ring + dynamic PointLight
-    const coreMat = new StandardMaterial('gBlastCoreMat', scene);
-    coreMat.emissiveColor = new Color3(1.0, 0.72, 0.25);
-    coreMat.alpha = 0.96;
-    coreMat.disableLighting = true;
-    const core = MeshBuilder.CreateSphere('gBlastCore', { diameter: 1.0, segments: 10 }, scene);
-    core.position.set(bx, by + 0.25, bz);
-    core.material = coreMat;
-    core.isPickable = false;
+    // 2. Fireball flash + expanding ground pressure ring + pooled PointLight (zero shader recompile!)
+    pooledCoreMat.alpha = 0.96;
+    pooledCoreMesh.position.set(bx, by + 0.25, bz);
+    pooledCoreMesh.scaling.setAll(0.6);
+    pooledCoreMesh.setEnabled(true);
 
-    const ringMat = new StandardMaterial('gBlastRingMat', scene);
-    ringMat.emissiveColor = new Color3(0.86, 0.76, 0.58);
-    ringMat.alpha = 0.55;
-    ringMat.disableLighting = true;
-    const ring = MeshBuilder.CreateTorus(
-      'gBlastRing',
-      { diameter: 1.0, thickness: 0.22, tessellation: 22 },
-      scene
-    );
-    ring.position.set(bx, world.getGroundHeight(bx, bz) + 0.14, bz);
-    ring.material = ringMat;
-    ring.isPickable = false;
+    pooledRingMat.alpha = 0.55;
+    pooledRingMesh.position.set(bx, world.getGroundHeight(bx, bz) + 0.14, bz);
+    pooledRingMesh.scaling.set(0.8, 0.25, 0.8);
+    pooledRingMesh.setEnabled(true);
 
-    const light = new PointLight('gBlastLight', new Vector3(bx, by + 0.85, bz), scene);
-    light.diffuse = new Color3(1.0, 0.66, 0.26);
-    light.specular = new Color3(1.0, 0.55, 0.2);
-    light.intensity = 115;
-    light.range = 28;
+    pooledBlastLight.position.set(bx, by + 0.85, bz);
+    pooledBlastLight.intensity = 115;
 
-    flashEffects.push({ core, coreMat, ring, ringMat, light, age: 0, maxAge: 0.34 });
+    flashEffects.length = 0;
+    flashEffects.push({
+      core: pooledCoreMesh,
+      coreMat: pooledCoreMat,
+      ring: pooledRingMesh,
+      ringMat: pooledRingMat,
+      light: pooledBlastLight,
+      age: 0,
+      maxAge: 0.34,
+    });
 
     // 3. Dense rising dark smoke plume (11 billowing puffs)
     for (let i = 0; i < 11; i++) {
@@ -557,21 +621,15 @@ export function createGrenadeSystem(
       );
     }
 
-    // 4. Physical dirt / concrete / shrapnel debris chunks
+    // 4. Pooled physical dirt / concrete / shrapnel debris chunks
     for (let i = 0; i < 16; i++) {
-      if (debrisChunks.length > 48) {
+      if (debrisChunks.length >= 48) {
         const old = debrisChunks.shift()!;
-        old.mesh.dispose();
+        releaseDebrisChunk(old.mesh);
       }
       const sz = 0.05 + Math.random() * 0.11;
-      const chunk = MeshBuilder.CreateBox(
-        'gDebris',
-        { width: sz, height: sz * 0.7, depth: sz * 1.2 },
-        scene
-      );
-      chunk.material = debrisMat;
+      const chunk = acquireDebrisChunk(sz);
       chunk.position.set(bx, by + 0.18, bz);
-      chunk.isPickable = false;
       const ang = Math.random() * Math.PI * 2;
       const spd = 4.5 + Math.random() * 9.5;
       debrisChunks.push({
@@ -696,19 +754,15 @@ export function createGrenadeSystem(
     for (const p of droppedPieces) p.mesh.dispose();
     droppedPieces.length = 0;
     for (const s of smokePuffs) {
-      s.mesh.dispose();
-      s.mat.dispose();
+      releaseSmokePuff(s);
     }
     smokePuffs.length = 0;
-    for (const d of debrisChunks) d.mesh.dispose();
+    for (const d of debrisChunks) releaseDebrisChunk(d.mesh);
     debrisChunks.length = 0;
-    for (const f of flashEffects) {
-      f.core.dispose();
-      f.coreMat.dispose();
-      f.ring.dispose();
-      f.ringMat.dispose();
-      f.light.dispose();
-    }
+    pooledCoreMesh.setEnabled(false);
+    pooledRingMesh.setEnabled(false);
+    pooledBlastLight.intensity = 0;
+    pooledBlastLight.position.set(0, -900, 0);
     flashEffects.length = 0;
     for (const c of craters) c.dispose();
     craters.length = 0;
@@ -1012,15 +1066,17 @@ export function createGrenadeSystem(
       const s = smokePuffs[i];
       s.age += safeDt;
       if (s.age >= s.maxAge) {
-        s.mesh.dispose();
-        s.mat.dispose();
+        releaseSmokePuff(s);
         smokePuffs.splice(i, 1);
         continue;
       }
       const f = s.age / s.maxAge;
-      s.mesh.position.addInPlace(s.vel.scale(safeDt));
-      s.vel.x *= Math.exp(-1.1 * safeDt);
-      s.vel.z *= Math.exp(-1.1 * safeDt);
+      s.mesh.position.x += s.vel.x * safeDt;
+      s.mesh.position.y += s.vel.y * safeDt;
+      s.mesh.position.z += s.vel.z * safeDt;
+      const dampXZ = Math.exp(-1.1 * safeDt);
+      s.vel.x *= dampXZ;
+      s.vel.z *= dampXZ;
       s.vel.y *= Math.exp(-0.55 * safeDt);
       const sc = s.startScale + (s.endScale - s.startScale) * Math.pow(f, 0.72);
       s.mesh.scaling.setAll(sc);
@@ -1032,12 +1088,14 @@ export function createGrenadeSystem(
       const d = debrisChunks[i];
       d.age += safeDt;
       if (d.age >= d.maxAge) {
-        d.mesh.dispose();
+        releaseDebrisChunk(d.mesh);
         debrisChunks.splice(i, 1);
         continue;
       }
       d.vel.y -= 19.5 * safeDt;
-      d.mesh.position.addInPlace(d.vel.scale(safeDt));
+      d.mesh.position.x += d.vel.x * safeDt;
+      d.mesh.position.y += d.vel.y * safeDt;
+      d.mesh.position.z += d.vel.z * safeDt;
       d.mesh.rotation.x += d.angVel.x * safeDt;
       d.mesh.rotation.y += d.angVel.y * safeDt;
       const gy = world.getGroundHeight(d.mesh.position.x, d.mesh.position.z) + 0.03;
@@ -1050,16 +1108,15 @@ export function createGrenadeSystem(
       }
     }
 
-    // 6. Explosion flash & shockwave ring
+    // 6. Pooled explosion flash & shockwave ring
     for (let i = flashEffects.length - 1; i >= 0; i--) {
       const f = flashEffects[i];
       f.age += safeDt;
       if (f.age >= f.maxAge) {
-        f.core.dispose();
-        f.coreMat.dispose();
-        f.ring.dispose();
-        f.ringMat.dispose();
-        f.light.dispose();
+        f.core.setEnabled(false);
+        f.ring.setEnabled(false);
+        f.light.intensity = 0;
+        f.light.position.set(0, -900, 0);
         flashEffects.splice(i, 1);
         continue;
       }
@@ -1078,6 +1135,9 @@ export function createGrenadeSystem(
     tryThrowGrenade,
     getGrenadeCount: () => grenadesLeft,
     isThrowing: () => throwAnimActive,
+    setMaxSmokePuffs: (count: number) => {
+      maxSmokePuffs = Math.max(12, Math.min(48, Math.round(count)));
+    },
     reset,
     refill: (count = MAX_GRENADES) => {
       grenadesLeft = Math.max(0, Math.min(MAX_GRENADES, count));
@@ -1085,6 +1145,18 @@ export function createGrenadeSystem(
     update,
     dispose: () => {
       reset();
+      for (const s of smokePool) {
+        s.mesh.dispose();
+        s.mat.dispose();
+      }
+      smokePool.length = 0;
+      for (const d of debrisPool) d.dispose();
+      debrisPool.length = 0;
+      pooledCoreMesh.dispose();
+      pooledCoreMat.dispose();
+      pooledRingMesh.dispose();
+      pooledRingMat.dispose();
+      pooledBlastLight.dispose();
       vmRoot.dispose();
       bodyMat.dispose();
       bandMat.dispose();

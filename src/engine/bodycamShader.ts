@@ -611,7 +611,7 @@ export function createBodycamPostProcess(
     ? scene.enableDepthRenderer(camera, false, false, Texture.NEAREST_SAMPLINGMODE, false)
     : null;
   const shouldUseDepth = (q: OpticsConfig['graphicsQuality']): boolean =>
-    Boolean(depthRenderer) && q !== 'performance' && !(isMobile && q === 'low');
+    Boolean(depthRenderer) && q !== 'performance' && q !== 'low';
   let activeUseDepth = shouldUseDepth(initialConfig.graphicsQuality);
   if (depthRenderer) {
     depthRenderer.useOnlyInActiveCamera = true;

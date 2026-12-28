@@ -1404,7 +1404,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
   shadowGen.normalBias = IS_MOBILE ? 0.022 : 0.014;
   const shadowMap = shadowGen.getShadowMap();
   if (shadowMap) {
-    shadowMap.refreshRate = IS_MOBILE ? 3 : 1;
+    shadowMap.refreshRate = IS_MOBILE ? 3 : 2;
   }
   sunLight.shadowMinZ = 4;
   sunLight.shadowMaxZ = 175;
@@ -4095,7 +4095,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
     tunnelIronMat,
   ];
   staticWorldMats.forEach((m) => {
-    m.maxSimultaneousLights = 8;
+    m.maxSimultaneousLights = 6;
   });
 
   let freezeGen = 0;
@@ -4306,7 +4306,7 @@ export function buildTrenchWorld(scene: Scene): TrenchWorld {
       staticWorldMats.forEach((m) => {
         m.unfreeze();
         m.bumpTexture = isPerf ? null : (savedBumpTextures.get(m) ?? null);
-        m.maxSimultaneousLights = isPerf ? 6 : 8;
+        m.maxSimultaneousLights = isPerf ? 4 : 6;
         m.markAsDirty(Constants.MATERIAL_TextureDirtyFlag | Constants.MATERIAL_LightDirtyFlag);
       });
       if (isPerf) {

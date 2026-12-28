@@ -965,12 +965,14 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   sunLight.shadowMinZ = 12;
   sunLight.shadowMaxZ = 108;
 
-  let shadowGen: ShadowGenerator = new ShadowGenerator(2048, sunLight);
+  let shadowGen: ShadowGenerator = new ShadowGenerator(1536, sunLight);
   shadowGen.usePercentageCloserFiltering = true;
-  shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
+  shadowGen.filteringQuality = ShadowGenerator.QUALITY_MEDIUM;
   shadowGen.darkness = 0.0; // Block 100% of direct sun in occluded zones (only sky ambient remains)
   shadowGen.bias = 0.00028;
   shadowGen.normalBias = 0.012;
+  const initTrainSMap = shadowGen.getShadowMap();
+  if (initTrainSMap) initTrainSMap.refreshRate = 2;
 
   const registerShadowCaster = (mesh: AbstractMesh) => {
     if (!shadowCasters.includes(mesh)) {
@@ -1856,6 +1858,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       staticWorldMats.forEach((m) => {
         const saved = savedBumpTextures.get(m);
         if (!saved) return;
+        m.maxSimultaneousLights = isPerf ? 4 : 6;
         if (bumpScale <= 0) {
           m.bumpTexture = null;
         } else {
@@ -1870,18 +1873,28 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       const targetSize =
         shadowQuality === 'off' ? 0 : shadowQuality === 'low' ? 512 : shadowQuality === 'high' ? 1536 : 2048;
       if (targetSize === 0) {
-        shadowGen.dispose();
-      } else if (shadowGen.getShadowMap()?.getSize().width !== targetSize) {
-        shadowGen.dispose();
-        shadowGen = new ShadowGenerator(targetSize, sunLight);
-        shadowGen.usePercentageCloserFiltering = shadowQuality !== 'low';
-        if (shadowQuality !== 'low') {
-          shadowGen.filteringQuality = ShadowGenerator.QUALITY_HIGH;
+        scene.shadowsEnabled = false;
+        sunLight.shadowEnabled = false;
+        const sMap = shadowGen.getShadowMap();
+        if (sMap) sMap.refreshRate = 0;
+      } else {
+        scene.shadowsEnabled = true;
+        sunLight.shadowEnabled = true;
+        if (shadowGen.getShadowMap()?.getSize().width !== targetSize) {
+          shadowGen.dispose();
+          shadowGen = new ShadowGenerator(targetSize, sunLight);
+          shadowGen.usePercentageCloserFiltering = shadowQuality !== 'low';
+          if (shadowQuality !== 'low') {
+            shadowGen.filteringQuality =
+              shadowQuality === 'ultra' ? ShadowGenerator.QUALITY_HIGH : ShadowGenerator.QUALITY_MEDIUM;
+          }
+          shadowGen.darkness = 0.0;
+          shadowGen.bias = 0.00028;
+          shadowGen.normalBias = 0.012;
+          shadowCasters.forEach((m) => shadowGen.addShadowCaster(m, false));
         }
-        shadowGen.darkness = 0.0;
-        shadowGen.bias = 0.00028;
-        shadowGen.normalBias = 0.012;
-        shadowCasters.forEach((m) => shadowGen.addShadowCaster(m, false));
+        const sMap = shadowGen.getShadowMap();
+        if (sMap) sMap.refreshRate = shadowQuality === 'low' ? 2 : 1;
       }
     }
   };
