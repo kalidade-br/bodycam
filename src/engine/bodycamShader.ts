@@ -166,7 +166,13 @@ const BODYCAM_FRAGMENT_SHADER = `
   }
 
   void main(void) {
-    vec2 baseUV = distortUV(vUV, uDistortion);
+    // Subtle rolling-shutter horizontal skew on violent chest recoil, close shots & explosions
+    vec2 shutterUV = vUV;
+    if (uImpact > 0.015) {
+      float band = sin(vUV.y * 84.0 + uTime * 72.0);
+      shutterUV.x += band * uImpact * 0.0026;
+    }
+    vec2 baseUV = distortUV(shutterUV, uDistortion);
 
     if (baseUV.x < 0.001 || baseUV.x > 0.999 || baseUV.y < 0.001 || baseUV.y > 0.999) {
       gl_FragColor = vec4(0.012, 0.012, 0.015, 1.0);
@@ -344,13 +350,45 @@ const BODYCAM_FRAGMENT_SHADER = `
       color += bloom * (bloomMul + 0.025 * farT);
     }
 
-    // 3. Rich crisp tones across near & far distances (prevent washed-out white silhouettes)
+    // 2b. Real-time CMOS Auto-Exposure / AGC Pumping + Highlight-Only Lens Dust
+    // Adapts smoothly when pointing at bright sky/sun vs dark trenches/indoors, and flares briefly on flashes
+    float autoExp = 1.0;
+    if (uQualityLevel >= 0.5) {
+      vec3 e0 = texture2D(textureSampler, vec2(0.50, 0.50)).rgb;
+      vec3 e1 = texture2D(textureSampler, vec2(0.32, 0.34)).rgb;
+      vec3 e2 = texture2D(textureSampler, vec2(0.68, 0.34)).rgb;
+      vec3 e3 = texture2D(textureSampler, vec2(0.32, 0.66)).rgb;
+      vec3 e4 = texture2D(textureSampler, vec2(0.68, 0.66)).rgb;
+      vec3 eAvg = e0 * 0.34 + (e1 + e2 + e3 + e4) * 0.165;
+      float sceneLuma = dot(eAvg, vec3(0.299, 0.587, 0.114));
+      autoExp = clamp(mix(1.18, 0.84, smoothstep(0.16, 0.62, sceneLuma)), 0.82, 1.20);
+
+      // Subtle deterministic glass dust & micro-smudge caught STRICTLY by bright light sources/sky/flashes
+      float brightGate = smoothstep(0.52, 0.95, sceneLuma + max(0.0, uImpact * 0.55));
+      if (brightGate > 0.02) {
+        vec2 gCell = floor(vUV * 26.0);
+        vec2 gLocal = fract(vUV * 26.0) - 0.5;
+        float gRnd = hash12(gCell + vec2(3.7, 9.1));
+        float speck = step(0.84, gRnd) * smoothstep(0.26, 0.04, length(gLocal)) * (0.4 + 0.6 * fract(gRnd * 17.3));
+        float smudge = sin(vUV.x * 11.0 + vUV.y * 5.0) * 0.5 + 0.5;
+        float dustEdge = smoothstep(0.22, 0.95, dist);
+        color += vec3(0.95, 0.93, 0.90) * (speck * 0.055 + smudge * 0.012) * brightGate * dustEdge;
+      }
+    }
+
+    // Momentary CMOS shutter overexposure punch on gunfire / explosions
+    if (uImpact > 0.01) {
+      float flashLift = uImpact * uImpact * 0.16;
+      color = color * (1.0 + flashLift * 1.15) + vec3(flashLift * 0.52, flashLift * 0.46, flashLift * 0.38);
+    }
+
+    // 3. Rich bodycam CMOS color matrix (cool slate shadows, slightly warm desaturated highlights)
     float luma = dot(color, vec3(0.299, 0.587, 0.114));
-    vec3 desaturated = mix(vec3(luma), color, mix(0.95, 0.88, farT));
-    vec3 shadowGrade = mix(vec3(0.91, 0.94, 0.99), vec3(1.01, 0.99, 0.95), smoothstep(0.10, 0.72, luma));
-    color = desaturated * mix(vec3(1.0), shadowGrade, mix(0.40, 0.72, farT));
-    color = pow(max(color, vec3(0.0)), vec3(mix(1.04, 1.09, farT)));
-    color = acesToneGrade(color * mix(1.08, 1.06, farT));
+    vec3 desaturated = mix(vec3(luma), color, mix(0.92, 0.84, farT));
+    vec3 shadowGrade = mix(vec3(0.88, 0.93, 1.00), vec3(1.03, 1.00, 0.94), smoothstep(0.10, 0.72, luma));
+    color = desaturated * mix(vec3(1.0), shadowGrade, mix(0.46, 0.76, farT));
+    color = pow(max(color, vec3(0.0)), vec3(mix(1.05, 1.10, farT)));
+    color = acesToneGrade(color * mix(1.08, 1.06, farT) * autoExp);
 
     if (uIrMode > 0.01) {
       float irLuma = dot(color, vec3(0.25, 0.65, 0.10));
@@ -396,11 +434,12 @@ const BODYCAM_FRAGMENT_SHADER = `
       }
     }
 
-    // 5. Optical lens housing vignette + adrenaline/wound blood shock
+    // 5. Optical lens housing vignette (rounded wide-angle bodycam housing edge + suppression tunnel vision)
     float vigRadius = length(aspectCentered * vec2(0.84, 1.0));
-    float vignetteFactor = smoothstep(0.38, 1.14, vigRadius);
-    float vigDarken = 1.0 - vignetteFactor * (0.32 + uVignette * 0.56 + uSuppression * 0.24);
-    color *= clamp(vigDarken, 0.07, 1.0);
+    float vignetteFactor = smoothstep(0.36, 1.10, vigRadius);
+    float cornerHousing = smoothstep(0.76, 1.18, length(centered * vec2(1.42, 1.48)));
+    float vigDarken = 1.0 - vignetteFactor * (0.34 + uVignette * 0.56 + uSuppression * 0.24) - cornerHousing * 0.28;
+    color *= clamp(vigDarken, 0.05, 1.0);
 
     if (uDamage > 0.01) {
       float edgeMask = smoothstep(0.28, 1.02, vigRadius) * clamp(uDamage, 0.0, 1.0);

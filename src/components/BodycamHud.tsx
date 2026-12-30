@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Bomb, Hand, RotateCcw, Skull, Sliders, Target } from 'lucide-react';
 import {
   getWeaponProfile,
@@ -40,9 +41,55 @@ export function BodycamHud({
     : null;
   const isBenchEquipped = Boolean(benchWeapon && benchWeapon.id === optics.selectedWeapon);
   const isInfinitePlayerHp = Boolean(telemetry.trainingMaxHp && telemetry.trainingMaxHp >= 999999);
+  const [camTimestamp, setCamTimestamp] = useState(() => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  });
+  useEffect(() => {
+    if (!isLocked || telemetry.deathDisconnected) return;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const tick = () => {
+      const d = new Date();
+      setCamTimestamp(
+        `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      );
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [isLocked, telemetry.deathDisconnected]);
 
   return (
     <div className="pointer-events-none absolute inset-0 z-10 font-mono text-white/90">
+      {/* Authentic Minimal Body-Worn Camera Timestamp Stamp (top-right, frameless) */}
+      {isLocked && !telemetry.deathDisconnected && (
+        <div
+          className={`absolute ${
+            optics.touchControls ? 'top-2.5 right-3 text-[9px]' : 'top-4 right-6 text-[11px]'
+          } flex flex-col items-end leading-tight tracking-wider text-white/75 select-none drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]`}
+          aria-hidden="true"
+        >
+          <div className="flex items-center gap-1.5 font-semibold">
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shadow-[0_0_6px_rgba(239,68,68,0.9)]" />
+            <span className="text-red-400/95">REC</span>
+            <span className="text-white/55">·</span>
+            <span className="tabular-nums">{camTimestamp}</span>
+          </div>
+          <div className="flex items-center gap-1.5 text-[9px] text-white/55">
+            <span>BWC-04</span>
+            <span>·</span>
+            <span>{optics.irNightMode ? 'IR-MODE' : 'WIDE'}</span>
+            <span className="inline-flex items-center ml-0.5">
+              <span className="inline-flex items-center w-4 h-2 border border-white/55 rounded-[1px] p-[1px]">
+                <span className={`block h-full rounded-[0.5px] ${telemetry.playerHp <= 30 ? 'w-1/3 bg-red-400/90' : 'w-4/5 bg-white/75'}`} />
+              </span>
+              <span className="inline-block w-[1.5px] h-1 bg-white/55 rounded-r-[1px]" />
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Center Reticle (hidden while aiming down sights or dead) */}
       {optics.showReticle && isLocked && !telemetry.isAiming && !telemetry.isDead && (
         <div

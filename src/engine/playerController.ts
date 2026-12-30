@@ -298,6 +298,7 @@ export function createPlayerController(
   let recoilPitch = 0;
   let recoilYaw = 0;
   let recoilRoll = 0;
+  let shotFovPunch = 0;
   let recoilVelPitch = 0;
   let recoilVelYaw = 0;
   let recoilVelRoll = 0;
@@ -1104,6 +1105,7 @@ export function createPlayerController(
       const pwr = Math.max(0, Math.min(1, shakePower));
       suppression = Math.min(1, suppression + pwr * 0.92);
       impactBlur = Math.min(1, impactBlur + pwr * 0.72);
+      shotFovPunch = Math.min(3.8, shotFovPunch + pwr * 3.2);
       recoilVelPitch -= pwr * 0.42;
       recoilVelYaw += (Math.random() - 0.5) * pwr * 0.55;
       recoilVelRoll += (Math.random() - 0.5) * pwr * 0.48;
@@ -1305,6 +1307,7 @@ export function createPlayerController(
         -0.095,
         Math.min(0.095, camSkewPitch + (bLocalFwd < 0 ? -0.046 : 0.042) * flinchMul)
       );
+      shotFovPunch = Math.min(3.2, shotFovPunch + 1.45 * flinchMul);
       adjustPending = true;
       adjustDelayTimer = 0.32;
       adjustPulseStage = 0;
@@ -1441,6 +1444,7 @@ export function createPlayerController(
       recoilVelYaw += yawKick * 5.8 * shockScale;
       recoilVelRoll += rollKick * 7.6 * shockScale;
       shotShakeAmp = Math.min(0.95, shotShakeAmp + (isHeavyJolt ? 0.36 : 0.18) * shockScale);
+      shotFovPunch = Math.min(2.2, shotFovPunch + (aimingNow ? 0.42 : 0.85) * (isHeavyJolt ? 1.4 : 1.0));
 
       const skewScale = aimingNow ? 0.38 : 0.72;
       if (isHeavyJolt) {
@@ -1667,6 +1671,7 @@ export function createPlayerController(
       recoilPitch = 0;
       recoilYaw = 0;
       recoilRoll = 0;
+      shotFovPunch = 0;
       recoilVelPitch = 0;
       recoilVelYaw = 0;
       recoilVelRoll = 0;
@@ -2490,6 +2495,8 @@ export function createPlayerController(
         recoilRoll += recoilVelRoll * subDt;
       }
       impactBlur = Math.max(0, impactBlur - clampedDt * 2.8);
+      shotFovPunch *= Math.exp(-13.5 * clampedDt);
+      if (shotFovPunch < 0.01) shotFovPunch = 0;
 
       // Post-fire bodycam readjustment ("se balança muito forte ele tenta ajustar quando para de atirar")
       if (!isDead) {
@@ -2755,7 +2762,7 @@ export function createPlayerController(
           ? optics.fovDegrees * 0.80
           : optics.fovDegrees * 0.78
         : optics.fovDegrees;
-      const targetFovRad = ((baseFov + speedFovBoost) * Math.PI) / 180;
+      const targetFovRad = ((baseFov + speedFovBoost + shotFovPunch) * Math.PI) / 180;
       camera.fov += (targetFovRad - camera.fov) * (1 - Math.exp(-9.5 * clampedDt));
 
       // Update tactical flashlight parameters (exact emitter pos & forward dir come from weapon tip / left-hand rig)

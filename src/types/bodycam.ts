@@ -816,10 +816,10 @@ export function createDefaultOpticsConfig(): OpticsConfig {
   const isTouch = detectTouchDevice();
   return {
     fovDegrees: 108,
-    lensDistortion: 0.34,
-    chromaticAberration: 0.48,
-    sensorGrain: 0.38,
-    vignette: 0.52,
+    lensDistortion: 0.40,
+    chromaticAberration: 0.56,
+    sensorGrain: 0.44,
+    vignette: 0.58,
     resolutionPreset: isTouch ? '720p' : 'native',
     graphicsQuality: isTouch ? 'medium' : 'high',
     shadowQuality: isTouch ? 'low' : 'high',

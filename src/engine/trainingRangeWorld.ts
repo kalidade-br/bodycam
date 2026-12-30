@@ -52,6 +52,7 @@ export interface PlateHitResult {
   normal: Vector3;
   zone: 'head' | 'bullseye' | 'torso' | 'edge';
   damageMultiplier: number;
+  isMetal?: boolean;
 }
 
 export interface TrainingRangeWorld extends TrenchWorld {
@@ -830,6 +831,225 @@ function createSilhouetteTargetTexture(scene: Scene): { albedo: DynamicTexture; 
   return { albedo, bump };
 }
 
+function createSteelTargetTexture(scene: Scene): { albedo: DynamicTexture; bump: DynamicTexture } {
+  const w = 512;
+  const h = 768;
+  const albedo = new DynamicTexture('trainSteelTargetTex', { width: w, height: h }, scene, true);
+  const bump = new DynamicTexture('trainSteelTargetBmp', { width: w, height: h }, scene, true);
+  const ctx = albedo.getContext() as unknown as CanvasRenderingContext2D;
+  const ctxB = bump.getContext() as unknown as CanvasRenderingContext2D;
+
+  // Clean brushed AR500 steel base + corner carriage bolts (sticker image draws on top once loaded)
+  const drawSteelBaseAndBolts = () => {
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0.0, '#444b52');
+    grad.addColorStop(0.45, '#5b636b');
+    grad.addColorStop(1.0, '#343a40');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    ctxB.fillStyle = '#808080';
+    ctxB.fillRect(0, 0, w, h);
+
+    const rand = makeSeededRand(4417);
+    for (let i = 0; i < 420; i++) {
+      const y = rand() * h;
+      const len = 80 + rand() * 340;
+      const x = rand() * (w - len * 0.4);
+      ctx.strokeStyle = rand() > 0.5 ? 'rgba(220,230,240,0.065)' : 'rgba(15,18,22,0.085)';
+      ctx.lineWidth = 1 + rand() * 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + len, y);
+      ctx.stroke();
+
+      const bv = 112 + Math.floor(rand() * 34);
+      ctxB.strokeStyle = `rgb(${bv},${bv},${bv})`;
+      ctxB.lineWidth = 1.2;
+      ctxB.beginPath();
+      ctxB.moveTo(x, y);
+      ctxB.lineTo(x + len, y);
+      ctxB.stroke();
+    }
+
+    // Heavy chamfered dark steel outer border
+    ctx.strokeStyle = '#1d2125';
+    ctx.lineWidth = 18;
+    ctx.strokeRect(9, 9, w - 18, h - 18);
+    ctx.strokeStyle = '#8d98a4';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(20, 20, w - 40, h - 40);
+
+    // Subtle painted corner carriage bolts mounting steel plate rigidly to the iron frame
+    const bolts: Array<[number, number]> = [
+      [44, 44],
+      [w - 44, 44],
+      [44, h - 44],
+      [w - 44, h - 44],
+    ];
+    for (const [bx, by] of bolts) {
+      ctx.fillStyle = '#202428';
+      ctx.beginPath();
+      ctx.arc(bx, by, 13, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#737e88';
+      ctx.beginPath();
+      ctx.arc(bx - 2, by - 2, 8.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctxB.fillStyle = '#d8d8d8';
+      ctxB.beginPath();
+      ctxB.arc(bx, by, 12, 0, Math.PI * 2);
+      ctxB.fill();
+    }
+  };
+
+  drawSteelBaseAndBolts();
+  albedo.update(true);
+  bump.update(true);
+  albedo.anisotropicFilteringLevel = 8;
+  bump.anisotropicFilteringLevel = 4;
+
+  // Load uploaded operator portrait, remove pure-white background via border flood-fill,
+  // crop tightly to the character cutout, and adhere it onto the steel plate like a crisp vinyl sticker.
+  if (typeof Image !== 'undefined') {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const iw = img.naturalWidth || img.width;
+        const ih = img.naturalHeight || img.height;
+        if (!iw || !ih) return;
+
+        const off = document.createElement('canvas');
+        off.width = iw;
+        off.height = ih;
+        const octx = off.getContext('2d', { willReadFrequently: true });
+        if (!octx) return;
+        octx.drawImage(img, 0, 0, iw, ih);
+
+        const imData = octx.getImageData(0, 0, iw, ih);
+        const px = imData.data;
+        const visited = new Uint8Array(iw * ih);
+        const stack: number[] = [];
+
+        const isBgWhite = (idx: number): boolean => {
+          const p = idx * 4;
+          const r = px[p];
+          const g = px[p + 1];
+          const b = px[p + 2];
+          // Pure/near-white studio backdrop with very low saturation
+          return r >= 232 && g >= 232 && b >= 232 && Math.max(r, g, b) - Math.min(r, g, b) <= 18;
+        };
+
+        // Seed flood-fill from all 4 outer borders
+        for (let x = 0; x < iw; x++) {
+          const top = x;
+          const bot = (ih - 1) * iw + x;
+          if (isBgWhite(top)) { visited[top] = 1; stack.push(top); }
+          if (isBgWhite(bot)) { visited[bot] = 1; stack.push(bot); }
+        }
+        for (let y = 1; y < ih - 1; y++) {
+          const l = y * iw;
+          const r = y * iw + (iw - 1);
+          if (isBgWhite(l)) { visited[l] = 1; stack.push(l); }
+          if (isBgWhite(r)) { visited[r] = 1; stack.push(r); }
+        }
+
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          px[cur * 4 + 3] = 0;
+          const x = cur % iw;
+          const y = (cur - x) / iw;
+          if (x > 0) {
+            const n = cur - 1;
+            if (!visited[n] && isBgWhite(n)) { visited[n] = 1; stack.push(n); }
+          }
+          if (x + 1 < iw) {
+            const n = cur + 1;
+            if (!visited[n] && isBgWhite(n)) { visited[n] = 1; stack.push(n); }
+          }
+          if (y > 0) {
+            const n = cur - iw;
+            if (!visited[n] && isBgWhite(n)) { visited[n] = 1; stack.push(n); }
+          }
+          if (y + 1 < ih) {
+            const n = cur + iw;
+            if (!visited[n] && isBgWhite(n)) { visited[n] = 1; stack.push(n); }
+          }
+        }
+
+        // Feather 1px anti-aliased fringe against white background so there is zero white halo on dark steel
+        for (let y = 1; y < ih - 1; y++) {
+          for (let x = 1; x < iw - 1; x++) {
+            const i = y * iw + x;
+            const p = i * 4;
+            if (px[p + 3] === 0) continue;
+            const nearBg =
+              px[(i - 1) * 4 + 3] === 0 ||
+              px[(i + 1) * 4 + 3] === 0 ||
+              px[(i - iw) * 4 + 3] === 0 ||
+              px[(i + iw) * 4 + 3] === 0;
+            if (!nearBg) continue;
+            const lum = (px[p] + px[p + 1] + px[p + 2]) / 3;
+            if (lum > 185) {
+              px[p + 3] = Math.round(px[p + 3] * Math.max(0.15, (250 - lum) / 65));
+              px[p] = Math.round(px[p] * 0.45);
+              px[p + 1] = Math.round(px[p + 1] * 0.45);
+              px[p + 2] = Math.round(px[p + 2] * 0.45);
+            }
+          }
+        }
+
+        // Find tight character bounding box
+        let minX = iw;
+        let maxX = 0;
+        let minY = ih;
+        let maxY = 0;
+        for (let y = 0; y < ih; y++) {
+          for (let x = 0; x < iw; x++) {
+            if (px[(y * iw + x) * 4 + 3] > 24) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+        if (maxX <= minX || maxY <= minY) return;
+        octx.putImageData(imData, 0, 0);
+
+        const cropW = maxX - minX + 1;
+        const cropH = maxY - minY + 1;
+        const maxDrawH = h * 0.88;
+        const maxDrawW = w * 0.86;
+        const scale = Math.min(maxDrawW / cropW, maxDrawH / cropH);
+        const drawW = cropW * scale;
+        const drawH = cropH * scale;
+        const drawX = (w - drawW) * 0.5;
+        const drawY = (h - drawH) * 0.52;
+
+        // Re-draw clean steel base, then apply subtle contact shadow + crisp soldier sticker cutout
+        drawSteelBaseAndBolts();
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 3;
+        ctx.drawImage(off, minX, minY, cropW, cropH, drawX, drawY, drawW, drawH);
+        ctx.restore();
+
+        // Subtle steel sticker matte sheen & edge wear so it feels adhered onto AR500 steel
+        albedo.update(true);
+      } catch {
+        // Keep brushed AR500 steel fallback if canvas extraction fails
+      }
+    };
+    img.src = '/assets/aistudio/file_000000000d70920ea070d4b14e30ed6b_85c9032e.png';
+  }
+
+  return { albedo, bump };
+}
+
 function createSkyDomeTexture(scene: Scene): DynamicTexture {
   const w = 1024;
   const h = 512;
@@ -934,6 +1154,7 @@ interface TargetPlateEntity {
   standGroup: TransformNode;
   wobbleAngle: number;
   wobbleVel: number;
+  isMetal: boolean;
   holeMarkers: Mesh[];
 }
 
@@ -1535,103 +1756,151 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     }
   });
 
-  // Silhouette Target Plates (Placas de Treino) downrange with paper grain bump
-  const plateTex = createSilhouetteTargetTexture(scene);
-  const plateMat = new PBRMaterial('trainPlateMat', scene);
-  plateMat.albedoTexture = plateTex.albedo;
-  plateMat.bumpTexture = plateTex.bump;
-  plateMat.bumpTexture.level = 0.28;
-  plateMat.metallic = 0.01;
-  plateMat.roughness = 0.88;
-  disposableNodes.push(plateTex.albedo, plateTex.bump, plateMat);
-
-  const plateDefs = [
-    { x: 1.15, z: 11.8, yaw: -0.05 },
-    { x: -4.25, z: 16.5, yaw: 0.08 },
-    { x: 1.85, z: 18.8, yaw: -0.04 },
-    { x: 6.45, z: 17.5, yaw: -0.10 },
-    { x: -1.45, z: 22.8, yaw: 0.04 },
-    { x: 3.95, z: 26.8, yaw: -0.06 },
-  ];
-
+  // ALL Training Range Targets are now rigid AR500 Metallic Steel Targets (Alvos Metálicos Fixos)
+  // bearing the uploaded operator character sticker cutout.
+  // They NEVER move or wobble on impact — only emit metallic sparks, lead-splatter marks, and distance-attenuated clang audio.
   const plates: TargetPlateEntity[] = [];
-  const PLATE_W = 0.84;
-  const PLATE_H = 1.42;
-  const PLATE_CENTER_Y = 1.06;
+  const steelTex = createSteelTargetTexture(scene);
+  const steelPlateMat = new PBRMaterial('trainSteelPlateMat', scene);
+  steelPlateMat.albedoTexture = steelTex.albedo;
+  steelPlateMat.bumpTexture = steelTex.bump;
+  steelPlateMat.bumpTexture.level = 0.42;
+  steelPlateMat.metallic = 0.72;
+  steelPlateMat.roughness = 0.46;
 
-  plateDefs.forEach((pd, index) => {
-    const gy = getGroundHeight(pd.x, pd.z);
-    const standGroup = new TransformNode(`plateStand_${index}`, scene);
-    standGroup.position.set(pd.x, gy, pd.z);
-    standGroup.rotation.y = pd.yaw;
+  const steelStandMat = new PBRMaterial('trainSteelStandMat', scene);
+  steelStandMat.albedoColor = new Color3(0.14, 0.15, 0.16);
+  steelStandMat.metallic = 0.82;
+  steelStandMat.roughness = 0.54;
 
-    const footL = MeshBuilder.CreateBox(`plateFootL_${index}`, { width: 0.10, height: 0.07, depth: 0.72 }, scene);
-    footL.position.set(-0.36, 0.035, 0);
-    footL.parent = standGroup;
-    footL.material = woodMat;
-    footL.isPickable = false;
-    registerShadowCaster(footL);
+  const steelHitMarkMat = new StandardMaterial('trainSteelHitMarkMat', scene);
+  steelHitMarkMat.diffuseColor = new Color3(0.76, 0.78, 0.82);
+  steelHitMarkMat.specularColor = new Color3(0.45, 0.45, 0.48);
 
-    const footR = MeshBuilder.CreateBox(`plateFootR_${index}`, { width: 0.10, height: 0.07, depth: 0.72 }, scene);
-    footR.position.set(0.36, 0.035, 0);
-    footR.parent = standGroup;
-    footR.material = woodMat;
-    footR.isPickable = false;
-    registerShadowCaster(footR);
+  disposableNodes.push(steelTex.albedo, steelTex.bump, steelPlateMat, steelStandMat, steelHitMarkMat);
 
-    const crossBar = MeshBuilder.CreateBox(`plateCross_${index}`, { width: 0.84, height: 0.07, depth: 0.09 }, scene);
-    crossBar.position.set(0, 0.06, 0);
-    crossBar.parent = standGroup;
-    crossBar.material = woodMat;
-    crossBar.isPickable = false;
+  const metalTargetDefs = [
+    { x: -3.35, z: 3.2, yaw: 0.14 },   // Close (~14.5m from spawn)
+    { x: 1.15, z: 11.8, yaw: -0.05 },  // Near-mid (~23.2m from spawn)
+    { x: 4.65, z: 13.6, yaw: -0.10 },  // Mid-right (~25.4m from spawn)
+    { x: -4.25, z: 16.5, yaw: 0.08 },  // Mid-left (~28.2m from spawn)
+    { x: 6.45, z: 17.5, yaw: -0.10 },  // Mid-far right (~29.6m from spawn)
+    { x: 1.85, z: 18.8, yaw: -0.04 },  // Mid-far center (~30.2m from spawn)
+    { x: -1.45, z: 22.8, yaw: 0.04 },  // Far-left (~34.2m from spawn)
+    { x: 3.95, z: 26.8, yaw: -0.06 },  // Far-right (~38.4m from spawn)
+    { x: -0.45, z: 29.8, yaw: 0.02 },  // Deep far center (~41.1m from spawn)
+  ];
+  const METAL_W = 0.82;
+  const METAL_H = 1.24;
+  const METAL_CENTER_Y = 1.08;
 
-    const postL = MeshBuilder.CreateBox(`platePostL_${index}`, { width: 0.07, height: 1.56, depth: 0.07 }, scene);
-    applyBoxWorldUVs(postL, 0.07, 1.56, 0.07, 1.8, 1.0, true);
-    postL.position.set(-0.36, 0.80, 0.04);
-    postL.parent = standGroup;
-    postL.material = woodMat;
-    postL.isPickable = false;
-    registerShadowCaster(postL);
+  metalTargetDefs.forEach((md, mIdx) => {
+    const index = plates.length;
+    const gy = getGroundHeight(md.x, md.z);
+    const standGroup = new TransformNode(`steelTargetStand_${mIdx}`, scene);
+    standGroup.position.set(md.x, gy, md.z);
+    standGroup.rotation.y = md.yaw;
 
-    const postR = MeshBuilder.CreateBox(`platePostR_${index}`, { width: 0.07, height: 1.56, depth: 0.07 }, scene);
-    applyBoxWorldUVs(postR, 0.07, 1.56, 0.07, 1.8, 1.0, true);
-    postR.position.set(0.36, 0.80, 0.04);
-    postR.parent = standGroup;
-    postR.material = woodMat;
-    postR.isPickable = false;
-    registerShadowCaster(postR);
+    // Heavy welded steel base feet anchored flat into the ground
+    const baseL = MeshBuilder.CreateBox(`steelBaseL_${mIdx}`, { width: 0.11, height: 0.06, depth: 0.82 }, scene);
+    baseL.position.set(-0.28, 0.03, 0);
+    baseL.parent = standGroup;
+    baseL.material = steelStandMat;
+    baseL.isPickable = false;
+    registerShadowCaster(baseL);
 
-    const pivot = new TransformNode(`platePivot_${index}`, scene);
+    const baseR = MeshBuilder.CreateBox(`steelBaseR_${mIdx}`, { width: 0.11, height: 0.06, depth: 0.82 }, scene);
+    baseR.position.set(0.28, 0.03, 0);
+    baseR.parent = standGroup;
+    baseR.material = steelStandMat;
+    baseR.isPickable = false;
+    registerShadowCaster(baseR);
+
+    const baseCross = MeshBuilder.CreateBox(`steelBaseCross_${mIdx}`, { width: 0.72, height: 0.06, depth: 0.10 }, scene);
+    baseCross.position.set(0, 0.04, 0);
+    baseCross.parent = standGroup;
+    baseCross.material = steelStandMat;
+    baseCross.isPickable = false;
+
+    const strutL = MeshBuilder.CreateBox(`steelStrutL_${mIdx}`, { width: 0.065, height: 1.42, depth: 0.065 }, scene);
+    strutL.position.set(-0.24, 0.74, 0.065);
+    strutL.parent = standGroup;
+    strutL.material = steelStandMat;
+    strutL.isPickable = false;
+    registerShadowCaster(strutL);
+
+    const strutR = MeshBuilder.CreateBox(`steelStrutR_${mIdx}`, { width: 0.065, height: 1.42, depth: 0.065 }, scene);
+    strutR.position.set(0.24, 0.74, 0.065);
+    strutR.parent = standGroup;
+    strutR.material = steelStandMat;
+    strutR.isPickable = false;
+    registerShadowCaster(strutR);
+
+    const braceL = MeshBuilder.CreateBox(`steelBraceL_${mIdx}`, { width: 0.05, height: 0.92, depth: 0.05 }, scene);
+    braceL.position.set(-0.24, 0.36, 0.24);
+    braceL.rotation.x = -0.44;
+    braceL.parent = standGroup;
+    braceL.material = steelStandMat;
+    braceL.isPickable = false;
+
+    const braceR = MeshBuilder.CreateBox(`steelBraceR_${mIdx}`, { width: 0.05, height: 0.92, depth: 0.05 }, scene);
+    braceR.position.set(0.24, 0.36, 0.24);
+    braceR.rotation.x = -0.44;
+    braceR.parent = standGroup;
+    braceR.material = steelStandMat;
+    braceR.isPickable = false;
+
+    const topBar = MeshBuilder.CreateBox(`steelTopBar_${mIdx}`, { width: 0.62, height: 0.065, depth: 0.07 }, scene);
+    topBar.position.set(0, 1.42, 0.065);
+    topBar.parent = standGroup;
+    topBar.material = steelStandMat;
+    topBar.isPickable = false;
+
+    // Rigid fixed mount node (zero wobble)
+    const pivot = new TransformNode(`steelPivot_${mIdx}`, scene);
     pivot.parent = standGroup;
     pivot.position.set(0, 0.34, 0);
 
     const boardMesh = MeshBuilder.CreateBox(
-      `plateBoard_${index}`,
-      { width: PLATE_W, height: PLATE_H, depth: 0.045 },
+      `steelBoard_${mIdx}`,
+      { width: METAL_W, height: METAL_H, depth: 0.055 },
       scene
     );
     boardMesh.parent = pivot;
-    boardMesh.position.set(0, PLATE_CENTER_Y - 0.34, 0);
-    boardMesh.material = plateMat;
+    boardMesh.position.set(0, METAL_CENTER_Y - 0.34, 0);
+    boardMesh.material = steelPlateMat;
     boardMesh.receiveShadows = true;
     boardMesh.isPickable = false;
     registerShadowCaster(boardMesh);
 
-    disposableNodes.push(standGroup, footL, footR, crossBar, postL, postR, pivot, boardMesh);
+    disposableNodes.push(
+      standGroup,
+      baseL,
+      baseR,
+      baseCross,
+      strutL,
+      strutR,
+      braceL,
+      braceR,
+      topBar,
+      pivot,
+      boardMesh
+    );
 
     plates.push({
       index,
-      x: pd.x,
-      z: pd.z,
-      yaw: pd.yaw,
-      centerY: gy + PLATE_CENTER_Y,
-      width: PLATE_W,
-      height: PLATE_H,
+      x: md.x,
+      z: md.z,
+      yaw: md.yaw,
+      centerY: gy + METAL_CENTER_Y,
+      width: METAL_W,
+      height: METAL_H,
       pivot,
       boardMesh,
       standGroup,
       wobbleAngle: 0,
       wobbleVel: 0,
+      isMetal: true,
       holeMarkers: [],
     });
   });
@@ -1659,7 +1928,10 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
   const registerPlateHitVisual = (plateIndex: number, hitPoint: Vector3) => {
     const p = plates[plateIndex];
     if (!p) return;
-    p.wobbleVel += 3.8;
+    // Metallic AR500 targets are completely rigid and NEVER move or wobble when shot
+    if (!p.isMetal) {
+      p.wobbleVel += 3.8;
+    }
     if (p.holeMarkers.length >= 28) {
       const oldest = p.holeMarkers.shift();
       oldest?.dispose();
@@ -1673,13 +1945,13 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
     const hole = MeshBuilder.CreateDisc(
       `plateHole_${plateIndex}_${p.holeMarkers.length}`,
-      { radius: 0.015, tessellation: 8 },
+      { radius: p.isMetal ? 0.017 : 0.015, tessellation: 8 },
       scene
     );
     hole.parent = p.boardMesh;
-    hole.position.set(clampedX, ly, -0.025);
+    hole.position.set(clampedX, ly, p.isMetal ? -0.03 : -0.025);
     hole.rotation.y = Math.PI;
-    hole.material = bulletHoleMat;
+    hole.material = p.isMetal ? steelHitMarkMat : bulletHoleMat;
     hole.isPickable = false;
     p.holeMarkers.push(hole);
   };
@@ -1708,7 +1980,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
 
       if (Math.abs(ldz) < 0.0001) continue;
       const t = -loz / ldz;
-      if (t <= 0.05 || t >= bestDist) continue;
+      if (t <= 0.001 || t >= bestDist) continue;
 
       const hx = lox + ldx * t;
       const hy = oy + dir.y * t;
@@ -1746,6 +2018,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
         normal,
         zone,
         damageMultiplier,
+        isMetal: p.isMetal,
       };
     }
 
@@ -1772,7 +2045,8 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
     copperTipMat,
     foliageMat,
     trunkMat,
-    plateMat,
+    steelPlateMat,
+    steelStandMat,
   ];
   const savedBumpTextures = new Map<PBRMaterial, { tex: BaseTexture | null; level: number }>();
   staticWorldMats.forEach((m) => {
@@ -2091,6 +2365,7 @@ export function buildTrainingRangeWorld(scene: Scene): TrainingRangeWorld {
       const clampedDt = clamp(dt, 0.001, 0.05);
       for (let i = 0; i < plates.length; i++) {
         const p = plates[i];
+        if (p.isMetal) continue;
         if (Math.abs(p.wobbleAngle) > 0.0005 || Math.abs(p.wobbleVel) > 0.001) {
           const springAcc = -48.0 * p.wobbleAngle - 6.8 * p.wobbleVel;
           p.wobbleVel += springAcc * clampedDt;

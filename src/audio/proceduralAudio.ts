@@ -32,6 +32,10 @@ export interface BulletPassByOptions {
   occluded?: boolean;
   isRicochet?: boolean;
   speedMs?: number;
+  shotOrigin?: AudioVec3;
+  shotOccluded?: boolean;
+  shotAcoustic?: AcousticProfile;
+  ensureGunshotReport?: boolean;
 }
 
 export interface NpcAgonyBreathVoiceInput {
@@ -89,6 +93,7 @@ type SampleSlotKey =
   | 'footsteps'
   | 'grenadeExplosion'
   | 'grenadeCallout'
+  | 'metalTargetImpact'
   | 'realShot1'
   | 'realShot2'
   | 'realShot3'
@@ -265,6 +270,14 @@ export class ProceduralAudio {
       rawBytes: null,
       buffer: null,
       trimStart: 0,
+      fetchStarted: false,
+      decoding: false,
+    },
+    metalTargetImpact: {
+      url: resolvePublicAssetUrl('/assets/aistudio/Big_Metal_Impact_Sound_Effects_-_Celestial_SFX__mp3cut.net__dbbe0fcc.mp3'),
+      rawBytes: null,
+      buffer: null,
+      trimStart: 1.0505,
       fetchStarted: false,
       decoding: false,
     },
@@ -447,6 +460,7 @@ export class ProceduralAudio {
       this.prefetchSample('footsteps'),
       this.prefetchSample('grenadeExplosion'),
       this.prefetchSample('grenadeCallout'),
+      this.prefetchSample('metalTargetImpact'),
       ...this.realShotKeys.map((k) => this.prefetchSample(k)),
       ...this.realFlybyKeys.map((k) => this.prefetchSample(k)),
       ...this.realBurstKeys.map((k) => this.prefetchSample(k)),
@@ -496,6 +510,7 @@ export class ProceduralAudio {
           key === 'headshot' ||
           key === 'grenadeExplosion' ||
           key === 'grenadeCallout' ||
+          key === 'metalTargetImpact' ||
           key.startsWith('realShot') ||
           key.startsWith('realBurst');
         const finalBuf =
@@ -503,6 +518,23 @@ export class ProceduralAudio {
             ? this.downmixToMono(this.ctx, decoded)
             : decoded;
         slot.buffer = finalBuf;
+        if (key === 'metalTargetImpact') {
+          const ch = finalBuf.getChannelData(0);
+          let onsetIdx = -1;
+          for (let i = 0; i < ch.length; i++) {
+            if (Math.abs(ch[i]) >= 0.02) {
+              onsetIdx = i;
+              break;
+            }
+          }
+          if (onsetIdx >= 0) {
+            const preRoll = Math.round(finalBuf.sampleRate * 0.0015);
+            slot.trimStart = Math.max(0, (onsetIdx - preRoll) / finalBuf.sampleRate);
+          } else {
+            slot.trimStart = 1.0505;
+          }
+          return;
+        }
         if (
           key === 'ak' ||
           key === 'akBolt' ||
@@ -3847,10 +3879,11 @@ export class ProceduralAudio {
     distanceM = 0,
     worldPos?: AudioVec3,
     occluded = false,
-    acoustic?: AcousticProfile
-  ): void {
+    acoustic?: AcousticProfile,
+    priority = false
+  ): boolean {
     if (!this.enabled || !this.ctx || !this.noiseBuffer || this.ctx.state !== 'running') {
-      return;
+      return false;
     }
     const baseNow = this.ctx.currentTime;
     const isPlayerShot = distanceM <= 0.5 && !worldPos;
@@ -3862,33 +3895,36 @@ export class ProceduralAudio {
     const envTrench = env.trenchEcho;
     const envOverhang = env.overhang;
 
-    // Strict voice cap & micro-coalescing keeps dense multi-bot firefights crisp and stutter-free
+    // Voice cap & micro-coalescing keeps dense multi-bot firefights clean, while priority shots
+    // (bullets passing right by the player) are never silently dropped
     if (!isPlayerShot) {
       const nowMs = performance.now();
-      if (this.activeRemoteShots >= 10) return;
-      if (distanceM > 14 && nowMs - this.lastRemoteShotMs < 28) return;
-      if (distanceM > 5 && nowMs - this.lastRemoteShotMs < 14) return;
+      const maxRemote = priority ? 14 : 10;
+      if (this.activeRemoteShots >= maxRemote) return false;
+      if (!priority) {
+        if (distanceM > 14 && nowMs - this.lastRemoteShotMs < 28) return false;
+        if (distanceM > 5 && nowMs - this.lastRemoteShotMs < 14) return false;
+      }
       this.lastRemoteShotMs = nowMs;
       this.activeRemoteShots++;
       window.setTimeout(() => {
         this.activeRemoteShots = Math.max(0, this.activeRemoteShots - 1);
-      }, 360);
+      }, 320);
     }
-    // Realistic speed-of-sound propagation delay for distant shots (~343 m/s),
-    // letting close bullet flyby cracks arrive right before distant muzzle reports
-    const speedDelay = isPlayerShot ? 0 : Math.min(0.14, Math.max(0, (distanceM - 2.5) / 343));
+    // Realistic speed-of-sound propagation delay (~343 m/s), capped slightly tighter so
+    // the distant muzzle report always punches cleanly right behind the bullet crack/whiz
+    const speedDelay = isPlayerShot ? 0 : Math.min(0.11, Math.max(0, (distanceM - 2.5) / 343));
     const now = baseNow + speedDelay;
 
-    const occlGainMul = occluded ? 0.64 : 1.0;
-    const occlCutoffMul = occluded ? 0.34 : 1.0;
+    const occlGainMul = occluded ? 0.78 : 1.0;
+    const occlCutoffMul = occluded ? 0.50 : 1.0;
     // Acoustic volume character: open field is baseline, trenches & overhangs amplify reflections,
     // and sealed enclosed rooms/tunnels trap blast energy so shots sound heavier & louder.
     const envLoudnessMul =
       1.0 + envEnclosed * 0.28 + envTrench * 0.16 * (1 - envEnclosed * 0.6) + envOverhang * 0.15;
-    const atten =
-      (isPlayerShot ? 1.0 : Math.max(0.05, 1.0 / (1.0 + distanceM * 0.105))) *
-      occlGainMul *
-      envLoudnessMul;
+    // Balanced battlefield carry so gunshots stay unmistakable alongside close bullet flybys
+    const distAtten = isPlayerShot ? 1.0 : Math.max(0.14, 1.0 / (1.0 + distanceM * 0.058));
+    const atten = distAtten * occlGainMul * envLoudnessMul;
     // Enclosed spaces darken very high fizz slightly and reinforce boxed low-mid punch
     const envCutoffMul = 1.0 - envEnclosed * 0.26 - envOverhang * 0.08;
 
@@ -3907,7 +3943,7 @@ export class ProceduralAudio {
         );
     const dryScale = isPlayerShot
       ? 1.0
-      : Math.max(0.54, 1.04 - Math.min(0.32, distanceM * 0.008)) * (occluded ? 0.74 : 1.0);
+      : Math.max(0.62, 1.06 - Math.min(0.28, distanceM * 0.006)) * (occluded ? 0.84 : 1.0);
 
     // Subtle chest-rig sub-pressure transient on own rifle/sniper/shotgun shots (stronger in enclosed spaces)
     if (isPlayerShot && (isSniper || isShotgun || isAk || envEnclosed > 0.35)) {
@@ -3942,7 +3978,7 @@ export class ProceduralAudio {
     this.playGunshotLocationEcho(
       weapon,
       now,
-      isPlayerShot ? 1.0 : Math.max(0.08, 1.0 / (1.0 + distanceM * 0.105)) * occlGainMul,
+      isPlayerShot ? 1.0 : distAtten * occlGainMul,
       isPlayerShot,
       worldPos,
       occluded,
@@ -3989,7 +4025,7 @@ export class ProceduralAudio {
         tailLp.connect(tailGain);
         this.routeToAcousticBus(tailGain, dryScale * 0.65, wetSend, worldPos);
         tailNoise.start(now + 0.02, Math.random() * 0.4, 0.56);
-        return;
+        return true;
       }
 
       const akSlot = this.samples.rifleBase;
@@ -4049,7 +4085,7 @@ export class ProceduralAudio {
       boomLp.connect(boomGain);
       this.routeToAcousticBus(boomGain, dryScale, wetSend, worldPos);
       boomNoise.start(now, Math.random() * 0.4, 0.6);
-      return;
+      return true;
     }
 
     if (isSniper) {
@@ -4113,7 +4149,7 @@ export class ProceduralAudio {
       boomLp.connect(boomGain);
       this.routeToAcousticBus(boomGain, dryScale, wetSend, worldPos);
       boomNoise.start(now, Math.random() * 0.4, 0.7);
-      return;
+      return true;
     }
 
     // Real MP3 weapon gunshot processed in real time with distance absorption, occlusion, location acoustics & 8D binaural HRTF space
@@ -4133,8 +4169,8 @@ export class ProceduralAudio {
       const cutoff = isPlayerShot
         ? (isAk ? 18500 : 16800) * envCutoffMul
         : Math.max(
-            380,
-            (isAk ? 15600 : 14800) * Math.exp(-distanceM * 0.04) * occlCutoffMul * envCutoffMul
+            520,
+            (isAk ? 15600 : 14800) * Math.exp(-distanceM * 0.032) * occlCutoffMul * envCutoffMul
           );
       airLp.frequency.setValueAtTime(cutoff, now);
 
@@ -4142,10 +4178,10 @@ export class ProceduralAudio {
       const baseVol = isAk
         ? isPlayerShot
           ? 1.02
-          : 0.96
+          : 0.98
         : isPlayerShot
           ? 1.10
-          : 0.92;
+          : 0.94;
       mainGain.gain.setValueAtTime(baseVol * atten, now);
 
       src.connect(airLp);
@@ -4156,7 +4192,7 @@ export class ProceduralAudio {
       const maxClip = isAk ? 1.08 : 1.62;
       const playDur = Math.min(maxClip, Math.max(0.2, slot.buffer.duration - slot.trimStart));
       src.start(now, slot.trimStart, playDur);
-      return;
+      return true;
     }
 
     // Procedural fallback: supersonic muzzle crack + concussive blast routed through organic reverb & 3D HRTF
@@ -4179,8 +4215,8 @@ export class ProceduralAudio {
     const filter = this.ctx.createBiquadFilter();
     filter.type = 'lowpass';
     const startCutoff = Math.max(
-      380,
-      ((isAk ? 4800 : 3800) - distanceM * 80) * occlCutoffMul * envCutoffMul
+      520,
+      ((isAk ? 4800 : 3800) - distanceM * 55) * occlCutoffMul * envCutoffMul
     );
     filter.frequency.setValueAtTime(startCutoff, now);
     filter.frequency.exponentialRampToValueAtTime(220, now + (isAk ? 0.42 : 0.26));
@@ -4194,6 +4230,7 @@ export class ProceduralAudio {
     filter.connect(nGain);
     this.routeToAcousticBus(nGain, dryScale, wetSend, worldPos);
     noise.start(now, Math.random() * 0.6, 0.48);
+    return true;
   }
 
   public playEmptyClick(): void {
@@ -4244,11 +4281,23 @@ export class ProceduralAudio {
     const isAk = opts.weapon === 'ak';
     const isSupersonic = isSniper || isAk || isShotgun;
 
-    // Closeness curve: razor-sharp when passing <0.7m by your ear, smoothly tapering toward 4.2m
+    // Ensure every close bullet pass-by is accompanied by an audible muzzle gunshot report
+    if (opts.ensureGunshotReport && opts.shotOrigin) {
+      this.playGunshot(
+        opts.weapon,
+        Math.max(0.5, opts.shotDist),
+        opts.shotOrigin,
+        Boolean(opts.shotOccluded),
+        opts.shotAcoustic,
+        true
+      );
+    }
+
+    // Closeness curve: crisp when passing <0.7m by your ear, balanced so the gunshot stays loud & clear
     const closeness = 1.0 / (1.0 + Math.pow(missDist * 0.60, 1.35));
-    const calMul = isSniper ? 1.18 : isAk ? 1.0 : 0.82;
-    const occlGain = occluded ? 0.58 : 1.0;
-    const masterAmp = Math.min(1.05, 0.92 * closeness * calMul * occlGain);
+    const calMul = isSniper ? 1.14 : isAk ? 1.0 : 0.84;
+    const occlGain = occluded ? 0.62 : 1.0;
+    const masterAmp = Math.min(0.66, 0.58 * closeness * calMul * occlGain);
 
     // Direction unit vector
     const dLen = Math.hypot(opts.dir.x, opts.dir.y, opts.dir.z) || 1;
@@ -4297,9 +4346,9 @@ export class ProceduralAudio {
     const dryBus = this.sfxDryBus ?? ctx.destination;
     const wetBus = this.reverbSendBus ?? ctx.destination;
     const dryGain = ctx.createGain();
-    dryGain.gain.value = occluded ? 0.76 : 1.04;
+    dryGain.gain.value = occluded ? 0.68 : 0.88;
     const wetGain = ctx.createGain();
-    wetGain.gain.value = Math.min(0.42, 0.14 + missDist * 0.055 + (occluded ? 0.10 : 0));
+    wetGain.gain.value = Math.min(0.36, 0.12 + missDist * 0.048 + (occluded ? 0.08 : 0));
 
     // Additional subtle dynamic ear-separation StereoPanner tracking entry -> CPA -> exit along head axis
     let flybyStereo: StereoPannerNode | null = null;
@@ -4418,7 +4467,7 @@ export class ProceduralAudio {
       bp.Q.setValueAtTime(2.2, now);
       const g = ctx.createGain();
       g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(0.32 * masterAmp, tPeak);
+      g.gain.linearRampToValueAtTime(0.28 * masterAmp, tPeak);
       g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
       noise.connect(bp);
       bp.connect(g);
@@ -4440,10 +4489,10 @@ export class ProceduralAudio {
       hp.frequency.setValueAtTime((isSniper ? 2950 : 3550) + Math.random() * 650, crackT);
       hp.Q.setValueAtTime(1.25, crackT);
       const cGain = ctx.createGain();
-      const crackAmp = Math.min(0.46, 0.42 * closeness * (isSniper ? 1.2 : 1.0));
+      const crackAmp = Math.min(0.34, 0.30 * closeness * (isSniper ? 1.15 : 1.0));
       cGain.gain.setValueAtTime(0.001, crackT);
       cGain.gain.linearRampToValueAtTime(crackAmp, crackT + 0.002);
-      cGain.gain.exponentialRampToValueAtTime(0.0008, crackT + 0.058);
+      cGain.gain.exponentialRampToValueAtTime(0.0008, crackT + 0.055);
       crackNoise.connect(hp);
       hp.connect(cGain);
       routeFlybyNode(cGain);
@@ -4750,6 +4799,54 @@ export class ProceduralAudio {
     src.connect(gain);
     this.routeToAcousticBus(gain, 0.94, 0.22, worldPos);
     src.start(now, slot.trimStart);
+  }
+
+  public playMetalTargetImpact(distanceM: number, worldPos?: AudioVec3, strength = 1.0): void {
+    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+    const dist = Math.max(0, distanceM);
+    const atten = Math.max(0.06, Math.min(1.0, 1.0 / Math.pow(1.0 + dist * 0.065, 1.15)));
+    const level = Math.max(0.35, Math.min(1.25, strength)) * atten;
+    const now = this.ctx.currentTime;
+    const slot = this.samples.metalTargetImpact;
+
+    if (!slot.buffer) {
+      this.decodeSampleIfReady('metalTargetImpact');
+      // Light synthesized steel ping fallback while sample decodes
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1180 + Math.random() * 140, now);
+      osc.frequency.exponentialRampToValueAtTime(720, now + 0.55);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.32 * level, now + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + 0.65);
+      osc.connect(g);
+      this.routeToAcousticBus(g, 0.92, Math.min(0.68, 0.25 + dist * 0.012), worldPos);
+      osc.start(now);
+      osc.stop(now + 0.68);
+      return;
+    }
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = slot.buffer;
+    src.playbackRate.setValueAtTime(0.96 + Math.random() * 0.08, now);
+
+    // Distance air absorption softens harsh high transients for far steel targets
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.max(1600, 18000 / (1.0 + dist * 0.14)), now);
+    lp.Q.setValueAtTime(0.65, now);
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.92 * level, now);
+
+    src.connect(lp);
+    lp.connect(gain);
+    this.routeToAcousticBus(gain, 0.95, Math.min(0.75, 0.24 + dist * 0.014), worldPos);
+
+    // Start immediately at detected impact transient onset so sound hits on the exact bullet frame
+    const safeOffset = Math.max(0, Math.min(slot.trimStart, Math.max(0, slot.buffer.duration - 0.1)));
+    src.start(now, safeOffset);
   }
 
   public playHelmetRicochet(distanceM: number, worldPos?: AudioVec3): void {

@@ -150,6 +150,162 @@ async function fetchGlbBytes(
   }
 }
 
+const _glbEmbeddedImages = new WeakMap<
+  AssetContainer,
+  Map<number, { bytes: Uint8Array; mime: string }>
+>();
+
+function parseGlbEmbeddedImages(
+  glbBytes: Uint8Array
+): Map<number, { bytes: Uint8Array; mime: string }> {
+  const map = new Map<number, { bytes: Uint8Array; mime: string }>();
+  try {
+    if (glbBytes.byteLength < 20) return map;
+    const view = new DataView(glbBytes.buffer, glbBytes.byteOffset, glbBytes.byteLength);
+    if (view.getUint32(0, true) !== 0x46546c67) return map;
+    const jsonLen = view.getUint32(12, true);
+    const jsonType = view.getUint32(16, true);
+    if (jsonType !== 0x4e4f534a || 20 + jsonLen + 8 > glbBytes.byteLength) return map;
+    const jsonText = new TextDecoder('utf-8').decode(glbBytes.subarray(20, 20 + jsonLen));
+    const json = JSON.parse(jsonText) as {
+      images?: Array<{ bufferView?: number; mimeType?: string }>;
+      bufferViews?: Array<{ byteOffset?: number; byteLength?: number }>;
+    };
+    const binHeaderOff = 20 + jsonLen;
+    const binLen = view.getUint32(binHeaderOff, true);
+    const binType = view.getUint32(binHeaderOff + 4, true);
+    if (binType !== 0x004e4942) return map;
+    const binStart = binHeaderOff + 8;
+    const binEnd = Math.min(glbBytes.byteLength, binStart + binLen);
+    const images = json.images ?? [];
+    const views = json.bufferViews ?? [];
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i];
+      if (typeof img.bufferView !== 'number') continue;
+      const bv = views[img.bufferView];
+      if (!bv || typeof bv.byteLength !== 'number') continue;
+      const start = binStart + (bv.byteOffset ?? 0);
+      const end = start + bv.byteLength;
+      if (start < binStart || end > binEnd) continue;
+      map.set(i, {
+        bytes: glbBytes.slice(start, end),
+        mime: img.mimeType || 'image/jpeg',
+      });
+    }
+  } catch {
+    // Fallback will read pixels from GPU texture
+  }
+  return map;
+}
+
+async function decodeTextureToCanvas(
+  tex: Texture,
+  container?: AssetContainer | null,
+  maxDim = IS_MOBILE ? 256 : 512
+): Promise<HTMLCanvasElement | null> {
+  if (typeof document === 'undefined') return null;
+
+  // 1. Decode directly from raw embedded GLB image bytes (Babylon wipes tex._buffer after GPU upload)
+  const tryDecodeBytes = async (rawBytes: Uint8Array, mime: string): Promise<HTMLCanvasElement | null> => {
+    if (typeof createImageBitmap !== 'function') return null;
+    try {
+      const copy = new Uint8Array(rawBytes.byteLength);
+      copy.set(rawBytes);
+      const bmp = await createImageBitmap(new Blob([copy], { type: mime }));
+      const w = Math.min(maxDim, bmp.width || maxDim);
+      const h = Math.min(maxDim, bmp.height || maxDim);
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.drawImage(bmp, 0, 0, w, h);
+      }
+      bmp.close();
+      return ctx ? canvas : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (container) {
+    const embeddedMap = _glbEmbeddedImages.get(container);
+    if (embeddedMap) {
+      const m = /#image(\d+)/i.exec(tex.url ?? '');
+      if (m) {
+        const entry = embeddedMap.get(Number(m[1]));
+        if (entry) {
+          const c = await tryDecodeBytes(entry.bytes, entry.mime);
+          if (c) return c;
+        }
+      }
+    }
+  }
+
+  // 2. Fallback: raw buffer if still attached on the Texture
+  const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
+  const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
+  if (buf) {
+    const rawBytes =
+      buf instanceof Uint8Array
+        ? buf
+        : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const c = await tryDecodeBytes(rawBytes, mime);
+    if (c) return c;
+  }
+
+  // 3. Universal fallback: read uploaded pixels directly from the GPU texture
+  try {
+    if (!tex.isReady()) {
+      await new Promise<void>((resolve) => {
+        const obs = tex.onLoadObservable.addOnce(() => resolve());
+        window.setTimeout(() => {
+          tex.onLoadObservable.remove(obs);
+          resolve();
+        }, 1500);
+      });
+    }
+    const sz = tex.getSize();
+    const tw = sz.width || 0;
+    const th = sz.height || 0;
+    if (tw <= 0 || th <= 0) return null;
+    const raw = await tex.readPixels(0, 0);
+    if (!raw) return null;
+    const src =
+      raw instanceof Uint8Array
+        ? raw
+        : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (src.byteLength < tw * th * 4) return null;
+    const full = document.createElement('canvas');
+    full.width = tw;
+    full.height = th;
+    const fctx = full.getContext('2d', { willReadFrequently: true });
+    if (!fctx) return null;
+    const imgData = fctx.createImageData(tw, th);
+    const dst = imgData.data;
+    if (tex.invertY) {
+      const rowBytes = tw * 4;
+      for (let y = 0; y < th; y++) {
+        const srcOff = (th - 1 - y) * rowBytes;
+        dst.set(src.subarray(srcOff, srcOff + rowBytes), y * rowBytes);
+      }
+    } else {
+      dst.set(src.subarray(0, tw * th * 4));
+    }
+    fctx.putImageData(imgData, 0, 0);
+    if (tw <= maxDim && th <= maxDim) return full;
+    const scaled = document.createElement('canvas');
+    scaled.width = maxDim;
+    scaled.height = maxDim;
+    const sctx = scaled.getContext('2d', { willReadFrequently: true });
+    if (!sctx) return full;
+    sctx.drawImage(full, 0, 0, maxDim, maxDim);
+    return scaled;
+  } catch {
+    return null;
+  }
+}
+
 async function loadGlbAssetContainer(
   assetUrl: string,
   scene: Scene,
@@ -180,6 +336,10 @@ async function loadGlbAssetContainer(
           throw new Error(`Aborted loading ${assetUrl}`);
         }
         const container = await SceneLoader.LoadAssetContainerAsync('', bytes, scene, undefined, '.glb', fileName);
+        const embeddedImgs = parseGlbEmbeddedImages(bytes);
+        if (embeddedImgs.size > 0) {
+          _glbEmbeddedImages.set(container, embeddedImgs);
+        }
         onProgress?.(1);
         return container;
       } catch (err) {
@@ -1957,13 +2117,13 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   const fImg = fctx.createImageData(size, size);
   const fData = fImg.data;
   for (let y = 0; y < size; y++) {
-    const yRip = y % 12 === 0;
+    const yRip = y % 16 === 0;
     for (let x = 0; x < size; x++) {
-      const xRip = x % 12 === 0;
-      const ripstop = xRip || yRip ? 24 : 0;
-      const twill = ((x + y) % 4 < 2 ? 10 : -10) + ((x - y + size) % 6 === 0 ? 6 : 0);
-      const jitter = Math.floor((Math.random() - 0.5) * 18);
-      const v = Math.max(20, Math.min(235, 128 + twill + ripstop + jitter));
+      const xRip = x % 16 === 0;
+      const ripstop = xRip || yRip ? 11 : 0;
+      const twill = ((x + y) % 4 < 2 ? 6 : -6) + ((x - y + size) % 8 === 0 ? 3 : 0);
+      const jitter = Math.floor((Math.random() - 0.5) * 6);
+      const v = Math.max(92, Math.min(168, 128 + twill + ripstop + jitter));
       const p = (y * size + x) * 4;
       fData[p] = v;
       fData[p + 1] = v;
@@ -1975,8 +2135,8 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   fabricBump.update();
   fabricBump.wrapU = Texture.WRAP_ADDRESSMODE;
   fabricBump.wrapV = Texture.WRAP_ADDRESSMODE;
-  fabricBump.uScale = 18;
-  fabricBump.vScale = 18;
+  fabricBump.uScale = 12;
+  fabricBump.vScale = 12;
   applyMaxAnisotropy(fabricBump, scene);
 
   const grimeBump = new DynamicTexture('tacticalGrimeBump', { width: size, height: size }, scene, true);
@@ -1984,18 +2144,18 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   const gImg = gctx.createImageData(size, size);
   const gData = gImg.data;
   for (let i = 0; i < gData.length; i += 4) {
-    const grain = 122 + Math.floor(Math.random() * 13);
+    const grain = 124 + Math.floor(Math.random() * 8);
     gData[i] = grain;
     gData[i + 1] = grain;
     gData[i + 2] = grain;
     gData[i + 3] = 255;
   }
-  const speckCount = IS_MOBILE ? 4200 : 14000;
+  const speckCount = IS_MOBILE ? 2400 : 7000;
   for (let i = 0; i < speckCount; i++) {
     const px = Math.floor(Math.random() * (size - 2));
     const py = Math.floor(Math.random() * (size - 2));
-    const v = 78 + Math.floor(Math.random() * 98);
-    const sz = Math.random() > 0.72 ? 2 : 1;
+    const v = 108 + Math.floor(Math.random() * 40);
+    const sz = Math.random() > 0.8 ? 2 : 1;
     for (let dy = 0; dy < sz; dy++) {
       const row = (py + dy) * size;
       for (let dx = 0; dx < sz; dx++) {
@@ -2010,8 +2170,8 @@ function createTacticalMicroTextures(scene: Scene): { fabricBump: DynamicTexture
   grimeBump.update();
   grimeBump.wrapU = Texture.WRAP_ADDRESSMODE;
   grimeBump.wrapV = Texture.WRAP_ADDRESSMODE;
-  grimeBump.uScale = 10;
-  grimeBump.vScale = 10;
+  grimeBump.uScale = 8;
+  grimeBump.vScale = 8;
   applyMaxAnisotropy(grimeBump, scene);
 
   return { fabricBump, grimeBump };
@@ -2046,31 +2206,36 @@ function tuneSoldierMaterials(
       }
     });
 
+    const isSkinOrEye = /lambert2|lambert3|eye|cornea|iris|face|head|skin/i.test(mat.name);
     if (mat.metallicTexture) {
       // Preserve authentic glTF metallic/roughness contrast (boots, buckles, gear, skin)
       if (typeof mat.roughness === 'number') {
         mat.roughness = Math.max(0.28, mat.roughness);
       }
     } else {
-      const isEyeOrGloss = /eye|cornea|boot|leather|metal|belt|buckle|glass/i.test(mat.name);
-      mat.roughness = isEyeOrGloss ? 0.52 : 0.76;
-      mat.metallic = /metal|buckle/i.test(mat.name) ? 0.35 : 0.05;
+      const isEye = /lambert3|eye|cornea|iris|glass/i.test(mat.name);
+      const isSkin = /lambert2|skin|face/i.test(mat.name);
+      const isGlossGear = /boot|leather|metal|belt|buckle/i.test(mat.name);
+      mat.roughness = isEye ? 0.18 : isSkin ? 0.64 : isGlossGear ? 0.50 : 0.78;
+      mat.metallic = /metal|buckle/i.test(mat.name) ? 0.35 : 0.04;
     }
 
     if (!mat.bumpTexture) {
-      mat.bumpTexture = microTex.fabricBump;
-      mat.bumpTexture.level = 0.44;
+      if (!isSkinOrEye) {
+        mat.bumpTexture = microTex.fabricBump;
+        mat.bumpTexture.level = 0.22;
+      }
     } else {
-      mat.bumpTexture.level = Math.max(mat.bumpTexture.level, 0.90);
+      mat.bumpTexture.level = Math.max(mat.bumpTexture.level, 0.72);
     }
 
-    if (!IS_MOBILE && !mat.metallicTexture) {
+    if (!IS_MOBILE && !mat.metallicTexture && !isSkinOrEye) {
       mat.sheen.isEnabled = true;
-      mat.sheen.intensity = 0.22;
-      mat.sheen.roughness = 0.65;
-      mat.sheen.color = new Color3(0.36, 0.38, 0.34);
+      mat.sheen.intensity = 0.14;
+      mat.sheen.roughness = 0.78;
+      mat.sheen.color = new Color3(0.26, 0.28, 0.30);
     }
-    mat.environmentIntensity = 0.86;
+    mat.environmentIntensity = isSkinOrEye ? 0.65 : 0.76;
     mat.directIntensity = 1.18;
     mat.maxSimultaneousLights = 6;
   });
@@ -9042,39 +9207,157 @@ function buildWarHelmetMesh(
   );
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.fillStyle = '#3b4331';
-  ctx.fillRect(0, 0, texSize, texSize);
+  // Urban dark charcoal/slate-blue camouflage matching the tactical operator reference
+  ctx.fillStyle = '#181c23';
+  ctx.fillRect(0, 0, texSize, texSize * 0.82);
 
-  const stippleCount = IS_MOBILE ? 1200 : 3000;
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed - 1) / 2147483646;
+  };
+  const helmetCamo = ['#0d1015', '#272f3c', '#36404f', '#12161d', '#444f60'];
+  const blobCount = 46;
+  for (let i = 0; i < blobCount; i++) {
+    const bx = rand() * texSize;
+    const by = rand() * texSize * 0.76;
+    const rx = texSize * (0.045 + rand() * 0.09);
+    const ry = texSize * (0.028 + rand() * 0.055);
+    const rot = rand() * Math.PI;
+    ctx.fillStyle = helmetCamo[i % helmetCamo.length];
+    for (const shift of [-texSize, 0, texSize]) {
+      if (bx + shift + rx < 0 || bx + shift - rx > texSize) continue;
+      ctx.beginPath();
+      ctx.ellipse(bx + shift, by, rx, ry, rot, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Subtle deterministic matte composite micro-stipple
+  const stippleCount = IS_MOBILE ? 800 : 1800;
   for (let i = 0; i < stippleCount; i++) {
-    const px = Math.random() * texSize;
-    const py = Math.random() * texSize;
-    const shade = Math.random() > 0.5 ? 'rgba(84, 94, 70, 0.20)' : 'rgba(26, 30, 22, 0.22)';
-    ctx.fillStyle = shade;
-    ctx.fillRect(px, py, 2 + Math.random() * 4.5, 2 + Math.random() * 4);
+    const px = rand() * texSize;
+    const py = rand() * texSize * 0.78;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 255, 255, 0.024)' : 'rgba(0, 0, 0, 0.042)';
+    ctx.fillRect(px, py, 2, 2);
   }
-  for (let i = 0; i < 84; i++) {
-    ctx.fillStyle = 'rgba(144, 150, 140, 0.36)';
-    ctx.fillRect(Math.random() * texSize, texSize * (0.68 + Math.random() * 0.14), 4 + Math.random() * 14, 2);
+
+  // Helper to draw wrapped panels (handles u near 0/1 seamlessly)
+  const drawPanel = (uCenter: number, vTop: number, uHalf: number, vHeight: number, drawFn: (x0: number, y0: number, pw: number, ph: number) => void) => {
+    const pw = uHalf * 2 * texSize;
+    const ph = vHeight * texSize;
+    const y0 = vTop * texSize;
+    for (const shift of [-1, 0, 1]) {
+      const x0 = (uCenter + shift - uHalf) * texSize;
+      if (x0 + pw < 0 || x0 > texSize) continue;
+      drawFn(x0, y0, pw, ph);
+    }
+  };
+
+  // Symmetrical matte Velcro loop panels: right (u=0.0/1.0), left (u=0.50), rear counterweight (u=0.75)
+  const paintVelcro = (uCenter: number, vTop: number, uHalf: number, vH: number) => {
+    drawPanel(uCenter, vTop, uHalf, vH, (x0, y0, pw, ph) => {
+      ctx.fillStyle = '#14161b';
+      ctx.fillRect(x0, y0, pw, ph);
+      ctx.strokeStyle = 'rgba(72, 78, 92, 0.55)';
+      ctx.lineWidth = Math.max(1, texSize / 256);
+      ctx.strokeRect(x0 + 1, y0 + 1, pw - 2, ph - 2);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.03)';
+      const step = texSize >= 512 ? 4 : 3;
+      for (let py = y0 + 3; py < y0 + ph - 3; py += step) {
+        ctx.fillRect(x0 + 3, py, pw - 6, 1);
+      }
+    });
+  };
+  paintVelcro(0.0, 0.34, 0.075, 0.19);
+  paintVelcro(0.5, 0.34, 0.075, 0.19);
+  paintVelcro(0.75, 0.42, 0.085, 0.17);
+
+  // Subtle dark anodized ARC side accessory rails along lower left & right sides
+  const paintRail = (uCenter: number) => {
+    drawPanel(uCenter, 0.61, 0.095, 0.085, (x0, y0, pw, ph) => {
+      ctx.fillStyle = '#181b21';
+      ctx.fillRect(x0, y0, pw, ph);
+      ctx.fillStyle = 'rgba(130, 140, 158, 0.25)';
+      ctx.fillRect(x0 + 2, y0 + 2, pw - 4, 2);
+      ctx.fillStyle = '#0c0e12';
+      ctx.fillRect(x0 + pw * 0.15, y0 + ph * 0.42, pw * 0.70, ph * 0.24);
+    });
+  };
+  paintRail(0.0);
+  paintRail(0.5);
+
+  // Front anodized gunmetal NVG shroud bracket dead-center on forehead (u=0.25, sinP=+1)
+  drawPanel(0.25, 0.38, 0.052, 0.20, (x0, y0, pw, ph) => {
+    ctx.fillStyle = '#15181e';
+    ctx.fillRect(x0 - 2, y0 - 2, pw + 4, ph + 4);
+    ctx.fillStyle = '#2c323e';
+    ctx.fillRect(x0, y0, pw, ph);
+    ctx.strokeStyle = 'rgba(148, 158, 178, 0.42)';
+    ctx.lineWidth = Math.max(1.5, texSize / 256);
+    ctx.strokeRect(x0 + 1, y0 + 1, pw - 2, ph - 2);
+    // Inner bayonet socket cutout
+    ctx.fillStyle = '#0e1014';
+    ctx.fillRect(x0 + pw * 0.24, y0 + ph * 0.24, pw * 0.52, ph * 0.50);
+    // 3 recessed mounting bolts
+    const rBolt = Math.max(2, texSize * 0.007);
+    const boltPts = [
+      [x0 + pw * 0.5, y0 + ph * 0.14],
+      [x0 + pw * 0.22, y0 + ph * 0.84],
+      [x0 + pw * 0.78, y0 + ph * 0.84],
+    ];
+    for (const [bx, by] of boltPts) {
+      ctx.fillStyle = '#0b0c10';
+      ctx.beginPath();
+      ctx.arc(bx, by, rBolt + 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#5e6678';
+      ctx.beginPath();
+      ctx.arc(bx, by, rBolt * 0.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+
+  // 4 recessed shell retention bolt rivets around lower perimeter
+  const rivetUs = [0.13, 0.37, 0.62, 0.88];
+  const rRiv = Math.max(2, texSize * 0.0075);
+  for (const ru of rivetUs) {
+    const rx = ru * texSize;
+    const ry = texSize * 0.64;
+    ctx.fillStyle = '#0c0e12';
+    ctx.beginPath();
+    ctx.arc(rx, ry, rRiv + 1.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#4f5766';
+    ctx.beginPath();
+    ctx.arc(rx, ry, rRiv * 0.75, 0, Math.PI * 2);
+    ctx.fill();
   }
-  ctx.fillStyle = '#191b18';
-  ctx.fillRect(0, texSize * 0.83, texSize, texSize * 0.17);
+
+  // Crisp rubberized lower edge trim band
+  ctx.fillStyle = '#111318';
+  ctx.fillRect(0, texSize * 0.755, texSize, texSize * 0.055);
+  ctx.fillStyle = 'rgba(130, 140, 158, 0.20)';
+  ctx.fillRect(0, texSize * 0.752, texSize, 2);
+
+  // Clean dark padded inner foam liner
+  ctx.fillStyle = '#101216';
+  ctx.fillRect(0, texSize * 0.81, texSize, texSize * 0.19);
   tex.update(false);
   applyMaxAnisotropy(tex, scene);
 
   const mat = new PBRMaterial(`helmetMat_shared`, scene);
   mat.albedoTexture = tex;
-  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHATEST;
-  mat.alphaCutOff = 0.45;
-  mat.roughness = 0.48;
-  mat.metallic = 0.38;
+  mat.transparencyMode = PBRMaterial.PBRMATERIAL_OPAQUE;
+  mat.roughness = 0.60;
+  mat.metallic = 0.20;
   mat.backFaceCulling = false;
   if (grimeBump) {
     mat.bumpTexture = grimeBump;
-    mat.bumpTexture.level = 0.24;
+    mat.bumpTexture.level = 0.12;
   }
   mat.environmentIntensity = 0.56;
-  mat.directIntensity = 1.12;
+  mat.directIntensity = 1.18;
   mat.maxSimultaneousLights = 6;
   _sharedAssetObjects.add(tex);
   _sharedAssetObjects.add(mat);
@@ -9178,11 +9461,40 @@ function buildWarHelmetMesh(
   return { mesh, mat, tex };
 }
 
+function paintBalaclavaTexture(ctx: CanvasRenderingContext2D, texSize: number): void {
+  // 100% solid stealth matte black knit balaclava (zero patterns, zero grey stitch lines)
+  const bg = ctx.createLinearGradient(0, 0, 0, texSize);
+  bg.addColorStop(0.0, '#090a0c');
+  bg.addColorStop(0.28, '#0c0d10');
+  bg.addColorStop(0.65, '#0b0c0f');
+  bg.addColorStop(1.0, '#08090b');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, texSize, texSize);
+
+  // Ultra-subtle tactile matte fabric micro-weave so it reads as real cloth up close while remaining solid black
+  const img = ctx.getImageData(0, 0, texSize, texSize);
+  const d = img.data;
+  const ribFreq = texSize >= 512 ? 0.72 : 0.92;
+  const rowFreq = texSize >= 512 ? 0.95 : 1.15;
+  for (let y = 0; y < texSize; y++) {
+    const rowWave = Math.sin(y * rowFreq);
+    for (let x = 0; x < texSize; x++) {
+      const microKnit = Math.sin(x * ribFreq + rowWave * 0.5) * 1.4 + rowWave * 0.8;
+      const idx = (y * texSize + x) * 4;
+      d[idx] = Math.max(5, Math.min(20, Math.round(d[idx] + microKnit)));
+      d[idx + 1] = Math.max(5, Math.min(20, Math.round(d[idx + 1] + microKnit)));
+      d[idx + 2] = Math.max(6, Math.min(22, Math.round(d[idx + 2] + microKnit)));
+      d[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 function buildBalaclavaFromHeadMesh(
   headMesh: Mesh,
   skeleton: Skeleton,
   tag: string,
-  fabricBump: DynamicTexture | undefined,
+  _fabricBump: DynamicTexture | undefined,
   scene: Scene
 ): { mesh: Mesh; mat: PBRMaterial; tex: DynamicTexture } | null {
   let geoEntry = headMesh.geometry ? _sharedBalaclavaGeoCache.get(headMesh.geometry) : undefined;
@@ -9221,8 +9533,7 @@ function buildBalaclavaFromHeadMesh(
   bwOut = new Float32Array(bw);
   const worldPosArr: Vector3[] = new Array(nVerts);
 
-  const bm0 = new Matrix();
-  const bm1 = new Matrix();
+  const bm = new Matrix();
   const skinMat = new Matrix();
   const skinArr = new Float32Array(16);
   const invSkin = new Matrix();
@@ -9234,20 +9545,25 @@ function buildBalaclavaFromHeadMesh(
   const vOutLocal = new Vector3();
 
   for (let i = 0; i < nVerts; i++) {
+    // Use full 4-bone skinning so the mask matches Object_10 exactly during head/neck rotation (zero clipping)
     const b0 = Math.max(0, Math.min(skeleton.bones.length - 1, bi[i * 4]));
     const b1 = Math.max(0, Math.min(skeleton.bones.length - 1, bi[i * 4 + 1]));
+    const b2 = Math.max(0, Math.min(skeleton.bones.length - 1, bi[i * 4 + 2]));
+    const b3 = Math.max(0, Math.min(skeleton.bones.length - 1, bi[i * 4 + 3]));
     const w0 = bw[i * 4];
     const w1 = bw[i * 4 + 1];
-    const wSum = w0 + w1 > 1e-4 ? w0 + w1 : 1;
-    const nw0 = w0 / wSum;
-    const nw1 = w1 / wSum;
-
-    Matrix.FromArrayToRef(boneMats, b0 * 16, bm0);
-    Matrix.FromArrayToRef(boneMats, b1 * 16, bm1);
-    const m0 = bm0.m;
-    const m1 = bm1.m;
-    for (let k = 0; k < 16; k++) {
-      skinArr[k] = m0[k] * nw0 + m1[k] * nw1;
+    const w2 = bw[i * 4 + 2];
+    const w3 = bw[i * 4 + 3];
+    const wSum = w0 + w1 + w2 + w3 > 1e-4 ? w0 + w1 + w2 + w3 : 1;
+    const ws = [w0 / wSum, w1 / wSum, w2 / wSum, w3 / wSum];
+    const bs = [b0, b1, b2, b3];
+    skinArr.fill(0);
+    for (let j = 0; j < 4; j++) {
+      if (ws[j] <= 1e-5) continue;
+      Matrix.FromArrayToRef(boneMats, bs[j] * 16, bm);
+      const mm = bm.m;
+      const wj = ws[j];
+      for (let k = 0; k < 16; k++) skinArr[k] += mm[k] * wj;
     }
     Matrix.FromArrayToRef(skinArr, 0, skinMat);
     skinMat.multiplyToRef(meshWM, skinMat);
@@ -9266,8 +9582,8 @@ function buildBalaclavaFromHeadMesh(
     if (nWorld.lengthSquared() > 1e-6) nWorld.normalize();
     else nWorld.set(0, 0, 1);
 
-    // 4.8mm outward knit wool shell over skull, cheeks, nose, jaw & neck (prevents any skin z-fighting)
-    const inflateM = vWorld.y > 1.48 ? 0.0048 : 0.0032;
+    // Smooth outward knit wool shell over skull, cheeks, nose, jaw & neck (prevents any skin z-fighting)
+    const inflateM = vWorld.y > 1.48 ? 0.0056 : 0.0038;
     vWorld.addToRef(nWorld.scale(inflateM), vOutWorld);
     Vector3.TransformCoordinatesToRef(vOutWorld, invSkin, vOutLocal);
     newPos[i * 3] = vOutLocal.x;
@@ -9279,13 +9595,14 @@ function buildBalaclavaFromHeadMesh(
       newNorm[i * 3 + 2] = rawNorm[i * 3 + 2];
     }
 
-    const angU = (Math.atan2(vWorld.x, vWorld.z) / (Math.PI * 2) + 1) % 1;
+    // Continuous mirrored cylindrical UV (front=0.0, sides=0.5, back=1.0) — zero stretched seam stripe
+    const angU = Math.min(1, Math.max(0, Math.abs(Math.atan2(vWorld.x, vWorld.z)) / Math.PI));
     const normV = Math.max(0.02, Math.min(0.98, (vWorld.y - 1.45) / 0.34));
     newUvs[i * 2] = angU;
     newUvs[i * 2 + 1] = normV;
   }
 
-  // Carve clean eye-slit opening directly over Object_9 eyes (|x| < 0.047, y: 1.635..1.674, z > 0.046)
+  // Carve smooth almond tactical eye-slit opening directly over Object_9 eyes
   keptIndices = [];
   for (let t = 0; t < rawInd.length; t += 3) {
     const ia = rawInd[t];
@@ -9298,7 +9615,9 @@ function buildBalaclavaFromHeadMesh(
     const cy = (pa.y + pb.y + pc.y) / 3;
     const cz = (pa.z + pb.z + pc.z) / 3;
     if (cy < 1.462) continue;
-    if (Math.abs(cx) < 0.047 && cy > 1.634 && cy < 1.674 && cz > 0.046) continue;
+    const nxEye = cx / 0.048;
+    const nyEye = (cy - 1.653) / 0.020;
+    if (cz > 0.046 && nxEye * nxEye + nyEye * nyEye < 1.0) continue;
     keptIndices.push(ia, ib, ic);
   }
   if (headMesh.geometry) {
@@ -9327,47 +9646,68 @@ function buildBalaclavaFromHeadMesh(
       false
     );
     const ctx = sharedTex.getContext() as unknown as CanvasRenderingContext2D;
-    ctx.fillStyle = '#17181b';
-    ctx.fillRect(0, 0, texSize, texSize);
-    const stepX = texSize === 512 ? 4 : 3;
-    const stepY = texSize === 512 ? 5 : 4;
-    for (let x = 0; x < texSize; x += stepX) {
-      ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
-      ctx.fillRect(x, 0, 1.5, texSize);
-    }
-    for (let y = 0; y < texSize; y += stepY) {
-      ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
-      ctx.fillRect(0, y, texSize, 1.5);
-    }
+    paintBalaclavaTexture(ctx, texSize);
     sharedTex.update(false);
     applyMaxAnisotropy(sharedTex, scene);
 
+    // Dedicated fine ribbed knit bump (uScale=1, zero harsh 18x18 static noise)
+    const bumpSize = IS_MOBILE ? 128 : 256;
+    const knitBump = new DynamicTexture(
+      `balaclavaKnitBump_shared`,
+      { width: bumpSize, height: bumpSize },
+      scene,
+      true,
+      Texture.TRILINEAR_SAMPLINGMODE,
+      undefined,
+      false
+    );
+    const bctx = knitBump.getContext() as unknown as CanvasRenderingContext2D;
+    const bImg = bctx.createImageData(bumpSize, bumpSize);
+    const bd = bImg.data;
+    for (let y = 0; y < bumpSize; y++) {
+      const rw = Math.sin(y * 1.1);
+      for (let x = 0; x < bumpSize; x++) {
+        const v = Math.max(90, Math.min(172, Math.round(128 + Math.sin(x * 0.95 + rw * 0.55) * 18 + rw * 8)));
+        const p = (y * bumpSize + x) * 4;
+        bd[p] = v;
+        bd[p + 1] = v;
+        bd[p + 2] = v;
+        bd[p + 3] = 255;
+      }
+    }
+    bctx.putImageData(bImg, 0, 0);
+    knitBump.update(false);
+    knitBump.uScale = 2;
+    knitBump.vScale = 2;
+    applyMaxAnisotropy(knitBump, scene);
+
     const sharedMat = new PBRMaterial(`balaclavaMat_shared`, scene);
     sharedMat.albedoTexture = sharedTex;
-    sharedMat.roughness = 0.90;
-    sharedMat.metallic = 0.02;
+    sharedMat.albedoColor = new Color3(0.42, 0.42, 0.45);
+    sharedMat.roughness = 0.96;
+    sharedMat.metallic = 0.0;
     sharedMat.backFaceCulling = false;
     sharedMat.forceDepthWrite = true;
-    if (fabricBump) {
-      sharedMat.bumpTexture = fabricBump;
-      sharedMat.bumpTexture.level = 0.58;
-    }
+    sharedMat.bumpTexture = knitBump;
+    sharedMat.bumpTexture.level = 0.10;
     if (!IS_MOBILE) {
       sharedMat.sheen.isEnabled = true;
-      sharedMat.sheen.intensity = 0.08;
-      sharedMat.sheen.roughness = 0.86;
-      sharedMat.sheen.color = new Color3(0.22, 0.23, 0.25);
+      sharedMat.sheen.intensity = 0.04;
+      sharedMat.sheen.roughness = 0.95;
+      sharedMat.sheen.color = new Color3(0.08, 0.08, 0.10);
     }
-    sharedMat.environmentIntensity = 0.46;
-    sharedMat.directIntensity = 1.08;
+    sharedMat.environmentIntensity = 0.16;
+    sharedMat.directIntensity = 0.72;
     sharedMat.maxSimultaneousLights = 6;
     _sharedAssetObjects.add(sharedTex);
+    _sharedAssetObjects.add(knitBump);
     _sharedAssetObjects.add(sharedMat);
     matEntry = { tex: sharedTex, mat: sharedMat };
     _sharedBalaclavaMatCache.set(scene, matEntry);
     scene.onDisposeObservable.addOnce(() => {
       _sharedBalaclavaMatCache.delete(scene);
       sharedMat.dispose();
+      knitBump.dispose();
       sharedTex.dispose();
     });
   }
@@ -14047,8 +14387,14 @@ function rayIntersectSegmentSphere(
   const c = Vector3.Dot(oc, oc) - radius * radius;
   const disc = b * b - c;
   if (disc < 0) return null;
-  const t = -b - Math.sqrt(disc);
-  if (t > 0.08 && t < maxDist) return t;
+  const sqrtDisc = Math.sqrt(disc);
+  const t = -b - sqrtDisc;
+  if (t > 0.001 && t < maxDist) return t;
+  // Point-blank: origin is inside or touching the hitbox sphere
+  if (c <= 0 && maxDist > 0.002) {
+    const tExit = -b + sqrtDisc;
+    if (tExit > 0.001) return Math.min(0.005, maxDist * 0.5);
+  }
   return null;
 }
 
@@ -14085,11 +14431,18 @@ function rayIntersectSegmentCapsule(
     const a = baba - bard * bard;
     const b = baba * rdoa - baoa * bard;
     const c = baba * oaoa - baoa * baoa - radius * radius * baba;
-    if (a > 1e-6) {
+    // Point-blank: origin is inside the capsule cylinder segment
+    if (c <= 0 && baoa >= 0 && baoa <= baba && bestT > 0.002) {
+      const insideT = Math.min(0.005, bestT * 0.5);
+      if (insideT < bestT) {
+        bestT = insideT;
+        found = true;
+      }
+    } else if (a > 1e-6) {
       const disc = b * b - a * c;
       if (disc >= 0) {
         const t = (-b - Math.sqrt(disc)) / a;
-        if (t > 0.08 && t < bestT) {
+        if (t > 0.001 && t < bestT) {
           const y = baoa + t * bard;
           if (y >= 0 && y <= baba) {
             bestT = t;
@@ -15078,6 +15431,7 @@ export function createSoldierSystem(
   let stockGuardPushX = 0;
   let stockGuardPushY = 0;
   let stockGuardPushZ = 0;
+  let barrelPullbackZ = 0;
   let vmMomZVel = 0;
   let vmMomPitch = 0;
   let vmMomPitchVel = 0;
@@ -16829,32 +17183,19 @@ export function createSoldierSystem(
     for (const mat of container.materials) {
       if (!(mat instanceof PBRMaterial) || !mat.albedoTexture) continue;
       const tex = mat.albedoTexture;
+      if (!(tex instanceof Texture)) continue;
       if (sourceTexCanvasCache.has(tex.uniqueId)) continue;
-      const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
-      const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
-      if (buf && typeof createImageBitmap === 'function') {
-        const bytes = buf instanceof Uint8Array
-          ? new Uint8Array(buf)
-          : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-        const blob = new Blob([bytes], { type: mime });
-        tasks.push(
-          createImageBitmap(blob)
-            .then((bmp) => {
-              const canvas = document.createElement('canvas');
-              canvas.width = bmp.width || 512;
-              canvas.height = bmp.height || 512;
-              const ctx = canvas.getContext('2d');
-              if (ctx) {
-                ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-                sourceTexCanvasCache.set(tex.uniqueId, canvas);
-              }
-              bmp.close();
-            })
-            .catch(() => {
-              // Fallback handled lazily when painting
-            })
-        );
-      }
+      tasks.push(
+        decodeTextureToCanvas(tex, container, IS_MOBILE ? 256 : 512)
+          .then((canvas) => {
+            if (canvas) {
+              sourceTexCanvasCache.set(tex.uniqueId, canvas);
+            }
+          })
+          .catch(() => {
+            // Fallback handled lazily when painting
+          })
+      );
     }
     await Promise.all(tasks);
   };
@@ -16931,16 +17272,17 @@ export function createSoldierSystem(
       invertY
     );
     const ctx = dynTex.getContext() as unknown as CanvasRenderingContext2D;
-    if (cachedSrc) {
-      ctx.drawImage(cachedSrc, 0, 0, width, height);
-    } else if (origTex instanceof DynamicTexture) {
+    // Always copy the active DynamicTexture (e.g. tactical black SWAT uniform) before falling back to raw GLB camo
+    if (origTex instanceof DynamicTexture) {
       const dynCanvas = (origTex.getContext() as unknown as { canvas?: HTMLCanvasElement })?.canvas;
       if (dynCanvas) {
         ctx.drawImage(dynCanvas, 0, 0, width, height);
       } else {
-        ctx.fillStyle = '#1d2128';
+        ctx.fillStyle = '#171a20';
         ctx.fillRect(0, 0, width, height);
       }
+    } else if (cachedSrc) {
+      ctx.drawImage(cachedSrc, 0, 0, width, height);
     } else {
       const c = origMat.albedoColor;
       ctx.fillStyle = `rgb(${Math.round(c.r * 255)}, ${Math.round(c.g * 255)}, ${Math.round(c.b * 255)})`;
@@ -18811,6 +19153,7 @@ export function createSoldierSystem(
     stockGuardPushX = 0;
     stockGuardPushY = 0;
     stockGuardPushZ = 0;
+    barrelPullbackZ = 0;
     vmMomZVel = 0;
     vmMomPitch = 0;
     vmMomPitchVel = 0;
@@ -18946,7 +19289,8 @@ export function createSoldierSystem(
     inst: SoldierInstance,
     _outMats: PBRMaterial[],
     _outTextures: DynamicTexture[],
-    isStillValid?: () => boolean
+    isStillValid?: () => boolean,
+    variant: 'player' | 'enemy' = 'player'
   ) => {
     const decodeSource = (tex: Texture): Promise<HTMLCanvasElement | null> => {
       let decodeMap = _sharedSwatDecodeCache.get(scene);
@@ -18960,35 +19304,12 @@ export function createSoldierSystem(
       const existing = decodeMap.get(tex.uniqueId);
       if (existing) return existing;
 
-      const promise = (async () => {
-        const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })._buffer;
-        const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
-        if (buf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
-          try {
-            const bytes =
-              buf instanceof Uint8Array
-                ? new Uint8Array(buf)
-                : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-            const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
-            const canvas = document.createElement('canvas');
-            canvas.width = IS_MOBILE ? 256 : 512;
-            canvas.height = IS_MOBILE ? 256 : 512;
-            const ctx = canvas.getContext('2d', { willReadFrequently: true });
-            if (ctx) {
-              ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-            }
-            bmp.close();
-            if (ctx) {
-              sourceTexCanvasCache.set(tex.uniqueId, canvas);
-              return canvas;
-            }
-            return null;
-          } catch {
-            return null;
-          }
+      const promise = decodeTextureToCanvas(tex, enemyContainer, IS_MOBILE ? 256 : 512).then((canvas) => {
+        if (canvas) {
+          sourceTexCanvasCache.set(tex.uniqueId, canvas);
         }
-        return null;
-      })();
+        return canvas;
+      });
       decodeMap.set(tex.uniqueId, promise);
       return promise;
     };
@@ -19009,32 +19330,34 @@ export function createSoldierSystem(
     const pendingRefines: Array<{
       origTex: Texture;
       entry: SharedSwatSkinEntry;
-      role: 'jacket' | 'pants';
+      role: 'jacket' | 'pants' | 'gloves';
       invertY: boolean;
     }> = [];
 
     for (let i = 0; i < inst.meshes.length; i++) {
       const m = inst.meshes[i];
-      if (!m.isVisible) continue;
-      const role: 'jacket' | 'pants' | null = /Object_8/i.test(m.name)
+      if (!m.isVisible && variant !== 'enemy') continue;
+      const role: 'jacket' | 'pants' | 'gloves' | null = /Object_8/i.test(m.name)
         ? 'jacket'
         : /Object_7/i.test(m.name)
           ? 'pants'
-          : null;
+          : /Object_11/i.test(m.name)
+            ? 'gloves'
+            : null;
       if (!role) continue;
       const origMat = m.material;
       if (!(origMat instanceof PBRMaterial)) continue;
 
       const origTex = origMat.albedoTexture;
       const origTexKey = origTex ? origTex.uniqueId : -1;
-      const cacheKey = `${role}:${origTexKey}`;
+      const cacheKey = `${variant}:${role}:${origTexKey}`;
       let entry = skinMap.get(cacheKey);
 
       if (!entry) {
         const invertY = origTex instanceof Texture ? Boolean(origTex.invertY) : false;
         const cachedSrc = origTex ? sourceTexCanvasCache.get(origTex.uniqueId) : undefined;
-        const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, 'player');
-        const clonedMat = origMat.clone(`swatMat_shared_${role}_${origTexKey}`);
+        const swatTex = buildSwatCamoTextureSync(cachedSrc ?? null, role, invertY, scene, variant);
+        const clonedMat = origMat.clone(`swatMat_shared_${variant}_${role}_${origTexKey}`);
         clonedMat.maxSimultaneousLights = 6;
         if (clonedMat.bumpTexture && clonedMat.bumpTexture !== origMat.bumpTexture) clonedMat.bumpTexture.dispose();
         clonedMat.bumpTexture = origMat.bumpTexture;
@@ -19051,15 +19374,17 @@ export function createSoldierSystem(
         }
         clonedMat.albedoTexture = swatTex;
         clonedMat.albedoColor = Color3.White();
-        clonedMat.roughness = role === 'pants' ? 0.78 : 0.76;
-        clonedMat.metallic = 0.05;
-        clonedMat.environmentIntensity = 0.42;
-        clonedMat.directIntensity = 1.12;
+        clonedMat.roughness =
+          role === 'gloves' ? 0.58 : role === 'pants' ? 0.82 : 0.78;
+        clonedMat.metallic = role === 'gloves' ? 0.12 : role === 'pants' ? 0.04 : 0.06;
+        clonedMat.environmentIntensity = role === 'gloves' ? 0.56 : variant === 'enemy' ? 0.60 : 0.52;
+        clonedMat.directIntensity = variant === 'enemy' ? 1.24 : 1.18;
         if (!IS_MOBILE) {
           clonedMat.sheen.isEnabled = true;
-          clonedMat.sheen.intensity = 0.07;
-          clonedMat.sheen.roughness = 0.82;
-          clonedMat.sheen.color = new Color3(0.22, 0.24, 0.28);
+          clonedMat.sheen.intensity = role === 'gloves' ? 0.10 : 0.13;
+          clonedMat.sheen.roughness = 0.80;
+          clonedMat.sheen.color =
+            variant === 'enemy' ? new Color3(0.30, 0.33, 0.38) : new Color3(0.25, 0.28, 0.32);
         }
         _sharedAssetObjects.add(swatTex);
         _sharedAssetObjects.add(clonedMat);
@@ -19083,7 +19408,7 @@ export function createSoldierSystem(
           const srcCanvas = await decodeSource(item.origTex);
           if (disposed || item.entry.refined) continue;
           if (srcCanvas) {
-            paintSwatCamoOnDynamicTexture(item.entry.dynTex, srcCanvas, item.role, item.invertY, scene, 'player');
+            paintSwatCamoOnDynamicTexture(item.entry.dynTex, srcCanvas, item.role, item.invertY, scene, variant);
             item.entry.refined = true;
           }
         }
@@ -19099,18 +19424,7 @@ export function createSoldierSystem(
         const sz = bTex.getSize();
         const texSize = sz.width || 256;
         const ctx = bTex.getContext() as unknown as CanvasRenderingContext2D;
-        ctx.fillStyle = '#17181b';
-        ctx.fillRect(0, 0, texSize, texSize);
-        const stepX = texSize === 512 ? 4 : 3;
-        const stepY = texSize === 512 ? 5 : 4;
-        for (let x = 0; x < texSize; x += stepX) {
-          ctx.fillStyle = x % (stepX * 2) === 0 ? 'rgba(46, 48, 53, 0.40)' : 'rgba(9, 10, 12, 0.48)';
-          ctx.fillRect(x, 0, 1.5, texSize);
-        }
-        for (let y = 0; y < texSize; y += stepY) {
-          ctx.fillStyle = 'rgba(30, 32, 36, 0.28)';
-          ctx.fillRect(0, y, texSize, 1.5);
-        }
+        paintBalaclavaTexture(ctx, texSize);
         bTex.update(false);
         return;
       }
@@ -19129,7 +19443,7 @@ export function createSoldierSystem(
 
   const applyPlayerBodySwatSkin = (inst: SoldierInstance) => {
     const myGen = ++playerBodySwatGen;
-    applySwatSkinToSoldier(inst, playerBodySwatMats, playerBodySwatTextures, () => myGen === playerBodySwatGen);
+    applySwatSkinToSoldier(inst, playerBodySwatMats, playerBodySwatTextures, () => myGen === playerBodySwatGen, 'player');
   };
 
   const ensureRemoteFpRig = (npc: NpcSoldier, weaponId: WeaponId, startIdle = false) => {
@@ -19190,9 +19504,6 @@ export function createSoldierSystem(
   };
 
   const swapRemoteNpcWeapon = (npc: NpcSoldier, nextWeaponId: WeaponId) => {
-    if (npc.isRemotePlayer || npc.remoteFpRig) {
-      ensureRemoteFpRig(npc, nextWeaponId, false);
-    }
     if (npc.weaponId === nextWeaponId && npc.instance.heldWeapon) return;
     if (npc.instance.heldWeapon) {
       world.setOutdoorLightsExcluded(npc.instance.heldWeapon.meshes, false);
@@ -19591,7 +19902,7 @@ export function createSoldierSystem(
     );
     const swatMats: PBRMaterial[] = [];
     const swatTextures: DynamicTexture[] = [];
-    applySwatSkinToSoldier(inst, swatMats, swatTextures, () => !disposed && npcSoldiers.includes(npc));
+    applySwatSkinToSoldier(inst, swatMats, swatTextures, () => !disposed && npcSoldiers.includes(npc), 'enemy');
 
     if (rp.isCrouching) {
       inst.crouchBlend = 1.0;
@@ -19769,13 +20080,11 @@ export function createSoldierSystem(
       remoteLaserMat,
     };
 
-    ensureRemoteFpRig(npc, rp.weaponId, true);
-    if (npc.status === 'active' && npc.remoteFpRig) {
-      setSoldierNativeArmsVisible(inst, false);
-      if (inst.heldWeapon) {
-        for (let mIdx = 0; mIdx < inst.heldWeapon.meshes.length; mIdx++) {
-          inst.heldWeapon.meshes[mIdx].isVisible = false;
-        }
+    setSoldierNativeArmsVisible(inst, true);
+    if (inst.heldWeapon) {
+      for (let mIdx = 0; mIdx < inst.heldWeapon.meshes.length; mIdx++) {
+        inst.heldWeapon.meshes[mIdx].setEnabled(true);
+        inst.heldWeapon.meshes[mIdx].isVisible = true;
       }
     }
 
@@ -19855,7 +20164,7 @@ export function createSoldierSystem(
       npc.crouching = Boolean(rp.isCrouching);
       npc.hp = rp.hp;
 
-      if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon || !npc.remoteFpRig) {
+      if (rp.weaponId !== npc.weaponId || !npc.instance.heldWeapon) {
         swapRemoteNpcWeapon(npc, rp.weaponId);
       }
 
@@ -19979,6 +20288,9 @@ export function createSoldierSystem(
             microTex.grimeBump
           );
           inst.root.position.set(st.x, sy, st.z);
+          const botSwatMats: PBRMaterial[] = [];
+          const botSwatTextures: DynamicTexture[] = [];
+          applySwatSkinToSoldier(inst, botSwatMats, botSwatTextures, () => !disposed, 'enemy');
 
           const npcFlashlight = createVirtualNpcFlashlight(st.x, sy + 1.25, st.z);
 
@@ -20115,7 +20427,13 @@ export function createSoldierSystem(
             trainingRespawnTimer: 0,
           };
           applyTrainingStanceToNpc(npc);
-          ensureRemoteFpRig(npc, st.weaponId, true);
+          setSoldierNativeArmsVisible(inst, true);
+          if (inst.heldWeapon) {
+            for (let mIdx = 0; mIdx < inst.heldWeapon.meshes.length; mIdx++) {
+              inst.heldWeapon.meshes[mIdx].setEnabled(true);
+              inst.heldWeapon.meshes[mIdx].isVisible = true;
+            }
+          }
           for (let mIdx = 0; mIdx < inst.meshes.length; mIdx++) {
             npcMeshLookup.set(inst.meshes[mIdx], npc);
           }
@@ -20164,6 +20482,9 @@ export function createSoldierSystem(
         inst.crouchBlend = 1.0;
       }
       inst.root.position.set(sx, sy, sz);
+      const enemySwatMats: PBRMaterial[] = [];
+      const enemySwatTextures: DynamicTexture[] = [];
+      applySwatSkinToSoldier(inst, enemySwatMats, enemySwatTextures, () => !disposed, 'enemy');
 
       const npcFlashlight = createVirtualNpcFlashlight(sx, sy + 1.25, sz);
 
@@ -20335,7 +20656,13 @@ export function createSoldierSystem(
         aiSuppressBot: false,
         aiJiggleTimer: 0,
       };
-      ensureRemoteFpRig(npc, spec.weaponId, true);
+      setSoldierNativeArmsVisible(inst, true);
+      if (inst.heldWeapon) {
+        for (let mIdx = 0; mIdx < inst.heldWeapon.meshes.length; mIdx++) {
+          inst.heldWeapon.meshes[mIdx].setEnabled(true);
+          inst.heldWeapon.meshes[mIdx].isVisible = true;
+        }
+      }
       if (world.getTunnelDarkness(sx, sz, sy) > 0.35) {
         syncNpcTunnelDarkness(npc, true);
       }
@@ -21610,14 +21937,29 @@ export function createSoldierSystem(
       let penPower = isSniper ? 0.85 : isAk ? 0.44 : isShotgun ? 0.22 : 0.19;
       let dmgMul = 1.0;
       let segOrigin = rayOrigin.clone();
+      let muzzleOffsetAlong = 0;
+      const camBlocked = muzzleBlockDist !== null && muzzleBlockDist < toMuzzleLen - 0.02;
+      // On step 0, pull the ray origin back along the exact firing line to just in front of the camera plane
+      // so point-blank enemies, training plates, and walls between camera and muzzle never get skipped behind the barrel tip.
+      const camToMuzzleAlong = Vector3.Dot(rayOrigin.subtract(camera.position), shotDir);
+      const maxBack = Math.max(0, Math.min(camToMuzzleAlong - 0.04, 1.25));
+      if (maxBack > 0.02) {
+        segOrigin = rayOrigin.subtract(shotDir.scale(maxBack));
+        muzzleOffsetAlong = maxBack;
+      }
       let curDir = shotDir.clone();
       let totalTraveled = 0;
       const hitNpcSet = new Set<NpcSoldier>();
       const choppedTreeSet = new Set<number>();
 
       for (let step = 0; step < MAX_PEN_STEPS && penPower > 0.02; step++) {
-        const hasWorldHit = world.raycastSurface(segOrigin, curDir, maxRange, playerWorldHit);
-        const worldHitDist = hasWorldHit ? playerWorldHit.dist : null;
+        // When NOT blocked between camera and muzzle (e.g. peeking over low cover), test world walls from the muzzle tip
+        // while keeping NPC/plate tests starting from segOrigin so point-blank targets always register.
+        const useWorldBridgeOffset = step === 0 && !camBlocked && muzzleOffsetAlong > 0.02;
+        const worldRayOrigin = useWorldBridgeOffset ? rayOrigin : segOrigin;
+        const worldRayOffset = useWorldBridgeOffset ? muzzleOffsetAlong : 0;
+        const hasWorldHit = world.raycastSurface(worldRayOrigin, curDir, maxRange, playerWorldHit);
+        const worldHitDist = hasWorldHit ? playerWorldHit.dist + worldRayOffset : null;
         let closestDist = worldHitDist !== null ? worldHitDist : maxRange;
         let hitNpc: NpcSoldier | null = null;
         let hitZone: HitZone = 'torso';
@@ -21919,8 +22261,12 @@ export function createSoldierSystem(
         }
 
         const impactPoint = segOrigin.add(curDir.scale(closestDist));
-        totalTraveled += closestDist;
-        if (step === 0 || closestDist > 0.25) {
+        totalTraveled += step === 0 ? Math.max(0, closestDist - muzzleOffsetAlong) : closestDist;
+        if (step === 0) {
+          if (closestDist > muzzleOffsetAlong + 0.05) {
+            spawnTracer(segOrigin.add(curDir.scale(muzzleOffsetAlong)), impactPoint);
+          }
+        } else if (closestDist > 0.25) {
           spawnTracer(segOrigin, impactPoint);
         }
 
@@ -22013,21 +22359,29 @@ export function createSoldierSystem(
           break;
         } else if (hitPlate && trainingRangeWorld) {
           trainingRangeWorld.registerPlateHitVisual(hitPlate.plateIndex, impactPoint);
-          spawnImpactBurst(impactPoint, false, hitPlate.zone === 'head' ? 1.2 : 0.85);
-          audio.playMaterialImpact('wood', totalTraveled, impactPoint);
+          if (hitPlate.isMetal) {
+            spawnHelmetSparks(impactPoint, curDir);
+            spawnImpactBurst(impactPoint, false, 0.72);
+            const metalStrength = isSniper ? 1.15 : isAk ? 1.0 : isShotgun ? 0.90 : 0.85;
+            audio.playMetalTargetImpact(totalTraveled, impactPoint, metalStrength);
+          } else {
+            spawnImpactBurst(impactPoint, false, hitPlate.zone === 'head' ? 1.2 : 0.85);
+            audio.playMaterialImpact('wood', totalTraveled, impactPoint);
+          }
           const basePlateDmg = isSniper ? 115 : isAk ? 38 : isShotgun ? 24 : 28;
           trainingHits += 1;
           if (hitPlate.zone === 'head') trainingHeadshots += 1;
           trainingLastDamage = Math.round(basePlateDmg * hitPlate.damageMultiplier * dmgMul);
+          const plateLabel = hitPlate.isMetal ? 'Aço' : 'Placa';
           trainingLastZone =
             hitPlate.zone === 'head'
-              ? 'Cabeça (Placa)'
+              ? `Cabeça (${plateLabel})`
               : hitPlate.zone === 'bullseye'
-                ? 'Centro X (Placa)'
+                ? `Centro X (${plateLabel})`
                 : hitPlate.zone === 'torso'
-                  ? 'Torso (Placa)'
-                  : 'Borda (Placa)';
-          if (penPower > 0.25 && isSniper) {
+                  ? `Torso (${plateLabel})`
+                  : `Borda (${plateLabel})`;
+          if (!hitPlate.isMetal && penPower > 0.25 && isSniper) {
             penPower -= 0.22;
             dmgMul *= 0.72;
             segOrigin = impactPoint.add(curDir.scale(0.08));
@@ -22154,7 +22508,7 @@ export function createSoldierSystem(
       npcShotDep,
       'fast'
     );
-    audio.playGunshot(
+    const npcGunshotPlayed = audio.playGunshot(
       shooter.weaponId,
       muzzleToHeadDist,
       muzzlePos,
@@ -22426,7 +22780,7 @@ export function createSoldierSystem(
             playerState.z + rightZ * zSpec.lat + pFwdZ * zSpec.fwd
           );
           const tHit = rayIntersectSegmentSphere(segOrigin, curDir, zCenter, zSpec.r, closestDist);
-          if (tHit !== null && tHit > 0.4 && (bestZoneT === null || tHit < bestZoneT)) {
+          if (tHit !== null && tHit > 0.05 && (bestZoneT === null || tHit < bestZoneT)) {
             bestZoneT = tHit;
             hitPlayerZone = zSpec.zone;
           }
@@ -22444,7 +22798,7 @@ export function createSoldierSystem(
           );
           const toHead = headCenter.subtract(segOrigin);
           const proj = Vector3.Dot(toHead, curDir);
-          if (proj > 0.4 && proj < closestDist) {
+          if (proj > 0.05 && proj < closestDist) {
             const closestPt = segOrigin.add(curDir.scale(proj));
             const headDist = Vector3.Distance(closestPt, headCenter);
             if (headDist < 4.2) {
@@ -22550,6 +22904,10 @@ export function createSoldierSystem(
           occluded: cpaOccluded,
           isRicochet: step > 0,
           speedMs: approxBoltSpeed,
+          shotOrigin: muzzlePos,
+          shotOccluded: muzzleOccluded,
+          shotAcoustic: npcShotAcoustic,
+          ensureGunshotReport: !npcGunshotPlayed,
         });
         if (!cpaOccluded && nearMissDist < 2.35) {
           callbacks?.onPlayerSuppression?.(Math.min(0.62, Math.max(0.18, (2.35 - nearMissDist) * 0.28)));
@@ -22905,6 +23263,7 @@ export function createSoldierSystem(
       stockGuardPushX = 0;
       stockGuardPushY = 0;
       stockGuardPushZ = 0;
+      barrelPullbackZ = 0;
       vmMomZVel = 0;
       vmMomPitch = 0;
       vmMomPitchVel = 0;
@@ -23040,7 +23399,7 @@ export function createSoldierSystem(
       else dir.normalize();
 
       if (shooter) {
-        if (shooter.status === 'active' && (shooter.weaponId !== weaponId || !shooter.instance.heldWeapon || !shooter.remoteFpRig)) {
+        if (shooter.status === 'active' && (shooter.weaponId !== weaponId || !shooter.instance.heldWeapon)) {
           swapRemoteNpcWeapon(shooter, weaponId);
         }
         shooter.recoilKick = 1.0;
@@ -25834,6 +26193,62 @@ export function createSoldierSystem(
             }
           }
 
+          // Smooth barrel clearance pullback against walls, living enemies, and training target plates
+          // so the muzzle pulls back cleanly toward the shoulder instead of clipping through geometry at point-blank range.
+          let targetBarrelPullZ = 0;
+          const allowBarrelPull = menuStowEase < 0.2 && !(isSniper && sniperScopeBlend > 0.25);
+          if (allowBarrelPull && playerWeapon) {
+            weaponMount.computeWorldMatrix(true);
+            playerWeapon.getMuzzleWorld(_pFlashPos, _pFlashDir);
+            _pFlashPos.subtractToRef(camera.position, _pToFlash);
+            const rawMuzzleLen = _pToFlash.length();
+            if (rawMuzzleLen > 0.12) {
+              _pToFlash.scaleInPlace(1 / rawMuzzleLen);
+              const probeLen = rawMuzzleLen + 0.05;
+              let nearestBlock = probeLen;
+              const wallBlock = world.raycast(camera.position, _pToFlash, probeLen);
+              if (wallBlock !== null && wallBlock < nearestBlock) nearestBlock = wallBlock;
+              if (
+                trainingRangeWorld &&
+                (trainingConfig.targetMode === 'plates' || trainingConfig.targetMode === 'both')
+              ) {
+                const plateBlock = trainingRangeWorld.raycastTargetPlate(camera.position, _pToFlash, nearestBlock);
+                if (plateBlock && plateBlock.dist < nearestBlock) nearestBlock = plateBlock.dist;
+              }
+              for (let ni = 0; ni < npcSoldiers.length; ni++) {
+                const npc = npcSoldiers[ni];
+                if (npc.status === 'dead') continue;
+                const dx = npc.x - camera.position.x;
+                const dz = npc.z - camera.position.z;
+                if (dx * dx + dz * dz > 2.25) continue;
+                const j = npc.instance.joints;
+                if (j.spine && j.head) {
+                  const chestDist = rayIntersectSegmentSphere(camera.position, _pToFlash, j.spine.absolutePosition, 0.26, nearestBlock);
+                  if (chestDist !== null && chestDist < nearestBlock) nearestBlock = chestDist;
+                  const headDist = rayIntersectSegmentSphere(camera.position, _pToFlash, j.head.absolutePosition, 0.18, nearestBlock);
+                  if (headDist !== null && headDist < nearestBlock) nearestBlock = headDist;
+                } else {
+                  const bodyY = npc.y + (npc.status === 'active' ? (npc.crouching ? 0.72 : 1.16) : 0.25);
+                  _pFlashDir.set(npc.x, bodyY, npc.z);
+                  const bodyDist = rayIntersectSegmentSphere(camera.position, _pToFlash, _pFlashDir, 0.30, nearestBlock);
+                  if (bodyDist !== null && bodyDist < nearestBlock) nearestBlock = bodyDist;
+                }
+              }
+              if (nearestBlock < probeLen - 0.005) {
+                const minWeaponZ = isAk ? 0.025 : 0.015;
+                const maxPull = Math.max(0, Math.min(isAk ? 0.36 : 0.18, weaponMount.position.z - minWeaponZ));
+                targetBarrelPullZ = Math.min(maxPull, probeLen - nearestBlock);
+              }
+            }
+          }
+          const bpAlpha = 1 - Math.exp(-20 * clampedDt);
+          barrelPullbackZ += (targetBarrelPullZ - barrelPullbackZ) * bpAlpha;
+          if (Math.abs(barrelPullbackZ) < 1e-4) barrelPullbackZ = 0;
+          if (barrelPullbackZ > 0) {
+            const minWeaponZ = isAk ? 0.025 : 0.015;
+            weaponMount.position.z = Math.max(minWeaponZ, weaponMount.position.z - barrelPullbackZ);
+          }
+
           let targetLaserGlare = 0;
           let targetLaserGlareU = laserGlareU;
           let targetLaserGlareV = laserGlareV;
@@ -27367,8 +27782,14 @@ export function createSoldierSystem(
             }
 
             if (npc.reloadTimer <= 0 && npc.ammo <= 0) {
-              const isAk = npc.weaponId === 'ak';
-              npc.reloadDuration = isAk ? 2.85 : 2.05;
+              npc.reloadDuration =
+                npc.weaponId === 'ak'
+                  ? 3.15
+                  : npc.weaponId === 'sniper'
+                    ? 3.65
+                    : npc.weaponId === 'shotgun'
+                      ? 3.25
+                      : 2.55;
               npc.reloadTimer = npc.reloadDuration;
               npc.burstRemaining = 0;
               npc.fireCooldown = npc.reloadDuration + 0.22;
@@ -27385,8 +27806,14 @@ export function createSoldierSystem(
               npc.ammo = Math.max(0, npc.ammo - 1);
               npc.burstRemaining -= 1;
               if (npc.ammo <= 0) {
-                const isAk = npc.weaponId === 'ak';
-                npc.reloadDuration = isAk ? 2.85 : 2.05;
+                npc.reloadDuration =
+                  npc.weaponId === 'ak'
+                    ? 3.15
+                    : npc.weaponId === 'sniper'
+                      ? 3.65
+                      : npc.weaponId === 'shotgun'
+                        ? 3.25
+                        : 2.55;
                 npc.reloadTimer = npc.reloadDuration;
                 npc.burstRemaining = 0;
                 npc.fireCooldown = npc.reloadDuration + 0.22;
@@ -27732,7 +28159,14 @@ export function createSoldierSystem(
           const triggerNpcReload = (forceCover: boolean) => {
             if (npc.reloadTimer > 0 || npc.weaponDropState) return;
             const isAk = npc.weaponId === 'ak';
-            npc.reloadDuration = isAk ? 2.85 : 2.05;
+            npc.reloadDuration =
+              npc.weaponId === 'ak'
+                ? 3.15
+                : npc.weaponId === 'sniper'
+                  ? 3.65
+                  : npc.weaponId === 'shotgun'
+                    ? 3.25
+                    : 2.55;
             npc.reloadTimer = npc.reloadDuration;
             npc.burstRemaining = 0;
             npc.fireCooldown = npc.reloadDuration + 0.22;
@@ -29636,15 +30070,6 @@ export function createSoldierSystem(
                 ? Math.max(0, Math.min(1, (npc.remoteShotgunPumpTimer ?? 0) / 0.62))
                 : -1;
 
-            const magSeatJolt =
-              isReloadActive && !isShotgunOnly && reloadFrac > 0.52 && reloadFrac < 0.64
-                ? Math.sin(((reloadFrac - 0.52) / 0.12) * Math.PI) * 0.025
-                : 0;
-            const boltJolt =
-              isReloadActive && !isShotgunOnly && reloadFrac > 0.80 && reloadFrac < 0.92
-                ? Math.sin(((reloadFrac - 0.80) / 0.12) * Math.PI) * 0.030
-                : 0;
-
             const smooth01Npc = (a: number, b: number, v: number) => {
               const u = Math.max(0, Math.min(1, (v - a) / Math.max(1e-4, b - a)));
               return u * u * (3 - 2 * u);
@@ -29654,25 +30079,44 @@ export function createSoldierSystem(
               return Math.sin(((v - a) / Math.max(1e-4, b - a)) * Math.PI);
             };
 
+            const magSeatJolt = isReloadActive
+              ? isAkOnly
+                ? pulse01Npc(0.505, 0.595, reloadFrac) * 0.028
+                : isSniperOnly
+                  ? pulse01Npc(0.464, 0.605, reloadFrac) * 0.026
+                  : isGlockOnly
+                    ? pulse01Npc(0.76, 0.84, reloadFrac) * 0.022
+                    : 0
+              : 0;
+            const boltJolt = isReloadActive
+              ? isAkOnly
+                ? pulse01Npc(0.835, 0.92, reloadFrac) * 0.032
+                : isSniperOnly
+                  ? pulse01Npc(0.78, 0.89, reloadFrac) * 0.026
+                  : isGlockOnly
+                    ? pulse01Npc(0.88, 0.96, reloadFrac) * 0.024
+                    : pulse01Npc(0.81, 0.95, reloadFrac) * 0.028
+              : 0;
+
             const sideOff =
-              (isRifle ? (isAdsRemote ? 0.058 : 0.076) : 0.068) -
-              reloadEnv * 0.028 -
+              (isRifle ? (isAdsRemote ? 0.068 : 0.090) : isAdsRemote ? 0.036 : 0.055) -
+              reloadEnv * (isRifle ? 0.024 : 0.018) -
               inspBlend * 0.045 -
               spBlend * 0.02 +
               (npc.isRemotePlayer || isFfaBotNpc(npc) ? (npc.remoteLeanValue ?? 0) * 0.18 : 0);
             const fwdOff =
-              (isRifle ? 0.22 : 0.32) -
+              (isRifle ? 0.258 : 0.392) -
               recoilZ -
-              reloadEnv * 0.055 -
-              boltJolt * 0.6 -
+              reloadEnv * (isRifle ? 0.032 : 0.048) -
+              boltJolt * 0.65 -
               inspBlend * 0.05 +
               remoteProneB * 0.14;
             const uprightGunY =
               npc.y +
-              (isRifle ? (isAdsRemote ? 1.43 : 1.38) : isAdsRemote ? 1.44 : 1.39) -
+              (isRifle ? (isAdsRemote ? 1.43 : 1.375) : isAdsRemote ? 1.425 : 1.385) -
               crouchH -
               gaitBob +
-              reloadEnv * 0.04 +
+              reloadEnv * (isRifle ? 0.045 : 0.032) +
               magSeatJolt +
               mcBlend * 0.035 +
               inspBlend * 0.05 +
@@ -29685,34 +30129,37 @@ export function createSoldierSystem(
               npc.z - sinY * sideOff + cosY * fwdOff
             );
 
-            // Calculate weapon cant/yaw/pitch for reloads, mag checks, inspection & Glock slide pulls
+            // Calculate weapon cant/yaw/pitch mirroring the player's reload choreography
             let cantYaw = 0;
             let cantPitch = 0;
             let cantRoll = 0;
 
             if (isReloadActive) {
               if (isShotgunOnly) {
-                const shotgunCantW = smooth01Npc(0.03, 0.14, reloadFrac) * (1 - smooth01Npc(0.84, 0.98, reloadFrac));
-                cantYaw = -0.34 * shotgunCantW;
-                cantPitch = -0.36 * shotgunCantW;
-                cantRoll = -0.92 * shotgunCantW;
+                const shotgunCantW = smooth01Npc(0.03, 0.15, reloadFrac) * (1 - smooth01Npc(0.76, 0.88, reloadFrac));
+                const pumpCantW = smooth01Npc(0.79, 0.84, reloadFrac) * (1 - smooth01Npc(0.94, 1.0, reloadFrac));
+                cantYaw = -0.52 * shotgunCantW - 0.08 * pumpCantW;
+                cantPitch = -0.44 * shotgunCantW + 0.06 * pulse01Npc(0.81, 0.95, reloadFrac);
+                cantRoll = -0.78 * shotgunCantW + 0.14 * pumpCantW;
               } else if (isSniperOnly) {
-                const magSwapCant = smooth01Npc(0.04, 0.18, reloadFrac) * (1 - smooth01Npc(0.58, 0.70, reloadFrac));
-                const boltPhaseCant = smooth01Npc(0.70, 0.78, reloadFrac) * (1 - smooth01Npc(0.92, 1.0, reloadFrac));
-                cantYaw = -0.22 * magSwapCant - 0.14 * boltPhaseCant;
-                cantPitch = -0.22 * magSwapCant - 0.06 * boltPhaseCant;
-                cantRoll = 0.56 * magSwapCant - 0.34 * boltPhaseCant;
+                const magSwapCant = smooth01Npc(0.02, 0.16, reloadFrac) * (1 - smooth01Npc(0.60, 0.71, reloadFrac));
+                const boltPhaseCant = smooth01Npc(0.70, 0.76, reloadFrac) * (1 - smooth01Npc(0.92, 1.0, reloadFrac));
+                cantYaw = -0.24 * magSwapCant - 0.14 * boltPhaseCant;
+                cantPitch = -0.24 * magSwapCant - 0.06 * boltPhaseCant + magSeatJolt * 2.2;
+                cantRoll = 0.58 * magSwapCant - 0.36 * boltPhaseCant;
               } else if (isGlockOnly) {
-                const magSwapCant = smooth01Npc(0.04, 0.16, reloadFrac) * (1 - smooth01Npc(0.80, 0.88, reloadFrac));
+                const magSwapCant = smooth01Npc(0.04, 0.16, reloadFrac) * (1 - smooth01Npc(0.80, 0.86, reloadFrac));
                 const rackCant = smooth01Npc(0.84, 0.90, reloadFrac) * (1 - smooth01Npc(0.95, 1.0, reloadFrac));
-                cantYaw = -0.20 * magSwapCant - 0.35 * rackCant;
-                cantPitch = -0.26 * magSwapCant - 0.12 * rackCant;
-                cantRoll = 0.54 * magSwapCant + 0.72 * rackCant;
+                cantYaw = -0.22 * magSwapCant - 0.38 * rackCant;
+                cantPitch = -0.28 * magSwapCant - 0.14 * rackCant + magSeatJolt * 2.4;
+                cantRoll = 0.58 * magSwapCant + 0.88 * rackCant;
               } else {
-                // AK-74 reload cant
-                cantYaw = -0.24 * reloadEnv;
-                cantPitch = -0.24 * reloadEnv;
-                cantRoll = 0.58 * reloadEnv;
+                // AK-74 reload: mag swap cant (0..0.68) -> charging-handle rack cant (0.68..0.95)
+                const magCantW = smooth01Npc(0.02, 0.16, reloadFrac) * (1 - smooth01Npc(0.64, 0.74, reloadFrac));
+                const rackCantW = smooth01Npc(0.68, 0.78, reloadFrac) * (1 - smooth01Npc(0.91, 0.99, reloadFrac));
+                cantYaw = -0.28 * magCantW - 0.18 * rackCantW;
+                cantPitch = -0.26 * magCantW - 0.10 * rackCantW + magSeatJolt * 2.5 - boltJolt * 1.4;
+                cantRoll = 0.62 * magCantW + 0.42 * rackCantW;
               }
             } else if (mcBlend > 0.001) {
               const wMc = mcBlend * smooth01Npc(0.08, 0.45, mcFrac);
@@ -29738,7 +30185,7 @@ export function createSoldierSystem(
               const boltCant = smooth01Npc(0.08, 0.24, sniperBoltT) * (1 - smooth01Npc(0.84, 1.0, sniperBoltT));
               cantYaw = -0.12 * boltCant;
               cantPitch = -0.05 * boltCant;
-              cantRoll = -0.24 * boltCant;
+              cantRoll = -0.28 * boltCant;
             }
 
             const patrolSweep =
@@ -29747,9 +30194,9 @@ export function createSoldierSystem(
                 : 0;
             _npcAimDir
               .set(
-                Math.sin(npc.yaw + patrolSweep - (isRifle ? 0.05 : 0.02) + cantYaw),
+                Math.sin(npc.yaw + patrolSweep - (isRifle ? 0.04 : 0.015) + cantYaw),
                 -npc.aimPitch - 0.015 + npc.recoilKick * 0.09 - cantPitch,
-                Math.cos(npc.yaw + patrolSweep - (isRifle ? 0.05 : 0.02) + cantYaw)
+                Math.cos(npc.yaw + patrolSweep - (isRifle ? 0.04 : 0.015) + cantYaw)
               )
               .normalize();
 
@@ -29766,7 +30213,7 @@ export function createSoldierSystem(
             }
             held.root.computeWorldMatrix(true);
 
-            // Drive actual 3D weapon sub-parts (mags, Glock slide, AK bolt, Sniper bolt)
+            // Drive actual 3D weapon sub-parts matching player reload milestones
             if (held.setAnimState) {
               let animMagDrop01 = 0;
               let animMagHidden = false;
@@ -29777,16 +30224,16 @@ export function createSoldierSystem(
 
               if (isReloadActive) {
                 if (isAkOnly) {
-                  animMagDrop01 = reloadFrac < 0.14 ? smooth01Npc(0.06, 0.135, reloadFrac) : 1 - smooth01Npc(0.45, 0.55, reloadFrac);
+                  animMagDrop01 = reloadFrac < 0.14 ? smooth01Npc(0.068, 0.135, reloadFrac) : 1 - smooth01Npc(0.45, 0.525, reloadFrac);
                   animMagHidden = reloadFrac >= 0.135 && reloadFrac < 0.281;
-                  animAkBoltPull01 = pulse01Npc(0.83, 0.92, reloadFrac);
+                  animAkBoltPull01 = pulse01Npc(0.835, 0.915, reloadFrac);
                 } else if (isSniperOnly) {
-                  animMagDrop01 = reloadFrac < 0.12 ? smooth01Npc(0.02, 0.112, reloadFrac) : 1 - smooth01Npc(0.42, 0.58, reloadFrac);
+                  animMagDrop01 = reloadFrac < 0.12 ? smooth01Npc(0.018, 0.112, reloadFrac) : 1 - smooth01Npc(0.42, 0.54, reloadFrac);
                   animMagHidden = reloadFrac >= 0.112 && reloadFrac < 0.365;
                   animBoltLift01 = smooth01Npc(0.72, 0.76, reloadFrac) * (1 - smooth01Npc(0.88, 0.92, reloadFrac));
                   animBoltPull01 = smooth01Npc(0.78, 0.83, reloadFrac) * (1 - smooth01Npc(0.85, 0.89, reloadFrac));
                 } else if (isGlockOnly) {
-                  animMagDrop01 = reloadFrac < 0.18 ? smooth01Npc(0.07, 0.17, reloadFrac) : 1 - smooth01Npc(0.70, 0.81, reloadFrac);
+                  animMagDrop01 = reloadFrac < 0.18 ? smooth01Npc(0.075, 0.17, reloadFrac) : 1 - smooth01Npc(0.68, 0.78, reloadFrac);
                   animMagHidden = reloadFrac >= 0.17 && reloadFrac < 0.28;
                   animSlidePull01 = smooth01Npc(0.88, 0.915, reloadFrac) * (1 - smooth01Npc(0.935, 0.96, reloadFrac));
                 }
@@ -29933,52 +30380,97 @@ export function createSoldierSystem(
             );
 
             if (isRifle) {
-              _npcLocalA.set(0.018, -0.016, -0.02);
-              const handguardZ = isSniperOnly ? 0.23 : isShotgunOnly ? 0.22 : 0.21;
-              _npcLocalB.set(-0.012, 0.020, handguardZ);
+              // Exact GLB-measured grip & handguard anchors in held.root local space
+              const rGripX = 0.009;
+              const rGripY = isSniperOnly ? -0.042 : isShotgunOnly ? -0.012 : -0.022;
+              const rGripZ = isSniperOnly ? -0.032 : isShotgunOnly ? -0.048 : -0.022;
+              const lGuardX = -0.012;
+              const lGuardY = isSniperOnly ? -0.014 : isShotgunOnly ? 0.020 : 0.038;
+              const handguardZ = isSniperOnly ? 0.265 : isShotgunOnly ? 0.245 : 0.275;
+
+              _npcLocalA.set(rGripX, rGripY, rGripZ);
+              _npcLocalB.set(lGuardX, lGuardY, handguardZ);
+
+              // Blend weights for dynamic left/right wrist pose during reload (0 = firing grip, 1 = action pose)
+              let lMagPoseW = 0;
+              let lPouchPoseW = 0;
+              let lRackPoseW = 0;
+              let rBoltPoseW = 0;
+              let lFingerCurl = 0.76;
+              let lIndexCurl = 0.70;
+              let lThumbCurl = 0.56;
+              let rFingerCurl = 1.18;
+              let rIndexCurl = 0.56;
+              let rThumbCurl = 0.58;
 
               if (isReloadActive) {
                 if (isShotgunOnly) {
-                  // Shotgun shell-by-shell pouch feed + loading port insertion + final pump
-                  if (reloadFrac < 0.80) {
+                  // Player shotgun shell-by-shell pouch feed -> loading port (z=0.068, y=-0.006) -> firm pump
+                  if (reloadFrac < 0.78) {
                     const u = (reloadFrac * 3) % 1;
-                    if (u < 0.32) {
-                      const k = smooth01Npc(0.0, 0.32, u);
+                    if (u < 0.30) {
+                      const k = smooth01Npc(0.0, 0.30, u);
                       _npcLocalB.set(
-                        -0.012 - 0.075 * k,
-                        0.020 - 0.26 * k,
-                        handguardZ - 0.29 * k
+                        lGuardX - 0.072 * k,
+                        lGuardY - 0.26 * k,
+                        handguardZ - 0.30 * k
                       );
-                    } else if (u < 0.72) {
-                      const k = smooth01Npc(0.32, 0.72, u);
+                      lPouchPoseW = k;
+                      lFingerCurl = 0.65 + 0.35 * k;
+                    } else if (u < 0.74) {
+                      const k = smooth01Npc(0.30, 0.70, u);
                       _npcLocalB.set(
-                        -0.087 + 0.082 * k,
-                        -0.24 + 0.195 * k,
-                        -0.07 + 0.145 * k
+                        lGuardX - 0.072 + 0.076 * k,
+                        -0.24 + 0.234 * k,
+                        -0.055 + 0.123 * k
                       );
+                      lPouchPoseW = 1 - k;
+                      lMagPoseW = k;
+                      lFingerCurl = 0.88;
+                      lThumbCurl = 0.82;
                     } else {
-                      const k = smooth01Npc(0.72, 1.0, u);
-                      _npcLocalB.set(-0.005 - 0.007 * k, -0.045 - 0.18 * k, 0.075 - 0.12 * k);
+                      const k = smooth01Npc(0.74, 1.0, u);
+                      _npcLocalB.set(0.004 - 0.064 * k, -0.006 - 0.21 * k, 0.068 - 0.11 * k);
+                      lMagPoseW = 1 - k;
+                      lPouchPoseW = k;
                     }
                   } else {
-                    const pumpP = pulse01Npc(0.81, 0.95, reloadFrac);
-                    _npcLocalB.set(-0.012, 0.015, handguardZ - 0.085 * pumpP);
+                    const kIn = smooth01Npc(0.78, 0.83, reloadFrac);
+                    const pumpP = pulse01Npc(0.83, 0.96, reloadFrac);
+                    _npcLocalB.set(lGuardX, lGuardY, handguardZ - 0.088 * pumpP * kIn);
+                    lFingerCurl = 0.92 + 0.22 * pumpP;
                   }
                 } else if (isSniperOnly) {
-                  // Sniper: left hand swaps .308 mag (0..0.66), right hand operates bolt (0.70..0.97)
-                  if (reloadFrac < 0.22) {
-                    const k = smooth01Npc(0.0, 0.22, reloadFrac);
-                    _npcLocalB.set(-0.012 - 0.02 * k, 0.020 - 0.15 * k, handguardZ - 0.15 * k);
-                  } else if (reloadFrac < 0.44) {
-                    const k = (reloadFrac - 0.22) / 0.22;
+                  // Player sniper reload: .308 mag swap (0..0.64) -> right-hand bolt lift/pull below scope (0.70..0.97)
+                  if (reloadFrac < 0.12) {
+                    const k = smooth01Npc(0.0, 0.12, reloadFrac);
+                    _npcLocalB.set(
+                      lGuardX + (-0.006 - lGuardX) * k,
+                      lGuardY + (-0.058 - lGuardY) * k,
+                      handguardZ + (0.068 - handguardZ) * k
+                    );
+                    lMagPoseW = k;
+                  } else if (reloadFrac < 0.365) {
+                    const k = (reloadFrac - 0.12) / 0.245;
                     const s = Math.sin(k * Math.PI);
-                    _npcLocalB.set(-0.035 * s - 0.02, -0.13 - 0.20 * s, 0.08 - 0.11 * s);
-                  } else if (reloadFrac < 0.64) {
-                    const k = smooth01Npc(0.44, 0.64, reloadFrac);
-                    _npcLocalB.set(-0.02 + 0.008 * k, -0.26 + 0.20 * k, 0.06 + 0.04 * k);
-                  } else if (reloadFrac < 0.72) {
-                    const k = smooth01Npc(0.64, 0.72, reloadFrac);
-                    _npcLocalB.set(-0.012, -0.06 + 0.08 * k, 0.10 + (handguardZ - 0.10) * k);
+                    _npcLocalB.set(-0.006 - 0.055 * s, -0.058 - 0.25 * s, 0.068 - 0.11 * s);
+                    lMagPoseW = 1 - s;
+                    lPouchPoseW = s;
+                  } else if (reloadFrac < 0.56) {
+                    const k = smooth01Npc(0.365, 0.52, reloadFrac);
+                    const tap = pulse01Npc(0.51, 0.59, reloadFrac) * 0.022;
+                    _npcLocalB.set(-0.006, -0.26 + 0.205 * k + tap, 0.035 + 0.033 * k);
+                    lMagPoseW = k;
+                    lPouchPoseW = 1 - k;
+                    lFingerCurl = 0.96;
+                  } else if (reloadFrac < 0.68) {
+                    const k = smooth01Npc(0.56, 0.68, reloadFrac);
+                    _npcLocalB.set(
+                      -0.006 + (lGuardX + 0.006) * k,
+                      -0.055 + (lGuardY + 0.055) * k,
+                      0.068 + (handguardZ - 0.068) * k
+                    );
+                    lMagPoseW = 1 - k;
                   }
                   if (reloadFrac >= 0.70 && reloadFrac <= 0.97) {
                     const boltGrab =
@@ -29990,51 +30482,83 @@ export function createSoldierSystem(
                     const bLift = smooth01Npc(0.72, 0.76, reloadFrac) * (1 - smooth01Npc(0.88, 0.92, reloadFrac));
                     const bPull = smooth01Npc(0.78, 0.83, reloadFrac) * (1 - smooth01Npc(0.85, 0.89, reloadFrac));
                     _npcLocalA.set(
-                      0.018 + 0.036 * boltGrab,
-                      -0.016 + (0.060 + bLift * 0.028) * boltGrab,
-                      -0.02 + (0.055 - bPull * 0.075) * boltGrab
+                      rGripX + (0.038 - rGripX) * boltGrab,
+                      rGripY + (0.006 + bLift * 0.028 - rGripY) * boltGrab,
+                      rGripZ + (0.028 - bPull * 0.068 - rGripZ) * boltGrab
                     );
+                    rBoltPoseW = boltGrab;
+                    rFingerCurl = 1.18 - 0.25 * boltGrab;
+                    rIndexCurl = 0.56 + 0.42 * boltGrab;
+                    rThumbCurl = 0.58 + 0.26 * boltGrab;
                   }
                 } else {
-                  // AK-74 reload: drop mag, chest pouch reach, insert/tap, rack charging handle
-                  if (reloadFrac < 0.24) {
-                    const k = smooth01Npc(0.0, 0.24, reloadFrac);
-                    _npcLocalB.set(-0.012 * (1 - k), 0.020 - 0.14 * k, handguardZ - 0.13 * k);
-                  } else if (reloadFrac < 0.46) {
-                    const k = (reloadFrac - 0.24) / 0.22;
-                    const s = Math.sin(k * Math.PI);
-                    _npcLocalB.set(-0.045 * s, -0.12 - 0.22 * s, 0.08 - 0.11 * s);
-                  } else if (reloadFrac < 0.65) {
-                    const k = smooth01Npc(0.46, 0.65, reloadFrac);
-                    _npcLocalB.set(-0.01, -0.26 + 0.19 * k, 0.06 + 0.04 * k);
-                  } else if (reloadFrac < 0.92) {
-                    const rack = pulse01Npc(0.80, 0.92, reloadFrac);
-                    const reachW = smooth01Npc(0.65, 0.78, reloadFrac);
+                  // Player AK-74 reload: release (0.068) -> drop mag (0.135) -> pouch (0.281) -> rock-in & tap (0.505..0.567) -> charging handle (0.835..0.92)
+                  if (reloadFrac < 0.14) {
+                    const k = smooth01Npc(0.0, 0.14, reloadFrac);
                     _npcLocalB.set(
-                      -0.01 + 0.052 * reachW,
-                      -0.07 + 0.115 * reachW,
-                      0.10 - 0.082 * rack
+                      lGuardX + (-0.010 - lGuardX) * k,
+                      lGuardY + (-0.068 - lGuardY) * k,
+                      handguardZ + (0.125 - handguardZ) * k
                     );
+                    lMagPoseW = k;
+                    lFingerCurl = 0.76 + 0.26 * k;
+                  } else if (reloadFrac < 0.29) {
+                    const k = (reloadFrac - 0.14) / 0.15;
+                    const s = Math.sin(k * Math.PI * 0.5);
+                    _npcLocalB.set(-0.010 - 0.055 * s, -0.068 - 0.25 * s, 0.125 - 0.145 * s);
+                    lMagPoseW = 1 - s;
+                    lPouchPoseW = s;
+                    lFingerCurl = 0.85;
+                  } else if (reloadFrac < 0.505) {
+                    const k = smooth01Npc(0.29, 0.49, reloadFrac);
+                    const arcX = Math.sin(k * Math.PI) * -0.022;
+                    _npcLocalB.set(-0.065 + 0.058 * k + arcX, -0.318 + 0.252 * k, -0.020 + 0.145 * k);
+                    lPouchPoseW = 1 - k;
+                    lMagPoseW = k;
+                    lFingerCurl = 0.98;
+                  } else if (reloadFrac < 0.61) {
+                    // Seat & firm bottom-of-mag slap (0.505..0.595)
+                    const tap = pulse01Npc(0.54, 0.60, reloadFrac) * 0.026;
+                    _npcLocalB.set(-0.008, -0.066 - 0.028 * (1 - tap * 20) + tap, 0.125);
+                    lMagPoseW = 1;
+                    lFingerCurl = 0.92;
+                  } else if (reloadFrac < 0.925) {
+                    // Swing over/under right side to true AK charging handle bolt_ak74_0 (x=+0.032, y=+0.092, z=+0.145 -> +0.072)
+                    const reachW = smooth01Npc(0.61, 0.78, reloadFrac);
+                    const rack = pulse01Npc(0.835, 0.915, reloadFrac);
+                    _npcLocalB.set(
+                      -0.008 + 0.042 * reachW,
+                      -0.066 + 0.158 * reachW,
+                      0.125 + 0.020 * reachW - 0.072 * rack
+                    );
+                    lMagPoseW = 1 - reachW;
+                    lRackPoseW = reachW;
+                    lFingerCurl = 0.95 + 0.22 * rack;
+                    lIndexCurl = 0.88 + 0.26 * rack;
                   } else {
-                    const k = smooth01Npc(0.92, 1.0, reloadFrac);
+                    const k = smooth01Npc(0.925, 1.0, reloadFrac);
                     _npcLocalB.set(
-                      0.042 * (1 - k) - 0.012 * k,
-                      0.045 * (1 - k) + 0.020 * k,
-                      0.10 + (handguardZ - 0.10) * k
+                      0.034 + (lGuardX - 0.034) * k,
+                      0.092 + (lGuardY - 0.092) * k,
+                      0.145 + (handguardZ - 0.145) * k
                     );
+                    lRackPoseW = 1 - k;
                   }
                 }
               } else if (mcBlend > 0.01) {
                 const grab = mcBlend * smooth01Npc(0.08, 0.35, mcFrac);
+                const magY = isSniperOnly ? -0.055 : -0.068;
+                const magZ = isSniperOnly ? 0.068 : 0.125;
                 _npcLocalB.set(
-                  -0.012,
-                  0.020 - 0.145 * grab,
-                  handguardZ + (0.06 - handguardZ) * grab
+                  lGuardX,
+                  lGuardY + (magY - lGuardY) * grab,
+                  handguardZ + (magZ - handguardZ) * grab
                 );
+                lMagPoseW = grab;
               } else if (inspBlend > 0.01) {
                 _npcLocalB.set(
-                  -0.012 - 0.035 * inspBlend,
-                  0.020 - 0.105 * inspBlend,
+                  lGuardX - 0.035 * inspBlend,
+                  lGuardY - 0.105 * inspBlend,
                   handguardZ - 0.11 * inspBlend
                 );
               } else if (sniperBoltT >= 0) {
@@ -30047,106 +30571,198 @@ export function createSoldierSystem(
                 const bLift = smooth01Npc(0.12, 0.25, sniperBoltT) * (1 - smooth01Npc(0.72, 0.85, sniperBoltT));
                 const bPull = smooth01Npc(0.26, 0.48, sniperBoltT) * (1 - smooth01Npc(0.54, 0.71, sniperBoltT));
                 _npcLocalA.set(
-                  0.018 + 0.036 * boltGrab,
-                  -0.016 + (0.060 + bLift * 0.028) * boltGrab,
-                  -0.02 + (0.055 - bPull * 0.075) * boltGrab
+                  rGripX + (0.038 - rGripX) * boltGrab,
+                  rGripY + (0.006 + bLift * 0.028 - rGripY) * boltGrab,
+                  rGripZ + (0.028 - bPull * 0.068 - rGripZ) * boltGrab
                 );
+                rBoltPoseW = boltGrab;
+                rFingerCurl = 1.18 - 0.25 * boltGrab;
+                rIndexCurl = 0.56 + 0.42 * boltGrab;
+                rThumbCurl = 0.58 + 0.26 * boltGrab;
               } else if (shotgunPumpT >= 0) {
                 const pumpPull = pulse01Npc(0.12, 0.88, shotgunPumpT);
-                _npcLocalB.set(-0.012, 0.020, handguardZ - 0.085 * pumpPull);
+                _npcLocalB.set(lGuardX, lGuardY, handguardZ - 0.088 * pumpPull);
               }
 
               Vector3.TransformCoordinatesToRef(_npcLocalA, wMat, _npcRPalm);
               Vector3.TransformCoordinatesToRef(_npcLocalB, wMat, _npcLPalm);
 
-              _npcDirA.set(
-                _npcWFwd.x * 0.95 + _npcWUp.x * -0.30,
-                _npcWFwd.y * 0.95 + _npcWUp.y * -0.30,
-                _npcWFwd.z * 0.95 + _npcWUp.z * -0.30
-              );
-              _npcDirB.set(
-                _npcWRight.x * -0.96 + _npcWUp.x * 0.25,
-                _npcWRight.y * -0.96 + _npcWUp.y * 0.25,
-                _npcWRight.z * -0.96 + _npcWUp.z * 0.25
-              );
+              // Right-hand wrist orientation (blends cleanly to bolt knob pinch when cycling sniper bolt)
+              const rFwdBaseX = _npcWFwd.x * 0.90 + _npcWUp.x * -0.42;
+              const rFwdBaseY = _npcWFwd.y * 0.90 + _npcWUp.y * -0.42;
+              const rFwdBaseZ = _npcWFwd.z * 0.90 + _npcWUp.z * -0.42;
+              const rPalmBaseX = _npcWRight.x * -0.96 + _npcWUp.x * 0.24;
+              const rPalmBaseY = _npcWRight.y * -0.96 + _npcWUp.y * 0.24;
+              const rPalmBaseZ = _npcWRight.z * -0.96 + _npcWUp.z * 0.24;
+              if (rBoltPoseW > 0.01) {
+                const rFwdBoltX = _npcWRight.x * -0.35 + _npcWFwd.x * 0.88 + _npcWUp.x * -0.25;
+                const rFwdBoltY = _npcWRight.y * -0.35 + _npcWFwd.y * 0.88 + _npcWUp.y * -0.25;
+                const rFwdBoltZ = _npcWRight.z * -0.35 + _npcWFwd.z * 0.88 + _npcWUp.z * -0.25;
+                const rPalmBoltX = _npcWRight.x * -0.82 + _npcWUp.x * -0.52;
+                const rPalmBoltY = _npcWRight.y * -0.82 + _npcWUp.y * -0.52;
+                const rPalmBoltZ = _npcWRight.z * -0.82 + _npcWUp.z * -0.52;
+                _npcDirA.set(
+                  rFwdBaseX + (rFwdBoltX - rFwdBaseX) * rBoltPoseW,
+                  rFwdBaseY + (rFwdBoltY - rFwdBaseY) * rBoltPoseW,
+                  rFwdBaseZ + (rFwdBoltZ - rFwdBaseZ) * rBoltPoseW
+                );
+                _npcDirB.set(
+                  rPalmBaseX + (rPalmBoltX - rPalmBaseX) * rBoltPoseW,
+                  rPalmBaseY + (rPalmBoltY - rPalmBaseY) * rBoltPoseW,
+                  rPalmBaseZ + (rPalmBoltZ - rPalmBaseZ) * rBoltPoseW
+                );
+              } else {
+                _npcDirA.set(rFwdBaseX, rFwdBaseY, rFwdBaseZ);
+                _npcDirB.set(rPalmBaseX, rPalmBaseY, rPalmBaseZ);
+              }
               solveTwoBoneArmIK(
                 npc.instance.joints.rightIK,
                 _npcRPalm,
-                0.074,
+                0.064,
                 _npcRPole,
                 _npcDirA,
                 _npcDirB,
-                1.18,
-                0.56,
-                0.58
+                rFingerCurl,
+                rIndexCurl,
+                rThumbCurl
               );
-              _npcDirA.set(
-                _npcWRight.x * 0.95 + _npcWUp.x * 0.26 + _npcWFwd.x * 0.15,
-                _npcWRight.y * 0.95 + _npcWUp.y * 0.26 + _npcWFwd.y * 0.15,
-                _npcWRight.z * 0.95 + _npcWUp.z * 0.26 + _npcWFwd.z * 0.15
-              );
-              _npcDirB.set(
-                _npcWUp.x * 0.96 + _npcWRight.x * -0.28,
-                _npcWUp.y * 0.96 + _npcWRight.y * -0.28,
-                _npcWUp.z * 0.96 + _npcWRight.z * -0.28
-              );
+
+              // Left-hand wrist orientation blends smoothly between handguard cradle, mag pinch, pouch reach & charging-handle hook
+              let lAx = _npcWRight.x * 0.94 + _npcWUp.x * 0.28 + _npcWFwd.x * 0.16;
+              let lAy = _npcWRight.y * 0.94 + _npcWUp.y * 0.28 + _npcWFwd.y * 0.16;
+              let lAz = _npcWRight.z * 0.94 + _npcWUp.z * 0.28 + _npcWFwd.z * 0.16;
+              let lBx = _npcWUp.x * 0.96 + _npcWRight.x * -0.26;
+              let lBy = _npcWUp.y * 0.96 + _npcWRight.y * -0.26;
+              let lBz = _npcWUp.z * 0.96 + _npcWRight.z * -0.26;
+              if (lMagPoseW > 0.01) {
+                const mAx = _npcWFwd.x * 0.88 + _npcWRight.x * 0.42;
+                const mAy = _npcWFwd.y * 0.88 + _npcWRight.y * 0.42;
+                const mAz = _npcWFwd.z * 0.88 + _npcWRight.z * 0.42;
+                const mBx = _npcWRight.x * 0.92 + _npcWUp.x * 0.28;
+                const mBy = _npcWRight.y * 0.92 + _npcWUp.y * 0.28;
+                const mBz = _npcWRight.z * 0.92 + _npcWUp.z * 0.28;
+                lAx += (mAx - lAx) * lMagPoseW;
+                lAy += (mAy - lAy) * lMagPoseW;
+                lAz += (mAz - lAz) * lMagPoseW;
+                lBx += (mBx - lBx) * lMagPoseW;
+                lBy += (mBy - lBy) * lMagPoseW;
+                lBz += (mBz - lBz) * lMagPoseW;
+              }
+              if (lPouchPoseW > 0.01) {
+                const pAx = _npcWFwd.x * 0.28 + _npcWUp.x * -0.88 + _npcWRight.x * 0.28;
+                const pAy = _npcWFwd.y * 0.28 + _npcWUp.y * -0.88 + _npcWRight.y * 0.28;
+                const pAz = _npcWFwd.z * 0.28 + _npcWUp.z * -0.88 + _npcWRight.z * 0.28;
+                const pBx = _npcWRight.x * 0.82 + _npcWFwd.x * -0.45;
+                const pBy = _npcWRight.y * 0.82 + _npcWFwd.y * -0.45;
+                const pBz = _npcWRight.z * 0.82 + _npcWFwd.z * -0.45;
+                lAx += (pAx - lAx) * lPouchPoseW;
+                lAy += (pAy - lAy) * lPouchPoseW;
+                lAz += (pAz - lAz) * lPouchPoseW;
+                lBx += (pBx - lBx) * lPouchPoseW;
+                lBy += (pBy - lBy) * lPouchPoseW;
+                lBz += (pBz - lBz) * lPouchPoseW;
+              }
+              if (lRackPoseW > 0.01) {
+                const kAx = _npcWRight.x * 0.68 + _npcWFwd.x * 0.68 + _npcWUp.x * -0.22;
+                const kAy = _npcWRight.y * 0.68 + _npcWFwd.y * 0.68 + _npcWUp.y * -0.22;
+                const kAz = _npcWRight.z * 0.68 + _npcWFwd.z * 0.68 + _npcWUp.z * -0.22;
+                const kBx = _npcWFwd.x * -0.82 + _npcWUp.x * -0.48;
+                const kBy = _npcWFwd.y * -0.82 + _npcWUp.y * -0.48;
+                const kBz = _npcWFwd.z * -0.82 + _npcWUp.z * -0.48;
+                lAx += (kAx - lAx) * lRackPoseW;
+                lAy += (kAy - lAy) * lRackPoseW;
+                lAz += (kAz - lAz) * lRackPoseW;
+                lBx += (kBx - lBx) * lRackPoseW;
+                lBy += (kBy - lBy) * lRackPoseW;
+                lBz += (kBz - lBz) * lRackPoseW;
+              }
+              _npcDirA.set(lAx, lAy, lAz);
+              _npcDirB.set(lBx, lBy, lBz);
               solveTwoBoneArmIK(
                 npc.instance.joints.leftIK,
                 _npcLPalm,
-                0.072,
+                0.062,
                 _npcLPole,
                 _npcDirA,
                 _npcDirB,
-                0.72,
-                0.68,
-                0.56
+                lFingerCurl,
+                lIndexCurl,
+                lThumbCurl
               );
             } else {
-              _npcLocalA.set(0.020, -0.010, -0.012);
+              // Exact GLB-measured Glock grip coordinates (trigger at y=+0.033..+0.061, slide at y=+0.056..+0.085, clip bottom at y=-0.048, z=-0.026)
+              _npcLocalA.set(0.006, 0.020, -0.024);
+              let gMagPoseW = 0;
+              let gRackPoseW = 0;
+              let gLFingerCurl = 1.08;
+              let gLIndexCurl = 1.02;
+              let gLThumbCurl = 0.68;
+
               if (isReloadActive) {
-                if (reloadFrac < 0.28) {
-                  const s = pulse01Npc(0.0, 0.28, reloadFrac);
-                  _npcLocalB.set(-0.045 * s, -0.04 - 0.25 * s, -0.02 - 0.06 * s);
-                } else if (reloadFrac < 0.56) {
-                  const t = smooth01Npc(0.28, 0.56, reloadFrac);
-                  _npcLocalB.set(-0.03 * (1 - t), -0.26 + 0.14 * t, -0.06 + 0.03 * t);
-                } else if (reloadFrac < 0.84) {
-                  const t = smooth01Npc(0.56, 0.84, reloadFrac);
-                  _npcLocalB.set(-0.015 * t, -0.12 + 0.105 * t, -0.03 + 0.02 * t);
+                if (reloadFrac < 0.17) {
+                  const k = smooth01Npc(0.0, 0.17, reloadFrac);
+                  _npcLocalB.set(-0.018 + 0.008 * k, 0.018 - 0.066 * k, -0.008 - 0.022 * k);
+                  gMagPoseW = k;
+                } else if (reloadFrac < 0.30) {
+                  const s = pulse01Npc(0.17, 0.30, reloadFrac);
+                  _npcLocalB.set(-0.010 - 0.055 * s, -0.048 - 0.25 * s, -0.030 - 0.08 * s);
+                  gMagPoseW = 1 - s;
+                } else if (reloadFrac < 0.77) {
+                  const t = smooth01Npc(0.30, 0.72, reloadFrac);
+                  _npcLocalB.set(-0.040 * (1 - t) - 0.010 * t, -0.26 + 0.212 * t, -0.09 + 0.064 * t);
+                  gMagPoseW = t;
+                  gLFingerCurl = 0.94;
+                } else if (reloadFrac < 0.85) {
+                  // Firm bottom-of-mag slap (0.82)
+                  const tap = pulse01Npc(0.79, 0.845, reloadFrac) * 0.024;
+                  _npcLocalB.set(-0.010, -0.048 + tap, -0.026);
+                  gMagPoseW = 1;
                 } else if (reloadFrac < 0.96) {
-                  const rack = pulse01Npc(0.86, 0.955, reloadFrac);
-                  _npcLocalB.set(-0.012, 0.034, 0.055 - 0.068 * rack);
+                  // Reach over top to grab real Glock slide (y=+0.072, z=+0.032 -> -0.022)
+                  const reachW = smooth01Npc(0.84, 0.885, reloadFrac);
+                  const rack = pulse01Npc(0.885, 0.955, reloadFrac);
+                  _npcLocalB.set(
+                    -0.010 - 0.006 * reachW,
+                    -0.048 + 0.120 * reachW,
+                    -0.026 + 0.058 * reachW - 0.054 * rack
+                  );
+                  gRackPoseW = reachW;
+                  gLFingerCurl = 0.96 + 0.22 * rack;
+                  gLIndexCurl = 0.92 + 0.22 * rack;
                 } else {
                   const t = smooth01Npc(0.96, 1.0, reloadFrac);
-                  _npcLocalB.set(-0.012 - 0.014 * t, 0.034 * (1 - t) - 0.014 * t, 0.055 * (1 - t) + 0.004 * t);
+                  _npcLocalB.set(-0.016 - 0.002 * t, 0.072 * (1 - t) + 0.018 * t, 0.032 * (1 - t) - 0.008 * t);
+                  gRackPoseW = 1 - t;
                 }
               } else if (mcBlend > 0.01) {
                 const grab = mcBlend * smooth01Npc(0.10, 0.45, mcFrac);
-                _npcLocalB.set(-0.026, -0.014 - 0.145 * grab, 0.004 - 0.04 * grab);
+                _npcLocalB.set(-0.018 + 0.008 * grab, 0.018 - 0.095 * grab, -0.008 - 0.022 * grab);
+                gMagPoseW = grab;
               } else if (spBlend > 0.01) {
                 _npcLocalB.set(
-                  -0.026 + 0.016 * spBlend,
-                  -0.014 + 0.050 * spBlend,
-                  0.004 + (0.048 - spPull * 0.068) * spBlend
+                  -0.018 + 0.004 * spBlend,
+                  0.018 + 0.054 * spBlend,
+                  -0.008 + (0.040 - spPull * 0.054) * spBlend
                 );
+                gRackPoseW = spBlend;
               } else if (inspBlend > 0.01) {
                 _npcLocalB.set(
-                  -0.026 - 0.055 * inspBlend,
-                  -0.014 - 0.095 * inspBlend,
-                  0.004 - 0.03 * inspBlend
+                  -0.018 - 0.055 * inspBlend,
+                  0.018 - 0.095 * inspBlend,
+                  -0.008 - 0.03 * inspBlend
                 );
               } else if (glockLeftFlashActive) {
-                _npcLocalB.set(-0.14, -0.02, 0.14);
+                _npcLocalB.set(-0.14, 0.015, 0.14);
               } else {
-                _npcLocalB.set(-0.026, -0.014, 0.004);
+                _npcLocalB.set(-0.018, 0.018, -0.008);
               }
               Vector3.TransformCoordinatesToRef(_npcLocalA, wMat, _npcRPalm);
               Vector3.TransformCoordinatesToRef(_npcLocalB, wMat, _npcLPalm);
 
               _npcDirA.set(
-                _npcWRight.x * 0.02 + _npcWFwd.x * 0.98 + _npcWUp.x * -0.18,
-                _npcWRight.y * 0.02 + _npcWFwd.y * 0.98 + _npcWUp.y * -0.18,
-                _npcWRight.z * 0.02 + _npcWFwd.z * 0.98 + _npcWUp.z * -0.18
+                _npcWRight.x * 0.02 + _npcWFwd.x * 0.96 + _npcWUp.x * -0.26,
+                _npcWRight.y * 0.02 + _npcWFwd.y * 0.96 + _npcWUp.y * -0.26,
+                _npcWRight.z * 0.02 + _npcWFwd.z * 0.96 + _npcWUp.z * -0.26
               );
               _npcDirB.set(
                 _npcWRight.x * -0.98 + _npcWUp.x * 0.18 + _npcWFwd.x * 0.02,
@@ -30156,7 +30772,7 @@ export function createSoldierSystem(
               solveTwoBoneArmIK(
                 npc.instance.joints.rightIK,
                 _npcRPalm,
-                0.072,
+                0.058,
                 _npcRPole,
                 _npcDirA,
                 _npcDirB,
@@ -30176,27 +30792,53 @@ export function createSoldierSystem(
                   _npcWUp.z * 0.92 + _npcWRight.z * -0.35 + _npcWFwd.z * 0.15
                 );
               } else {
-                _npcDirA.set(
-                  _npcWRight.x * 0.72 + _npcWFwd.x * 0.66 + _npcWUp.x * -0.22,
-                  _npcWRight.y * 0.72 + _npcWFwd.y * 0.66 + _npcWUp.y * -0.22,
-                  _npcWRight.z * 0.72 + _npcWFwd.z * 0.66 + _npcWUp.z * -0.22
-                );
-                _npcDirB.set(
-                  _npcWRight.x * 0.64 + _npcWUp.x * 0.28 + _npcWFwd.x * -0.71,
-                  _npcWRight.y * 0.64 + _npcWUp.y * 0.28 + _npcWFwd.y * -0.71,
-                  _npcWRight.z * 0.64 + _npcWUp.z * 0.28 + _npcWFwd.z * -0.71
-                );
+                let glAx = _npcWRight.x * 0.72 + _npcWFwd.x * 0.66 + _npcWUp.x * -0.22;
+                let glAy = _npcWRight.y * 0.72 + _npcWFwd.y * 0.66 + _npcWUp.y * -0.22;
+                let glAz = _npcWRight.z * 0.72 + _npcWFwd.z * 0.66 + _npcWUp.z * -0.22;
+                let glBx = _npcWRight.x * 0.64 + _npcWUp.x * 0.28 + _npcWFwd.x * -0.71;
+                let glBy = _npcWRight.y * 0.64 + _npcWUp.y * 0.28 + _npcWFwd.y * -0.71;
+                let glBz = _npcWRight.z * 0.64 + _npcWUp.z * 0.28 + _npcWFwd.z * -0.71;
+                if (gMagPoseW > 0.01) {
+                  const mAx = _npcWFwd.x * 0.85 + _npcWRight.x * 0.45;
+                  const mAy = _npcWFwd.y * 0.85 + _npcWRight.y * 0.45;
+                  const mAz = _npcWFwd.z * 0.85 + _npcWRight.z * 0.45;
+                  const mBx = _npcWRight.x * 0.90 + _npcWUp.x * 0.35;
+                  const mBy = _npcWRight.y * 0.90 + _npcWUp.y * 0.35;
+                  const mBz = _npcWRight.z * 0.90 + _npcWUp.z * 0.35;
+                  glAx += (mAx - glAx) * gMagPoseW;
+                  glAy += (mAy - glAy) * gMagPoseW;
+                  glAz += (mAz - glAz) * gMagPoseW;
+                  glBx += (mBx - glBx) * gMagPoseW;
+                  glBy += (mBy - glBy) * gMagPoseW;
+                  glBz += (mBz - glBz) * gMagPoseW;
+                }
+                if (gRackPoseW > 0.01) {
+                  const rAx = _npcWRight.x * 0.92 + _npcWUp.x * -0.30;
+                  const rAy = _npcWRight.y * 0.92 + _npcWUp.y * -0.30;
+                  const rAz = _npcWRight.z * 0.92 + _npcWUp.z * -0.30;
+                  const rBx = _npcWUp.x * -0.88 + _npcWRight.x * 0.42;
+                  const rBy = _npcWUp.y * -0.88 + _npcWRight.y * 0.42;
+                  const rBz = _npcWUp.z * -0.88 + _npcWRight.z * 0.42;
+                  glAx += (rAx - glAx) * gRackPoseW;
+                  glAy += (rAy - glAy) * gRackPoseW;
+                  glAz += (rAz - glAz) * gRackPoseW;
+                  glBx += (rBx - glBx) * gRackPoseW;
+                  glBy += (rBy - glBy) * gRackPoseW;
+                  glBz += (rBz - glBz) * gRackPoseW;
+                }
+                _npcDirA.set(glAx, glAy, glAz);
+                _npcDirB.set(glBx, glBy, glBz);
               }
               solveTwoBoneArmIK(
                 npc.instance.joints.leftIK,
                 _npcLPalm,
-                0.070,
+                0.058,
                 _npcLPole,
                 _npcDirA,
                 _npcDirB,
-                1.08,
-                1.04,
-                0.68
+                gLFingerCurl,
+                gLIndexCurl,
+                gLThumbCurl
               );
             }
           }
@@ -30823,77 +31465,206 @@ function paintSwatCamoOnDynamicTexture(
   role: 'jacket' | 'pants' | 'gloves',
   invertY: boolean,
   scene: Scene,
-  variant: 'lobby' | 'player' = 'lobby'
+  variant: 'lobby' | 'player' | 'enemy' = 'lobby'
 ): void {
   const texSize = dynTex.getSize();
   const w = texSize.width || 512;
   const h = texSize.height || 512;
   const ctx = dynTex.getContext() as unknown as CanvasRenderingContext2D;
 
-  if (srcCanvas) {
-    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
-    if (!srcCtx) return;
-    const img = srcCtx.getImageData(0, 0, w, h);
-    const d = img.data;
-
-    // Remap enemy olive/brown camo pixels into SWAT MultiCam-Black / Slate-Charcoal & Tactical Grey
-    // while keeping 100% of original seams, zippers, pockets, folds, and gear contrast.
-    const isPlayer = variant === 'player';
-    const gain = role === 'gloves' ? 0.33 : role === 'pants' ? (isPlayer ? 0.44 : 0.42) : (isPlayer ? 0.48 : 0.46);
-    const coolR = role === 'gloves' ? 0.88 : isPlayer ? 0.93 : 0.84;
-    const coolG = role === 'gloves' ? 0.92 : isPlayer ? 0.95 : 0.91;
-    const coolB = role === 'gloves' ? 0.99 : isPlayer ? 0.99 : 1.08;
-
-    for (let y = 0; y < h; y++) {
-      const ny = y / h;
-      for (let x = 0; x < w; x++) {
-        const idx = (y * w + x) * 4;
-        const r = d[idx] / 255;
-        const g = d[idx + 1] / 255;
-        const b = d[idx + 2] / 255;
-
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        // Extract original camo patch variance & enhance subtle SWAT MultiCam-Black & grey tones
-        const patchSignal = Math.max(-0.22, Math.min(0.22, (g - r) * 0.85 + (r - b) * 0.45));
-        const macroSwirl =
-          Math.sin(x * 0.031 + Math.cos(ny * 14.0) * 1.8) *
-          Math.cos(y * 0.027 - Math.sin((x / w) * 12.0) * 1.6);
-        const swatCamoMod =
-          role === 'gloves'
-            ? 0
-            : patchSignal * (isPlayer ? 0.22 : 0.18) + macroSwirl * (isPlayer ? 0.030 : 0.024);
-
-        const baseVal = Math.pow(Math.max(0.02, lum), 1.12) * gain + swatCamoMod;
-        const clamped = Math.max(0.028, Math.min(isPlayer ? 0.54 : 0.56, baseVal));
-
-        d[idx] = Math.min(255, Math.max(0, Math.round(clamped * coolR * 255)));
-        d[idx + 1] = Math.min(255, Math.max(0, Math.round(clamped * coolG * 255)));
-        d[idx + 2] = Math.min(255, Math.max(0, Math.round(clamped * coolB * 255)));
+  const isEnemy = variant === 'enemy';
+  const buildUrbanCamoLayer = (cw: number, ch: number, seedInit: number): Uint8ClampedArray => {
+    const off = document.createElement('canvas');
+    off.width = cw;
+    off.height = ch;
+    const octx = off.getContext('2d');
+    if (!octx) return new Uint8ClampedArray(cw * ch * 4);
+    octx.fillStyle = '#262d38';
+    octx.fillRect(0, 0, cw, ch);
+    let s = seedInit | 0;
+    const rand = () => {
+      s = (s * 1664525 + 1013904223) | 0;
+      return ((s >>> 0) % 100000) / 100000;
+    };
+    // Authentic dark navy-charcoal/slate urban camouflage palette matching the reference soldier
+    const tones = ['#0e1116', '#3c4556', '#191f28', '#4f596b', '#232934', '#141921'];
+    const count = Math.round((cw * ch) / 3600);
+    for (let i = 0; i < count; i++) {
+      const cx = rand() * cw;
+      const cy = rand() * ch;
+      const rx = 14 + rand() * 38;
+      const ry = 8 + rand() * 24;
+      const rot = rand() * Math.PI;
+      const color = tones[i % tones.length];
+      octx.fillStyle = color;
+      // Seamless wrap horizontally and vertically so front, back, and sides match with zero UV seams
+      for (const ox of [-cw, 0, cw]) {
+        if (cx + ox + rx < 0 || cx + ox - rx > cw) continue;
+        for (const oy of [-ch, 0, ch]) {
+          if (cy + oy + ry < 0 || cy + oy - ry > ch) continue;
+          octx.beginPath();
+          octx.ellipse(cx + ox, cy + oy, rx, ry, rot, 0, Math.PI * 2);
+          octx.fill();
+          octx.beginPath();
+          octx.ellipse(
+            cx + ox + Math.cos(rot) * rx * 0.48,
+            cy + oy + Math.sin(rot) * ry * 0.48,
+            rx * 0.58,
+            ry * 0.62,
+            rot + 0.55,
+            0,
+            Math.PI * 2
+          );
+          octx.fill();
+        }
       }
     }
-    ctx.putImageData(img, 0, 0);
+    return octx.getImageData(0, 0, cw, ch).data;
+  };
+
+  if (srcCanvas) {
+    ctx.drawImage(srcCanvas, 0, 0, w, h);
+    const img = ctx.getImageData(0, 0, w, h);
+    const d = img.data;
+    const lumBuf = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const p = i * 4;
+      lumBuf[i] = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255;
+    }
+
+    if (isEnemy) {
+      // Full-body enemy texture matching the uploaded urban dark-camo operator:
+      // - Jacket/arms/torso & pants (front, back, sides): dark blue-charcoal/slate urban camo
+      // - Vest, pouches, belt, holster, straps, boots (low-luma parts): deep matte tactical black
+      // - Tactical gloves: cool medium slate-grey with dark knuckles
+      const camoData = role === 'gloves' ? null : buildUrbanCamoLayer(w, h, role === 'pants' ? 7331 : 2917);
+      for (let y = 0; y < h; y++) {
+        const yUp = Math.max(0, y - 1) * w;
+        const yMid = y * w;
+        const yDn = Math.min(h - 1, y + 1) * w;
+        for (let x = 0; x < w; x++) {
+          const xL = Math.max(0, x - 1);
+          const xR = Math.min(w - 1, x + 1);
+          const lum = lumBuf[yMid + x];
+          const avg = (lumBuf[yUp + x] + lumBuf[yDn + x] + lumBuf[yMid + xL] + lumBuf[yMid + xR]) * 0.25;
+          const sharpLum = Math.max(0.01, Math.min(1.0, lum + (lum - avg) * 0.62));
+          const idx = (yMid + x) * 4;
+
+          if (role === 'gloves') {
+            // Cool medium slate-grey gloves with darker armor knuckle/palm recesses
+            const gloveVal = Math.max(0.055, Math.min(0.62, Math.pow(sharpLum, 0.96) * 0.88));
+            d[idx] = Math.round(gloveVal * 0.94 * 255);
+            d[idx + 1] = Math.round(gloveVal * 0.97 * 255);
+            d[idx + 2] = Math.round(Math.min(1, gloveVal * 1.03) * 255);
+            d[idx + 3] = 255;
+          } else if (camoData) {
+            // Keep very dark regions (vest/pouches/holster/boots/belt) rich matte black,
+            // and apply crisp urban slate camo across all garment fabric (front/back/sides/arms/legs).
+            const gearBlackBlend = Math.max(0, Math.min(1, (0.20 - lum) / 0.14));
+            const shade = Math.max(0.28, Math.min(1.38, Math.pow(sharpLum, 0.88) * 1.72));
+            const cr = (camoData[idx] / 255) * shade;
+            const cg = (camoData[idx + 1] / 255) * shade;
+            const cb = (camoData[idx + 2] / 255) * shade;
+            const darkVal = Math.max(0.032, Math.pow(sharpLum, 1.15) * 0.48);
+            const outR = cr * (1 - gearBlackBlend) + darkVal * 0.94 * gearBlackBlend;
+            const outG = cg * (1 - gearBlackBlend) + darkVal * 0.97 * gearBlackBlend;
+            const outB = cb * (1 - gearBlackBlend) + darkVal * 1.02 * gearBlackBlend;
+            d[idx] = Math.min(255, Math.max(0, Math.round(outR * 255)));
+            d[idx + 1] = Math.min(255, Math.max(0, Math.round(outG * 255)));
+            d[idx + 2] = Math.min(255, Math.max(0, Math.round(outB * 255)));
+            d[idx + 3] = 255;
+          }
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    } else {
+      // Player & lobby clean photorealistic SWAT charcoal/black tactical color-grade
+      const isPlayer = variant === 'player';
+      const satKeep = role === 'gloves' ? 0.06 : 0.12;
+      const gain =
+        role === 'gloves'
+          ? 0.60
+          : role === 'pants'
+            ? isPlayer ? 0.66 : 0.65
+            : isPlayer ? 0.74 : 0.72;
+      const gamma = role === 'gloves' ? 1.10 : role === 'pants' ? 1.12 : 1.08;
+      const sharpenAmt = role === 'gloves' ? 0.48 : 0.58;
+      const coolR = role === 'gloves' ? 0.92 : 0.94;
+      const coolG = role === 'gloves' ? 0.95 : 0.96;
+      const coolB = role === 'gloves' ? 0.99 : 1.00;
+      const minVal = role === 'gloves' ? 0.036 : role === 'pants' ? 0.040 : 0.045;
+      const maxVal = role === 'gloves' ? 0.62 : role === 'pants' ? 0.68 : 0.76;
+
+      for (let y = 0; y < h; y++) {
+        const yUp = Math.max(0, y - 1) * w;
+        const yMid = y * w;
+        const yDn = Math.min(h - 1, y + 1) * w;
+        for (let x = 0; x < w; x++) {
+          const xL = Math.max(0, x - 1);
+          const xR = Math.min(w - 1, x + 1);
+          const lum = lumBuf[yMid + x];
+          const avg = (lumBuf[yUp + x] + lumBuf[yDn + x] + lumBuf[yMid + xL] + lumBuf[yMid + xR]) * 0.25;
+          const sharpLum = Math.max(0.01, Math.min(1.0, lum + (lum - avg) * sharpenAmt));
+          const mapped = Math.max(minVal, Math.min(maxVal, Math.pow(sharpLum, gamma) * gain));
+          const idx = (yMid + x) * 4;
+          const origR = d[idx] / 255;
+          const origG = d[idx + 1] / 255;
+          const origB = d[idx + 2] / 255;
+          const scale = lum > 0.01 ? mapped / lum : 1;
+          const outR = mapped * coolR * (1 - satKeep) + Math.min(maxVal, origR * scale) * satKeep;
+          const outG = mapped * coolG * (1 - satKeep) + Math.min(maxVal, origG * scale) * satKeep;
+          const outB = mapped * coolB * (1 - satKeep) + Math.min(maxVal, origB * scale) * satKeep;
+          d[idx] = Math.min(255, Math.max(0, Math.round(outR * 255)));
+          d[idx + 1] = Math.min(255, Math.max(0, Math.round(outG * 255)));
+          d[idx + 2] = Math.min(255, Math.max(0, Math.round(outB * 255)));
+          d[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+  } else if (isEnemy && role !== 'gloves') {
+    const camoData = buildUrbanCamoLayer(w, h, role === 'pants' ? 7331 : 2917);
+    const outImg = ctx.createImageData(w, h);
+    outImg.data.set(camoData);
+    ctx.putImageData(outImg, 0, 0);
+    const step = w >= 512 ? 6 : 4;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.035)';
+    for (let x = 0; x < w; x += step) ctx.fillRect(x, 0, 1, h);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    for (let y = 0; y < h; y += step) ctx.fillRect(0, y, w, 1);
   } else {
-    // Procedural SWAT MultiCam-Black & Charcoal-Grey base
-    ctx.fillStyle = role === 'gloves' ? '#17191d' : variant === 'player' ? '#1e2024' : '#1d2128';
+    ctx.fillStyle =
+      role === 'gloves'
+        ? isEnemy ? '#555b65' : '#1d2027'
+        : variant === 'player'
+          ? '#272b33'
+          : '#252a34';
     ctx.fillRect(0, 0, w, h);
     const patches =
-      variant === 'player'
-        ? ['#111215', '#32363e', '#181a1e', '#454a54']
-        : ['#101216', '#282d37', '#161b24', '#303642'];
-    for (let i = 0; i < 48; i++) {
+      role === 'gloves' && isEnemy
+        ? ['#434953', '#666d78', '#2a2f37']
+        : variant === 'player'
+          ? ['#16181e', '#3c414c', '#1e2128', '#4f5664']
+          : ['#151820', '#333946', '#1c222d', '#404858'];
+    for (let i = 0; i < 64; i++) {
       ctx.fillStyle = patches[i % patches.length];
       ctx.beginPath();
       ctx.ellipse(
         (i * 97) % w,
         (i * 131) % h,
-        22 + (i % 5) * 14,
-        14 + (i % 4) * 11,
+        18 + (i % 5) * 14,
+        12 + (i % 4) * 11,
         (i * 0.7) % Math.PI,
         0,
         Math.PI * 2
       );
       ctx.fill();
     }
+    const step = w >= 512 ? 6 : 4;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+    for (let x = 0; x < w; x += step) ctx.fillRect(x, 0, 1, h);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    for (let y = 0; y < h; y += step) ctx.fillRect(0, y, w, 1);
   }
 
   dynTex.update(invertY);
@@ -30905,7 +31676,7 @@ function buildSwatCamoTextureSync(
   role: 'jacket' | 'pants' | 'gloves',
   invertY: boolean,
   scene: Scene,
-  variant: 'lobby' | 'player' = 'lobby'
+  variant: 'lobby' | 'player' | 'enemy' = 'lobby'
 ): DynamicTexture {
   const w = srcCanvas?.width ?? 512;
   const h = srcCanvas?.height ?? 512;
@@ -30980,32 +31751,8 @@ export function createLobbyRiggedSoldier(
   const swatTextures: DynamicTexture[] = [];
 
   const prepareSwatAppearance = async (): Promise<void> => {
-    const decodeSource = async (tex: Texture): Promise<HTMLCanvasElement | null> => {
-      const buf = (tex as unknown as { _buffer?: Uint8Array | ArrayBufferView; _mimeType?: string })
-        ._buffer;
-      const mime = (tex as unknown as { _mimeType?: string })._mimeType || 'image/jpeg';
-      if (buf && typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
-        try {
-          const bytes =
-            buf instanceof Uint8Array
-              ? new Uint8Array(buf)
-              : new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-          const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
-          const canvas = document.createElement('canvas');
-          canvas.width = bmp.width || 512;
-          canvas.height = bmp.height || 512;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-          }
-          bmp.close();
-          return ctx ? canvas : null;
-        } catch {
-          return null;
-        }
-      }
-      return null;
-    };
+    const decodeSource = (tex: Texture): Promise<HTMLCanvasElement | null> =>
+      decodeTextureToCanvas(tex, soldierContainer, 512);
 
     const decodedCache = new Map<number, HTMLCanvasElement | null>();
     for (const m of inst.meshes) {
